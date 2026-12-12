@@ -1,15 +1,15 @@
 //! Caller-visible byte rewrites of generated files and their error projections.
 use crate::{
     direct::{self, DirectCleanup, DirectEditCause, RejectedEntry},
-    file_identity::{Entry, Version},
+    file_identity::Version,
     rewrite::{self, Backing, Editor, Operation},
 };
 use vstd::prelude::*;
 
 verus! {
-    type Decision<E>=Result<Option<Vec<u8>>,E>;
-    type Actual<E>=Option<(Seq<u8>,Decision<E>)>;
-    trait Fault:Sized {
+    pub(super) type Decision<E>=Result<Option<Vec<u8>>,E>;
+    pub(super) type Actual<E>=Option<(Seq<u8>,Decision<E>)>;
+    pub(super) trait Fault:Sized {
         spec fn input(message:Seq<char>)->Self;
         spec fn other_message(message:Seq<char>)->Self;
         fn invalid(message:&str)->(e:Self) ensures e==Self::input(message@);
@@ -28,7 +28,7 @@ verus! {
         fn wrong_length()->E {E::wrong_length()}
     }
     #[verifier::prophetic]
-    spec fn callable<C:FnOnce(&[u8])->Decision<E>,E>(c:C)->bool {
+    pub(super) closed spec fn callable<C:FnOnce(&[u8])->Decision<E>,E>(c:C)->bool {
         forall|s:&[u8]| #[trigger] c.requires((s,))
     }
     #[verifier::prophetic]
@@ -57,43 +57,54 @@ verus! {
         ensures old(io).witnessed(final(io)),final(io).descriptor()==old(io).descriptor(),final(io).ready(),byte_result(edit,final(actual)@,*old(size),*final(size),old(io).image(),final(io).image(),old(io).buffered(),final(io).operations(),r),
     {include!(concat!(env!("PUBLIC_VALUES"),"/generated_file.rs"))}
 
-    trait Mode<E> {
-        spec fn inspected(&self)->(u32,Result<bool,E>);
-        fn appends(&mut self,fd:u32)->(r:Result<bool,E>) ensures final(self).inspected()==(fd,r);
+    pub(crate) trait Mode<E>:Backing<Error=E> {
+        spec fn inspected(&self,before:&Self,fd:u32,reply:Result<bool,E>)->bool;
+        fn appends(&mut self,fd:u32)->(r:Result<bool,E>)
+            requires old(self).descriptor() matches Some((slot,_,_,_)) && slot==fd,
+            ensures final(self).inspected(old(self),fd,r),
+                final(self).ready()==old(self).ready(),final(self).image()==old(self).image(),
+                final(self).descriptor()==old(self).descriptor(),final(self).buffered()==old(self).buffered(),
+                final(self).operations()==old(self).operations();
     }
     spec fn permitted<E:Fault>(answer:Result<bool,E>)->Result<(),E> {
         match answer {Ok(false)=>Ok(()),Ok(true)=>Err(reason(admission::Rejection::Append)),Err(e)=>Err(e)}
     }
     fn positioned<E:Fault,M:Mode<E>>(mode:&mut M,fd:u32)->(r:Result<(),E>)
-        ensures final(mode).inspected().0==fd,r==permitted(final(mode).inspected().1),
+        requires old(mode).descriptor() matches Some((slot,_,_,_)) && slot==fd,
+        ensures final(mode).ready()==old(mode).ready(),final(mode).image()==old(mode).image(),
+            final(mode).descriptor()==old(mode).descriptor(),final(mode).buffered()==old(mode).buffered(),
+            final(mode).operations()==old(mode).operations(),
+            exists|answer:Result<bool,E>| #[trigger] final(mode).inspected(old(mode),fd,answer) && r==permitted(answer),
     {include!(concat!(env!("PUBLIC_VALUES"),"/generated_positioned.rs"))}
-    fn bytes<B:Backing<Error=E>,M:Mode<E>,C:FnOnce(&[u8])->Decision<E>,E:Fault>(
-        mode:&mut M,fd:u32,io:&mut B,size:&mut u64,edit:C,actual:&mut Ghost<Actual<E>>)->(r:Result<(),E>)
+
+    // The snapshot starts from the file state returned by the flag check.
+    #[verifier::prophetic]
+    pub(super) closed spec fn sequence<B:Mode<E>,C:FnOnce(&[u8])->Decision<E>,E:Fault>(
+        before:&B,after:&B,fd:u32,initial:u64,size:u64,edit:C,actual:Actual<E>,r:Result<(),E>,
+    )->bool {
+        exists|checked:B,answer:Result<bool,E>| #[trigger] checked.inspected(before,fd,answer)
+            && checked.image()==before.image() && checked.operations()==before.operations()
+            && checked.descriptor()==before.descriptor() && checked.buffered()==before.buffered()
+            && match permitted(answer) {
+                Err(e)=>r==Err(e) && *after==checked && size==initial && actual is None,
+                Ok(())=>checked.witnessed(after) && byte_result(edit,actual,initial,size,before.image(),
+                    after.image(),before.buffered(),after.operations(),r),
+            }
+    }
+    pub(super) fn bytes<B:Mode<E>,C:FnOnce(&[u8])->Decision<E>,E:Fault>(
+        io:&mut B,fd:u32,size:&mut u64,edit:C,actual:&mut Ghost<Actual<E>>)->(r:Result<(),E>)
         requires old(io).ready(),*old(size)<=old(io).image().len(),old(io).operations().len()==0,old(actual)@ is None,callable(edit),
-        ensures final(io).descriptor()==old(io).descriptor(),final(io).ready(), final(mode).inspected().0==fd,match permitted(final(mode).inspected().1) {
-            Err(e)=>r==Err(e) && *final(io)==*old(io) && *final(size)==*old(size) && final(actual)@ is None,
-            Ok(())=>old(io).witnessed(final(io)) && byte_result(edit,final(actual)@,*old(size),*final(size),old(io).image(),final(io).image(),old(io).buffered(),final(io).operations(),r),
-        },
+            old(io).descriptor() matches Some((slot,_,_,_)) && slot==fd,
+        ensures final(io).descriptor()==old(io).descriptor(),final(io).ready(),
+            sequence(old(io),final(io),fd,*old(size),*final(size),edit,final(actual)@,r),
     {include!(concat!(env!("PUBLIC_VALUES"),"/generated_bytes.rs"))}
 }
 
 verus! {
-    struct GeneratedFile<P>{path:P,before:Option<Version>}
+    pub(super) struct GeneratedFile<P>{pub(super) path:P,pub(super) before:Option<Version>}
     pub(crate) struct DirectEditError<P,E> {
         pub(crate) path: P,
         pub(crate) cause: DirectEditCause<E>,
-    }
-    #[verifier::reject_recursive_types(E)]
-    struct Text<C:FnOnce(&[u8])->Decision<E>,E>(C);
-    impl<C:FnOnce(&[u8])->Decision<E>,E> Text<C,E> {
-        #[verifier::prophetic]
-        #[verifier::type_invariant]
-        spec fn total(&self)->bool {callable(self.0)}
-    }
-
-    trait Lookup<P,E> {
-        spec fn sample(&self)->(P,Result<Option<Entry>,E>);
-        fn lookup(&mut self,path:&P)->(r:Result<Option<Entry>,E>) ensures final(self).sample()==(*path,r);
     }
     pub(crate) open spec fn public_result<P,E,O>(p:P,raw:Result<O,DirectEditCause<E>>,out:Result<O,DirectEditError<P,E>>)->bool {
         match (raw,out) {
@@ -104,23 +115,13 @@ verus! {
         match out {Ok(value)=>Ok(value),Err(e)=>Err(e.cause)}
     }
     impl<P> GeneratedFile<P> {
-        fn new<E,I:Lookup<P,E>>(path:P,io:&mut I)->(r:Result<Self,DirectEditError<P,E>>)
-            ensures final(io).sample().0==path,match (r,direct::initial(final(io).sample().1)) {
-                (Ok(v),Ok(before))=>v.path==path && v.before==before,(Err(e),Err(cause))=>e.path==path && e.cause==cause,_=>false,
-            },
-        {include!(concat!(env!("PUBLIC_VALUES"),"/generated_new.rs"))}
-        fn edit<H,C,E,I:direct::Output<P,H,C,E>>(self,io:&mut I,update:C)->(r:Result<(),DirectEditError<P,E>>)
+        pub(super) fn edit<H,C,E,I:direct::Output<P,H,C,E>>(self,io:&mut I,update:C)->(r:Result<(),DirectEditError<P,E>>)
             requires old(io).active(),
-            ensures final(io).events().take(old(io).events().len() as int)==old(io).events(),
+            ensures final(io).active(), final(io).scope()==old(io).scope(),
+                final(io).events().take(old(io).events().len() as int)==old(io).events(),
                 public_result(self.path,inner(r),r) &&
                     direct::finished(final(io).events().skip(old(io).events().len() as int),self.path,self.before,update,inner(r)),
         {include!(concat!(env!("PUBLIC_VALUES"),"/generated_edit.rs"))}
-        fn rewrite_text<H,C:FnOnce(&[u8])->Decision<E>,E,I:direct::Output<P,H,Text<C,E>,E>>(self,io:&mut I,rewrite:C)->(r:Result<(),DirectEditError<P,E>>)
-            requires callable(rewrite), old(io).active(),
-            ensures final(io).events().take(old(io).events().len() as int)==old(io).events(),
-                public_result(self.path,inner(r),r) &&
-                    direct::finished(final(io).events().skip(old(io).events().len() as int),self.path,self.before,Text(rewrite),inner(r)),
-        {include!(concat!(env!("PUBLIC_VALUES"),"/generated_rewrite.rs"))}
     }
 
     enum Fragment<P,E> { Path(Seq<char>,P), Words(Seq<char>), WithError(Seq<char>,E) }
@@ -176,89 +177,7 @@ verus! {
 use crate::artifact_admission as admission;
 
 verus! {
-    // The namespace adapter supplies the same primitives checked by the
-    // native direct lookup/open/close/unlink harnesses. A fresh borrowed view
-    // refers to the admitted descriptor and its sampled, stable length.
-    trait Runtime<P,E:Fault> {
-        type Inspection:admission::Inspection<u32,E>;
-        type File:Backing<Error=E>;
-        type Mode:Mode<E>;
-        fn inspection(&mut self,fd:u32)->Self::Inspection;
-        fn borrow(&mut self,fd:u32,size:u64)->(r:(Self::File,Self::Mode))
-            ensures r.0.ready(),r.0.operations().len()==0,r.0.image().len()==size,
-                r.0.descriptor() matches Some((slot,_,_,_)) && slot==fd;
-        fn lookup(&mut self,path:&P)->Result<Option<Entry>,E>;
-        fn open(&mut self,path:&P)->Result<(u32,Entry),E>;
-        fn close(&mut self,fd:u32)->direct::Close<E>;
-        fn unlink(&mut self,path:&P,fd:&u32)->Result<(),E>;
-    }
-    struct Mutation<E> {
-        mode:Result<bool,E>,before:Seq<u8>,after:Seq<u8>,size:u64,buffered:bool,
-        actual:Actual<E>,steps:Seq<Operation<E>>,descriptor:Option<(u32,int,int,bool)>,
-    }
-    struct Attempt<E> {
-        sampled:Seq<admission::Observation<u32,E>>,admission:Result<u64,admission::Rejection<E>>,
-        mutation:Option<Mutation<E>>,
-    }
-
-    fn capture_admission<P,E:Fault,I:Runtime<P,E>>(io:&mut I,file:&u32,expected:u64,record:&mut Ghost<Option<Attempt<E>>>)
-        ->(r:Result<u64,admission::Rejection<E>>)
-        ensures final(record)@ matches Some(w) && w.admission==r && w.mutation is None &&
-            admission::admitted(w.sampled,*file,Some(expected),r) && (r matches Ok(n) ==> n==expected),
-    {
-        use admission::Inspection;
-        let mut inspection=io.inspection(*file);
-        let ghost start=inspection.events().len();
-        let r=admission::admit(&mut inspection,file,Some(expected));
-        proof {*record=Ghost(Some(Attempt{sampled:inspection.events().skip(start as int),admission:r,mutation:None}));}
-        r
-    }
-    #[verifier::prophetic]
-    spec fn performed<C:FnOnce(&[u8])->Decision<E>,E:Fault>(fd:u32,initial:u64,c:C,w:Mutation<E>,r:Result<(),E>)->bool {
-        &&& w.descriptor matches Some((slot,_,_,_)) && slot==fd
-        &&& w.before.len()==initial
-        &&& match permitted(w.mode) {
-            Err(e)=>r==Err(e) && w.before==w.after && w.size==initial && w.actual is None && w.steps.len()==0,
-            Ok(())=>byte_result(c,w.actual,initial,w.size,w.before,w.after,w.buffered,w.steps,r),
-        }
-    }
-    fn invoke_bytes<P,C:FnOnce(&[u8])->Decision<E>,E:Fault,I:Runtime<P,E>>(io:&mut I,file:&u32,size:u64,editor:Text<C,E>,record:&mut Ghost<Option<Attempt<E>>>)
-        ->(r:Result<(),E>)
-        requires old(record)@ is Some,
-        ensures final(record)@ matches Some(w) && w.sampled==old(record)@.unwrap().sampled && w.admission==old(record)@.unwrap().admission &&
-            (w.mutation matches Some(m) && performed(*file,size,editor.0,m,r)),
-    {
-        proof { use_type_invariant(&editor); }
-        let (mut backing,mut mode)=io.borrow(*file,size);
-        let ghost before=backing.image();
-        let ghost buffered=backing.buffered();
-        let mut length=size;
-        let mut actual=Ghost(None);
-        let r=bytes(&mut mode,*file,&mut backing,&mut length,editor.0,&mut actual);
-        proof {
-            let m=Mutation{mode:mode.inspected().1,before,after:backing.image(),size:length,buffered,
-                actual:actual@,steps:backing.operations(),descriptor:backing.descriptor()};
-            *record=Ghost(Some(Attempt{mutation:Some(m),..record@.unwrap()}));
-        }
-        r
-    }
-    #[verifier::prophetic]
-    spec fn witnessed<C:FnOnce(&[u8])->Decision<E>,E:Fault>(fd:u32,size:u64,c:C,w:Attempt<E>,r:Result<Result<(),E>,admission::Rejection<E>>)->bool {
-        &&& admission::admitted(w.sampled,fd,Some(size),w.admission)
-        &&& match (w.admission,r) {
-            (Ok(n),Ok(reply))=>n==size && (w.mutation matches Some(m) && performed(fd,size,c,m,reply)),
-            (Err(e),Err(f))=>e==f && w.mutation is None,
-            _=>false,
-        }
-    }
-    fn checked<P,C:FnOnce(&[u8])->Decision<E>,E:Fault,I:Runtime<P,E>>(io:&mut I,file:&u32,expected:u64,editor:Text<C,E>,record:&mut Ghost<Option<Attempt<E>>>)
-        ->(r:Result<Result<(),E>,admission::Rejection<E>>)
-        ensures final(record)@ matches Some(w) && witnessed(*file,expected,editor.0,w,r),
-    {include!(concat!(env!("PUBLIC_VALUES"),"/generated_checked.rs"))}
-}
-
-verus! {
-    spec fn reason<E:Fault>(e:admission::Rejection<E>)->E {
+    pub(super) closed spec fn reason<E:Fault>(e:admission::Rejection<E>)->E {
         match e {
             admission::Rejection::Io(e)=>e,
             admission::Rejection::NotRegular=>E::input("artifact requires a regular file"@),
@@ -266,94 +185,15 @@ verus! {
             admission::Rejection::ChangedLength=>E::other_message("the artifact length changed before editing"@),
         }
     }
-    fn admission_error<E:Fault>(error:admission::Rejection<E>)->(r:E) ensures r==reason(error),
+    pub(super) fn admission_error<E:Fault>(error:admission::Rejection<E>)->(r:E) ensures r==reason(error),
     {include!(concat!(env!("PUBLIC_VALUES"),"/generated_error.rs"))}
-    #[verifier::prophetic]
-    spec fn linked<P,C:FnOnce(&[u8])->Decision<E>,E:Fault>(event:direct::Event<P,u32,Text<C,E>,E>,record:Attempt<E>)->bool {
-        match event {
-            direct::Event::Edit(fd,size,text,reply)=> match record.admission {
-                Ok(_)=>reply matches Ok(inner) && witnessed(fd,size,text.0,record,Ok(inner)),
-                Err(e)=>reply==Err(reason(e)) && witnessed(fd,size,text.0,record,Err(e)),
-            },_=>true,
-        }
-    }
-    type Event<P,C,E>=direct::Event<P,u32,Text<C,E>,E>;
-    #[verifier::reject_recursive_types(E)]
-    struct Checked<P,C:FnOnce(&[u8])->Decision<E>,E:Fault,I:Runtime<P,E>> {
-        io:I,log:Ghost<Seq<Event<P,C,E>>>,details:Ghost<Map<int,Attempt<E>>>,
-    }
-    impl<P,C:FnOnce(&[u8])->Decision<E>,E:Fault,I:Runtime<P,E>> Checked<P,C,E,I> {
-        #[verifier::prophetic]
-        #[verifier::type_invariant]
-        spec fn recorded(&self)->bool {
-            forall|i:int| 0<=i<self.log@.len() && #[trigger] self.log@[i] is Edit ==>
-                self.details@.contains_key(i) && linked(self.log@[i],self.details@[i])
-        }
-        fn note(&mut self,Ghost(event):Ghost<Event<P,C,E>>,Ghost(record):Ghost<Option<Attempt<E>>>)
-            requires (event is Edit) ==> (record matches Some(w) && linked(event,w)),
-            ensures final(self).log@==old(self).log@.push(event),
-        {
-            proof{
-                use_type_invariant(&*self);
-                let prior=self.log@;
-                if let Some(w)=record {self.details=Ghost(self.details@.insert(prior.len() as int,w));}
-                self.log=Ghost(prior.push(event));
-                assert forall|i:int| 0<=i<self.log@.len() && #[trigger] self.log@[i] is Edit implies
-                    self.details@.contains_key(i) && linked(self.log@[i],self.details@[i]) by {
-                    if i<prior.len(){assert(self.log@[i]==prior[i]);}
-                }
-            }
-        }
-    }
-    impl<P,C:FnOnce(&[u8])->Decision<E>,E:Fault,I:Runtime<P,E>> direct::Output<P,u32,Text<C,E>,E> for Checked<P,C,E,I> {
-        type Scope = ();
-        closed spec fn scope(&self) -> () { () }
-        open spec fn active(&self) -> bool { true }
-        closed spec fn events(&self)->Seq<Event<P,C,E>>{self.log@}
-        fn lookup(&mut self,path:&P)->(r:Result<Option<Entry>,E>) {
-            let r=self.io.lookup(path);self.note(Ghost(direct::Event::Lookup(*path,r)),Ghost(None));r
-        }
-        fn open(&mut self,path:&P)->(r:Result<(u32,Entry),E>) {
-            let r=self.io.open(path);self.note(Ghost(direct::Event::Open(*path,r)),Ghost(None));r
-        }
-        fn close(&mut self,file:u32)->(r:direct::Close<E>) {
-            let r=self.io.close(file);self.note(Ghost(direct::Event::Close(file,r)),Ghost(None));r
-        }
-        fn unlink(&mut self,path:&P,file:&u32)->(r:Result<(),E>) {
-            let r=self.io.unlink(path,file);self.note(Ghost(direct::Event::Unlink(*path,*file,r)),Ghost(None));r
-        }
-        fn update(&mut self,file:&u32,size:u64,editor:Text<C,E>)->(r:Result<Result<(),E>,E>) {
-            let mut record=Ghost(None);
-            let r=match checked(&mut self.io,file,size,editor,&mut record) {Ok(inner)=>Ok(inner),Err(cause)=>Err(admission_error(cause))};
-            self.note(Ghost(direct::Event::Edit(*file,size,editor,r)),record);
-            r
-        }
-    }
-
-    fn standalone<P,C:FnOnce(&[u8])->Decision<E>,E:Fault,I:Runtime<P,E>>(generated:GeneratedFile<P>,io:&mut Checked<P,C,E,I>,edit:C)
-        ->(r:Result<(),DirectEditError<P,E>>)
-        requires callable(edit),old(io).log@.len()==0,
-        ensures public_result(generated.path,inner(r),r),
-            direct::finished(final(io).log@,generated.path,generated.before,Text(edit),inner(r)),
-            forall|i:int| 0<=i<final(io).log@.len() && #[trigger] final(io).log@[i] is Edit ==>
-                final(io).details@.contains_key(i) && linked(final(io).log@[i],final(io).details@[i]),
-    {
-        let r=generated.rewrite_text(io,edit);
-        proof{use_type_invariant(&*io);assert(io.log@.skip(0) =~= io.log@);}
-        r
-    }
 }
 
-// Instantiate the file-byte law with the checked native read, truncate and
-// write adapters. Failure payloads here use the native artifact vocabulary.
+// Generated byte rewrites use the same native error vocabulary as Artifact.
 #[cfg(pinned_elf)]
 mod native {
     use super::*;
-    use crate::{
-        elf_exact_read::Allocator,
-        native_artifact::{self, Error},
-        staged::OpenFile,
-    };
+    use crate::native_artifact::Error;
 
     verus! {
         impl Fault for Error {
@@ -368,37 +208,5 @@ mod native {
             closed spec fn wrong_size()->Self { Self::WrongLength }
             fn wrong_length()->Self { Self::WrongLength }
         }
-
-        // The fd and reply are decoded from the kernel's actual last call.
-        struct Flags<K:native_artifact::Kernel>(K);
-        impl<K:native_artifact::Kernel> Mode<Error> for Flags<K> {
-            closed spec fn inspected(&self)->(u32,Result<bool,Error>) {
-                match self.0.control().last() {
-                    native_artifact::Control::Flags(fd,_,result)=>(fd,match result {
-                        Ok(flags)=>Ok(flags & native_artifact::APPEND != 0), Err(error)=>Err(error),
-                    }),
-                    _=>(0,Err(Error::Append)),
-                }
-            }
-            fn appends(&mut self,fd:u32)->Result<bool,Error> {
-                native_artifact::appends_at(&mut self.0,fd)
-            }
-        }
-
-        fn rewrite<K:native_artifact::Kernel,A:Allocator,C:FnOnce(&[u8])->Decision<Error>>(
-            mode:&mut Flags<K>,fd:u32,io:&mut native_artifact::Backing<K,A>,size:&mut u64,
-            edit:C,actual:&mut Ghost<Actual<Error>>,
-        )->(r:Result<(),Error>)
-            requires old(mode).0 == old(io).kernel, fd == old(io).kernel.slot(),
-                Backing::ready(old(io)),*old(size)==old(io).image().len(),old(io).operations().len()==0,
-                old(actual)@ is None,callable(edit),
-            ensures Backing::ready(final(io)),final(io).descriptor()==old(io).descriptor(),
-                final(mode).inspected().0==fd,
-                match permitted(final(mode).inspected().1) {
-                    Err(e)=>r==Err(e) && *final(io)==*old(io) && *final(size)==*old(size) && final(actual)@ is None,
-                    Ok(())=>old(io).witnessed(final(io)) && byte_result(edit,final(actual)@,*old(size),*final(size),old(io).image(),final(io).image(),
-                        old(io).buffered(),final(io).operations(),r),
-                },
-        { bytes(mode,fd,io,size,edit,actual) }
     }
 }

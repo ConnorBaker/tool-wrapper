@@ -176,6 +176,38 @@ verus! {
         let trace = crate::trace::start(log,result);
         direct_edit!(trace trace; path, before, editor)
     }
+
+    /// An editor failure retains both the primary error and the cleanup observation.
+    /// A size change does not defeat cleanup of the same singly linked regular file.
+    pub(super) proof fn failure_attribution<P,H,C,E>(
+        log:Seq<Event<P,H,C,E>>, path:P, before:Option<Version>, editor:C, result:Result<(),DirectEditCause<E>>,
+    )
+        requires finished(log,path,before,editor,result),
+        ensures forall|i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
+            Event::Lookup(_,Err(e)) if i == 0 =>
+                log.len() == 1 && result == Err(DirectEditCause::BeforeEdit(e)),
+            Event::Open(_,Err(e)) | Event::Edit(_,_,_,Err(e)) =>
+                i + 1 == log.len() && result == Err(DirectEditCause::BeforeEdit(e)),
+            Event::Close(_,Close::Failed(e)) =>
+                i + 1 == log.len() && result == Err(DirectEditCause::CloseFailed(e)),
+            Event::Edit(file,_,_,Ok(Err(primary))) => {
+                &&& 0 < i && i + 2 <= log.len() <= i + 3
+                &&& log[i - 1] matches Event::Open(name,Ok((held,opened))) && name == path && held == file &&
+                    (log.len() == i + 3) == (log[i + 1] matches Event::Lookup(_,Ok(Some(current))) && current.regular &&
+                        current.links == 1 && current.version.identity == opened.version.identity)
+                &&& log[i + 1] matches Event::Lookup(name,_) && name == path
+                &&& result matches Err(DirectEditCause::EditFailed { error, cleanup }) && error == primary && match cleanup {
+                    DirectCleanup::LookupFailed(e) => log[i + 1] == Event::Lookup(path,Err(e)),
+                    DirectCleanup::Absent => log[i + 1] == Event::Lookup(path,Ok(None)),
+                    DirectCleanup::Skipped => log.len() == i + 2 && (log[i + 1] matches Event::Lookup(_,Ok(Some(_)))),
+                    DirectCleanup::Unlinked => log.len() == i + 3 &&
+                        (log.last() matches Event::Unlink(name,held,Ok(_)) && name == path && held == file),
+                    DirectCleanup::UnlinkFailed(e) => log.len() == i + 3 && log.last() == Event::Unlink(path,file,Err(e)),
+                }
+            },
+            _ => true,
+        },
+    {}
 }
 
 observed_trait! {

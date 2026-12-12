@@ -6,6 +6,66 @@ For this audit we compared executions that agree on a proposed summary. Can the 
 
 ## Process and descriptor lifetime
 
+**Admission depends on the record, even for an exit of 1.** Focused
+[paired-channel](../proof/launch_channel.rs) witnesses admitted an explicit
+exit with no packet, acknowledged and failed sends, hard read errors and
+failed waits. The witness fixed one newborn PID and varied the errno and
+outcomes. It checks consistency of these channel traces only. Losing the
+successful receive's byte equality, forgetting the native trace at
+admission, substituting a fixed errno or misclassifying a silent exit
+of 1 each failed its own obligation.
+
+**A returned call is an occurrence.** Calling the editor and discarding
+its result during validation could pass a check of the closure value
+alone. The [editor and history](../proof/response_walker.rs) now travel
+together. Inserting the extra call or omitting the real callback's Word
+entry fails. [Source extraction](../nix/response-walker.nix) additionally
+checks the editor borrow. These are separate checks on the proof adapter
+and the source projection.
+
+**A raw close cannot imply a live owner.** The old drop primitive
+guaranteed the supplied slot was already live. Two returning invocations
+on the same slot, or a single invented out-of-range slot, then implied
+a contradiction. Both arguments now fail. The [raw observation](../proof/command_drop.rs)
+uses the actual table. The stronger owned close law additionally requires
+the matching incoming binding.
+
+
+**The channel cannot establish the cause of failure.** Changing both
+the child's reported cause and its packet to errno 5 passed the earlier
+channel proof. The [child prefix](../proof/launch_channel.rs) now rejects
+the change at setup, SIGPIPE reset, hook failure and lookup separately.
+The [group request](../proof/native_group.rs) records the reply even
+when the process group does not change. The [hook visitor](../proof/native_parent.rs)
+obtains the flag pass from this operation's native history. Substituting
+a constant for a group, lease or restoration error fails. A second reset
+after the first one succeeds fails at entry to the callback visitor.
+These were changes to disposable projections of the pinned code.
+
+**A stream choice can be lost and restored.** Exchanging stdout and
+stderr around spawn, then undoing the exchange, preserved the command
+returned to the parent. The [session](../src/process/launch.rs) now
+relates the original choices to [ordered setup](../proof/native_pipes.rs).
+It rejects that exchange and checks the order even on setup failure.
+
+**The last lease need not contain the prepared files.** An optional
+scratch duplicate follows them. Selecting that duplicate as the prepared
+batch fails the [installed argument proof](../proof/response_walker.rs).
+Claiming it is already inheritable at fork fails the
+[command proof](../proof/launch_channel.rs). The [direct path](../proof/public_exec.rs)
+also rejects using the vendor path for argv[0] or claiming that the
+installed descriptors omit the retained files. These results concern
+transfer. Vendor reads require a separate contract.
+
+**Only a retryable wait can precede the last one.** The previous cleanup
+law accepted a second blocking wait with the first result discarded.
+The [native proof](../proof/native_wait.rs) and [public cleanup](../src/process/reap.rs)
+now distinguish that trace. The [projection](../nix/native-wait.nix) also
+retains a statement inserted before the loop's first result binding.
+After the sole pending SIGCHLD has been consumed, a receiver can sleep
+forever even under weak fairness. The [witness](../src/process/wake.rs)
+excludes that state from the next blocking receive without a fresh poll.
+
 **A fork can precede a rejected launch.** A child may already have
 reported a setup error through the private channel. The parent and child
 retain the actual trace at the fork, including the birth, selected stream
@@ -41,6 +101,47 @@ open. [Reservation](../src/files/inputs.rs) now uses the table produced by
 [creation](../proof/response_stage.rs). The stale-writer claim fails, as
 does an extra ignored creation before the real one. This was a gap in the
 model. The production call already opened the file before duplicating it.
+
+**A child has its own ID at birth.** A parent fork observation used to
+admit PID 2 for both the newborn and the live caller. The
+[parent token](../proof/launch_channel.rs) now carries the kernel's
+distinctness guarantee through [admission](../proof/native_parent.rs),
+including setup errors reported after a successful fork. Reusing either
+the caller's PID or TID fails, while a distinct child with a failed mask
+restore still verifies. This says nothing about PID reuse after reaping.
+
+**Recording a hook is insufficient.** The old visitor could replace
+the call by success and still record a plausible event. The
+[visitor](../proof/native_parent.rs) now checks the calling actor’s actual
+history, including closure key, index, image and result. Omitting a call,
+doubling it, using key zero or using index zero fails at that check.
+
+**A status and an error have separate origins.** Returning errno 123 from
+the poll, receive, suspend, cleanup probe, termination and reap adapters used
+to pass. Each substitution now fails at the
+[supervision boundary](../src/process/supervision.rs). In a separate
+consistency check a deterministic child, admitted after a failed outer fork
+mask restoration, returned wait word `0x4900` through the same accounting
+driver. Changing the expected word to zero failed. That construction starts
+at child admission and does not establish reachability of a complete launch.
+
+**A failed exec still has a particular request.** The old stage law accepted
+two failed lookups with no intervening effects. The
+[command law](../proof/supervised_command.rs) now checks the entire suffix
+after the ordered hooks. The doubled lookup fails, as do swapping GNU and
+musl search, erasing the raw calls and changing the errno of every failed
+stream preparation to `EINVAL`. Requiring the x86-64 pipe opcode in an
+AArch64 preparation also fails. The lookup proof reuses the
+[pinned search](../proof/execvp.rs).
+
+**One failed call and two can return the same errno.** In the static
+[pass-through proof](../proof/exec_runtime.rs) we inserted a retry after a
+returning error, first at the raw syscall and then at its caller. Both
+changes passed the earlier projection. Its overlay log described just the
+last reply. The kernel history now starts at executable entry and includes
+each attempted execve. The raw adapter must append exactly one entry and
+the outer attempt must match that same entry. Each retry fails its own
+proof. Neither experiment changed the linked executable.
 
 **A caller error can have no OS number.** The old in-place law accepted
 replacing the native errno with zero. An independent hook classification
@@ -83,6 +184,42 @@ own lookup is outside the shim trace.
 | Descriptor slots, open-file descriptions, per-call outcomes and order | We proved a collision with Verus for two distinct correctly owned slots that already have close-on-exec set. Two successful restoration calls in either order yield the original table. Only the original owner order satisfies the contract. With two failures, reversing their order can also change the first returned errno. The flag-pass proof retains operand order. A standard iterator now accumulates the first error with `Result::and`. A comparison proof established the old and new flag-pass contracts agree for arbitrary lengths, tables and outcomes. [Descriptor inheritance](../src/files/inheritance.rs) |
 
 ## Files and byte processing
+
+**A possible status is different from the observed status.** Two valid
+musl AArch64 descriptor schedules with the same slot and different inode
+numbers could force equal identities through the earlier interface. The
+[raw status contracts](../proof/native_directory_stat.rs) now constrain
+the fields of the actual successful sample only. Scratch ownership has
+no separate inode field. The descriptor's open description determines
+that identity across the two samples and release.
+
+**Available memory has a scope.** Asking the old archive allocation
+interface for `usize::MAX` keys contradicted its own bucket bound whenever
+the availability bit was set. With [typed capacity limits](../proof/archive_thin_api.rs),
+that argument fails even if a positive key capacity is available. The
+[raw bucket adapter](../proof/archive_hash_live.rs) additionally rejects
+setting arbitrary growth on an empty table and updating counters away
+from their actual insertion step.
+
+
+**An error belongs to its operation.** A shared driver and trace accepted
+the same wrong label for a failed staged file sync or stat. The independent
+[publication law](../src/output/publication.rs) requires the operation's
+own error and a stop at that point. The [direct law](../src/files/direct.rs)
+rejects a preparation failure reported as a close failure, a failed cleanup
+lookup reported as absence and an extra size test on the same singly linked
+regular inode. Those substitutions passed before the two laws. An editor
+can resize a file before failing. Cleanup still keys on identity, and an
+open reader may still observe the edited bytes after unlink.
+
+**A stop and an error can visit the same words.** Returning `Stopped`
+from the I/O error conversion hid an error as an empty result in
+[the inspection test](../src/response/tests.rs). The shared conversion
+now preserves its cause. The [GNU adapter](../proof/response_walker.rs)
+must preserve the callback's error, break or replacement as well as
+its owners. Reclassifying a callback failure as a stop and directing
+proposed owners into a discarded collection each passed the earlier
+proof and fail the [commit law](../src/response/replay.rs).
 
 A successful cwd lookup with a failed first metadata lookup returns the
 same empty result as a failed cwd lookup. The first run samples `.` and
@@ -219,6 +356,13 @@ Kani complements those proofs where an actual dependency, destructor or ABI call
 
 
 - **Native caller capture through restore.** Kani checks the constructor, hook selection, query opcode, flag values, signal dispositions, retry attempts and errno handling. Its fixed-arity model receives the slot and value passed to the flag setter. The Linux trace checks the variadic `F_SETFD` call itself. [Harness](../proof/caller_state.rs) · [C model](../proof/caller_state.c) · [Linux trace](../nix/tests/startup_hooks.py)
+- **GNU rewrite to launch.** In a disposable projection I kept the files
+  and replaced the prepared arguments with an empty vector. Weakening the
+  intermediate contract to preserve only the presence of a preparation let
+  the old proofs pass. The [child handoff](../proof/response_walker.rs) now
+  needs the exact [public report](../src/response/replay.rs) to reconstruct
+  the installed argv, so that combination fails. The separate source
+  digest also checks the production adapter.
 - **Recursive GNU response expansion.** The GNU classifier and replay proof now compare the observed visitor words with an independent recursive model using each occurrence’s file contents. A comparison with compiled Nixpkgs C ran 144 visits and 144 staged rewrites, including repeated opens, nested relative names and raw non-UTF-8 bytes. The library and vendor make different choices for an unreadable `@file`. [Expansion proof](../proof/gnu_expansion.rs)
 - **Concurrent publishers and durable success.** Two publishers that both saw an absent pathname used to overwrite one another and both report success. The reservation now selects no-replace rename for that case. The final destination check, rename and directory sync use the same directory handle. Injecting a staged-file sync failure leaves the destination unchanged. Injecting a directory sync error after rename returns that errno with the new file visible. [Publication](../src/output/publication.rs) · [Linux fixture](../nix/tests/producer_effects.py)
 - **Missing proof receipts.** Thirteen Kani harnesses in the published suite had assertions and no named cover. The old cover gate could succeed if one silently dropped out of discovery. The inventory now checks harness identity and success in addition to the location and status of covers. Removing each of 32 harnesses from the intermediate receipt set failed the gate, as did a duplicate identifier, a failed result and a cover moved to another harness. [Required outcomes](../nix/kani-cases.json) · [Receipt checker](../nix/kani-results.jq)

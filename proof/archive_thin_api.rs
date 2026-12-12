@@ -33,10 +33,10 @@ fn key_reserve_error<E,F,L>(error:keys::Failure<L>) -> (r:Error<E,F,L>)
 trait Allocation: Buckets {
     type Failure;
     spec fn vector_room<T>(&self, data:&Vec<T>) -> nat;
-    spec fn available(&self) -> bool;
+    spec fn vector_limit<T>(&self) -> nat;
     fn vector<T>(&self, data:&mut Vec<T>, additional:usize, exact:bool)
         -> (r:Result<(),Self::Failure>)
-        ensures final(data)@ == old(data)@, self.available() ==> r is Ok,
+        ensures final(data)@ == old(data)@, old(data)@.len() + additional <= self.vector_limit::<T>() ==> r is Ok,
             r is Ok ==> self.vector_room(final(data)) >= additional;
     fn resize(&self, data:&mut Vec<u8>, count:usize, byte:u8)
         requires old(data).len() == 0, count <= self.vector_room(old(data)),
@@ -139,7 +139,13 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> index::TableIo for Thi
         &&& self.states@.contains(self.archive.read)
         &&& stable(self.states@,self.image(),self.reliable@)
     }
-    closed spec fn resources_available(&self) -> bool { self.reliable@ && self.alloc.available() && self.alloc.layouts_and_memory_available() }
+    closed spec fn resources_available(&self) -> bool {
+        let bytes = self.image().len();
+        &&& self.reliable@
+        &&& bytes <= 8 + self.alloc.vector_limit::<u8>()
+        &&& !thin::room_for_next(bytes,self.alloc.vector_limit::<Indexed>())
+        &&& !thin::room_for_next(bytes,self.alloc.key_limit())
+    }
     closed spec fn history(&self) -> Seq<index::Read<Self::Error>> { self.observed@ }
 
     fn read(&mut self, start:u64, len:u64) -> (r:Result<Vec<u8>,Self::Error>) {

@@ -22,7 +22,7 @@ use vstd::prelude::*;
 verus! {
 
 type Bytes = Seq<u8>;
-type Files = spec_fn(Address, Bytes) -> Option<Bytes>;
+pub(crate) type Files = spec_fn(Address, Bytes) -> Option<Bytes>;
 
 // The vendor can leave an unreadable include literal. A defined reference
 // expansion consumes finite depth and may include files a native failure did
@@ -456,12 +456,10 @@ proof fn staged_arguments<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,initial
     i
 }
 
-proof fn installed_stage<F:OpenFile,G:OpenFile>(stage:Image,owner:Arc<F>,
-    capture:Arc<G>,ready:DescriptorTable,
+proof fn installed_stage<F:OpenFile>(stage:Image,owner:Arc<F>,ready:DescriptorTable,
     installed:InstalledImage)
     requires backs(owner,stage), crate::staged::names_slot(stage.path,owner.slot()),
-        capture.slot() == owner.slot(), capture.description() == owner.description(),
-        inheritance::marked(capture,ready,false),
+        inheritance::marked(owner,ready,false),
         install_effects(installed,(ready,installed.4),installed.5),
     ensures installed.3.contains_key(stage.slot), installed.3[stage.slot] == stage.description,
         inheritance::named_description(stage.path,ready) == Some(stage.description),
@@ -590,32 +588,12 @@ pub(crate) open spec fn staged_reopens(log:History,installed:InstalledImage,read
     }
 }
 
-pub(crate) open spec fn captures_slot<G:OpenFile>(captured:Seq<Arc<G>>,slot:u32,description:int) -> bool {
-    exists|j:int| 0 <= j < captured.len() && (#[trigger] captured[j]).slot() == slot &&
-        captured[j].description() == description
-}
-
-pub(crate) open spec fn captured_owners<F:OpenFile,G:OpenFile>(owners:Seq<Arc<F>>,captured:Seq<Arc<G>>) -> bool {
-    forall|i:int| 0 <= i < owners.len() ==>
-        captures_slot(captured,(#[trigger] owners[i]).slot(),owners[i].description())
-}
-
-pub(crate) proof fn captures_prepared<F:OpenFile>(prior:Seq<Arc<F>>,owners:Seq<Arc<F>>,captured:Seq<Arc<F>>)
-    requires captured == prior + owners,
-    ensures captured_owners(owners,captured),
-{
-    assert forall|i:int| 0 <= i < owners.len() implies
-        captures_slot(captured,(#[trigger] owners[i]).slot(),owners[i].description()) by {
-        assert(captured[prior.len() + i] == owners[i]);
-    }
-}
-
 // Use the hook's actual captured owners and the actual exec argument tail.
 // Each staged occurrence is discharged by the same chronological registration
 // that produced its edited field, including nested response images.
-pub(crate) proof fn installed_rewrite<I:replay::Session<F,E>,F,E,G:OpenFile>(
+pub(crate) proof fn installed_rewrite<I:replay::Session<F,E>,F,E>(
     frame:&F,depth:nat,initial:I,observed:I,output:replay::ReplayResult<I::File,E>,
-    args:Vec<Vec<u8>>,owners:crate::staged::Owners<Arc<I::File>>,captured:Seq<Arc<G>>,
+    args:Vec<Vec<u8>>,owners:crate::staged::Owners<Arc<I::File>>,
     ready:DescriptorTable,installed:InstalledImage,
     reads:ChildReads,object:spec_fn(int)->FileIdentity,contents:spec_fn(FileIdentity)->Bytes,
 )
@@ -624,12 +602,11 @@ pub(crate) proof fn installed_rewrite<I:replay::Session<F,E>,F,E,G:OpenFile>(
         output == Ok(core::ops::ControlFlow::Continue(Some((args,owners)))),
         initial.progress().history.len() == 0,
         I::encoding() == |argv:Words,bytes:Bytes| gnu_represents(bytes,argv),
-        rewritten_agrees(observed.progress().history,I::argv(frame),depth,
+        rewritten_agrees(observed.progress().history,depth,
             crate::quoting::word_bytes(args@),child_bytes(reads)),
         installed.1.len() > 0 &&
             crate::quoting::word_bytes(installed.1.skip(1)) == crate::quoting::word_bytes(args@),
-        captured_owners(owners.0@,captured),
-        forall|j:int| 0 <= j < captured.len() ==> inheritance::marked(#[trigger] captured[j],ready,false),
+        forall|j:int| 0 <= j < owners.0@.len() ==> inheritance::marked(#[trigger] owners.0@[j],ready,false),
         install_effects(installed,(ready,installed.4),installed.5),
         staged_reopens(observed.progress().history,installed,reads,object,contents),
     ensures child_expands(observed.progress().history,installed,depth,reads),
@@ -645,9 +622,7 @@ pub(crate) proof fn installed_rewrite<I:replay::Session<F,E>,F,E,G:OpenFile>(
                 assert(log[i] == Reply::Stage(reg) && log[i].key() == (at,Site::Stage));
                 let k = staged_arguments(frame,depth,initial,observed,output,i);
                 let owner = owners.0@[k];
-                let j = choose|j:int| 0 <= j < captured.len() && (#[trigger] captured[j]).slot() == owner.slot()
-                    && captured[j].description() == owner.description();
-                installed_stage(reg.image,owner,captured[j],ready,installed);
+                installed_stage(reg.image,owner,ready,installed);
                 assert(actual(at,path) == Some(reg.image.bytes));
             }
         }
@@ -1124,20 +1099,19 @@ proof fn compare_rewritten<I:replay::Session<F,E>,F,E>(
 
 // The environment supplies bytes only for occurrences that still open their
 // original files after replay. A staged occurrence uses its registered image.
-pub(crate) closed spec fn unchanged_files(log:History,files:spec_fn(Address,Bytes)->Option<Bytes>) -> bool {
+pub(crate) closed spec fn unchanged_files(log:History,files:Files) -> bool {
     forall|i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
         Reply::Read(at,path,Some(input)) => obs::lookup(log,(at,Site::Stage)) is None ==> files(at,path) == Some(input.contents),
         _ => true,
     }
 }
 
-pub(crate) closed spec fn rewritten_agrees(log:History,original:Words,depth:nat,actual:Words,
-    files:spec_fn(Address,Bytes)->Option<Bytes>) -> bool {
+pub(crate) closed spec fn rewritten_agrees(log:History,depth:nat,actual:Words,files:Files) -> bool {
     vendor(replay_files(log,files),Seq::empty(),actual,depth,0) == Some(edited_words(log))
 }
 
 pub(crate) proof fn native_rewrite<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,initial:I,observed:I,
-    output:replay::ReplayResult<I::File,E>,files:spec_fn(Address,Bytes)->Option<Bytes>)
+    output:replay::ReplayResult<I::File,E>,files:Files)
     requires
         replay::returned(frame,depth,initial,observed,output),
         output matches Ok(core::ops::ControlFlow::Continue(_)),
@@ -1154,7 +1128,7 @@ pub(crate) proof fn native_rewrite<I:replay::Session<F,E>,F,E>(frame:&F,depth:na
             Ok(core::ops::ControlFlow::Continue(Some((args,_)))) => crate::quoting::word_bytes(args@),
             _ => I::argv(frame),
         };
-        rewritten_agrees(observed.progress().history,I::argv(frame),depth,actual,files)
+        rewritten_agrees(observed.progress().history,depth,actual,files)
     },
 {
     let log = observed.progress().history;

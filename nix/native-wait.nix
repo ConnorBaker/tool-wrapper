@@ -29,9 +29,10 @@ runCommand "rustix-1.1.6-native-wait" { } ''
     echo '}'
   } > "$out/native.rs"
 
-  test "$(sed -n '/^fn owned_wait(/,/^}/p' ${../src/process.rs} | sed -n '2,3p')" = "$(printf '%s\n' \
+  test "$(sed -n '/^fn owned_wait(/,/^}$/p' ${../src/process.rs})" = "$(printf '%s\n' \
+    'fn owned_wait(pid: Pid, flags: WaitOptions) -> rustix::io::Result<Option<(i32, i32)>> {' \
     '    waitpid(Some(pid), flags)' \
-    '        .map(|pair| pair.map(|(actual, status)| (actual.as_raw_pid(), status.as_raw())))')"
+    '        .map(|pair| pair.map(|(actual, status)| (actual.as_raw_pid(), status.as_raw())))' '}')"
   app=${../src/process.rs}
   {
     echo '{'
@@ -42,16 +43,21 @@ runCommand "rustix-1.1.6-native-wait" { } ''
       -e 's/pid.as_raw_pid()/pid/'
     echo '}'
   } > "$out/cleanup-probe.rs"
+  # Retain every operation between the verified loop delimiters, including
+  # any call before the first result binding or after the terminal branch.
+  awk '/^    fn reap\(&mut self\)/,/^    }$/' "$app" > "$TMPDIR/reap"
+  test "$(head -n 3 "$TMPDIR/reap")" = "$(printf '%s\n' \
+    '    fn reap(&mut self) -> io::Result<child::WaitStatus> {' \
+    '        let pid = Pid::from_child(&self.handle);' '        loop {')"
+  test "$(tail -n 2 "$TMPDIR/reap")" = "$(printf '%s\n' '        }' '    }')"
   {
     echo '{'
-    awk '/^    fn reap\(&mut self\)/,/^    }/' "$app" | sed -n '/let observed = /,/^        }/p' | sed \
+    sed '1,3d;$d' "$TMPDIR/reap" | sed \
       -e '$d; s/retry_on_intr(|| owned_wait(pid, WaitOptions::empty()))/retry_on_intr(io, Some(pid), 0)/' \
       -e 's/observed.map_err(io::Error::from)/convert_error(observed)/; s/pid.as_raw_pid()/pid/' \
-      -e '/let observed = /a\            proof! { order(boot, before, io.schedule()); wake::prefix_transitive(start, prior, io.chronology()); }'
+      -e '/let observed = /a\            proof! { wake::undrained_chain(boot, before, io.schedule()); carry(start, prior, io.chronology(), io.owner()); }'
     echo '}'
   } > "$out/cleanup-loop.rs"
-  test "$(awk '/^    fn reap\(&mut self\)/,/^    }/' "$app" | sed -n '2,3p')" = "$(printf '%s\n' \
-    '        let pid = Pid::from_child(&self.handle);' '        loop {')"
   test "$(sed -n '26p' src/process/wait.rs)" = '        const NOHANG = bitcast!(backend::process::wait::WNOHANG);'
   test "$(sed -n '31p' src/process/wait.rs)" = '        const UNTRACED = bitcast!(backend::process::wait::WUNTRACED);'
   test "$(sed -n '37p' src/process/wait.rs)" = '        const CONTINUED = bitcast!(backend::process::wait::WCONTINUED);'

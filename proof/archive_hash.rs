@@ -30,6 +30,7 @@ pub(super) open spec fn max_keys(mask:usize) -> nat {
 pub(super) trait Buckets: live::Live {
     // Read the three counters on the same set whose contents the collector sees.
     fn counters(&self, set:&HashSet<Key>) -> (r:(usize,usize,usize))
+        requires ready(self,set),
         ensures r.0 == set@.len(), r.1 == self.room(set), r.2 == self.mask(set), r.2 < usize::MAX,
             set@.len() + self.room(set) <= max_keys(r.2);
 }
@@ -53,7 +54,7 @@ fn reserve_rehash<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usiz
         ready(buckets,final(data)),
         r is Ok ==> buckets.room(final(data)) >= additional,
         r is Err ==> *final(data) == *old(data),
-        buckets.layouts_and_memory_available() ==> r is Ok,
+        items + additional <= buckets.key_limit() ==> r is Ok,
 {
     // This request is reachable only when one more item does not fit. The
     // backend still has a representable item count before layout selection.
@@ -69,7 +70,7 @@ pub(super) open spec fn reserved<B:Buckets>(buckets:&B, before:&HashSet<Key>, af
     &&& r is Ok ==> buckets.room(after) >= additional
     &&& r is Err ==> *after == *before
     &&& additional <= buckets.room(before) ==> r is Ok && *after == *before
-    &&& buckets.layouts_and_memory_available() ==> r is Ok
+    &&& before@.len() + additional <= buckets.key_limit() ==> r is Ok
 }
 
 fn raw_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additional:usize, builder:Seed)
@@ -106,7 +107,7 @@ pub(super) fn try_reserve<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, additio
 // This is the reserve request made by the actual insert's lookup, on the
 // same table for which the returning fallible request established room.
 fn insertion_grows<B:Buckets>(buckets:&B, data:&HashSet<Key>) -> (grows:bool)
-    requires buckets.room(data) >= 1,
+    requires ready(buckets,data), buckets.room(data) >= 1,
     ensures !grows,
 {
     let (_, room, _) = buckets.counters(data);

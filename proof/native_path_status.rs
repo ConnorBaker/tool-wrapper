@@ -4,7 +4,7 @@ use crate::{
     native_directory::{Physical, has_slot},
     native_directory_stat::AT_EMPTY_PATH,
     native_fcntl::{self, Target},
-    native_metadata::Stat,
+    native_metadata::{self, Stat},
     unix_path::prefix,
 };
 use vstd::prelude::*;
@@ -90,6 +90,8 @@ pub(super) trait Kernel:History {
         requires safe_path(path),
         ensures unchanged(old(self),final(self)), initialized(r),
             path is None ==> r.word<0,
+            extended_reply(r) matches Ok(info) ==> (bytes(path)==Some(Seq::empty()) && flags==AT_EMPTY_PATH)
+                ==> native_metadata::matches(old(self),base,info),
             final(self).status_history()==old(self).status_history().push(
                 Observation::Extended(StatxCall{opcode,base,path:bytes(path),flags,mask},r));
 
@@ -98,6 +100,8 @@ pub(super) trait Kernel:History {
         requires safe_path(path),
         ensures unchanged(old(self),final(self)), initialized(r),
             path is None ==> r.word<0,
+            raw_result(r) matches Ok(info) ==> (bytes(path)==Some(Seq::empty()) && flags==AT_EMPTY_PATH)
+                ==> native_metadata::matches(old(self),base,info),
             final(self).status_history()==old(self).status_history().push(
                 Observation::Legacy(Call::At(opcode,base,bytes(path),flags),r));
 
@@ -160,6 +164,8 @@ fn legacy_at<K:Kernel>(io:&mut K,target:Target,base:i32,path:Option<&[u8]>,flags
     ->(r:Result<Stat,i32>)
     requires safe_path(path),
     ensures unchanged(old(io),final(io)),
+        r matches Ok(info) ==> (bytes(path)==Some(Seq::empty()) && flags==AT_EMPTY_PATH)
+            ==> native_metadata::matches(old(io),base,info),
         final(io).status_history().last() matches Observation::Legacy(call,raw) &&
             final(io).status_history()==old(io).status_history().push(Observation::Legacy(call,raw)) &&
             call==at_call(target.abi(),base,bytes(path),flags) && r==raw_result(raw),
@@ -281,6 +287,8 @@ fn native_statx<K:Kernel>(io:&mut K,target:Target,base:i32,path:Option<&[u8]>,fl
     ->(r:(Result<Stat,i32>,Ghost<Seq<Observation>>))
     requires target is Gnu, safe_path(path), valid_flags(flags),
     ensures unchanged(old(io),final(io)), final(io).status_history()==old(io).status_history()+r.1@,
+        r.0 matches Ok(info) ==> (bytes(path)==Some(Seq::empty()) && flags==AT_EMPTY_PATH)
+            ==> native_metadata::matches(old(io),base,info),
         extended_call(r.1@,target.abi(),old(io).linked(),base,bytes(path),flags,r.0),
 {
     let ghost start=io.status_history();
@@ -377,10 +385,13 @@ proof fn conclude(
 pub(super) fn try_statx<K:Kernel>(io:&mut K,target:Target,base:i32,path:&[u8],flags:u32)->(r:Option<Result<Stat,i32>>)
     requires target is Gnu, !path@.contains(0u8), valid_flags(flags),
     ensures unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
+        r matches Some(Ok(info)) ==> (path@.len()==0 && flags==AT_EMPTY_PATH)
+            ==> native_metadata::matches(old(io),base,info),
         statx_schedule(final(io).status_history().skip(old(io).status_history().len() as int),target.abi(),old(io).linked(),base,path@,flags,r),
 {
     let ghost initial=io.status_history();
     let ghost linkage=io.linked();
+    proof { if path@.len()==0 { assert(path@ =~= Seq::empty()); } }
     pinned!("rust-try-statx")
 }
 

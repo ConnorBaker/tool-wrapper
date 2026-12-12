@@ -303,7 +303,7 @@ verus! {
 
     /// A returning application that passes through run_then's result. The inputs
     /// are the postconditions of the actual launch, completion and entry drivers.
-    proof fn supervised_process<P:launch::Parent<Error=E>,L,T,C,K,E>(
+    proof fn supervised_process<P:launch::Parent<Error=E>,L,T,C,K,E: child::WaitError>(
         stage: launch::Stage<P::Mask,E>, watched: P::Mask,
         report: launch::Report<E>, outcome: Result<child::Outcome<E>,E>,
         entry: Seq<entry::Event<L,T,C,E>>, callback: C, byte: u8,
@@ -329,7 +329,7 @@ verus! {
     {}
 
     /// Even an output lookup after preflight requires the direct child's exact zero wait word.
-    proof fn edited_producer<L:launch::Parent<Error=E>,P,H,C,E,Cmd,S>(
+    proof fn edited_producer<L:launch::Parent<Error=E>,P,H,C,E: child::WaitError,Cmd,S>(
         stage: launch::Stage<L::Mask,E>, watched:L::Mask,
         report: launch::Report<E>, run: Option<(Cmd,S,producer::RunResult<E>)>, log: Seq<direct::Event<P,H,C,E>>,
         path:P, command:Cmd, scratch:S, editor:C, result:Result<direct::DirectEditOutcome<producer::RunResult<E>>,direct::DirectEditCause<E>>,
@@ -384,7 +384,7 @@ verus! {
     {}
 
     /// A rename attempt follows the caller's exact editor and sync on the opened staged file.
-    proof fn published_producer<L:launch::Parent<Error=E>,P:publication::PublicationPath,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
+    proof fn published_producer<L:launch::Parent<Error=E>,P:publication::PublicationPath,D,Cmd,S,C,H,E: child::WaitError,B:producer::Builder<P,Command=Cmd,Error=E>>(
         stage: launch::Stage<L::Mask,E>, watched:L::Mask,
         report: launch::Report<E>, target:reservation::ReservationResult<P,D,E>, build:B, scratch:S, editor:C,
         run:Option<(Cmd,S,producer::RunResult<E>)>, state:completion::CompletionState<(reservation::Reserved<P,D>,C),E>,

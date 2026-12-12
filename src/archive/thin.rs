@@ -154,6 +154,14 @@ verus! {
 
 }
 
+verus! {
+    // A retained header or key always consumes another full physical
+    // header after the archive magic. Payload bytes only reduce this bound.
+    pub(super) open spec fn room_for_next(bytes:nat, held:nat) -> bool {
+        8 + (held + 1) * header::LENGTH <= bytes
+    }
+}
+
 proof_trait! {
     trait Source: index::TableIo {
         spec {
@@ -176,7 +184,7 @@ proof_trait! {
             ensures self.keys_ready(&r), r@ == Set::<[u8;16]>::empty(),
         }
         fn remember(&self, seen:&mut HashSet<[u8;16]>, key:[u8;16]) -> (r:Result<bool,Self::Error>) {
-            requires self.keys_ready(old(seen)),
+            requires self.keys_ready(old(seen)), room_for_next(self.image().len(),old(seen)@.len()),
             ensures self.keys_ready(final(seen)), self.resources_available() ==> r is Ok,
                 match r {
                     Ok(fresh) => final(seen)@ == old(seen)@.insert(key) && fresh == !old(seen)@.contains(key)
@@ -196,6 +204,7 @@ proof_trait! {
                 r matches Ok(raw) ==> index::located(old(self).image(),offset as int,raw@),
         }
         fn reserve(&self, headers:&mut Vec<Indexed>) -> (r:Result<(),Self::Error>) {
+            requires room_for_next(self.image().len(),old(headers)@.len()),
             ensures final(headers)@ == old(headers)@, r is Ok ==> self.header_room(final(headers)) >= 1,
                 self.resources_available() ==> r is Ok,
         }
@@ -323,6 +332,8 @@ pub(super) fn collect<S: Source>(
             io.read_errors() == old(io).read_errors(),
             project(log,io.image()).valid,
             io.keys_ready(&seen),
+            first as int + seen@.len() * header::LENGTH <= offset,
+            first as int + headers@.len() * header::LENGTH <= offset,
             forall|key:[u8;16]| #[trigger] seen@.contains(key) == (ordinary(key@) && earlier(log,io.image(),log.len() as int,key@)),
             project(log,io.image()).entries == headers@, project(log,io.image()).table == range,
             (headers.len() < PROBE_HEADERS || log.len() < PROBE_HEADERS) ==> headers.len() == log.len(),

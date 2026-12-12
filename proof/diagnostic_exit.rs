@@ -37,6 +37,7 @@ pub(super) fn protect<K: Linux>(io: &mut K) -> (protected: bool)
 fn report_exec<K: Linux + Formatter>(io: &mut K, name: &[u8], program: &[u8], error: i32,
     Ghost(before): Ghost<K>) -> (receipt: WriteResult)
     requires diag::ready(old(io)), before.frame() == old(io).frame(),
+        before.native_calls() == old(io).native_calls(),
         before.image().0 == old(io).image().0, before.installed() == old(io).installed(),
     ensures final(io).pipe_calls() == old(io).pipe_calls(), diag::stderr_after(&before,final(io)),
         diag::printed(&before,final(io),diag::message(K::spelling(),name@,Some(program@),Some(error)),receipt),

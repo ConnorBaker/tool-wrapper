@@ -3,7 +3,7 @@
 use crate::{
     native_commit::{Abi, musl_return},
     native_fcntl::{self, Target},
-    native_metadata::Stat,
+    native_metadata::{self, Stat},
     native_pipes::gnu_return,
     public_files::{Utf8, descriptor_path},
     staged::names_slot,
@@ -41,11 +41,19 @@ pub(super) trait Observed:Sized + crate::native_commit::Observations {
     spec fn metadata(&self)->Seq<Call>;
 }
 
+// Only the musl fallback uses procfs. Under its stable-binding contract
+// a successful status of the canonical descriptor path samples that slot.
+pub(super) open spec fn procfs<K:Observed>(io:&K,path:Seq<u8>,raw:Raw) -> bool {
+    forall|fd:i32| 0 <= fd && #[trigger] names_slot(path,fd as u32) ==>
+        (report(raw) matches Ok(info) ==> native_metadata::matches(io,fd,info.stat))
+}
+
 pub(super) trait Kernel:Observed+Utf8 {
     // A successful reply exposes one initialized kernel status record.
     fn fstat(&mut self,number:u32,fd:i32)->(raw:Raw)
         ensures valid(raw), final(self).context()==old(self).context(),
             crate::native_commit::unchanged_history(old(self),final(self)),
+            report(raw) matches Ok(info) ==> native_metadata::matches(old(self),fd,info.stat),
             final(self).metadata()==old(self).metadata().push(Call::Direct(number,fd,raw));
     fn probe(&mut self,number:u32,fd:i32,cmd:i32)->(raw:i64)
         requires cmd==1,
@@ -55,10 +63,14 @@ pub(super) trait Kernel:Observed+Utf8 {
     fn statat(&mut self,number:u32,fd:i32,path:&[u8],flags:u32)->(raw:Raw)
         ensures valid(raw), final(self).context()==old(self).context(),
             crate::native_commit::unchanged_history(old(self),final(self)),
+            report(raw) matches Ok(info) ==> (path@.len()==0 && flags==AT_EMPTY_PATH) ==>
+                native_metadata::matches(old(self),fd,info.stat),
+            fd==AT_FDCWD && flags==0 ==> procfs(old(self),path@,raw),
             final(self).metadata()==old(self).metadata().push(Call::At(number,fd,path@,flags,raw));
     fn stat(&mut self,number:u32,path:&[u8])->(raw:Raw)
         ensures valid(raw), final(self).context()==old(self).context(),
             crate::native_commit::unchanged_history(old(self),final(self)),
+            procfs(old(self),path@,raw),
             final(self).metadata()==old(self).metadata().push(Call::Path(number,path@,raw));
 }
 
@@ -131,6 +143,7 @@ pub(super) fn read<K:Kernel>(io:&mut K,target:Target,fd:i32)->(r:Result<BlockSta
     requires fd>=0,
     ensures final(io).context()==old(io).context(),
         crate::native_commit::unchanged_history(old(io),final(io)),
+        r matches Ok(info) ==> native_metadata::matches(old(io),fd,info.stat),
         observed(target,fd,final(io).metadata().skip(old(io).metadata().len() as int),r),
 {
     let abi=target.architecture();

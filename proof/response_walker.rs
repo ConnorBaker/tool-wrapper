@@ -4,24 +4,33 @@ use crate::artifact_exact_write::{Error as WriteError, pwrite::Scoped};
 use crate::bounds;
 use crate::bounds::IncludeField;
 use crate::file_identity::FileIdentity;
+use crate::inheritance::{self, HookTarget, Table};
+use crate::launch_channel::{self, ForkOrigin};
 use crate::load::{self, FileError, Grammar, Loaded};
 use crate::model::gnu_expansion::{
-    ChildReads, captured_owners, child_bytes, child_expands, installed_rewrite, rewritten_agrees,
-    staged_reopens,
+    ChildReads, Files, child_bytes, child_expands, installed_rewrite, native_rewrite,
+    rewritten_agrees, staged_reopens, unchanged_files,
 };
-use crate::model::{Address, Words};
-use crate::native_pipes::{Capture, Command, native_parent::lease_enabled};
+use crate::model::{Address, Registration, Words};
+use crate::native_commit::{self, Call, Observations};
+use crate::native_pipes::{
+    Command, Lease,
+    native_parent::{self, CallerHooks},
+};
 use crate::observations::{self, History, Reply};
 use crate::option::Group;
+use crate::public_exec::Tool;
+use crate::public_producer::submitted;
 use crate::quoting::{
     double_quoted_lines, encoded_lines, gnu_represents, split_gnu, tujob_gnu as lexer, word_bytes,
 };
 use crate::read_budget::{self, FileEvent, ReadState, RegularFiles};
-use crate::replay::{self, Session};
+use crate::replay::{self, Session, Traversal};
 use crate::response_input::response_open::{Namespace, Os, RegularInput};
 use crate::response_stage::{Kernel, LinuxDescriptors, stage_encoded};
-use crate::staged::{self, Duplicate, Owners};
+use crate::staged::{self, Duplicate, OpenFile, Owners};
 use crate::supervised_command::{self as child_exec, Child};
+use crate::supervision::Admission;
 use crate::trace::{event, start};
 use core::ops::ControlFlow;
 use std::sync::Arc;
@@ -224,18 +233,76 @@ fn validate<E,V:Validator<E>>(validator:&mut V, source:Option<&[u8]>, word:&[u8]
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/validate.rs"))
 }
 
-fn observe_apply<T,W,E,F:FnMut(W,&mut Owners<T>)->Result<ControlFlow<(),Option<Vec<u8>>>,E>>(
-    files:&mut Owners<T>, word:W, edit:&mut F, Ghost(at):Ghost<Address>, index:usize, Ghost(view):Ghost<load::Argv>, history:&mut Ghost<History>,
-) -> (r:Result<Option<Vec<u8>>,replay::Failure<E>>)
-    requires forall|call:&mut F, scope:&mut Owners<T>| *call == *old(edit) && scope.0@.len() == 0 ==>
-        #[trigger] call.requires((word,scope)),
-    ensures final(history)@ == old(history)@.push(replay::word_reply(at,index as int,view,r)),
-        replay::committed(*old(edit),*final(edit),word,old(files).0@,final(files).0@,|e| e,r),
-{
-    let r = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/apply.rs"));
-    *history = Ghost(history@.push(replay::word_reply(at,index as int,view,r)));
-    r
 }
+
+// The editor and the existing occurrence history stay together. The
+// source-bound word call is the only way to borrow the callback or add
+// a Word. Discarding a returned decision cannot erase the invocation.
+mod callback {
+    use super::*;
+    verus! {
+    #[verifier::reject_recursive_types(E)]
+    pub(super) struct Calls<T,E,F:FnMut(&[u8],&mut Owners<T>)->EditResult<E>> {
+        edit:F, log:Ghost<History>, root:Ghost<Words>, types:core::marker::PhantomData<(T,E)>,
+    }
+
+    impl<T,E,F:FnMut(&[u8],&mut Owners<T>)->EditResult<E>> View for Calls<T,E,F> {
+        type V = History;
+        closed spec fn view(&self) -> History { self.log@ }
+    }
+    impl<T,E,F:FnMut(&[u8],&mut Owners<T>)->EditResult<E>> Calls<T,E,F> {
+        pub(super) closed spec fn editor(&self) -> F { self.edit }
+        pub(super) closed spec fn root(&self) -> Words { self.root@ }
+        #[verifier::type_invariant]
+        #[verifier::prophetic]
+        spec fn valid(&self) -> bool {
+            &&& (forall|call:&mut F,word:&[u8],scope:&mut Owners<T>|
+                scope.0@.len() == 0 ==> #[trigger] call.requires((word,scope)))
+            &&& observations::gnu_profile(self.log@,self.root@)
+        }
+        pub(super) fn certify(&self)
+            ensures observations::gnu_profile(self@,self.root()),
+        { proof { use_type_invariant(self); } }
+
+        pub(super) fn new(edit:F,root:Ghost<Words>) -> (r:Self)
+            requires forall|call:&mut F,word:&[u8],scope:&mut Owners<T>|
+                scope.0@.len() == 0 ==> #[trigger] call.requires((word,scope)),
+            ensures r.editor() == edit, r@ == History::empty(), r.root() == root@,
+        { Self { edit, log:Ghost(Seq::empty()), root, types:core::marker::PhantomData } }
+
+        pub(super) fn record(&mut self,Ghost(reply):Ghost<Reply>)
+            requires !(reply is Word), observations::gnu_reply(old(self)@.push(reply),old(self).root(),reply),
+            ensures final(self)@ == old(self)@.push(reply), final(self).root() == old(self).root(),
+        {
+            proof { use_type_invariant(&*self); observations::checked_append(self.log@,self.root(),reply); }
+            self.log = Ghost(self.log@.push(reply));
+        }
+    }
+
+    pub(super) fn apply<T,E,F:FnMut(&[u8],&mut Owners<T>)->EditResult<E>>(
+        files:&mut Owners<T>, word:&[u8], calls:&mut Calls<T,E,F>, Ghost(at):Ghost<Address>, index:usize,
+    ) -> (r:Result<Option<Vec<u8>>,replay::Failure<E>>)
+        requires observations::original(old(calls)@,old(calls).root(),at,index as int)
+            matches Some(raw) && !observations::gnu_include(raw) && seq![word@] == seq![raw],
+        ensures final(calls)@ == old(calls)@.push(replay::word_reply(at,index as int,seq![word@],r)),
+            final(calls).root() == old(calls).root(),
+            replay::committed(old(calls).editor(),final(calls).editor(),word,old(files).0@,final(files).0@,|e| e,r),
+    {
+        proof { use_type_invariant(&*calls); }
+        let r = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/apply.rs"));
+        let ghost reply = replay::word_reply(at,index as int,seq![word@],r);
+        proof {
+            use_type_invariant(&*calls);
+            let root = calls.root();
+            observations::preserve_source(calls.log@,calls.log@.push(reply),root,at);
+            observations::checked_append(calls.log@,root,reply);
+        }
+        calls.log = Ghost(calls.log@.push(reply));
+        r
+    }
+    }
+}
+verus! {
 
 trait FieldScanner<E> {
     spec fn scanned(&self) -> Seq<(Seq<u8>,Option<u8>,usize,Result<Option<IncludeField>,E>)>;
@@ -346,11 +413,7 @@ fn rewrite_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u
     -> (r:Result<Option<Prepared<I::File>>,E>)
     requires root(args@,walker,&frame,bytes,true),
     ensures exists|after:I, output:Outcome<I::File,E>|
-        #[trigger] replay::returned(&frame,depth as nat,walker,after,output) && r == match output {
-            Ok(ControlFlow::Break(())) => Ok(None),
-            Ok(ControlFlow::Continue(value)) => Ok(value),
-            Err(error) => Err(error),
-        },
+        #[trigger] replay::returned(&frame,depth as nat,walker,after,output) && replay::rewrite_report(output,r),
 {
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite.rs"))
 }
@@ -405,11 +468,7 @@ fn rewrite_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,byt
     -> (r:Result<Option<Prepared<I::File>>,E>)
     requires root(args@,walker,&frame,bytes,true),
     ensures exists|after:I,output:Outcome<I::File,E>|
-        #[trigger] replay::returned(&frame,depth as nat,walker,after,output) && r == match output {
-            Ok(ControlFlow::Break(())) => Ok(None),
-            Ok(ControlFlow::Continue(value)) => Ok(value),
-            Err(error) => Err(error),
-        },
+        #[trigger] replay::returned(&frame,depth as nat,walker,after,output) && replay::rewrite_report(output,r),
 {
     include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite_all.rs"))
 }
@@ -689,40 +748,45 @@ struct GnuFrame<'a> {
     replay: bool,
 }
 
-trait Inputs<N:Namespace,P:GnuOs<Error=Os<N>>> {
+// The physical checkpoint uses the completed word's position in this walk.
+spec fn editor_returned<K:Kernel>(prior:&LinuxDescriptors<K>,after:&LinuxDescriptors<K>,at:nat) -> bool {
+    &&& native_commit::retains(&prior.0,&after.0)
+    &&& prior.table() == crate::native_directory::descriptors(native_commit::current_slots(&prior.0))
+    &&& after.0.history() == prior.0.history().push((Call::EditorReturned(at),native_commit::Reply::Done))
+    &&& after.table() == crate::native_directory::descriptors(native_commit::current_slots(&after.0))
+}
+
+trait Inputs<N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel> {
     fn observe(&mut self) -> (result:(RegularInput<N>,P))
         ensures result.0.events().len() == 0;
+
+    // The editor may open or release unrelated files. Keep each earlier
+    // response slot and its flags, and sample the rest of the table anew.
+    fn after_editor(&mut self,storage:&mut LinuxDescriptors<K>,log:Ghost<History>)
+        requires log@.len() > 0, log@.last() is Word,
+        ensures editor_returned(old(storage),final(storage),log@.len()),
+            forall|reg:Registration| #[trigger] observations::registrations(log@).contains(reg)
+                && old(storage).table().contains_key(reg.image.slot) ==>
+                final(storage).table().contains_key(reg.image.slot)
+                && final(storage).table()[reg.image.slot] == old(storage).table()[reg.image.slot];
 }
 
 type StageFile<K> = Scoped<<K as Kernel>::File>;
 type EditResult<E> = Result<ControlFlow<(),Option<Vec<u8>>>,E>;
 
 #[verifier::reject_recursive_types(E)]
-struct GnuSession<D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
+struct GnuSession<D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E> {
     inputs: D,
     storage: LinuxDescriptors<K>,
     files: Owners<Arc<StageFile<K>>>,
-    edit: F,
+    history: callback::Calls<Arc<StageFile<K>>,E,F>,
     remaining: usize,
-    history: Ghost<History>,
-    original: Ghost<Words>,
     fault: Ghost<Option<replay::Failure<GnuError<E,Os<N>>>>>,
     types: core::marker::PhantomData<(N,P)>,
 }
 
-impl<D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
-     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E> GnuSession<D,N,P,K,F,E> {
-    #[verifier::type_invariant]
-    #[verifier::prophetic]
-    spec fn callbacks_return(&self) -> bool {
-        &&& (forall|call:&mut F, word:&[u8],scope:&mut Owners<Arc<StageFile<K>>>|
-            scope.0@.len() == 0 ==> #[trigger] call.requires((word,scope)))
-        &&& observations::gnu_profile(self.history@,self.original@)
-    }
-}
-
-impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
+impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
      F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E> replay::Traversal<GnuFrame<'a>> for GnuSession<D,N,P,K,F,E> {
     type Error = replay::Failure<GnuError<E,Os<N>>>;
     type File = StageFile<K>;
@@ -730,10 +794,12 @@ impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
 
     #[verifier::prophetic]
     closed spec fn delivered(&self,word:&[u8],after:&Self,r:Result<Option<Vec<u8>>,Self::Error>) -> bool {
-        replay::committed(self.edit,after.edit,word,self.files.0@,after.files.0@,|e| GnuError::Callback(e),r)
+        &&& replay::committed(self.history.editor(),after.history.editor(),word,self.files.0@,after.files.0@,|e| GnuError::Callback(e),r)
+        &&& editor_returned(&self.storage,&after.storage,after.history@.len())
     }
     closed spec fn progress(&self) -> replay::Progress<Self::Error,Self::File> {
-        replay::Progress { history: self.history@, root_words: self.original@, bytes_left: self.remaining, owners: self.files.0@, fault: self.fault@ }
+        replay::Progress { history: self.history@, root_words: self.history.root(), bytes_left: self.remaining, owners: self.files.0@,
+            stage_slots: self.storage.table(), fault: self.fault@ }
     }
     closed spec fn file_relative() -> bool { false }
     closed spec fn gnu() -> bool { true }
@@ -750,7 +816,6 @@ impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     fn len(&self,frame:&GnuFrame<'a>) -> usize { frame.args.as_slice().len() }
 
     fn group<'w>(&mut self,frame:&'w GnuFrame<'a>,index:usize) -> (r:Result<(usize,Group<'w,&'w[u8]>),Self::Error>) {
-        proof { use_type_invariant(&*self); }
         let args = frame.args.as_slice();
         let tail = &args[index..];
         proof { assert(tail@[0] == frame.args.words()[index as int]); }
@@ -761,21 +826,17 @@ impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
         let r = Ok(next);
         let ghost reply = replay::group_reply(frame.at@,index as int,r);
         proof {
-            observations::preserve_source(self.history@,self.history@.push(reply),self.original@,frame.at@);
+            observations::preserve_source(self.history@,self.history@.push(reply),self.history.root(),frame.at@);
             observations::append(self.history@,reply);
-            observations::checked_append(self.history@,self.original@,reply);
         }
-        self.history = Ghost(self.history@.push(reply));
+        self.history.record(Ghost(reply));
         r
     }
 
     fn apply(&mut self,frame:&GnuFrame<'a>,index:usize,word:&[u8]) -> (r:Result<Option<Vec<u8>>,Self::Error>) {
-        proof { use_type_invariant(&*self); }
-        let ghost observed = seq![word@];
-        let view = Ghost(observed);
-        let mut history = self.history;
-        let r = observe_apply(&mut self.files,word,&mut self.edit,frame.at,index,view,&mut history);
-        let ghost old_reply = history@.last();
+        let r = callback::apply(&mut self.files,word,&mut self.history,frame.at,index);
+        self.inputs.after_editor(&mut self.storage,Ghost(self.history@));
+        let ghost history = self.history@;
         let r = match r {
             Ok(replacement) => Ok(replacement),
             Err(replay::Failure::Io(error)) => Err(replay::Failure::Io(GnuError::Callback(error))),
@@ -783,26 +844,21 @@ impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
         };
         let ghost reply: Reply = replay::word_reply(frame.at@,index as int,seq![word@],r);
         proof {
-            assert(old_reply == reply);
-            assert(history@ == old(self).history@.push(reply));
+            assert(history == old(self).history@.push(reply));
             observations::append(old(self).history@,reply);
-            assert(observations::effects(history@) == observations::effects(old(self).history@)+seq![reply.effect()->Some_0]);
-            observations::preserve_source(self.history@,history@,self.original@,frame.at@);
-            observations::checked_append(self.history@,self.original@,reply);
+            assert(observations::effects(history) == observations::effects(old(self).history@)+seq![reply.effect()->Some_0]);
             assert(replay::prefix(old(self).files.0@,self.files.0@)) by {
                 if r matches Ok(Some(_)) {
                     assert forall|i:int| 0 <= i < old(self).files.0@.len() implies old(self).files.0@[i] == #[trigger] self.files.0@[i] by {};
                 }
             }
         }
-        self.history = history;
         let ghost returned = r;
         self.fault = Ghost(match returned { Ok(_) => None, Err(e) => Some(e) });
         r
     }
 
     fn validate(&mut self, frame:&GnuFrame<'a>,word:&[u8]) -> (r:Result<(),Self::Error>) {
-        proof { use_type_invariant(&*self); }
         let source = source_bytes(&frame.source);
         let checked = if !bounds::nul_free(word) { Err(contextual(source,GrammarError::Nul)) }
             else { match validate_gnu(word) { Ok(()) => Ok(()), Err(()) => Err(contextual(source,GrammarError::Syntax(()))) } };
@@ -824,10 +880,9 @@ impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     fn replaying(&self,frame:&GnuFrame<'a>) -> bool { frame.replay }
 
     fn load(&mut self,parent:&GnuFrame<'a>,group:usize,start:usize,path:&[u8]) -> (r:Result<GnuFrame<'a>,Self::Error>) {
-        proof { use_type_invariant(&*self); }
         let (mut files,os) = self.inputs.observe();
         let at = Ghost(parent.at@.push((group as int,start as int)));
-        let mut history = self.history;
+        let mut history = Ghost(self.history@);
         let loaded = load_gnu(&mut files,os,path,&mut self.remaining,at,&mut history);
         let ghost reply = history@.last();
         proof {
@@ -835,9 +890,8 @@ impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
             assert(reply.effect() == Some(crate::model::Event::Read(at@,path@)));
             observations::append(old(self).history@,reply);
             assert(observations::effects(history@) == observations::effects(old(self).history@)+seq![reply.effect()->Some_0]);
-            observations::checked_append(self.history@,self.original@,reply);
         }
-        self.history = history;
+        self.history.record(Ghost(reply));
         let r = match loaded {
             Ok((source,args)) => {
                 let ghost input = reply->Read_2;
@@ -851,7 +905,6 @@ impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     }
 
     fn stage(&mut self,child:GnuFrame<'a>,depth:u8) -> (r:Result<Vec<u8>,Self::Error>) {
-        proof { use_type_invariant(&*self); }
         let staged = stage_gnu(&mut self.storage,&mut self.files,source_bytes(&child.source).unwrap(),child.args.as_slice());
         let r = match staged { Ok(path) => Ok(path), Err(e) => Err(replay::Failure::Io(GnuError::Stage(e))) };
         let ghost returned = r;
@@ -859,27 +912,22 @@ impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
             Ok(path) => Reply::Stage(observations::owned_stage(child.at@,depth as nat,path@,word_bytes(child.args.words()),self.files.0@.last())),
             Err(_) => Reply::FailedStage(child.at@),
         };
-        proof {
-            observations::append(self.history@,reply);
-            observations::checked_append(self.history@,self.original@,reply);
-        }
-        self.history = Ghost(self.history@.push(reply));
+        proof { observations::append(self.history@,reply); }
+        self.history.record(Ghost(reply));
         let ghost returned = r;
         self.fault = Ghost(match returned { Ok(_) => None, Err(e) => Some(e) });
         r
     }
 
     fn next_file(&mut self,frame:&GnuFrame<'a>,group:usize,input:&[u8],separator:Option<u8>,cursor:usize) -> (r:Result<Option<IncludeField>,Self::Error>) {
-        proof { use_type_invariant(&*self); }
         let field = IncludeField::plain(input,separator,cursor);
         let ghost answer = field;
         let ghost reply = Reply::Field(frame.at@,group as int,cursor as int,Ok(answer));
         proof {
-            observations::preserve_source(self.history@,self.history@.push(reply),self.original@,frame.at@);
+            observations::preserve_source(self.history@,self.history@.push(reply),self.history.root(),frame.at@);
             observations::append(self.history@,reply);
-            observations::checked_append(self.history@,self.original@,reply);
         }
-        self.history = Ghost(self.history@.push(reply));
+        self.history.record(Ghost(reply));
         proof {
             assert(reply.effect() == Some(crate::model::Event::NextField(frame.at@,group as int,cursor as int)));
             assert(observations::effects(self.history@) == observations::effects(old(self).history@) + seq![reply.effect()->Some_0]);
@@ -888,20 +936,15 @@ impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     }
 
     fn encode_file(&mut self,frame:&GnuFrame<'a>,group:usize,start:usize,path:Vec<u8>,separator:Option<u8>) -> (r:Option<Vec<u8>>) {
-        proof { use_type_invariant(&*self); }
         let ghost operand = path@;
         let r = encode_field_gnu(path,separator);
         let ghost reply = Reply::Encode(frame.at@,group as int,start as int,operand,spelling_vec(r));
-        proof {
-            observations::append(self.history@,reply);
-            observations::checked_append(self.history@,self.original@,reply);
-        }
-        self.history = Ghost(self.history@.push(reply));
+        proof { observations::append(self.history@,reply); }
+        self.history.record(Ghost(reply));
         r
     }
 
     fn reject(&mut self,reason:replay::Rejection<'_,GnuFrame<'a>>) -> (r:Self::Error) {
-        proof { use_type_invariant(&*self); }
         let source = match reason {
             replay::Rejection::Depth(path) => contextual(Some(path),GrammarError::Depth),
             replay::Rejection::InvalidPath => contextual(None,GrammarError::InvalidPath),
@@ -914,82 +957,177 @@ impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     }
 }
 
-impl<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
+impl<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
      F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E> replay::Session<GnuFrame<'a>,GnuError<E,Os<N>>> for GnuSession<D,N,P,K,F,E> {
     fn into_argv(frame:GnuFrame<'a>) -> Vec<Vec<u8>> { frame.args.into_owned() }
-    closed spec fn certified(&self) -> bool { observations::gnu_profile(self.history@,self.original@) }
+    closed spec fn certified(&self) -> bool { observations::gnu_profile(self.history@,self.history.root()) }
     fn into_files(self) -> Owners<Arc<Self::File>> {
-        proof { use_type_invariant(&self); }
+        self.history.certify();
         self.files
     }
 }
-fn rewrite_gnu<'a,D:Inputs<N,P>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
+// Fix the actual history before quantifying over later reads. A callback
+// break shares the public None report with an unchanged traversal but
+// supplies only the prefix law in replay::returned.
+fn rewrite_gnu<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
     F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E>(
     args:&'a [Vec<u8>], input:D, storage:K, edit:F, depth:u8, bytes:usize,
-    Ghost(files): Ghost<spec_fn(Address,Seq<u8>)->Option<Seq<u8>>>,
-) -> (r:Outcome<StageFile<K>,GnuError<E,Os<N>>>)
+) -> (r:Result<Option<Prepared<StageFile<K>>>,GnuError<E,Os<N>>>)
     requires forall|call:&mut F, word:&[u8],scope:&mut Owners<Arc<StageFile<K>>>|
         scope.0@.len() == 0 ==> #[trigger] call.requires((word,scope)),
-    ensures exists|initial:GnuSession<D,N,P,K,F,E>,frame:GnuFrame<'a>,after:GnuSession<D,N,P,K,F,E>| {
+    ensures exists|initial:GnuSession<D,N,P,K,F,E>,frame:GnuFrame<'a>,after:GnuSession<D,N,P,K,F,E>,
+        output:Outcome<StageFile<K>,GnuError<E,Os<N>>>| {
         &&& root(args@,initial,&frame,bytes,true)
-        &&& initial.edit == edit && initial.inputs == input && initial.storage.0 == storage
-        &&& #[trigger] replay::returned(&frame,depth as nat,initial,after,r)
-        &&& r matches Ok(ControlFlow::Continue(value)) ==>
-            crate::model::gnu_expansion::unchanged_files(after.history@,files) ==>
-            crate::model::gnu_expansion::rewritten_agrees(after.history@,word_bytes(frame.args.words()),depth as nat,
-                match value { Some((args,_)) => word_bytes(args@), None => word_bytes(frame.args.words()) },files)
+        &&& initial.history.editor() == edit && initial.inputs == input && initial.storage.0 == storage
+        &&& #[trigger] replay::returned(&frame,depth as nat,initial,after,output)
+        &&& replay::rewrite_report(output,r)
+        &&& after.progress().holds_stages()
+        &&& output matches Ok(ControlFlow::Continue(value)) ==> forall|files:Files|
+            #[trigger] unchanged_files(after.history@,files) ==>
+                rewritten_agrees(after.history@,depth as nat,
+                    match value { Some((words,_)) => word_bytes(words@), None => word_bytes(args@) },files)
     },
 {
     let root_words = Ghost(word_bytes(args@));
     let walker = GnuSession {
-        inputs: input, storage:LinuxDescriptors(storage), files:Owners(Vec::new()), edit, remaining:bytes,
-        history:Ghost(Seq::empty()), original:root_words, fault:Ghost(None), types:core::marker::PhantomData,
+        inputs: input, storage:LinuxDescriptors(storage), files:Owners(Vec::new()), remaining:bytes,
+        history:callback::Calls::new(edit,root_words), fault:Ghost(None), types:core::marker::PhantomData,
     };
     let frame = GnuFrame { args:GnuArgs::Borrowed(args),source:None,at:Ghost(Seq::empty()),input:Ghost(None),replay:true };
     let ghost initial = walker;
     let ghost original = frame;
-    let r = walk(args,walker,frame,depth,bytes,true);
+    let r = rewrite_until(args,walker,frame,depth,bytes);
     proof {
-        let after = choose|after:GnuSession<D,N,P,K,F,E>| #[trigger] replay::returned(&original,depth as nat,initial,after,r);
-        assert(after.certified());
-        if r matches Ok(ControlFlow::Continue(_)) && crate::model::gnu_expansion::unchanged_files(after.history@,files) {
-            crate::model::gnu_expansion::native_rewrite(&original,depth as nat,initial,after,r,files);
+        let (after,output) = choose|after:GnuSession<D,N,P,K,F,E>,output:Outcome<StageFile<K>,GnuError<E,Os<N>>>|
+            #[trigger] replay::returned(&original,depth as nat,initial,after,output) && replay::rewrite_report(output,r);
+        if let Ok(ControlFlow::Continue(value)) = output {
+            let actual = match value { Some((words,_)) => word_bytes(words@), None => word_bytes(args@) };
+            assert forall|files:Files| #[trigger] unchanged_files(after.history@,files)
+                implies rewritten_agrees(after.history@,depth as nat,actual,files) by {
+                native_rewrite(&original,depth as nat,initial,after,output,files);
+            }
         }
-        assert(replay::returned(&original,depth as nat,initial,after,r));
     }
     r
 }
-// A response capture can occur before application hooks. Its original
-// descriptors must still be enabled in the child that installed this image.
-pub(crate) proof fn child_rewrites<I:replay::Session<F,E>,F,E,C:Child>(
-    frame:&F,depth:nat,initial:I,observed:I,output:replay::ReplayResult<I::File,E>,
-    args:Vec<Vec<u8>>,owners:crate::staged::Owners<Arc<I::File>>,
-    child:&C,requested:Seq<Vec<u8>>,invocation:&Command,slot:int,
+
+type PreparedTool = Tool<Owners<Arc<Lease>>>;
+type Transfer<C> = (C,Command,Seq<child_exec::Effect>);
+
+pub(crate) open spec fn inherited_owner<F:OpenFile,C:CallerHooks>(owner:Arc<F>,origin:ForkOrigin,child:&C) -> bool {
+    &&& owner.slot() >= 3 && origin.2.contains_key(owner.slot())
+    &&& origin.2[owner.slot()].description == owner.description()
+    &&& launch_channel::installed_owner(owner,child)
+}
+
+// A Tool command submits its prior owners followed by the complete
+// prepared suffix, including repetitions. An optional scratch lease has
+// its own fresh slot in the next hook. Neither hook can erase the other.
+pub(crate) proof fn prepared_install<F:OpenFile,C:CallerHooks>(
+    prior:&PreparedTool,args:Vec<Vec<u8>>,owners:Owners<Arc<F>>,tool:&PreparedTool,
+    capture:u8,identity:int,admission:Admission,origin:ForkOrigin,lease:Option<Lease>,state:Transfer<C>,writer:i32,
+)
+    requires tool.prepared(prior,args,owners), submitted(tool,capture,identity,admission,origin,lease),
+        launch_channel::installed(state,origin,writer),
+    ensures ({
+        let all = prior.inputs.0@ + owners.0@.map_values(|f:Arc<F>| Lease::view_of(f));
+        let image = child_exec::installed_image(&state.0);
+        &&& state.1.fork_fields() == origin.1
+        &&& origin.0 == (admission.handle,admission.pid) && image.5.0 == admission.pid
+        &&& state.1.identity@ == identity && state.1.pgroup == Some(admission.group.configured())
+        &&& origin.1.2 == (prior.vendor@,seq![prior.argv0@] + word_bytes(args@))
+        &&& state.0.trace().last() matches child_exec::Effect::Exec(program,argv,_,Ok(_))
+            && (program,argv) == origin.1.2
+        &&& if launch_channel::shell_fallback(&state.0) {
+            child_exec::family::<C::Task>() is Gnu && image.0 == b"/bin/sh"@
+        } else { word_bytes(image.1) == origin.1.2.1 }
+        &&& state.1.lease_hook(if lease is Some {2} else {1}) == if all.len() == 0 { None } else { Some(all) }
+        &&& lease matches Some(file) ==> state.1.lease_hook(1) matches Some(extra) && {
+            &&& extra.len() == 1 && staged::duplicate_of(&file,&*extra[0])
+            &&& !inheritance::captured(all,extra[0].slot())
+            &&& inheritance::marked(extra[0],origin.2,true)
+            &&& inherited_owner(extra[0],origin,&state.0)
+        }
+        &&& crate::exec_runtime::install_effects(image,(state.0.table(),image.4),image.5)
+        &&& forall|i:int| 0 <= i < all.len() ==>
+            crate::exec_runtime::installed_fd(image.3,(#[trigger] all[i]).slot()) == Some(all[i].description())
+        &&& forall|i:int| 0 <= i < owners.0@.len() ==>
+            inherited_owner(#[trigger] owners.0@[i],origin,&state.0)
+    }),
+{
+    launch_channel::installed_inputs(state,origin,writer);
+    let all = tool.inputs.0@;
+    let hooks = origin.1.1;
+    let trailing = if lease is Some { 2int } else { 1int };
+    let prefix = if lease is Some { hooks.drop_last().drop_last() } else { hooks.drop_last() };
+    if hooks.len() > trailing { assert(prefix.last() == hooks[hooks.len()-1-trailing]); }
+    assert(state.1.lease_hook(trailing) == if all.len() == 0 { None } else { Some(all) });
+    assert forall|slot:u32| #[trigger] native_parent::preserved_later(hooks,state.2,
+        hooks.len()-1-trailing,slot) by {
+        if lease is Some { assert(hooks[hooks.len()-2] is Lease); }
+    }
+    assert forall|j:int| 0 <= j < all.len() implies
+        launch_channel::installed_owner(#[trigger] all[j],&state.0) by {
+        launch_channel::installed_capture(state,origin,writer,trailing,j);
+        assert(native_parent::preserved_later(hooks,state.2,hooks.len()-1-trailing,all[j].slot()));
+    }
+    assert forall|i:int| 0 <= i < owners.0@.len() implies
+        inherited_owner(#[trigger] owners.0@[i],origin,&state.0) by {
+        let j = prior.inputs.0@.len() + i;
+        assert(all[j] == Lease::view_of(owners.0@[i]));
+        assert(launch_channel::installed_owner(all[j],&state.0));
+        Lease::preserves_owner(owners.0@[i]);
+        assert(crate::public_producer::tool_captures(tool)[0][j] == all[j]);
+    }
+}
+
+// The public Some result fixes the words and owners of this launch.
+// Derive expansion over the installed child's reads. Shell fallback
+// retains the descriptors but changes argv.
+proof fn child_rewrites<'a,D:Inputs<N,P,K>,N:Namespace,P:GnuOs<Error=Os<N>>,K:Kernel,
+    F:FnMut(&[u8],&mut Owners<Arc<StageFile<K>>>)->EditResult<E>,E,C:CallerHooks>(
+    original:Seq<Vec<u8>>,frame:&GnuFrame<'a>,depth:nat,bytes:usize,
+    initial:GnuSession<D,N,P,K,F,E>,observed:GnuSession<D,N,P,K,F,E>,
+    output:Outcome<StageFile<K>,GnuError<E,Os<N>>>,
+    args:Vec<Vec<u8>>,owners:Owners<Arc<StageFile<K>>>,
+    prior:&PreparedTool,tool:&PreparedTool,capture:u8,identity:int,
+    admission:Admission,origin:ForkOrigin,lease:Option<Lease>,state:Transfer<C>,writer:i32,
     reads:ChildReads,object:spec_fn(int)->FileIdentity,contents:spec_fn(FileIdentity)->Seq<u8>,
 )
     requires
+        root(original,initial,frame,bytes,true),
         replay::returned(frame,depth,initial,observed,output),
-        output == Ok(core::ops::ControlFlow::Continue(Some((args,owners)))),
-        initial.progress().history.len() == 0,
-        I::encoding() == |argv:Words,bytes:Seq<u8>| gnu_represents(bytes,argv),
-        rewritten_agrees(observed.progress().history,I::argv(frame),depth,
-            crate::quoting::word_bytes(args@),child_bytes(reads)),
-        child_exec::successful_replacement(child,requested.map_values(|word:Vec<u8>| word@)),
-        {
-            let image = child_exec::installed_image(child);
-            &&& image.1.len() > 0
-            &&& crate::quoting::word_bytes(image.1.skip(1)) == crate::quoting::word_bytes(args@)
-            &&& staged_reopens(observed.progress().history,image,reads,object,contents)
+        replay::rewrite_report(output,Ok(Some((args,owners)))),
+        unchanged_files(observed.history@,child_bytes(reads)),
+        tool.prepared(prior,args,owners),
+        submitted(tool,capture,identity,admission,origin,lease),
+        launch_channel::installed(state,origin,writer),
+        staged_reopens(observed.history@,child_exec::installed_image(&state.0),reads,object,contents),
+        !launch_channel::shell_fallback(&state.0),
+    ensures child_expands(observed.history@,child_exec::installed_image(&state.0),depth,reads),
+        observed.progress().holds_stages(),
+        forall|reg:Registration| #[trigger] observed.progress().registrations().contains(reg) ==> {
+            let slot = reg.image.slot;
+            let staged = observed.storage.table()[slot];
+            &&& origin.2.contains_key(slot) && origin.2[slot].description == staged.description
+            &&& crate::exec_runtime::installed_fd(child_exec::installed_image(&state.0).3,slot) == Some(staged.description)
         },
-        0 <= slot < invocation.hooks@.len(),
-        invocation.hooks@[slot].capture() matches Capture::Lease(captured) &&
-            captured_owners(owners.0@,captured) && lease_enabled(invocation.hooks@[slot],child.table()),
-    ensures child_expands(observed.progress().history,child_exec::installed_image(child),depth,reads),
 {
-    let entry = invocation.hooks@[slot].capture();
-    installed_rewrite(frame,depth,initial,observed,output,args,owners,entry->Lease_0,child.table(),
-        child_exec::installed_image(child),reads,object,contents);
+    native_rewrite(frame,depth,initial,observed,output,child_bytes(reads));
+    prepared_install(prior,args,owners,tool,capture,identity,admission,origin,lease,state,writer);
+    let child = &state.0;
+    let image = child_exec::installed_image(child);
+    assert(word_bytes(image.1) == seq![prior.argv0@] + word_bytes(args@));
+    assert(image.1.len() == word_bytes(image.1).len());
+    assert(word_bytes(image.1.skip(1)) =~= word_bytes(args@)) by {
+        assert forall|j:int| 0 <= j < args.len() implies
+            #[trigger] word_bytes(image.1.skip(1))[j] == word_bytes(args@)[j] by {
+            assert(word_bytes(image.1)[j+1] == word_bytes(args@)[j]);
+            assert(image.1.skip(1)[j] == image.1[j+1]);
+        }
+    }
+    installed_rewrite(frame,depth,initial,observed,output,args,owners,child.table(),
+        image,reads,object,contents);
 }
-
 
 }

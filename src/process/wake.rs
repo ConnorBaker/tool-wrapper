@@ -245,19 +245,41 @@ verus! {
             ==> (exists|at: nat| from <= at && #[trigger] serviced(at))
     }
 
-    /// At an enabled service point Linux can return a watched signal or a
-    /// returning error. Fairness concerns service, not which signal wins.
-    pub(super) proof fn waiting_gets_serviced(
-        s: Schedule, run: spec_fn(nat) -> Schedule, serviced: spec_fn(nat) -> bool,
-    )
-        requires offered(s), still_waiting(s, run), weak_fairness(s.wake_at(), run, serviced),
-        ensures exists|at: nat| s.wake_at() <= at && #[trigger] serviced(at) && run(at).pending,
+    /// If a receive has not already returned, every fair continuation of
+    /// the blocked call reaches a point with service and a pending signal.
+    pub(super) closed spec fn serviceable(s: Schedule) -> bool {
+        &&& s.now <= s.wake_at()
+        &&& forall|run: spec_fn(nat) -> Schedule, serviced: spec_fn(nat) -> bool|
+            still_waiting(s,run) && #[trigger] weak_fairness(s.wake_at(), run, serviced)
+            ==> exists|at: nat| s.wake_at() <= at && #[trigger] serviced(at) && run(at).pending
+    }
+
+    pub(super) proof fn waiting_gets_serviced(s: Schedule)
+        requires offered(s),
+        ensures serviceable(s),
     {
-        assert forall|at: nat| s.wake_at() <= at implies (#[trigger] run(at)).pending by {
-            assert(undrained(s, run(at)));
+        assert forall|run: spec_fn(nat) -> Schedule, serviced: spec_fn(nat) -> bool|
+            still_waiting(s,run) && #[trigger] weak_fairness(s.wake_at(), run, serviced)
+            implies exists|at: nat| s.wake_at() <= at && #[trigger] serviced(at) && run(at).pending by {
+            assert forall|at: nat| s.wake_at() <= at implies (#[trigger] run(at)).pending by {
+                assert(undrained(s,run(at)));
+            }
+            let at = choose|at: nat| s.wake_at() <= at && #[trigger] serviced(at);
+            assert(serviced(at) && run(at).pending);
         }
-        let at = choose|at: nat| s.wake_at() <= at && #[trigger] serviced(at);
-        assert(serviced(at) && run(at).pending);
+    }
+
+    // After the sole coalesced wake is consumed, a fresh poll matters.
+    // Continued sleep with no further service can now be fair.
+    proof fn drained_needs_poll(s: Schedule)
+        requires s.now >= s.notify_at(), !s.pending,
+        ensures !serviceable(s),
+    {
+        let idle = |at:nat| false;
+        let asleep = |at:nat| Schedule { now:at, ..s };
+        assert(still_waiting(s,asleep));
+        assert(!asleep(s.now).pending);
+        assert(weak_fairness(s.wake_at(),asleep,idle));
     }
 
     /// Only a successful synchronous receipt of SIGCHLD can clear the bit.

@@ -148,11 +148,23 @@ pub(super) fn release_serial_owner(slot: u32, original: Ghost<DescriptorTable>)
     holder.table
 }
 
-spec fn strong<F: OpenFile>(owners: Seq<Arc<F>>, slot: u32) -> nat {
-    owners.filter(|owner: Arc<F>| owner.slot() == slot).len()
+pub(super) open spec fn at<F:OpenFile>(slot:u32) -> spec_fn(Arc<F>) -> bool {
+    |owner: Arc<F>| owner.slot() == slot
 }
 
-proof fn occurrences<F: OpenFile>(left: Seq<Arc<F>>, right: Seq<Arc<F>>, slot: u32)
+pub(super) open spec fn strong<F: OpenFile>(owners: Seq<Arc<F>>, slot: u32) -> nat {
+    owners.filter(at(slot)).len()
+}
+
+pub(super) proof fn one<F:OpenFile>(f:Arc<F>,slot:u32)
+    ensures strong(seq![f],slot) == if f.slot()==slot {1nat} else {0nat},
+{
+    let empty=Seq::<Arc<F>>::empty();
+    empty.lemma_filter_push(f,at(slot));
+    assert(seq![f] =~= empty.push(f));
+}
+
+pub(super) proof fn occurrences<F: OpenFile>(left: Seq<Arc<F>>, right: Seq<Arc<F>>, slot: u32)
     ensures strong(left + right, slot) == strong(left, slot) + strong(right, slot),
     decreases right.len(),
 {
@@ -160,7 +172,7 @@ proof fn occurrences<F: OpenFile>(left: Seq<Arc<F>>, right: Seq<Arc<F>>, slot: u
         let earlier = right.drop_last();
         let next = right.last();
         occurrences(left, earlier, slot);
-        let belongs = |owner: Arc<F>| owner.slot() == slot;
+        let belongs = at::<F>(slot);
         right.drop_last().lemma_filter_push(next, belongs);
         (left + earlier).lemma_filter_push(next, belongs);
         assert(right =~= earlier.push(next));

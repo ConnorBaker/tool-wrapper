@@ -70,6 +70,8 @@ struct Captures<F:OpenFile>(Vec<Hook<F>>);
 impl<F:OpenFile> HookTarget for Captures<F> {
     // This target holds hooks only. Physical keeps byte validation on its Unix command.
     closed spec fn rejects_input(&self) -> bool { false }
+    type Streams = ();
+    closed spec fn stdio(&self) -> () { () }
     type Image = Seq<Seq<Arc<F>>>;
     closed spec fn image(&self) -> Self::Image { self.captures() }
     closed spec fn with_lease(image:Self::Image,owners:Seq<Arc<F>>) -> Self::Image { image.push(owners) }
@@ -229,7 +231,7 @@ pub(crate) struct Observed<'a> {
 
 #[cfg(pinned_response)]
 impl Physical<crate::native_pipes::Lease> {
-    pub(crate) fn into_supervised(self, identity:Ghost<int>) -> (r:crate::native_pipes::Command)
+    pub(crate) fn into_native(self, identity:Ghost<int>) -> (r:crate::native_pipes::Command)
         requires self.materialized(), self.restoration().len() <= 1, self.captured().len() <= 1,
         ensures r.identity@ == identity@, r.captures() == self.captured(),
             r.line.readable(), r.line.program() == self.output().program,

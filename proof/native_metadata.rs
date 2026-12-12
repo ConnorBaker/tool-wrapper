@@ -18,6 +18,12 @@ pub(crate) struct Stat {
     pub(crate) changed: (i64, u64),
 }
 
+pub(crate) open spec fn matches<K:crate::native_commit::Observations+?Sized>(io:&K, fd:i32, info:Stat) -> bool {
+    let slots = crate::native_commit::current_slots(io);
+    crate::native_directory::has_slot(slots,fd) ==>
+        (info.dev,info.ino) == K::inode(slots[fd as u32].descriptor.description)
+}
+
 pub(crate) open spec fn regular(meta: &Stat) -> bool {
     meta.mode & 0xf000 == 0x8000
 }

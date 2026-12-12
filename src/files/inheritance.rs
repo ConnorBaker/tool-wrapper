@@ -368,6 +368,8 @@ proof_trait! {
         spec {
             type Image;
             spec fn rejects_input(&self) -> bool;
+            type Streams;
+            spec fn stdio(&self) -> Self::Streams;
             spec fn image(&self) -> Self::Image;
             spec fn with_lease(image:Self::Image,owners:Seq<Arc<Self::File>>) -> Self::Image;
             spec fn captures(&self) -> Seq<Seq<Arc<Self::File>>>;
@@ -379,6 +381,7 @@ proof_trait! {
             requires !hook.armed(),
             ensures final(self).invocation() == old(self).invocation(),
                 final(self).rejects_input() == old(self).rejects_input(),
+                final(self).stdio() == old(self).stdio(),
                 final(self).image() == Self::with_lease(old(self).image(),hook.owners()),
                 final(self).captures() == old(self).captures().push(hook.owners()),
                 final(self).lease_hook(0) == Some(hook.owners()),
@@ -416,6 +419,7 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures final(command).invocation() == old(command).invocation(),
         final(command).rejects_input() == old(command).rejects_input(),
+        final(command).stdio() == old(command).stdio(),
         final(duplicate).releases() == old(duplicate).releases(),
         match r {
             Err(error) => *final(command) == *old(command)

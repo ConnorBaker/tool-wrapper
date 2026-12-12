@@ -198,8 +198,12 @@ The GNU expansion over successful child reads therefore gives the edited
 words in order. The theorem assumes that later hooks preserve each staged
 slot, the child leaves that slot live until its procfs lookup, permissions
 allow reopening, and the staged object and unchanged inputs supply stable
-bytes. The raw fork adapter still needs to establish that its child tail
-delivers this exact installed descriptor table.
+bytes. The [fork projection](../proof/launch_channel.rs) supplies the
+installed table to [prepared_install](../proof/response_walker.rs). The
+GNU walk records the actual staging table after each editor return. A
+callback may change unrelated descriptors. It must leave earlier internal
+stages live with their original descriptions and close-on-exec bits.
+Caller-owned files and interference between separate APIs remain external.
 [Installed replay](../proof/gnu_expansion.rs) · [Pinned exec image](../proof/exec_runtime.rs) · [Linux procfs descriptor links](https://github.com/torvalds/linux/blob/master/fs/proc/fd.c) · [Linux open(2)](https://man7.org/linux/man-pages/man2/open.2.html)
 
 ## File descriptors and ownership
@@ -2294,9 +2298,17 @@ alone does not establish that exec succeeded. A hook that calls
 endpoint without sending an error packet. The parent receives EOF and the
 wrapper can reap a child status of 127. The refinement assumes fork preserves
 the closure captures, the native signal and parent-death calls satisfy their
-returning contracts, the private socket delivers a complete packet or EOF,
-and the internal error reap and read retries return. Earlier caller hooks
-and signal handlers govern whether execution reaches these points.
+returning contracts and private endpoints stay isolated. On a successful
+read, the observation must be the one queued record, or EOF once the
+last writer closes with no queued record. This uses Unix sequenced-packet
+boundaries and an explicit transport premise. A send acknowledgement
+alone cannot establish a receive. A hard read error after a successful
+send still follows the panic branch. The wait and read loops need
+eventual decisive replies for progress. Earlier caller hooks and signal
+handlers govern whether execution reaches these points.
+[Unix sockets](https://man7.org/linux/man-pages/man7/unix.7.html) ·
+[Send result](https://man7.org/linux/man-pages/man2/send.2.html) ·
+[Receive result](https://man7.org/linux/man-pages/man2/recv.2.html)
 [Child hook refinement](../proof/pre_exec.rs) · [Pinned source](../nix/pre-exec.nix) ·
 [Rust pre-exec](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html#tymethod.pre_exec) ·
 [Linux sequenced-packet sockets](https://man7.org/linux/man-pages/man7/unix.7.html)
@@ -2322,6 +2334,12 @@ override are sampled at capture. A previously detected NUL in a command
 word or directory, or a NUL in a final serialized environment entry,
 reports `InvalidInput` before Rust prepares the native streams or forks.
 An earlier reservation failure returns its own error.
+
+In the parent's PID namespace, a successful fork returns a positive
+child PID distinct from the caller's PID and thread ID. The child may
+fail before the parent receives a handle. The birth identity still
+belongs to this fork. Linux supplies the IDs and distinguishes births
+even when a numeric PID is reused after reaping.
 
 Fork retains the original command words, working directory, credentials,
 and optional environment override in the child. The state inherited by
@@ -2350,23 +2368,49 @@ expose only the prefix reached.
 
 ### In-place command admission
 
+`Tool::forward` requests the vendor and the tool's argv[0] followed by
+its current argument bytes. A prepared replacement changes those arguments
+and appends its owners to the existing ones, preserving repetitions. If
+execution transfers, the caller's PID continues in the installed image.
+Every retained descriptor names its original open file description there.
+The installed argument vector equals the requested vector except for the
+GNU shell fallback after `ENOEXEC` described below. A returning failure
+consumes the updated command before attempting a diagnostic and returns
+127. A NUL in the vendor, argv[0] or any argument causes this failure
+before stream setup or hooks.
+
 A public in-place command captures its final environment override before
 admitting a native execution. A previously detected NUL in a command word
 or directory, or a NUL in a final serialized environment entry, reports
 `InvalidInput`. This rejection occurs before descriptor preparation and
 before an execution hook can run. Descriptor preparation uses inheriting
 defaults and allows a configured stdin. A returning preparation error
-ends admission with the original Rust error. Operations completed within
-preparation follow their own descriptor ownership and cleanup laws.
+ends admission with the original Rust error and restores the descriptor
+table. Its errno comes from the failed operation for a configured stream
+on the caller's ABI. Neither a libc probe nor subsequent cleanup replaces
+that decision. An all-inherit setup has no such failure. Caller hooks
+can still return a Rust error without an errno.
 Each stage uses the same command's stored words, cwd, credentials,
 environment edits, descriptors, process group, and ordered hooks.
 Returning hooks can change their captured mutable state while retaining
 their identities and retained owners. That state remains with the
 command and controls its cleanup.
 
+After all hooks return success, exactly one libc lookup uses the supplied
+program and argv. Its observations include the current directory, descriptor
+table and environment. A single lookup can issue several kernel attempts or
+none. The linked libc determines PATH handling, script fallback and the
+returned error. With an override, install the captured array before lookup
+and restore the exact displaced pointer on error. Without an override there
+is no installation or restoration. Replacement ends the trace at the
+successful kernel attempt. [Search law](../proof/execvp.rs) ·
+[Command refinement](../proof/supervised_command.rs)
+
 An attempted descriptor lease hook arms its own captured owner before
-the first descriptor flag request. A failed request may leave earlier
-flags cleared and still leaves that hook armed. A hook that was never
+the first descriptor flag request. The first failure ends this pass.
+The hook returns that request's errno and remains armed. Each earlier
+success clears close-on-exec on its slot. If a later occurrence of
+the same slot fails, the bit stays clear. A hook that was never
 called retains its previous state. A returning failure consumes the
 same command, giving each armed hook a best-effort restoration pass.
 
@@ -2417,10 +2461,17 @@ the earlier assignments, determine the installed standard slots.
 
 Stream preparation allocates distinct owned slots that were vacant at the
 point of allocation, including low slots. It prepares stdin, stdout and
-stderr in this order and frees the earlier owners if preparation stops on
-an error. This restores the original bindings on the returning failure.
+stderr in this order. Each stream's operations, including retries and
+libc fallback, finish before the next stream begins. A failure stops
+preparation at that stream. Earlier pairs retire in reverse stream order,
+parent endpoint before child, restoring the original bindings.
 The supervised path starts preparation with all three standard slots
 occupied. There, separation from those slots follows from fresh allocation.
+The original stream choices survive group selection, lease attachment
+and hook installation. A failed reservation precedes stream setup. A
+channel rejection, even one before fork, follows successful setup and
+records those child endpoints. Admission consumes the parent stdin writer
+if present. Its output peers belong to that same preparation.
 
 After remap succeeds, stable commands apply the requested group ID before
 the user ID. A requested user ID also attempts to clear supplementary
@@ -2433,10 +2484,18 @@ additional credential state, and delivery to other threads.
 A configured process group requests `setpgid(0, group)` after the directory
 change. Zero selects the caller's process ID and Linux rejects a negative
 group with `EINVAL`. Absence preserves the group through this phase. The
-stable executable attempts to restore SIGPIPE to its default disposition
-after group setup. Either returning failure prevents hooks and image
-replacement. The signal reset preserves the descriptor table and blocked
-signal set.
+stable runtime requests the default SIGPIPE disposition once after
+successful group setup. The reply of each request determines whether the
+next phase runs. Either failure leaves a specific errno and prevents hooks
+and replacement. The signal reset preserves the descriptor table and
+blocked signal set.
+
+In the supervised child, a returning setup, hook or lookup failure is
+reported on the private writer. The number must originate at the first
+failing operation. A caller error without an OS number maps to `EINVAL`
+on this channel. The supervisor can instead order a direct exit with no
+packet. [Child prefix and writer](../proof/launch_channel.rs) ·
+[Hook visitor](../proof/native_parent.rs)
 
 A captured environment override owns one live C string for each selected
 `key=value` row in byte-key order. Its array has one additional slot after

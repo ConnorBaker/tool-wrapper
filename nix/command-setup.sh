@@ -38,11 +38,9 @@ grep -Fxq '    #[unstable(feature = "process_chroot", issue = "141298")]' "$publ
 grep -Fxq '    #[unstable(feature = "process_setsid", issue = "105376")]' "$public"
 grep -Fxq '#![unstable(feature = "linux_pidfd", issue = "82971")]' os/linux/process.rs
 grep -Fxq '    if t.is_minus_one() { Err(io::Error::last_os_error()) } else { Ok(t) }' sys/pal/unix/mod.rs
-test "$(sed -n '/let started = match attached {$/,/Err(error) => Err(error),/p' "$wrapper/src/process/launch.rs" |
-    sed '/proof_decl! {.*}/d; /proof! {.*}/d')" = '    let started = match attached {
+test "$(sed -n '/let started = match attached {$/,/Err(error) => Err(error),/p' "$wrapper/src/process/launch.rs")" = '    let started = match attached {
         Ok(()) => {
             io.install(command, setup);
-            let spawned = io.spawn(command, watched, signals);
-            spawned
+            io.spawn(command, watched, signals)
         }
         Err(error) => Err(error),'

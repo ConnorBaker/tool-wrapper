@@ -100,13 +100,13 @@ runCommand "public-byte-path-branches" { } ''
     awk -v start="$2" 'index($0,start)==1 {found=1} found && !inside && /[{]$/ {inside=1;next}
       inside && /^    }$/ {exit} inside {print}' "$1"
   }
-  method "$direct" '    pub fn rewrite_text(' | sed 's/self.edit(/self.edit(io, /;s/|output| output.rewrite(rewrite)/Text(rewrite)/' > "$out/generated_rewrite.rs"
+  method "$direct" '    pub fn rewrite_text(' | sed 's/self.edit(/generated_edit(actor,target,self, /;s/|output| output.rewrite(rewrite)/Text(rewrite)/' > "$out/generated_rewrite.rs"
   {
     echo 'verus_exec_expr!({'
     method "$direct" '    pub fn edit(' | sed 's/\&mut DirectOutput/io/;s/map_err(|cause| {/map_err(|cause| -> (e: DirectEditError<P,E>) ensures e.path==self.path, e.cause==cause {/'
     echo '})'
   } > "$out/generated_edit.rs"
-  method "$direct" '    pub fn new(path: PathBuf)' | sed 's/output_metadata(\&path)/io.lookup(\&path)/' > "$out/generated_new.rs"
+  method "$direct" '    pub fn new(path: PathBuf)' | sed 's/output_metadata(\&path)/io.lookup_path(\&path)/' > "$out/generated_new.rs"
   sed -n '/^impl fmt::Display for DirectEditError {/,/^}$/p' "$direct" > display
   {
     echo '{'
@@ -128,7 +128,7 @@ runCommand "public-byte-path-branches" { } ''
             Self::File(open) => rewrite::file(&mut open.file, &mut open.size, edit),
         }
   RUST
-  sed -n -e '1i{' -e '1s/self.check_edit_mode()/positioned(mode,fd)/p' \
+  sed -n -e '1i{' -e '1s/self.check_edit_mode()/positioned(io,fd)/p' \
     -e '/Self::File(open) =>/s/ *Self::File(open) => rewrite::file(.*),/file_bytes(io,size,edit,actual)/p' -e '$a}' actual > "$out/generated_bytes.rs"
   method "$artifact" '    fn check_edit_mode(' > actual
   diff -bu actual - <<'RUST'
@@ -158,8 +158,8 @@ runCommand "public-byte-path-branches" { } ''
   {
     echo '{'
     executable "$admission" 'pub(super) fn edit_checked<' | sed \
-      -e 's/admit(io, file, Some(expected))/capture_admission(io,file,expected,record)/' \
-      -e 's/io.invoke(file, size, editor)/invoke_bytes(io,file,size,editor,record)/'
+      -e 's/admit(io, file, Some(expected))/admit_native(io,abi,file,expected)/' \
+      -e 's/io.invoke(file, size, editor)/invoke_bytes(\&mut io.kernel,file,size,editor,record,verified)/'
     echo '}'
   } > "$out/generated_checked.rs"
   test "$(method "$direct" '    fn update(&mut self, file: &File')" = '        Artifact::edit_checked(file, size, editor)'

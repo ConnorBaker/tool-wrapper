@@ -1,16 +1,23 @@
 //! Public Tool overlay with arbitrary caller hooks and a whole Rust error.
 
-use crate::caller::{self, CallerState};
+use crate::caller;
 use crate::command_drop::{self, Receipt};
-use crate::command_words::{self, Image};
+use crate::command_runtime::{materialization, native_word};
+use crate::command_words;
 use crate::diagnostic_exit::{self, WriteResult};
 use crate::entry::{self, ExecEvent, ExecFailure, Executable};
 use crate::exec_runtime::copy_word;
 use crate::inheritance::{self, DescriptorFlags, DescriptorTable, Hook, HookTarget, Table};
 use crate::native_diagnostic::{self as diag, Linux};
+use crate::native_invocation::Linux as Invocation;
 use crate::native_invocation::{self, Errno, Running, libc::SIG_ERR};
+use crate::native_pipes::Lease;
 use crate::native_pipes::{self, Command as NativeCommand};
-use crate::staged::Owners;
+use crate::native_stdio_guard::LaunchError;
+use crate::native_task::Current;
+use crate::public_producer::tool_image;
+use crate::quoting::word_bytes;
+use crate::staged::{OpenFile, Owners};
 use crate::supervised_command::{self as native, End, Failure, InPlace, Ordered};
 use std::sync::Arc;
 use vstd::{
@@ -20,14 +27,8 @@ use vstd::{
 
 verus! {
 
-pub(super) trait Command: Image {
-    spec fn identity(&self) -> int;
-    spec fn native(&self) -> NativeCommand;
-    fn native_command(&self) -> (r: NativeCommand)
-        ensures r == self.native(), native::admissible_native(&r), r.identity@ == self.identity(),
-            r.line.program() == crate::command_runtime::native_word(self.program());
-    fn program_bytes(&self) -> (r: &[u8])
-        ensures r@ == self.program();
+impl Executable for NativeCommand {
+    closed spec fn program(&self) -> Seq<u8> { self.line.program() }
 }
 
 pub(super) open spec fn usable<K: Linux>(io: &K) -> bool {
@@ -36,40 +37,31 @@ pub(super) open spec fn usable<K: Linux>(io: &K) -> bool {
 
 pub(super) trait Kernel: Linux + InPlace + FormatError<<Self as InPlace>::Error> {
     type Map: Ordered;
-    type Command: Command;
     type Destruction: command_drop::Runtime;
 
-    // These two observations admit the effects of caller-provided closures.
-    spec fn returned(before: &Self, after: &Self, cmd: Self::Command, updated: Self::Command, error: Self::Error) -> bool;
-    spec fn destroyed(before: &Self, after: &Self, cmd: Self::Command) -> bool;
-    spec fn invalid_input() -> Self::Error;
-    fn invalid_command() -> (error:Self::Error)
-        ensures error == Self::invalid_input();
-    fn observe_process(&self)
-        ensures self.tail().pid() > 0, self.tail().pid() == self.frame().0.0;
+    // The descriptor and diagnostic views refer to the current process.
+    proof fn observe_process(&self)
+        requires usable(self),
+        ensures same_process(self);
 
-    // Reborrow the same command after the native attempt. The outcome
-    // is an input to this operation, so it cannot synthesize an error.
-    fn returned_command(&self, cmd: &mut Self::Command, updated: NativeCommand,
-        before: Ghost<Self>, failure: Ghost<Failure<Self::Error>>)
-        requires usable(&before@), before@.history().is_prefix_of(self.history()),
-            native::refreshed(old(cmd).native(),updated,self.history().skip(before@.history().len() as int)),
-            native::in_place(&self.tail(),old(cmd).native(),before@.tail().table(),
-                self.history().skip(before@.history().len() as int),End::Failure(failure@)),
-        ensures usable(self),
-            Self::returned(&before@,self,*old(cmd),*final(cmd),project(failure@,Self::invalid_input())),
-            final(cmd).identity() == old(cmd).identity(), final(cmd).program() == old(cmd).program(),
-            final(cmd).native() == updated;
+    // Rejoin the diagnostic view only when CommandExt::exec returns.
+    // The actual refreshed command is returned by in_place_exec.
+    proof fn returned(&self, before: Self, command: NativeCommand, updated: NativeCommand, failure: Failure<Self::Error>)
+        requires usable(&before), before.history().is_prefix_of(self.history()),
+            native::in_place(&before,self,command,
+                self.history().skip(before.history().len() as int),End::Failure(failure)),
+            native::refreshed(command,updated,self.history().skip(before.history().len() as int)),
+        ensures usable(self);
 
     fn destruction_scope(&self) -> (scope:Self::Destruction)
         ensures scope.pid() == self.tail().pid(), scope.table() == self.tail().table();
 
     // Rejoin the actual process after the boxed closures and stdio owners.
-    fn finish_destruction(&mut self, cmd: Self::Command, scope:Self::Destruction, drop:Ghost<(Seq<Receipt>,DescriptorTable)>)
+    fn finish_destruction(&mut self, cmd: Ghost<NativeCommand>, scope:Self::Destruction, drop:Ghost<(Seq<Receipt>,DescriptorTable)>)
         requires usable(old(self)), scope.pid() == old(self).tail().pid(),
-            command_drop::complete(cmd.native().hooks@,drop@.0,old(self).tail().table(),drop@.1),
-            scope.table() == native_pipes::retire_configured_stdio(drop@.1,&cmd.native()),
-        ensures usable(final(self)), Self::destroyed(old(self),final(self),cmd),
+            command_drop::complete(cmd@.hooks@,drop@.0,old(self).tail().table(),drop@.1),
+            scope.table() == native_pipes::retire_configured_stdio(drop@.1,&cmd@),
+        ensures usable(final(self)),
             final(self).tail().table() == scope.table();
 
 }
@@ -88,65 +80,81 @@ pub(super) open spec fn project<E>(failure: Failure<E>, invalid:E) -> E {
     match failure { Failure::Nul => invalid, Failure::Native(error) => error }
 }
 
-pub(super) closed spec fn exec_error<K: Kernel>(before: &K, after: &K, command: &K::Command,
-    updated: &K::Command, error: K::Error)
+pub(super) closed spec fn same_process<K:Linux + InPlace>(k:&K) -> bool {
+    &&& k.tail().pid() > 0 && k.caller() == k.tail().pid() && k.caller() == k.frame().0.0
+    &&& k.image().0 == k.tail().table()
+    &&& K::fcntl_target() == k.target() && K::Tail::fcntl_target() == k.target()
+}
+
+pub(super) closed spec fn exec_error<K: Kernel>(before: &K, after: &K, command: &NativeCommand,
+    updated: &NativeCommand, error: K::Error)
     -> bool {
     let steps = after.history().skip(before.history().len() as int);
+    &&& same_process(before) && same_process(after)
     &&& before.history().is_prefix_of(after.history())
-    &&& native::refreshed(command.native(),updated.native(),steps)
-    &&& exists|failure: Failure<K::Error>| error == #[trigger] project(failure,K::invalid_input())
-        && native::in_place(&after.tail(),command.native(),before.tail().table(),steps,End::Failure(failure))
+    &&& native::refreshed(*command,*updated,steps)
+    &&& exists|failure: Failure<K::Error>| error == #[trigger] project(failure,K::Error::embedded_nul())
+        && (failure is Nul ==> error.os_errno() is None)
+        && native::in_place(before,after,*command,steps,End::Failure(failure))
 }
 
 // Replacement, unwind and abort do not resume the returning Rust path.
-spec fn stopped<K:Kernel>(before:&K, after:&K, command:&K::Command, end:End<K::Error>) -> bool {
+spec fn stopped<K:Kernel>(before:&K, after:&K, command:&NativeCommand, end:End<K::Error>) -> bool {
+    &&& same_process(before)
     &&& !(end is Failure) && before.history().is_prefix_of(after.history())
-    &&& native::in_place(&after.tail(),command.native(),before.tail().table(),
+    &&& native::in_place(before,after,*command,
         after.history().skip(before.history().len() as int),end)
 }
 
-fn command_exec<K: Kernel>(kernel: &mut K, cmd: &mut K::Command) -> (r: Result<K::Error,End<K::Error>>)
-    requires usable(old(kernel)),
+fn command_exec<K: Kernel>(kernel: &mut K, command: NativeCommand) -> (r: Result<(K::Error,NativeCommand),End<K::Error>>)
+    requires usable(old(kernel)), native::admissible_native(&command),
     ensures match r {
-        Ok(error) => {
-            &&& usable(final(kernel)) && K::returned(old(kernel),final(kernel),*old(cmd),*final(cmd),error)
-            &&& final(cmd).identity() == old(cmd).identity() && final(cmd).program() == old(cmd).program()
-            &&& exec_error(old(kernel),final(kernel),old(cmd),final(cmd),error)
+        Ok((error,updated)) => {
+            &&& usable(final(kernel))
+            &&& updated.identity@ == command.identity@ && updated.program() == command.program()
+            &&& exec_error(old(kernel),final(kernel),&command,&updated,error)
         },
-        Err(end) => stopped(old(kernel),final(kernel),old(cmd),end),
+        Err(end) => stopped(old(kernel),final(kernel),&command,end),
     },
 {
     let ghost before = *kernel;
-    let native_command = cmd.native_command();
-    kernel.observe_process();
-    let (end,native_command) = native::in_place_exec::<K,K::Map>(native_command,kernel);
+    proof { kernel.observe_process(); }
+    let (end,updated) = native::in_place_exec::<K,K::Map>(command,kernel);
     match end {
         End::Failure(failure) => {
-            kernel.returned_command(cmd,native_command,Ghost(before),Ghost(failure));
-            Ok(match failure {
+            proof {
+                kernel.returned(before,command,updated,failure);
+                kernel.observe_process();
+                native::retained_command(command,updated,kernel.history().skip(before.history().len() as int));
+            }
+            let error = match failure {
                 Failure::Native(error) => error,
-                Failure::Nul => K::invalid_command(),
-            })
+                Failure::Nul => K::Error::invalid_command(),
+            };
+            proof { assert(error == project(failure,K::Error::embedded_nul())); }
+            Ok((error,updated))
         },
         other => Err(other),
     }
 }
 
-pub(super) closed spec fn command_released<K:Kernel>(before:&K, after:&K, cmd:K::Command) -> bool {
-    &&& K::destroyed(before,after,cmd)
+pub(super) closed spec fn command_released<K:Kernel>(before:&K, after:&K, cmd:NativeCommand) -> bool {
+    &&& same_process(before) && same_process(after)
     &&& exists|trace:Seq<Receipt>, table:DescriptorTable|
-        #[trigger] command_drop::complete(cmd.native().hooks@,trace,before.tail().table(),table)
-        && after.tail().table() == native_pipes::retire_configured_stdio(table,&cmd.native())
+        #[trigger] command_drop::complete(cmd.hooks@,trace,before.tail().table(),table)
+        && after.tail().table() == native_pipes::retire_configured_stdio(table,&cmd)
 }
 
-fn drop_command<K:Kernel>(kernel:&mut K, command:K::Command)
+fn drop_command<K:Kernel>(kernel:&mut K, command:NativeCommand)
     requires usable(old(kernel)),
     ensures usable(final(kernel)), command_released(old(kernel),final(kernel),command),
 {
-    let native = command.native_command();
+    proof { kernel.observe_process(); }
+    let ghost retired = command;
     let scope = kernel.destruction_scope();
-    let (scope,trace) = command_drop::release(scope,native);
-    kernel.finish_destruction(command,scope,trace);
+    let (scope,trace) = command_drop::release(scope,command);
+    kernel.finish_destruction(Ghost(retired),scope,trace);
+    proof { kernel.observe_process(); }
 }
 
 pub(super) open spec fn text<K: FormatError<E>,E>(name: Seq<u8>, program: Seq<u8>, error: E) -> Seq<u8> {
@@ -157,7 +165,7 @@ pub(super) open spec fn text<K: FormatError<E>,E>(name: Seq<u8>, program: Seq<u8
 pub(super) struct Overlay<'a, K: Kernel> {
     name: &'a [u8],
     kernel: K,
-    trace: Ghost<Seq<ExecEvent<K::Error, K::Command>>>,
+    trace: Ghost<Seq<ExecEvent<K::Error, NativeCommand>>>,
     started: Ghost<K>,
     failed: Ghost<K>,
     dropped: Ghost<K>,
@@ -165,15 +173,19 @@ pub(super) struct Overlay<'a, K: Kernel> {
 }
 
 impl<'a, K: Kernel> Overlay<'a, K> {
+    pub(crate) closed spec fn attempt_steps(&self) -> Seq<native::ExecStep<K::Error>> {
+        let attempt = if self.trace@.len() == 0 { self.kernel } else { self.failed@ };
+        attempt.history().skip(self.started@.history().len() as int)
+    }
+
     pub(super) closed spec fn phases(&self) -> bool {
         let n = self.trace@.len();
         &&& n <= 4
         &&& (n == 4) == (self.receipt@ is Some)
         &&& n == 0 ==> self.kernel == self.started@ && usable(&self.kernel)
         &&& n >= 1 ==> (self.trace@[0] matches ExecEvent::Failed(error, before, after) && {
-            &&& K::returned(&self.started@,&self.failed@,before,after,error)
             &&& exec_error(&self.started@,&self.failed@,&before,&after,error)
-            &&& before.identity() == after.identity()
+            &&& before.identity@ == after.identity@
             &&& before.program() == after.program()
             &&& n == 1 ==> self.kernel == self.failed@ && usable(&self.kernel)
             &&& n >= 2 ==> self.trace@[1] == ExecEvent::Released(after,after.program())
@@ -208,7 +220,7 @@ impl<'a, K: Kernel> Overlay<'a, K> {
 }
 
 // Only the Ok arm returns an i32 to Rust.
-pub(super) closed spec fn outcome<K:Kernel>(io:&Overlay<K>, command:K::Command, result:Result<i32,End<K::Error>>) -> bool {
+pub(super) closed spec fn outcome<K:Kernel>(io:&Overlay<K>, command:NativeCommand, result:Result<i32,End<K::Error>>) -> bool {
     match result {
         Ok(code) => code == 127 && io.phases() && entry::overlay_failure(io.events(),command,io.name@),
         Err(end) => io.trace@.len() == 0 && io.receipt@ is None
@@ -216,13 +228,13 @@ pub(super) closed spec fn outcome<K:Kernel>(io:&Overlay<K>, command:K::Command, 
     }
 }
 
-fn attempt<K:Kernel>(io:&mut Overlay<K>, mut command:K::Command) -> (r:Result<i32,End<K::Error>>)
-    requires old(io).valid(), old(io).events().len() == 0,
+fn attempt<K:Kernel>(io:&mut Overlay<K>, command:NativeCommand) -> (r:Result<i32,End<K::Error>>)
+    requires old(io).valid(), old(io).events().len() == 0, native::admissible_native(&command),
     ensures outcome(final(io),command,r), final(io).initial() == old(io).initial(),
         final(io).name@ == old(io).name@,
 {
     let ghost before = command;
-    let error = include!(concat!(env!("PUBLIC_EXEC"), "/exec.rs"))?;
+    let (error,command) = include!(concat!(env!("PUBLIC_EXEC"), "/exec.rs"))?;
     proof {
         assert(io.started@ == old(io).kernel);
         assert(exec_error(&io.started@,&io.kernel,&before,&command,error));
@@ -235,7 +247,7 @@ fn attempt<K:Kernel>(io:&mut Overlay<K>, mut command:K::Command) -> (r:Result<i3
 
 impl<K: Kernel> ExecFailure for Overlay<'_, K> {
     type Error = K::Error;
-    type Command = K::Command;
+    type Command = NativeCommand;
     type Initial = K;
 
     closed spec fn initial(&self) -> K { self.started@ }
@@ -291,9 +303,9 @@ pub(super) struct Tool<F> {
 }
 
 impl<F> Tool<F> {
-    pub(super) fn exec<K: Kernel>(&self, kernel: K, command: K::Command)
-        -> (r: (Overlay<'_, K>, Result<i32,End<K::Error>>, Ghost<K::Command>))
-        requires usable(&kernel),
+    pub(super) fn exec<K: Kernel>(&self, kernel: K, command: NativeCommand)
+        -> (r: (Overlay<'_, K>, Result<i32,End<K::Error>>, Ghost<NativeCommand>))
+        requires usable(&kernel), native::admissible_native(&command),
         ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name@, r.2@ == command,
             outcome(&r.0,command,r.1),
     {
@@ -303,15 +315,105 @@ impl<F> Tool<F> {
         (io,result,Ghost(supplied))
     }
 
-    pub(super) fn forward<'a, K: Kernel>(&'a self, kernel: K, word: &PAtomicU8,
-        permission: Tracked<&PermissionU8>) -> (r: (Overlay<'a, K>, Result<i32,End<K::Error>>, Ghost<K::Command>))
-        where K::Command: Image<Inputs=F>
-        requires usable(&kernel), !self.vendor@.contains(0u8), word.id() == permission@.id(),
+}
+
+pub(super) type CommandTool = Tool<Owners<Arc<Lease>>>;
+
+#[cfg(pinned_response)]
+impl CommandTool {
+    pub(crate) fn forward<'a, K: Kernel>(&'a self, kernel: K, word: &PAtomicU8,
+        permission: Tracked<&PermissionU8>, identity:Ghost<int>)
+        -> (r: (Overlay<'a, K>, Result<i32,End<K::Error>>, Ghost<NativeCommand>))
+        requires usable(&kernel), word.id() == permission@.id(),
         ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name@,
-            r.2@.program() == self.vendor@, outcome(&r.0,r.2@,r.1),
-            exists|state:CallerState| caller::decodes(permission@.value(),state)
-                && r.2@.settings() == command_words::settings(self.argv0@,state,self.inputs,self.args@.map_values(|w:Vec<u8>| w@)),
-    { include!(concat!(env!("PUBLIC_EXEC"), "/forward.rs")) }
+            tool_image(self,word_bytes(self.args@),permission@.value(),identity@,&r.2@),
+            r.2@.program() == native_word(self.vendor@), outcome(&r.0,r.2@,r.1),
+    {
+        let ghost capture = permission@.value();
+        let ghost words = word_bytes(self.args@);
+        include!(concat!(env!("PUBLIC_EXEC"), "/forward.rs"))
+    }
+}
+
+// An argument NUL fails before stdio preparation or hook execution. Retain
+// the actual Rust error, even when its display cannot reach stderr.
+proof fn rejected_forward<K:Kernel>(io:&Overlay<K>,cmd:NativeCommand)
+    requires io.phases(), entry::overlay_failure(io.events(),cmd,io.name@), cmd.saw_nul,
+    ensures io.started@.history() == io.failed@.history(),
+        io.events()[0] matches ExecEvent::Failed(e,_,_) && e == K::Error::embedded_nul() && e.os_errno() is None,
+{
+    let error = io.events()[0]->Failed_0;
+    let steps = io.failed@.history().skip(io.started@.history().len() as int);
+    let failure = choose|failure:Failure<K::Error>| error == #[trigger] project(failure,K::Error::embedded_nul())
+        && (failure is Nul ==> error.os_errno() is None)
+        && native::in_place(&io.started@,&io.failed@,cmd,steps,End::Failure(failure));
+    native::early_nul(&io.started@,&io.failed@,cmd,steps,failure);
+    assert(io.started@.history() =~= io.failed@.history());
+}
+
+// Compose with_prepared_args and forward at the actual exec receipt. No
+// caller may substitute another argv or descriptor list using the same path.
+#[cfg(pinned_response)]
+pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
+    prior:&Tool<Owners<Arc<Lease>>>,args:Vec<Vec<u8>>,owners:Owners<Arc<F>>,tool:&Tool<Owners<Arc<Lease>>>,
+    capture:u8,identity:int,cmd:NativeCommand,io:&Overlay<K>,result:Result<i32,End<K::Error>>,
+)
+    requires tool.prepared(prior,args,owners), tool_image(tool,word_bytes(tool.args@),capture,identity,&cmd),
+        io.diagnostic_name() == tool.name@, outcome(io,cmd,result),
+    ensures ({
+        let all = prior.inputs.0@ + owners.0@.map_values(|f:Arc<F>| Lease::view_of(f));
+        let invalid = materialization::rejected(prior.vendor@,prior.argv0@,word_bytes(args@));
+        &&& cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) }
+        &&& match result {
+            Ok(code) => {
+                &&& code == 127 && entry::overlay_failure(io.events(),cmd,prior.name@)
+                &&& invalid ==> io.attempt_steps().len() == 0
+                    && (io.events()[0] matches ExecEvent::Failed(e,_,_)
+                        && e == K::Error::embedded_nul() && e.os_errno() is None)
+            },
+            Err(end) => {
+                let image = end->Replaced_0@;
+                let steps = io.attempt_steps();
+                let effects = steps[2]->Run_3@;
+                &&& !invalid && end is Replaced && image.5.0 == io.initial().caller()
+                &&& steps.len() >= 3 && steps[2] is Run && effects.len() > 0
+                &&& effects.last() matches native::Effect::Exec(program,argv,lookup,Ok(installed))
+                    && installed == image && (program,argv) == (prior.vendor@,seq![prior.argv0@] + word_bytes(args@))
+                    && native::image_arguments::<K::Task>(program,argv,image,lookup)
+                &&& forall|i:int| 0 <= i < all.len() ==>
+                    crate::exec_runtime::installed_fd(image.3,(#[trigger] all[i]).slot()) == Some(all[i].description())
+                &&& forall|i:int| 0 <= i < owners.0@.len() ==>
+                    crate::exec_runtime::installed_fd(image.3,(#[trigger] owners.0@[i]).slot()) == Some(owners.0@[i].description())
+            },
+        }
+    }),
+{
+    let state = choose|state:caller::CallerState| #[trigger] caller::decodes(capture,state)
+        && cmd.tool_caller(if caller::restore_needed(state) {Some(state)} else {None});
+    let restore = if caller::restore_needed(state) {Some(state)} else {None};
+    let all = tool.inputs.0@;
+    let first = if restore is Some {1int} else {0int};
+    if all.len() > 0 {
+        assert(cmd.captures()[0] == all);
+        assert(cmd.fork_fields().1[first] == native_pipes::Capture::Lease(all));
+    }
+    assert(cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) });
+    match result {
+        Ok(_) => { if cmd.saw_nul { rejected_forward(io,cmd); } },
+        Err(end) => {
+            let steps = io.attempt_steps();
+            native::direct_replacement(&io.started@,&io.kernel,&cmd,steps,end,restore);
+            let args = word_bytes(args@);
+            assert(args.map_values(|w:Seq<u8>|native_word(w)) =~= args);
+            let image = end->Replaced_0@;
+            assert forall|i:int| 0 <= i < owners.0@.len() implies
+                crate::exec_runtime::installed_fd(image.3,(#[trigger] owners.0@[i]).slot()) == Some(owners.0@[i].description()) by {
+                let j = prior.inputs.0@.len() + i;
+                assert(all[j] == Lease::view_of(owners.0@[i]));
+                Lease::preserves_owner(owners.0@[i]);
+            }
+        },
+    }
 }
 
 pub(super) fn inherit<C: HookTarget>(command: &mut C, inputs: &Owners<Arc<C::File>>)

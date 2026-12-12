@@ -109,7 +109,10 @@ pub(super) enum InvalidWait {
 
 proof_trait! {
     trait WaitError: Sized {
-        spec { spec fn fault(reason: InvalidWait) -> Self; }
+        spec {
+            spec fn fault(reason: InvalidWait) -> Self;
+            spec fn os(errno: i32) -> Self;
+        }
         fn invalid(reason: InvalidWait) -> (r: Self) { ensures r == Self::fault(reason), }
     }
 }

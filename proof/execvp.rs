@@ -103,6 +103,11 @@ impl ArgumentArray<'_> {
     }
 }
 
+// One kernel execve history, including calls that return an error.
+pub(super) trait Observed {
+    spec fn native_calls(&self) -> Seq<Call>;
+}
+
 pub(super) trait Linux {
     type Frame;
     spec fn exec_frame(&self) -> Self::Frame;

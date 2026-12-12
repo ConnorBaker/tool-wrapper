@@ -60,7 +60,7 @@ pub(in crate::archive_api::thin_api) struct Initial {
 pub(in crate::archive_api::thin_api) trait Live: Storage + Sized {
     // Observe the native wrapper built from the same initial raw table.
     fn new_table(&self, initial:Initial, builder:Seed) -> (r:HashSet<Key>)
-        requires initial.ctrl == 255,
+        requires initial.ctrl == 255, initial.bucket_mask == 0, initial.items == 0, initial.growth_left == 0,
         ensures self.seed(&r) == builder, self.raw_items(&r) == initial.items, self.room(&r) == initial.growth_left,
             self.mask(&r) == initial.bucket_mask, self.tombstones(&r).is_empty(),
             self.pending_slot(&r) is None, self.slots(&r) == Map::<usize,Key>::empty(),
@@ -80,6 +80,7 @@ pub(in crate::archive_api::thin_api) trait Live: Storage + Sized {
         ensures r == self.live_control_bytes(set)[index as int];
 
     fn store_room(&self, data:&mut HashSet<Key>, room:usize)
+        requires ready(self,old(data)), self.room(old(data)) == room + 1,
         ensures image(self,final(data)) == (Image {room:room as nat,..image(self,old(data))}),
             final(data)@ == old(data)@, hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data));
 
@@ -94,6 +95,7 @@ pub(in crate::archive_api::thin_api) trait Live: Storage + Sized {
             }), final(data)@ == old(data)@, hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data));
 
     fn store_items(&self, data:&mut HashSet<Key>, items:usize)
+        requires self.pending_slot(old(data)) is Some, items == self.raw_items(old(data)) + 1,
         ensures image(self,final(data)) == (Image {items:items as nat,..image(self,old(data))}),
             final(data)@ == old(data)@, hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data));
 
@@ -102,7 +104,7 @@ pub(in crate::archive_api::thin_api) trait Live: Storage + Sized {
         ensures r.index == index, r.owner@ == self.owner(data);
 
     fn store_key(&self, data:&mut HashSet<Key>, bucket:&Bucket, value:Key)
-        requires bucket.owner@ == self.owner(old(data)),
+        requires bucket.owner@ == self.owner(old(data)), !old(data)@.contains(value),
             self.pending_slot(old(data)) == Some((bucket.index,transfer::lookup::tag_of(field_hash(self,self.seed(old(data)),value)))),
             !self.slots(old(data)).dom().contains(bucket.index),
         ensures image(self,final(data)) == (Image {
@@ -194,6 +196,7 @@ fn insert_tagged<B:Buckets>(io:&B, data:&mut HashSet<Key>, tag:u8, index:usize, 
     requires ready(io,old(data)), io.room(old(data)) > 0,
         index <= io.mask(old(data)), !io.slots(old(data)).dom().contains(index),
         tag == lookup::tag_of(field_hash(io,io.seed(old(data)),value)), tag < 128,
+        !old(data)@.contains(value),
     ensures image(io,final(data)) == inserted(io,old(data),index,value),
         final(data)@ == transfer::keys(io.slots(final(data))), hash::hash_set_wf(final(data)),
         r.index == index, r.owner@ == io.owner(old(data)),
@@ -211,6 +214,7 @@ fn insert_tagged<B:Buckets>(io:&B, data:&mut HashSet<Key>, tag:u8, index:usize, 
 fn insert_at<B:Buckets>(io:&B, data:&mut HashSet<Key>, hash:u64, index:usize, value:Key) -> (r:Bucket)
     requires ready(io,old(data)), io.room(old(data)) > 0, usize::BITS == 64, hash == field_hash(io,io.seed(old(data)),value),
         index <= io.mask(old(data)), !io.slots(old(data)).dom().contains(index),
+        !old(data)@.contains(value),
     ensures image(io,final(data)) == inserted(io,old(data),index,value),
         final(data)@ == transfer::keys(io.slots(final(data))), hash::hash_set_wf(final(data)),
         r.index == index, r.owner@ == io.owner(old(data)),

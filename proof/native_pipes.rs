@@ -16,7 +16,7 @@ use super::native_directory::{
     Slot as PhysicalSlot, Slots as PhysicalSlots, descriptors, has_slot, marked,
 };
 use super::native_fcntl::Target as OpenTarget;
-use super::native_stdio_guard::{self as low, Holder, LaunchError, PipeHistory, Rejection};
+use super::native_stdio_guard::{self as low, Channel, Holder, LaunchError, PipeHistory};
 use super::signals::UnrestoredStop;
 use super::stdio_guard::{
     Phase, Slots, extended, no_peers, occupied, prepared as guarded, protect,
@@ -87,14 +87,48 @@ pub(super) struct Lease {
     description: Ghost<int>,
     bytes: Ghost<Seq<u8>>,
     offset: Ghost<int>,
-    cloexec: bool,
+    cloexec: Ghost<bool>,
 }
 
 impl Lease {
+    // Logical observation of a response owner's existing File in the launch
+    // model. No dup, open, close or new physical owner occurs at this cut.
+    pub(super) closed spec fn view_of<F:OpenFile>(f:Arc<F>) -> Arc<Lease> {
+        Arc::new(Lease { slot:f.slot(), description:Ghost(f.description()), bytes:Ghost(f.bytes()),
+            offset:Ghost(f.offset()), cloexec:Ghost(f.close_on_exec()) })
+    }
+
+    pub(super) proof fn preserves_owner<F:OpenFile>(f:Arc<F>)
+        ensures ({
+            let v = Self::view_of(f);
+            &&& v.slot() == f.slot() && v.description() == f.description()
+            &&& v.bytes() == f.bytes() && v.offset() == f.offset() && v.close_on_exec() == f.close_on_exec()
+        }),
+    {}
+
+    pub(super) fn inputs<F:OpenFile>(owners:&[Arc<F>]) -> (r:Vec<Arc<Lease>>)
+        ensures r@ == owners@.map_values(|f:Arc<F>| Self::view_of(f)),
+    {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < owners.len()
+            invariant i <= owners.len(), out.len() == i,
+                forall|j:int| 0 <= j < i ==> #[trigger] out@[j] == Self::view_of(owners@[j]),
+            decreases owners.len()-i,
+        {
+            let file = &owners[i];
+            out.push(Arc::new(Lease { slot:file.raw_slot(), description:Ghost(file.description()),
+                bytes:Ghost(file.bytes()), offset:Ghost(file.offset()), cloexec:Ghost(file.close_on_exec()) }));
+            i += 1;
+        }
+        assert(out@ =~= owners@.map_values(|f:Arc<F>| Self::view_of(f)));
+        out
+    }
+
     pub(super) fn opened_directory(slot: u32, Ghost(description): Ghost<int>) -> (r: Self)
         ensures r.slot() == slot, r.description() == description, r.close_on_exec(),
     {
-        Lease { slot, description: Ghost(description), bytes: Ghost(Seq::empty()), offset: Ghost(0), cloexec: true }
+        Lease { slot, description: Ghost(description), bytes: Ghost(Seq::empty()), offset: Ghost(0), cloexec: Ghost(true) }
     }
 }
 
@@ -103,7 +137,7 @@ impl OpenFile for Lease {
     closed spec fn description(&self) -> int { self.description@ }
     closed spec fn bytes(&self) -> Seq<u8> { self.bytes@ }
     closed spec fn offset(&self) -> int { self.offset@ }
-    closed spec fn close_on_exec(&self) -> bool { self.cloexec }
+    closed spec fn close_on_exec(&self) -> bool { self.cloexec@ }
     fn raw_slot(&self) -> u32 { self.slot }
 }
 
@@ -142,11 +176,15 @@ impl CommandHook {
     }
 }
 
-pub(super) type ForkFields = ((int,Option<i32>),Seq<Capture>,(Seq<u8>,crate::execvp::Words),
-    (crate::command_setup::Credentials,Option<Seq<u8>>));
+pub(super) struct ChildSettings {
+    pub(super) credentials: crate::command_setup::Credentials,
+    pub(super) cwd: Option<Seq<u8>>,
+    pub(super) env: supervised_command::Environment,
+}
 
-pub(super) type LaunchImage = (Seq<Capture>,(Seq<u8>,crate::execvp::Words),
-    (crate::command_setup::Credentials,Option<Seq<u8>>));
+pub(super) type ForkFields = ((int,Option<i32>),Seq<Capture>,(Seq<u8>,crate::execvp::Words),ChildSettings);
+
+pub(super) type LaunchImage = (Seq<Capture>,(Seq<u8>,crate::execvp::Words),ChildSettings);
 
 pub(super) struct Command {
     pub(super) line: crate::command_runtime::CommandLine,
@@ -165,6 +203,9 @@ pub(super) struct Command {
 impl HookTarget for Command {
     type File = Lease;
     type Image = LaunchImage;
+
+    type Streams = Streams;
+    closed spec fn stdio(&self) -> Streams { settings(self,Stdio::Inherit,true) }
 
     open spec fn rejects_input(&self) -> bool {
         supervised_command::rejects_environment(self.saw_nul,&self.env)
@@ -249,6 +290,18 @@ impl Command {
         result
     }
 
+    pub(super) proof fn lease_batch(&self,i:int)
+        requires 0 <= i < self.hooks@.len(), self.hooks@[i] is Lease,
+        ensures self.captures().contains(self.hooks@[i]->Lease_0.owners()),
+    {
+        let lease = |h:CommandHook| h is Lease;
+        self.hooks@.lemma_filter_contains(lease,i);
+        let hooks = self.hooks@.filter(lease);
+        let k = choose|k:int| 0 <= k < hooks.len() && hooks[k]==self.hooks@[i];
+        assert(self.captures()[k] == self.hooks@[i]->Lease_0.owners());
+        self.captures().lemma_index_contains(k);
+    }
+
     pub(super) proof fn preserves_lease_hook(&self, prior: &Self, entry: CommandHook)
         requires self.hooks@ == prior.hooks@.push(entry),
         ensures self.lease_hook(1) == prior.lease_hook(0),
@@ -263,7 +316,8 @@ impl Command {
 
     pub(super) open spec fn fork_fields(&self) -> ForkFields {
         (self.invocation(),self.hooks@.map_values(|entry:CommandHook| entry.capture()),
-            (self.line.program(),self.line.argv()),(self.credentials,self.cwd_bytes()))
+            (self.line.program(),self.line.argv()),
+            ChildSettings { credentials:self.credentials, cwd:self.cwd_bytes(), env:self.env })
     }
 
     pub(super) open spec fn cwd_bytes(&self) -> Option<Seq<u8>> {
@@ -289,29 +343,35 @@ impl Command {
 
 pub(super) struct Process {
     pid: i32,
-    origin: Ghost<(launch_channel::ForkOrigin,crate::fork_mask::Receipt)>,
+    origin: Ghost<Channel>,
 }
 
 impl Process {
-    pub(super) closed spec fn key(&self) -> (int,i32) { (self.origin@.0.0.0,self.pid) }
+    pub(super) closed spec fn channel(&self) -> Channel { self.origin@ }
 
-    pub(super) closed spec fn fork_origin(&self) -> launch_channel::ForkOrigin { self.origin@.0 }
+    pub(super) closed spec fn key(&self) -> (int,i32) { (self.fork_origin().0.0,self.pid) }
+
+    pub(super) closed spec fn fork_origin(&self) -> launch_channel::ForkOrigin { self.channel().origin()->Some_0 }
 
     pub(super) closed spec fn fork_fields(&self) -> ForkFields { self.fork_origin().1 }
 
-    pub(super) closed spec fn streams(&self) -> ChildPipes { self.origin@.0.5 }
+    pub(super) closed spec fn streams(&self) -> ChildPipes { self.fork_origin().5 }
 
-    pub(super) closed spec fn fork_table(&self) -> DescriptorTable { self.origin@.0.2 }
+    pub(super) closed spec fn fork_table(&self) -> DescriptorTable { self.fork_origin().2 }
 
-    pub(super) closed spec fn environment(&self) -> Option<Env> { self.origin@.0.4 }
+    pub(super) closed spec fn environment(&self) -> Option<Env> { self.fork_origin().4 }
 
-    pub(super) closed spec fn fork_mask(&self) -> crate::fork_mask::Receipt { self.origin@.1 }
+    pub(super) closed spec fn fork_mask(&self) -> crate::fork_mask::Receipt { self.channel().mask()->Some_0 }
 
     #[verifier::type_invariant]
-    spec fn fork_observed(&self) -> bool { launch_channel::reports_fork(self.origin@.1,Ok(self.pid)) }
+    spec fn fork_observed(&self) -> bool {
+        self.channel().admits(self.key()) && self.channel().mask() is Some
+            && launch_channel::reports_fork(self.fork_mask(),Ok(self.pid))
+    }
 
     pub(super) fn observed_fork(&self)
-        ensures crate::fork_mask::captured(self.fork_mask()), self.fork_mask().fork.1 == Ok(self.key().1),
+        ensures self.fork_origin().0 == self.key(),
+            crate::fork_mask::captured(self.fork_mask()), self.fork_mask().fork.1 == Ok(self.key().1),
     { proof { use_type_invariant(self); } }
 }
 
@@ -621,8 +681,6 @@ pub(super) trait DeviceKernel: low::Linux {
 trait Linux: PipeKernel + DeviceKernel {
     type EnvMap: supervised_command::Ordered;
     fn changed_path_search(&self, command: &Command) -> bool;
-    fn invalid_command(&self) -> (r: Self::Error)
-        ensures r == Self::Error::embedded_nul(), r.os_errno() is None;
 
     // A live source and an implemented, unfiltered duplicate command leave
     // the soft fd limit as the reason the zero minimum can return EINVAL.
@@ -653,18 +711,16 @@ trait Linux: PipeKernel + DeviceKernel {
         requires launch_channel::channel_origin(begin@,old(self).trace()) matches Some(origin) ==>
                 launch@.0 == origin.5,
             match launch@.1 {
-                Ok(process) => launch_channel::launch_trace(begin@,old(self).trace(),
-                    launch_channel::LaunchSide::Parent(launch_channel::Outcome::Admit(process.key().1)))
-                    && launch_channel::channel_birth(begin@,old(self).trace()) == Some(process.key())
-                    && launch_channel::channel_origin(begin@,old(self).trace()) == Some(process.origin@.0),
-                Err(error) => (Rejection {begin:begin@,end:old(self).trace()}).reports(error),
+                Ok(process) => process.channel() == (Channel {begin:begin@,end:old(self).trace()})
+                    && process.channel().admits(process.key()),
+                Err(error) => (Channel {begin:begin@,end:old(self).trace()}).reports(error),
             },
         ensures final(self).table() == old(self).table(),
             native_commit::unchanged_history(old(self),final(self)),
             final(self).pipe_history().launches == old(self).pipe_history().launches.push((launch@.0,
                 match launch@.1 {
                     Ok(p) => Ok(p),
-                    Err(e) => Err((e,Rejection {begin:begin@,end:old(self).trace()})),
+                    Err(e) => Err((e,Channel {begin:begin@,end:old(self).trace()})),
                 })),
             final(self).pipe_history().allocated == old(self).pipe_history().allocated,
             final(self).pipe_history().closed_input == old(self).pipe_history().closed_input;
@@ -721,11 +777,91 @@ spec fn selected(setting: Option<Stdio>, default: Stdio) -> Stdio {
     match setting { Some(s) => s, None => default }
 }
 
+type Pair = (ChildStdio,Option<FileDesc>);
+pub(super) type Streams = (Stdio,Stdio,Stdio);
+
+// Each cut uses the existing native operation and its actual returned owners.
+spec fn transfer<K:Linux>(a:&K,b:&K,setting:Stdio,read:bool,r:Result<Pair,K::Error>) -> bool {
+    &&& native_commit::retains(a,b)
+    &&& route(a,b,setting,read,r)
+    &&& match r {
+        Ok((child,parent)) => parent_pipe(setting,read,child,parent) && peers(a.table(),b.table(),child,parent),
+        Err(e) => low::descriptor_failure(a.history().len(),b,e) && b.table() == a.table(),
+    }
+}
+
+#[verifier::opaque]
+spec fn route<K:Linux>(a:&K,b:&K,setting:Stdio,read:bool,r:Result<Pair,K::Error>) -> bool {
+    let file = match r { Ok((child,_)) => Ok(child.owned()->Some_0), Err(e) => Err(e) };
+    match setting {
+        Stdio::Inherit => *a == *b && r is Ok,
+        Stdio::Fd(fd) if fd.slot >= 3 => *a == *b && r is Ok,
+        Stdio::Fd(fd) | Stdio::StaticFd(fd) => fd.slot >= 0 && duplicate_effect(a,b,fd,file),
+        Stdio::Null => {
+            let flags = if read { 0x80000 } else { 0x80001 };
+            null_state(a,b,flags,file) && device_terminal(a.target(),b"/dev/null"@,flags,
+                a.history(),b.history(),open_reply::<K>(file))
+        },
+        Stdio::MakePipe => pipe_route(a,b,match r {
+            Ok((child,parent)) => {
+                let c = child.owned()->Some_0.slot;
+                let p = parent->Some_0.slot;
+                if read { Reply::PipeEnds(c,p) } else { Reply::PipeEnds(p,c) }
+            },
+            Err(e) => Reply::Error(e.os_errno()->Some_0),
+        }),
+    }
+}
+
+spec fn retired_owner<K:Linux>(a:&K,b:&K,end:Option<FileDesc>) -> bool {
+    match end { None => *a == *b, Some(fd) => low::retired(a,b,fd.slot) }
+}
+
+spec fn pair_cut<K:Linux>(a:&K,mid:&K,b:&K,pair:Pair) -> bool {
+    retired_owner(a,mid,pair.1) && retired_owner(mid,b,pair.0.owned())
+}
+
+spec fn retired_pair<K:Linux>(a:&K,b:&K,pair:Pair) -> bool {
+    exists|mid:K| #[trigger] pair_cut(a,&mid,b,pair)
+}
+
+// A contiguous stdin, stdout, stderr prefix. A failure unwinds exactly
+// the already-owned pairs in reverse order, parent before child.
+spec fn partition<K:Linux>(settings:Streams,a:&K,b:&K,r:Result<(StdioPipes,ChildPipes),K::Error>,
+    cuts:Seq<(K,Result<Pair,K::Error>)>,drops:Seq<K>) -> bool {
+    let n = cuts.len();
+    &&& 1 <= n <= 3
+    &&& transfer(a,&cuts[0].0,settings.0,true,cuts[0].1)
+    &&& n > 1 ==> cuts[0].1 is Ok && transfer(&cuts[0].0,&cuts[1].0,settings.1,false,cuts[1].1)
+    &&& n > 2 ==> cuts[1].1 is Ok && transfer(&cuts[1].0,&cuts[2].0,settings.2,false,cuts[2].1)
+    &&& match r {
+        Ok((ours,theirs)) => n == 3 && cuts[2].0 == *b && drops.len() == 0
+            && cuts[0].1 == Ok((theirs.stdin,ours.stdin))
+            && cuts[1].1 == Ok((theirs.stdout,ours.stdout))
+            && cuts[2].1 == Ok((theirs.stderr,ours.stderr)),
+        Err(e) => {
+            let unwind = seq![cuts.last().0] + drops;
+            &&& cuts.last().1 == Err(e) && unwind.len() == n && unwind.last() == *b
+            &&& n > 1 ==> retired_pair(&unwind[0],&unwind[1],cuts[n-2].1->Ok_0)
+            &&& n > 2 ==> retired_pair(&unwind[1],&unwind[2],cuts[0].1->Ok_0)
+        },
+    }
+}
+
+spec fn ordered<K:Linux>(settings:Streams,a:&K,b:&K,r:Result<(StdioPipes,ChildPipes),K::Error>) -> bool {
+    exists|cuts,drops| #[trigger] partition(settings,a,b,r,cuts,drops)
+}
+
+spec fn settings(command:&Command,default:Stdio,needs_stdin:bool) -> Streams {
+    (selected(command.stdin,if needs_stdin { default } else { Stdio::Null }),
+        selected(command.stdout,default),selected(command.stderr,default))
+}
+
 spec fn prepared(command: &Command, default: Stdio, needs_stdin: bool, ours: StdioPipes, theirs: ChildPipes) -> bool {
-    &&& parent_pipe(selected(command.stdin,if needs_stdin { default } else { Stdio::Null }),
-        true,theirs.stdin,ours.stdin)
-    &&& parent_pipe(selected(command.stdout,default),false,theirs.stdout,ours.stdout)
-    &&& parent_pipe(selected(command.stderr,default),false,theirs.stderr,ours.stderr)
+    let (input,output,error) = settings(command,default,needs_stdin);
+    &&& parent_pipe(input,true,theirs.stdin,ours.stdin)
+    &&& parent_pipe(output,false,theirs.stdout,ours.stdout)
+    &&& parent_pipe(error,false,theirs.stderr,ours.stderr)
 }
 
 spec fn peers_above_stdio(theirs: ChildPipes) -> bool {
@@ -972,8 +1108,10 @@ fn duplicate_once<K: Linux>(
 
 #[verus_spec(r =>
     ensures duplicate_effect(old(io),final(io),*fd,r),
+        r matches Err(e) ==> low::descriptor_failure(old(io).history().len(),final(io),e),
 )]
 fn duplicate<K: Linux>(io: &mut K, fd: &FileDesc) -> Result<FileDesc, K::Error> {
+    proof! { reveal_with_fuel(low::decision,3); }
     include!(concat!(env!("NATIVE_PIPES"), "/duplicate.rs"))
 }
 
@@ -1172,22 +1310,24 @@ fn open_null<K: Linux>(io: &mut K, path: &[u8], opts: &OpenOptions) -> Result<Fi
 }
 
 #[verus_spec(r =>
-    ensures native_commit::retains(old(io),final(io)), match r {
-            Ok((child,parent)) => parent_pipe(*stdio,readable,child,parent)
-                && peers(old(io).table(),final(io).table(),child,parent)
-                && final(io).pipe_history().allocated == old(io).pipe_history().allocated + allocated_pipe(parent),
-            Err(error) => low::descriptor_failure(old(io).history().len(),final(io),error)
-                && final(io).pipe_history().allocated == old(io).pipe_history().allocated && final(io).table() == old(io).table(),
+    ensures transfer(old(io),final(io),*stdio,readable,r),
+        final(io).pipe_history().allocated == match r {
+            Ok((_,parent)) => old(io).pipe_history().allocated + allocated_pipe(parent),
+            Err(_) => old(io).pipe_history().allocated,
         },
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
 )]
+#[verifier::spinoff_prover]
 fn to_child_stdio<K: Linux>(
     io: &mut K,
     stdio: &Stdio,
     readable: bool,
 ) -> Result<(ChildStdio, Option<FileDesc>), K::Error> {
     proof_decl! { let ghost before = io.table(); }
-    proof! { reveal_with_fuel(low::decision,3); }
+    proof! {
+        reveal(route);
+        if let Stdio::StaticFd(fd) = stdio { use_type_invariant(fd); }
+    }
     let result = include!(concat!(env!("NATIVE_PIPES"), "/stdio.rs"));
     proof! {
         if let Ok((ref child,ref parent)) = result {
@@ -1338,29 +1478,30 @@ spec fn setup_inventory(before: DescriptorTable, after: DescriptorTable, ours: S
     &&& occupied(before,3) ==> occupied(after,3)
 }
 
-pub(super) closed spec fn in_place_prepared<E>(command: &Command, before:DescriptorTable,
-    after:DescriptorTable,result:Result<(StdioPipes,ChildPipes),E>) -> bool {
-    match result {
+// Only the native kernel supplies this sealed preparation scope.
+pub(super) trait Prepare: Linux {}
+impl<K:Linux> Prepare for K {}
+
+pub(super) fn prepare<K:Prepare>(io:&mut K,command:&Command,default:Stdio,needs_stdin:bool)
+    -> (r:Result<(StdioPipes,ChildPipes),K::Error>)
+    requires default is Inherit, needs_stdin,
+    ensures in_place_prepared(command,old(io),final(io),r),
+        r is Err ==> final(io).table() == old(io).table(),
+{
+    setup_io(io,command,default,needs_stdin)
+}
+
+pub(super) closed spec fn in_place_prepared<K:Prepare>(command:&Command,before:&K,after:&K,
+    result:Result<(StdioPipes,ChildPipes),K::Error>) -> bool {
+    &&& native_commit::retains(before,after)
+    &&& after.pipe_history().closed_input == before.pipe_history().closed_input
+    &&& low::same_launches(before,after)
+    &&& ordered(settings(command,Stdio::Inherit,true),before,after,result)
+    &&& match result {
         Ok((ours,theirs)) => prepared(command,Stdio::Inherit,true,ours,theirs)
-            && setup_inventory(before,after,ours,theirs),
-        Err(_) => after == before,
-    }
-}
-
-pub(super) trait Prepare: crate::inheritance::Table {
-    type Error;
-    fn prepare(&mut self, command:&Command, default:Stdio, needs_stdin:bool)
-        -> (r:Result<(StdioPipes,ChildPipes),Self::Error>)
-        requires default is Inherit, needs_stdin,
-        ensures in_place_prepared(command,old(self).table(),final(self).table(),r);
-}
-
-impl<K:Linux> Prepare for K {
-    type Error = K::Error;
-    fn prepare(&mut self, command:&Command, default:Stdio, needs_stdin:bool)
-        -> Result<(StdioPipes,ChildPipes),Self::Error>
-    {
-        setup_io(self,command,default,needs_stdin)
+            && setup_inventory(before.table(),after.table(),ours,theirs)
+            && after.pipe_history().allocated == before.pipe_history().allocated + allocated_pipes(ours),
+        Err(error) => after.table() == before.table() && low::descriptor_failure(before.history().len(),after,error),
     }
 }
 
@@ -1371,6 +1512,19 @@ pub(super) closed spec fn retire_child(table:DescriptorTable,child:&ChildPipes) 
 pub(super) closed spec fn retire_parent(table:DescriptorTable,parent:&StdioPipes) -> DescriptorTable {
     without(table,slots(parent.owners()))
 }
+
+pub(super) open spec fn retired_stream(stream:Option<Stdio>) -> Seq<u32> {
+    if let Some(Stdio::Fd(file)) = stream { seq![file.owned_slot()] } else { Seq::empty() }
+}
+
+pub(super) open spec fn retired_stdio(command:&Command) -> Seq<u32> {
+    retired_stream(command.stdin) + retired_stream(command.stdout) + retired_stream(command.stderr)
+}
+
+pub(super) proof fn same_stream_owners(original:&Command,command:&Command)
+    requires original.stdio()==command.stdio(),
+    ensures retired_stdio(original)==retired_stdio(command),
+{}
 
 pub(super) open spec fn retire_configured_stream(table:DescriptorTable,stream:Option<Stdio>) -> DescriptorTable {
     if let Some(Stdio::Fd(fd)) = stream { table.remove(fd.owned_slot()) } else { table }
@@ -1450,7 +1604,7 @@ fn close_endpoint<K: Linux>(io: &mut K, end: FileDesc, input: bool) {
         current_slots(final(io)) == release(current_slots(old(io)),owner),
         if let Some(end) = owner {
             low::retired(old(io),final(io),end.slot)
-        } else { native_commit::unchanged_history(old(io),final(io)) },
+        } else { *old(io) == *final(io) },
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
         final(io).pipe_history().allocated == old(io).pipe_history().allocated,
 )]
@@ -1463,6 +1617,7 @@ fn close_scoped<K: Linux>(io: &mut K, owner: Option<FileDesc>) {
 #[verus_spec(
     requires peers(before@,old(io).table(),child,parent),
     ensures final(io).table() == before@,
+        retired_pair(old(io),final(io),(child,parent)),
         native_commit::retains(old(io),final(io)),
         low::decision(old(io).history(),old(io).checks_ub()) == low::decision(final(io).history(),final(io).checks_ub()),
         current_slots(final(io)) == release(release(current_slots(old(io)),parent),child.owned()),
@@ -1483,7 +1638,10 @@ fn close_pair<K: Linux>(
     close_scoped(io, parent);
     proof_decl! { let ghost first = *io; }
     close_scoped(io, owned);
-    proof! { native_commit::retain(&start,&first,io); }
+    proof! {
+        native_commit::retain(&start,&first,io);
+        assert(pair_cut(&start,&first,io,(child,parent)));
+    }
 }
 
 #[verus_spec(r =>
@@ -1493,7 +1651,9 @@ fn close_pair<K: Linux>(
             && setup_inventory(old(io).table(),final(io).table(),ours,theirs)
             && (occupied(old(io).table(),3) ==> peers_above_stdio(theirs)),
         Err(error) => final(io).table() == old(io).table() && low::descriptor_failure(old(io).history().len(),final(io),error),
-    }, default is Inherit && needs_stdin ==> in_place_prepared(command,old(io).table(),final(io).table(),r), final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
+    },
+    ordered(settings(command,default,needs_stdin),old(io),final(io),r),
+    final(io).pipe_history().closed_input == old(io).pipe_history().closed_input, final(io).pipe_history().launches == old(io).pipe_history().launches,
 )]
 fn setup_io<K: Linux>(
     io: &mut K,
@@ -1502,11 +1662,14 @@ fn setup_io<K: Linux>(
     needs_stdin: bool,
 ) -> Result<(StdioPipes, ChildPipes), K::Error> {
     proof_decl! { let ghost initial = *io; }
+    proof_decl! { let ghost mut cuts = Seq::empty(); }
+    proof_decl! { let ghost mut drops = Seq::empty(); }
+    proof_decl! { let ghost selected = settings(command,default,needs_stdin); }
     macro_rules! step {
         ($stdio:expr, $readable:literal $(; $prior:ident, $child:ident, $parent:ident)*) => {{
             proof_decl! { let ghost before = *io; }
             let result = to_child_stdio(io,$stdio,$readable);
-            proof! { native_commit::retain(&initial,&before,io); }
+            proof! { native_commit::retain(&initial,&before,io); cuts = cuts.push((*io,result)); }
             match result {
                 Ok(pair) => pair,
                 Err(error) => {
@@ -1514,8 +1677,9 @@ fn setup_io<K: Linux>(
                     $(
                         proof_decl! { let ghost before_close = *io; }
                         close_pair(io,verus_exec_expr!(Ghost($prior)),$child,$parent);
-                        proof! { native_commit::retain(&initial,&before_close,io); }
+                        proof! { native_commit::retain(&initial,&before_close,io); drops = drops.push(*io); }
                     )*
+                    proof! { assert(partition(selected,&initial,io,Err(error),cuts,drops)); }
                     return Err(error);
                 },
             }
@@ -1524,6 +1688,7 @@ fn setup_io<K: Linux>(
     proof_decl! { let ghost s0 = io.table(); }
     let streams = include!(concat!(env!("NATIVE_PIPES"), "/setup.rs"));
     proof! {
+        assert(partition(selected,&initial,io,streams,cuts,drops));
         if occupied(s0,3) {
             if let Ok((ref ours,ref theirs)) = streams {
                 let owners = theirs.owners() + ours.owners();
@@ -1681,11 +1846,13 @@ fn close_streams<K: Linux>(
 
 #[verus_spec(result =>
     requires old(attempt).issued@ is None, occupied(old(io).table(),3),
-    ensures final(attempt).covers::<K>(command,old(attempt).entry@,old(io).pipe_history(),final(io).pipe_history(),result),
+        supervised_command::environment(&command.env,launch_channel::borrowed(env)),
+    ensures low::last_origin(final(io)) matches Some(origin) ==> retains(old(io).table(),origin.2),
+        final(attempt).covers::<K>(command,old(attempt).entry@,old(io).pipe_history(),final(io).pipe_history(),result),
         final(io).table() == old(io).table(),
         native_commit::retains(old(io),final(io)),
         final(io).pipe_history().launches == old(io).pipe_history().launches.push((*stdio,
-            match result { Ok(p) => Ok(p), Err(e) => Err((e,Rejection {begin:old(io).trace(),end:final(io).trace()})) })),
+            match result { Ok(p) => Ok(p), Err(e) => Err((e,Channel {begin:old(io).trace(),end:final(io).trace()})) })),
         final(io).pipe_history().allocated == old(io).pipe_history().allocated,
         final(io).pipe_history().closed_input == old(io).pipe_history().closed_input,
         result matches Ok(process) ==> process.pid > 0 && process.fork_fields() == command.fork_fields()
@@ -1713,8 +1880,10 @@ fn launch_parent<K: Linux>(
     };
     let result = match reply {
         launch_channel::Outcome::Admit(pid) => {
-            let origin = verus_exec_expr!(Ghost((launch_channel::channel_origin(initial,io.trace())->Some_0,
-                    launch_channel::channel_mask(initial,io.trace())->Some_0)));
+            let origin = verus_exec_expr!(Ghost(Channel {
+                begin: initial,
+                end: io.trace()
+            }));
             Ok(include!(concat!(
                 env!("RUST_PRE_EXEC"),
                 "/channel-process.rs"
@@ -1737,7 +1906,9 @@ fn launch_parent<K: Linux>(
 
 #[verus_spec(r =>
     requires old(attempt).issued@ is None, occupied(old(io).table(),3), setup_inventory(origin@,old(io).table(),ours,theirs),
-    ensures final(attempt).covers::<K>(command,old(attempt).entry@,old(io).pipe_history(),final(io).pipe_history(),
+        supervised_command::environment(&command.env,launch_channel::borrowed(env)),
+    ensures low::last_origin(final(io)) matches Some(origin) ==> retains(old(io).table(),origin.2),
+        final(attempt).covers::<K>(command,old(attempt).entry@,old(io).pipe_history(),final(io).pipe_history(),
             match r { Ok((p,_)) => Ok(p), Err(e) => Err(e) }),
         native_commit::retains(old(io),final(io)), match r {
         Ok((process,kept)) => kept == ours && process.pid > 0 && process.fork_fields() == command.fork_fields() &&
@@ -1824,7 +1995,8 @@ fn fast_guard<K: Linux>(io: &K, command: &Command) -> Result<Option<()>, K::Erro
 
 #[verus_spec(r =>
     requires old(attempt).issued@ is None, occupied(old(io).table(),3), old(command).hooks@.len() > 0,
-    ensures final(attempt).covers::<K>(old(command),old(attempt).entry@,old(io).pipe_history(),final(io).pipe_history(),
+    ensures spawn_order(settings(old(command),default,needs_stdin),old(command).rejects_input(),old(io),final(io),r),
+        final(attempt).covers::<K>(old(command),old(attempt).entry@,old(io).pipe_history(),final(io).pipe_history(),
             match r { Ok((p,_)) => Ok(p), Err(e) => Err(e) }),
         old(command).unchanged_except_validation(final(command)),
         native_commit::retains(old(io),final(io)),
@@ -1885,6 +2057,34 @@ impl Child {
     }
 }
 
+// Rust rejects invalid command words before preparing any descriptors.
+// A channel attempt, including a rejection without a child, consumes exactly
+// the endpoints of the successful ordered setup on this descriptor table.
+spec fn spawn_order<K:Linux>(choices:Streams,invalid:bool,a:&K,b:&K,
+    reply:Result<(Process,StdioPipes),K::Error>) -> bool {
+    let log = b.pipe_history().launches;
+    if invalid {
+        *a == *b && reply == Err(K::Error::embedded_nul())
+    } else if low::same_launches(a,b) {
+        reply matches Err(e) && ordered(choices,a,b,Err(e))
+    } else {
+        let child = log.last().0;
+        &&& log == a.pipe_history().launches.push(log.last())
+        &&& match reply {
+            Ok((p,_)) => log.last().1 == Ok(p),
+            Err(e) => log.last().1 matches Err((error,_)) && e == error,
+        }
+        &&& exists|ready:K,ours:StdioPipes|
+            #[trigger] ordered(choices,a,&ready,Ok((ours,child)))
+            && setup_inventory(a.table(),ready.table(),ours,child)
+            && native_commit::retains(&ready,b)
+            && ready.pipe_history().launches == a.pipe_history().launches
+            && ready.pipe_history().allocated == b.pipe_history().allocated
+            && (low::last_origin(b) matches Some(origin) ==> retains(ready.table(),origin.2) && origin.5 == child)
+            && (reply matches Ok((p,kept)) ==> kept == ours && p.streams() == child)
+    }
+}
+
 spec fn spawn_receipt<E>(command: Command, table: DescriptorTable, before: PipeHistory<E>, after: PipeHistory<E>, reply: Result<Child,E>) -> bool {
     &&& after.closed_input == before.closed_input
     &&& reply matches Ok(child) ==> {
@@ -1915,12 +2115,15 @@ impl Attempt {
         &&& self.issued@ matches Some(token) ==> token.belongs::<K::Task>(entry)
         &&& match result {
             Ok(process) => self.issued@ matches Some(token) && token.newborn() == Some(process.key())
-                && token.mask() == process.fork_mask(),
+                && token.mask() == process.fork_mask() && process.fork_origin().0 == process.key()
+                && process.channel().admits(process.key()) && process.channel().mask() == Some(token.mask()),
             Err(error) => if after.launches == before.launches { self.issued@ is None } else {
                 let channel = after.launches.last().1->Err_0.1;
                 &&& after.launches == before.launches.push((after.launches.last().0,Err((error,channel))))
                 &&& channel.reports(error) && channel.mask() == self.mask()
                 &&& channel.origin() matches Some(origin) ==> origin.1 == command.fork_fields() && origin.5 == after.launches.last().0
+                    && supervised_command::environment(&command.env,origin.4)
+                    && (self.issued@ matches Some(token) && token.newborn() == Some(origin.0))
             },
         }
     }
@@ -1931,6 +2134,8 @@ struct Guarded<K:Linux> {
     attempt: Attempt,
     kernel: K,
     phase: Ghost<Phase<Child,K::Error>>,
+    // The reserve/release guard surrounds exactly these two observations of spawn.
+    span: Ghost<Option<(K,K)>>,
 }
 
 impl<K:Linux> Slots for Guarded<K> {
@@ -1938,7 +2143,7 @@ impl<K:Linux> Slots for Guarded<K> {
     type Child = Child;
     type Command = Command;
     type Error = K::Error;
-    type History = (PipeHistory<K::Error>,Attempt);
+    type History = (PipeHistory<K::Error>,Attempt,Option<(K,K)>);
 
     closed spec fn table(&self) -> DescriptorTable { self.kernel.table() }
     closed spec fn reserved(&self, count:u32) -> bool {
@@ -1953,20 +2158,25 @@ impl<K:Linux> Slots for Guarded<K> {
         before.unchanged_except_validation(after)
             && after.saw_nul == supervised_command::rejects_environment(before.saw_nul,&before.env)
     }
-    closed spec fn history(&self) -> Self::History { (self.kernel.pipe_history(),self.attempt) }
+    closed spec fn history(&self) -> Self::History { (self.kernel.pipe_history(),self.attempt,self.span@) }
     closed spec fn preserves(before:&Self,after:&Self) -> bool {
         &&& before.start == after.start
         &&& native_commit::retains(&before.kernel,&after.kernel)
+        &&& before.phase@ is Preparing && after.phase@ is Started ==> (after.span@ matches Some((a,b))
+            && native_commit::retains(&before.kernel,&a) && native_commit::retains(&b,&after.kernel)
+            && low::reserved(before.start@,&a,2))
         &&& if before.phase@ is Preparing {
             let from = before.kernel.history().len();
             match after.phase@ {
                 Phase::Preparing => low::same_launches(&before.kernel,&after.kernel),
-                Phase::Failed(_,error) => low::descriptor_failure(from,&after.kernel,error),
+                Phase::Failed(slot,error) => low::descriptor_failure(from,&after.kernel,error)
+                    && low::reservation_failed(&after.kernel,slot),
                 Phase::Started(_,Err(error)) => low::same_launches(&before.kernel,&after.kernel)
                     ==> low::early(before.start@,&after.kernel,error,true),
                 _ => true,
             }
         } else {
+            &&& after.span == before.span
             &&& after.phase@ == before.phase@
             &&& low::same_launches(&before.kernel,&after.kernel)
             &&& low::decision(after.kernel.history(),after.kernel.checks_ub())
@@ -1975,11 +2185,22 @@ impl<K:Linux> Slots for Guarded<K> {
     }
     proof fn compose(before:&Self,during:&Self,after:&Self) {
         native_commit::retain(&before.kernel,&during.kernel,&after.kernel);
+        if before.phase@ is Preparing && after.phase@ is Started {
+            let (a,b) = after.span@->Some_0;
+            if during.phase@ is Preparing {
+                native_commit::retain(&before.kernel,&during.kernel,&a);
+            } else {
+                native_commit::retain(&b,&during.kernel,&after.kernel);
+            }
+        }
     }
     closed spec fn launched(command: Command, table: DescriptorTable, before: Self::History, after: Self::History,
         reply: Result<Child,K::Error>) -> bool {
         &&& after.1.covers::<K>(&command,before.1.entry@,before.0,after.0,match reply { Ok(child) => Ok(child.handle), Err(e) => Err(e) })
         &&& spawn_receipt(command,table,before.0,after.0,reply)
+        &&& after.2 matches Some((a,b)) && a.table() == table && a.pipe_history() == before.0
+            && b.pipe_history() == after.0 && spawn_order(settings(&command,Stdio::Inherit,true),
+                command.rejects_input(),&a,&b,match reply { Ok(c) => Ok((c.handle,c.parent_pipes())), Err(e) => Err(e) })
         &&& reply matches Err(e) ==> before.0.launches == after.0.launches && e.os_errno() is None
             ==> supervised_command::rejects_environment(command.saw_nul,&command.env)
         &&& supervised_command::rejects_environment(command.saw_nul,&command.env) ==>
@@ -2001,6 +2222,7 @@ impl<K:Linux> Slots for Guarded<K> {
     fn launch(&mut self, command: &mut Command) -> (r: Result<Child,K::Error>) {
         let ghost before = self.kernel.table();
         let ghost history = self.kernel.pipe_history();
+        let ghost reserved = self.kernel;
         self.attempt.issued = Tracked(None);
         let result = spawn(&mut self.kernel,command,&mut self.attempt);
         proof {
@@ -2012,19 +2234,67 @@ impl<K:Linux> Slots for Guarded<K> {
             }
             assert(self.kernel.pipe_history().closed_input == history.closed_input);
             assert(spawn_receipt(*command,before,history,self.kernel.pipe_history(),result));
+            self.span = Ghost(Some((reserved,self.kernel)));
             self.phase = Ghost(Phase::Started(before,result));
         }
         result
     }
 }
 
+spec fn protected<K:Linux>(before:&K,after:&K,choices:Streams,invalid:bool,
+    phase:Phase<Child,K::Error>,span:Option<(K,K)>) -> bool {
+    match phase {
+        Phase::Preparing => false,
+        Phase::Failed(slot,e) => slot < 3 && low::same_launches(before,after)
+            && low::descriptor_failure(before.history().len(),after,e) && low::reservation_failed(after,slot),
+        Phase::Started(table,result) => span matches Some((a,b))
+            && native_commit::retains(before,&a) && native_commit::retains(&b,after)
+            && low::reserved(before.history().len(),&a,2)
+            && guarded(before.table(),table) && a.table() == table
+            && a.pipe_history() == before.pipe_history() && b.pipe_history() == after.pipe_history()
+            && spawn_order(choices,invalid,&a,&b,
+                match result { Ok(c) => Ok((c.handle,c.parent_pipes())), Err(e) => Err(e) }),
+    }
+}
+
+pub(super) type Admitted = ((int,i32),(Peer,Peer));
+
+// A successful handoff consumes only the stdin writer. The remaining
+// endpoints must belong to the process and peers recorded at admission.
+pub(super) closed spec fn stream_setup<K:Prepare>(before:&K,after:&K,choices:Streams,invalid:bool,
+    result:Result<Admitted,K::Error>) -> bool {
+    exists|at:K,phase,span| #[trigger] protected(before,&at,choices,invalid,phase,span)
+        && native_commit::retains(&at,after) && low::same_launches(&at,after)
+        && at.pipe_history().closed_input == before.pipe_history().closed_input
+        && match phase {
+            Phase::Started(_,Ok(c)) =>
+                result == Ok((c.handle.key(),(peer(c.stdout),peer(c.stderr))))
+                && match endpoint(c.stdin) {
+                    Some(fd) => low::retired(&at,after,fd.slot)
+                        && after.pipe_history().closed_input == at.pipe_history().closed_input.push(fd),
+                    None => native_commit::unchanged_history(&at,after)
+                        && after.pipe_history().closed_input == at.pipe_history().closed_input,
+                },
+            Phase::Started(_,Err(e)) | Phase::Failed(_,e) => at == *after && result == Err(e),
+            _ => false,
+        }
+}
+
 fn guarded_spawn<K:Linux>(io: &mut Guarded<K>, command: &mut Command) -> (r: Result<Child,K::Error>)
     requires old(command).hooks@.len() > 0, old(io).attempt.issued@ is None,
-    ensures final(io).attempt.covers::<K>(old(command),old(io).attempt.entry@,old(io).kernel.pipe_history(),final(io).kernel.pipe_history(),
+    ensures protected(&old(io).kernel,&final(io).kernel,old(command).stdio(),old(command).rejects_input(),
+            final(io).phase@,final(io).span@),
+        match final(io).phase@ {
+            Phase::Started(_,reply) => r == reply,
+            Phase::Failed(_,e) => r == Err(e),
+            _ => false,
+        },
+        final(io).attempt.covers::<K>(old(command),old(io).attempt.entry@,old(io).kernel.pipe_history(),final(io).kernel.pipe_history(),
             match r { Ok(child) => Ok(child.handle), Err(e) => Err(e) }),
          old(command).unchanged_except_validation(final(command)),
         native_commit::retains(&old(io).kernel,&final(io).kernel),
         final(io).phase() is Started ==> guarded(old(io).table(),final(io).phase()->Started_0),
+        r is Ok ==> !old(command).rejects_input(),
         spawn_receipt(*old(command),old(io).kernel.table(),old(io).kernel.pipe_history(),final(io).kernel.pipe_history(),r),
         r matches Err(e) ==> low::setup_error(&old(io).kernel,&final(io).kernel,e,
             old(command).rejects_input() && final(command).saw_nul),
@@ -2061,7 +2331,9 @@ fn guarded_spawn<K:Linux>(io: &mut Guarded<K>, command: &mut Command) -> (r: Res
 
 #[verus_spec(r =>
     requires old(attempt).issued@ is None, occupied(old(io).table(),3), old(command).hooks@.len() > 0,
-    ensures final(attempt).covers::<K>(old(command),old(attempt).entry@,old(io).pipe_history(),final(io).pipe_history(),
+    ensures spawn_order(settings(old(command),Stdio::Inherit,true),old(command).rejects_input(),old(io),final(io),
+            match r { Ok(child) => Ok((child.handle,child.parent_pipes())), Err(e) => Err(e) }),
+        final(attempt).covers::<K>(old(command),old(attempt).entry@,old(io).pipe_history(),final(io).pipe_history(),
             match r { Ok(child) => Ok(child.handle), Err(e) => Err(e) }),
         old(command).unchanged_except_validation(final(command)),
         native_commit::retains(old(io),final(io)),
@@ -2144,7 +2416,9 @@ fn release_child<K: Linux, M>(io: &mut K, child: LinuxChild<M>) -> Option<Unrest
 
 #[verus_spec(r =>
     requires old(command).hooks@.len() > 0,
-    ensures final(io).attempt.covers::<K>(old(command),entry@,old(io).kernel.pipe_history(),final(io).kernel.pipe_history(),
+    ensures stream_setup(&old(io).kernel,&final(io).kernel,old(command).stdio(),old(command).rejects_input(),
+            match r { Ok(c) => Ok((c.process().key(),c.peers())), Err(e) => Err(e) }),
+        final(io).attempt.covers::<K>(old(command),entry@,old(io).kernel.pipe_history(),final(io).kernel.pipe_history(),
             match r { Ok(child) => Ok(child.process()), Err(e) => Err(e) }),
         old(command).unchanged_except_validation(final(command)), r is Err ==> final(io).kernel.table() == old(io).kernel.table(),
         native_commit::retains(&old(io).kernel,&final(io).kernel),
@@ -2152,6 +2426,7 @@ fn release_child<K: Linux, M>(io: &mut K, child: LinuxChild<M>) -> Option<Unrest
             old(command).rejects_input() && final(command).saw_nul),
         final(io).phase() is Started && supervised_command::rejects_environment(old(command).saw_nul,&old(command).env) ==>
             r == Err(K::Error::embedded_nul()) && final(io).kernel.pipe_history() == old(io).kernel.pipe_history(),
+        r is Ok ==> !old(command).rejects_input(),
         r matches Ok(child) ==> child.watched == *watched && child.unrestored_stop is None &&
         child.pid() > 0 && child.process().fork_fields() == old(command).fork_fields() && child.handle.stdin is None &&
         supervised_command::environment(&old(command).env,child.process().environment()) &&

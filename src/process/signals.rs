@@ -469,11 +469,12 @@ verus! {
         event matches Observation::Action(call,_,_) && call.signal == signal && call.collect == save
     }
 
-    pub(super) open spec fn stop_queue(prior: Seq<Observation>, log: Seq<Observation>, sent: bool) -> bool {
+    pub(super) open spec fn stop_queue(prior: Seq<Observation>, log: Seq<Observation>, result: Result<(),i32>) -> bool {
+        let sent = result is Ok;
         let size = log.len() - prior.len();
         let calls = if sent { size } else { size - 1 };
         &&& wake::prefix(prior,log)
-        &&& if sent { size == 3 } else { 2 <= size <= 4 && log.last() is ReadErrno }
+        &&& if sent { size == 3 } else { 2 <= size <= 4 && log.last() == Observation::ReadErrno(result->Err_0) }
         &&& forall|i:int| prior.len() <= i < prior.len() + calls ==> #[trigger] log[i] is StopSyscall
     }
 
@@ -494,23 +495,29 @@ verus! {
         })
     }
 
-    pub(super) open spec fn stop_tail(installed: Seq<Observation>, queued: Seq<Observation>, eligible: Seq<Observation>,
-        reblocked: Seq<Observation>, log: Seq<Observation>, signal: i32) -> bool {
-        &&& ((stop_queue(installed,queued,true) && stop_mask_call(queued,eligible,1,signal))
-            || (stop_queue(installed,queued,false) && eligible == queued))
+    pub(super) open spec fn stop_tail<A>(installed: Seq<Observation>, queued: Seq<Observation>, eligible: Seq<Observation>,
+        reblocked: Seq<Observation>, log: Seq<Observation>, signal: i32, phase: StopPhase<A,i32>) -> bool {
+        let stopped = phase->Restored_0;
+        &&& phase is Restored
+        &&& ((stop_queue(installed,queued,Ok(())) && stop_mask_call(queued,eligible,1,signal)
+                && stopped == crate::native_stop::unit(eligible.last()->Mask_1))
+            || (stopped is Err && stop_queue(installed,queued,stopped) && eligible == queued))
         &&& stop_mask_call(eligible,reblocked,0,signal)
+        &&& phase->Restored_1 == crate::native_stop::unit(reblocked.last()->Mask_1)
         &&& stop_restore(reblocked,log,signal)
+        &&& phase->Restored_2 == crate::native_stop::unit(log.last()->Action_1)
     }
 
-    pub(super) open spec fn stop_history(prior: Seq<Observation>, log: Seq<Observation>, signal: i32) -> bool {
+    pub(super) open spec fn stop_history<A>(prior: Seq<Observation>, log: Seq<Observation>, signal: i32,
+        phase: StopPhase<A,i32>) -> bool {
         let first = log[prior.len() as int];
         let installed = prior.push(first);
         &&& wake::prefix(prior,log)
         &&& prior.len() < log.len()
         &&& stop_action(first,signal,true)
-        &&& if first->Action_1 < 0 { log == installed }
+        &&& if first->Action_1 < 0 { log == installed && phase == StopPhase::InstallFailed((-first->Action_1) as i32) }
         else { exists|queued:Seq<Observation>,eligible:Seq<Observation>,reblocked:Seq<Observation>|
-            #[trigger] stop_tail(installed,queued,eligible,reblocked,log,signal) }
+            #[trigger] stop_tail(installed,queued,eligible,reblocked,log,signal,phase) }
     }
 }
 
@@ -520,7 +527,7 @@ use super::wake::{self, Observation, Schedule};
 proof_trait! {
     trait StopIo {
         spec {
-            spec fn phase(&self) -> StopPhase<Self::Action, Self::Error>;
+            spec fn phase(&self) -> StopPhase<Self::Action, i32>;
             spec fn schedule(&self) -> Schedule;
             spec fn chronology(&self) -> Seq<Observation>;
             spec fn owner(&self) -> (int,i32);
@@ -531,9 +538,8 @@ proof_trait! {
         }
 
         type Action;
-        type Error;
 
-        fn install_default(&mut self) -> (result: Result<Self::Action, Self::Error>) {
+        fn install_default(&mut self) -> (result: Result<Self::Action, i32>) {
             requires old(self).connected(), old(self).phase() is Ready,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
@@ -541,6 +547,7 @@ proof_trait! {
                 final(self).chronology() == old(self).chronology().push(final(self).chronology().last()),
                 stop_action(final(self).chronology().last(),old(self).stop_signal(),true),
                 result is Err <==> final(self).chronology().last()->Action_1 < 0,
+                result matches Err(errno) ==> crate::native_stop::unit(final(self).chronology().last()->Action_1) == Err(errno),
                 final(self).stop_signal() == old(self).stop_signal(),
                 final(self).mask() == old(self).mask(),
                 final(self).phase() == match result {
@@ -549,22 +556,23 @@ proof_trait! {
             },
         }
 
-        fn raise(&mut self) -> (result: Result<(), Self::Error>) {
+        fn raise(&mut self) -> (result: Result<(), i32>) {
             requires old(self).connected(), old(self).phase() is Installed,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
-                stop_queue(old(self).chronology(),final(self).chronology(),result is Ok),
+                stop_queue(old(self).chronology(),final(self).chronology(),result),
                 final(self).stop_signal() == old(self).stop_signal(),
                 final(self).mask() == old(self).mask(),
                 final(self).phase() == StopPhase::Raised(old(self).phase()->Installed_0, result),
         }
 
-        fn unblock(&mut self) -> (result: Result<(), Self::Error>) {
+        fn unblock(&mut self) -> (result: Result<(), i32>) {
             requires old(self).connected(), old(self).phase() matches StopPhase::Raised(_, Ok(())),
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 wake::prefix(old(self).chronology(),final(self).chronology()),
                 stop_mask_call(old(self).chronology(),final(self).chronology(),1,old(self).stop_signal()),
+                result == crate::native_stop::unit(final(self).chronology().last()->Mask_1),
                 final(self).stop_signal() == old(self).stop_signal(),
                 result is Ok ==> final(self).mask().members() =~=
                     old(self).mask().members().remove(old(self).stop_signal()),
@@ -572,12 +580,13 @@ proof_trait! {
                 final(self).phase() == StopPhase::Unblocked(old(self).phase()->Raised_0, result),
         }
 
-        fn reblock(&mut self) -> (result: Result<(), Self::Error>) {
+        fn reblock(&mut self) -> (result: Result<(), i32>) {
             requires old(self).connected(), old(self).phase() matches StopPhase::Raised(_, Err(_)) || old(self).phase() is Unblocked,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 wake::prefix(old(self).chronology(),final(self).chronology()),
                 stop_mask_call(old(self).chronology(),final(self).chronology(),0,old(self).stop_signal()),
+                result == crate::native_stop::unit(final(self).chronology().last()->Mask_1),
                 final(self).stop_signal() == old(self).stop_signal(),
                 result is Ok ==> final(self).mask().members() =~=
                     old(self).mask().members().insert(old(self).stop_signal()),
@@ -589,12 +598,13 @@ proof_trait! {
             },
         }
 
-        fn restore(&mut self, action: &Self::Action) -> (result: Result<(), Self::Error>) {
+        fn restore(&mut self, action: &Self::Action) -> (result: Result<(), i32>) {
             requires old(self).connected(), old(self).phase() matches StopPhase::Reblocked(saved, _, _) && saved == *action,
             ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
                 wake::prefix(old(self).chronology(),final(self).chronology()),
                 stop_restore(old(self).chronology(),final(self).chronology(),old(self).stop_signal()),
+                result == crate::native_stop::unit(final(self).chronology().last()->Action_1),
                 final(self).stop_signal() == old(self).stop_signal(),
                 final(self).mask().members().contains(final(self).stop_signal()) ==
                     old(self).mask().members().contains(old(self).stop_signal()),
@@ -649,7 +659,7 @@ pub(super) fn stop_result<E>(
     requires old(io).connected(), old(io).phase() is Ready,
     ensures final(io).connected(), wake::undrained(old(io).schedule(),final(io).schedule()),
         final(io).owner() == old(io).owner(), final(io).child_signal() == old(io).child_signal(),
-        stop_history(old(io).chronology(),final(io).chronology(),old(io).stop_signal()),
+        stop_history(old(io).chronology(),final(io).chronology(),old(io).stop_signal(),final(io).phase()),
         final(io).stop_signal() == old(io).stop_signal(),
         stop_mask(final(io).phase(), old(io).stop_signal(), old(io).mask(), final(io).mask()),
         match final(io).phase() {
@@ -661,7 +671,7 @@ pub(super) fn stop_result<E>(
         _ => false,
     },
 ))]
-pub(super) fn suspend<S: StopIo>(io: &mut S) -> Result<(), StopFailure<S::Error>> {
+pub(super) fn suspend<S: StopIo>(io: &mut S) -> Result<(), StopFailure<i32>> {
     let saved = match io.install_default() {
         Ok(saved) => saved,
         Err(e) => return Err(StopFailure::Operation(e)),
@@ -688,7 +698,7 @@ pub(super) fn suspend<S: StopIo>(io: &mut S) -> Result<(), StopFailure<S::Error>
         let first = old(io).chronology().len() as int;
         assert(io.chronology()[first] == installed.chronology()[first]);
         assert(stop_tail(installed.chronology(),queued.chronology(),before_reblock.chronology(),
-            before_restore.chronology(),io.chronology(),old(io).stop_signal()));
+            before_restore.chronology(),io.chronology(),old(io).stop_signal(),io.phase()));
     }
     stop_result(operation, restored)
 }

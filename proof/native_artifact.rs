@@ -515,6 +515,21 @@ spec fn resize_attempt<K:Kernel>(before:K, after:K, size:u64, r:Result<(),Error>
         #[trigger] truncate_effect(checked,after,size,r)
 }
 
+// GeneratedFile::rewrite_text checks edit mode on the file it will read.
+impl<K:Kernel,A:read::Allocator> crate::generated_file::Mode<Error> for Backing<K,A> {
+    closed spec fn inspected(&self,before:&Self,fd:u32,reply:Result<bool,Error>) -> bool {
+        &&& before.kernel.slot() == fd && self.allocator == before.allocator
+        &&& reply matches Err(e) ==> e is Os
+        &&& flag_event(before.kernel,self.kernel,match reply {
+            Ok(true) => Err(Error::Append), Ok(false) => Ok(()), Err(e) => Err(e),
+        })
+    }
+
+    fn appends(&mut self, _fd:u32) -> Result<bool,Error> {
+        appends(&mut self.kernel)
+    }
+}
+
 impl<K: Kernel,A: read::Allocator> rewrite::Backing for Backing<K,A> {
     closed spec fn ready(&self) -> bool { self.ready() }
     closed spec fn descriptor(&self) -> Option<(u32,int,int,bool)> {

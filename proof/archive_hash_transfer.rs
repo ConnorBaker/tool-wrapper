@@ -82,7 +82,9 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
     spec fn raw_items(&self, set:&HashSet<Key>) -> nat;
     spec fn tombstones(&self, set:&HashSet<Key>) -> Set<usize>;
     spec fn pending_slot(&self, set:&HashSet<Key>) -> Option<(usize,u8)>;
-    spec fn layouts_and_memory_available(&self) -> bool;
+    // A lower bound on feasible key capacity for this invocation. Larger
+    // layouts can fail, including an unrepresentable capacity request.
+    spec fn key_limit(&self) -> nat;
     spec fn separate(&self, set:&HashSet<Key>, block:&Self::Block) -> bool;
 
     proof fn observe_slots(&self, set:&HashSet<Key>)
@@ -92,7 +94,7 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
 
     fn allocate(&self, source:&HashSet<Key>, capacity:usize) -> (r:Result<NewTable<Self::Block>,Failure<Self::Layout>>)
         requires capacity > 0,
-        ensures self.layouts_and_memory_available() ==> r is Ok,
+        ensures capacity <= self.key_limit() ==> r is Ok,
             r matches Ok(table) ==> table.items == 0 && capacity <= table.growth_left
                 && table.growth_left == self.empty_room(&table.block)
                 && table.growth_left == max_keys(self.block_mask(&table.block))
@@ -139,7 +141,7 @@ pub(in crate::archive_api::thin_api) trait Storage: Table {
     // complete table with initialized keys and counters can become a set.
     fn publish(&self, set:&mut HashSet<Key>, table:NewTable<Self::Block>)
         requires self.pending(&table.block) is None, self.separate(old(set),&table.block),
-            self.new_slots(&table.block).dom().len() == table.items,
+            self.new_slots(&table.block).dom().len() == table.items, table.items == old(set)@.len(),
             table.items + table.growth_left == self.empty_room(&table.block),
             keys(self.new_slots(&table.block)) == old(set)@,
         ensures self.owner(final(set)) == self.block_owner(&table.block),
@@ -237,7 +239,7 @@ pub(super) fn resize<B:Buckets>(buckets:&B, data:&mut HashSet<Key>, capacity:usi
     requires 0 < capacity, old(data)@.len() <= capacity, builder == buckets.seed(old(data)), super::ready(buckets,old(data)),
     ensures final(data)@ == old(data)@, buckets.seed(final(data)) == buckets.seed(old(data)),
         hash::hash_set_wf(old(data)) ==> hash::hash_set_wf(final(data)),
-        buckets.layouts_and_memory_available() ==> r is Ok,
+        capacity <= buckets.key_limit() ==> r is Ok,
         r is Ok ==> buckets.room(final(data)) + old(data)@.len() >= capacity,
         r is Ok ==> keys_placed(buckets,final(data)) && super::live::controls_ready(buckets,final(data)),
         r is Ok ==> buckets.raw_items(final(data)) == final(data)@.len()

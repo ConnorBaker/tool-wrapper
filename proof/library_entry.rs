@@ -24,7 +24,7 @@ pub enum Error<E> {
 
 // The public entry creates an empty collection; later prepared calls retain
 // their actual shared file owners on this same Tool representation.
-type Tool = crate::public_exec::Tool<crate::staged::Owners<std::sync::Arc<i32>>>;
+use crate::public_exec::CommandTool as Tool;
 
 // Rust supplies the Unix path views. The wrapper decides which view is
 // observable, including the directory fallback when a name is absent.

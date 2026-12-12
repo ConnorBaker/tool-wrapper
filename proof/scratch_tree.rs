@@ -292,6 +292,7 @@ verus! {
     }
 
     impl<B:Branch> Observations for Recursive<B> {
+        closed spec fn inode(description:int)->crate::file_identity::FileIdentity { B::inode(description) }
         closed spec fn history(&self)->Seq<(native_commit::Call,native_commit::Reply)> { self.kernel.history() }
         closed spec fn slots_at(&self,cut:int)->native_directory::Slots { self.kernel.slots_at(cut) }
         closed spec fn interruptions_left(&self,call:native_commit::Call)->nat { self.kernel.interruptions_left(call) }

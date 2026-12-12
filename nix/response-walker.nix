@@ -109,7 +109,10 @@ runCommand "native-response-walker-branches" { } ''
       -e 's/None => error/None => (None,error)/'
     echo '}'
   } > "$out/frame_error.rs"
-  sed -n '7p' apply | sed 's/\&mut self.files/files/;s/\&mut self.edit/edit/' > "$out/apply.rs"
+  # The editor is used only at the measured word callback. Include its
+  # actual borrow in the projection that records that invocation.
+  test "$(sed -n '/^impl.*replay::\(Traversal\|Session\)/,/^}/p' "$local" | grep -w edit)" = "$(sed -n '7p' apply)"
+  sed -n '7p' apply | sed 's/\&mut self.files/files/;s/self.edit/calls.edit/' > "$out/apply.rs"
   {
     echo '{'
     sed -n '9,11p' next_file | sed -e '/self.syntax/d' \

@@ -226,12 +226,13 @@ impl FdFlags {
     { 0 }
 }
 
-pub(super) struct FlagCall {
-    pub number: u32,
-    pub slot: u32,
-    pub command: u32,
-    pub flags: u32,
-    pub raw: i64,
+// Read the descriptor pass directly from the native call history. The
+// frame fixes its starting offset even across a failed or empty pass.
+type FlagObservation = (Call,native_commit::Reply);
+
+pub(super) open spec fn flags(events:Seq<FlagObservation>) -> Calls<ProcessError> {
+    events.map_values(|entry:FlagObservation| (entry.0->SetFlags_1 as u32,
+        match entry.1 { native_commit::Reply::Error(e) => Err(ProcessError::Os(e)), _ => Ok(()) }))
 }
 
 pub(super) closed spec fn outcome(raw: i64) -> Result<(),ProcessError> {
@@ -244,7 +245,6 @@ pub(super) closed spec fn outcome(raw: i64) -> Result<(),ProcessError> {
 pub(super) trait SetFd<F: OpenFile>: Table + Running + Observations {
     type FlagFrame;
     spec fn flag_frame(&self) -> Self::FlagFrame;
-    spec fn changes(&self) -> Seq<FlagCall>;
 
     fn setfd(&mut self, number: u32, fd: &F, command: u32, flags: u32) -> (raw: i64)
         requires number == LINUX_FCNTL, command == 2, flags <= 1,
@@ -257,7 +257,6 @@ pub(super) trait SetFd<F: OpenFile>: Table + Running + Observations {
                 current_slots(old(self)),fd.slot() as i32,flags != 0,raw),
             final(self).pid() == old(self).pid(),
             final(self).flag_frame() == old(self).flag_frame(),
-            final(self).changes() == old(self).changes().push(FlagCall { number, slot: fd.slot(), command, flags, raw }),
             raw == 0 ==> old(self).table().contains_key(fd.slot())
                 && old(self).table()[fd.slot()].description == fd.description(),
             final(self).table() == inheritance::set_bit(old(self).table(),fd.slot(),flags != 0,outcome(raw)),
@@ -268,19 +267,19 @@ pub(super) struct LinuxFlags<K: SetFd<F>, F: OpenFile>(pub(super) K, pub(super) 
 
 impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
     #[verifier::type_invariant]
-    pub(super) open spec fn started(&self) -> bool { self.2@ <= self.0.changes().len() }
+    pub(super) open spec fn started(&self) -> bool { self.2@ <= self.0.history().len() }
 
     pub(super) fn new(kernel: K) -> (r: Self)
-        ensures r.0 == kernel, r.calls().len() == 0,
+        ensures r.0 == kernel, r.calls().len() == 0, r.2@ == kernel.history().len(),
     {
-        let ghost start = kernel.changes().len();
+        let ghost start = kernel.history().len();
         LinuxFlags(kernel,Ghost(arbitrary()),Ghost(start))
     }
 
     pub(super) fn begin(&mut self)
         ensures final(self).0 == old(self).0, final(self).calls().len() == 0,
     {
-        self.2 = Ghost(self.0.changes().len());
+        self.2 = Ghost(self.0.history().len());
     }
 
     pub(super) proof fn errors_are_os(&self)
@@ -294,20 +293,28 @@ impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
         requires flags <= 1,
         ensures final(self).2@ == old(self).2@,
             native_commit::retains(&old(self).0,&final(self).0),
+            final(self).calls() == old(self).calls().push((fd.slot(),r)),
             final(self).0.pid() == old(self).0.pid(),
             final(self).0.flag_frame() == old(self).0.flag_frame(),
-            final(self).0.changes() == old(self).0.changes().push(final(self).0.changes().last()),
-            ({
-                let call = final(self).0.changes().last();
-                &&& call.number == LINUX_FCNTL && call.command == 2
-                &&& call.slot == fd.slot() && call.flags == flags && r == outcome(call.raw)
-            }),
+            final(self).0.history() == old(self).0.history().push((
+                Call::SetFlags(LINUX_FCNTL,fd.slot() as i32,flags as u64),
+                match r { Ok(_) => native_commit::Reply::Done, Err(e) => native_commit::Reply::Error(e->Os_0) })),
+            r matches Err(e) ==> e is Os,
             r is Ok ==> old(self).0.table().contains_key(fd.slot())
                 && old(self).0.table()[fd.slot()].description == fd.description(),
             final(self).0.table() == inheritance::set_bit(old(self).0.table(),fd.slot(),flags != 0,r),
     {
         proof { use_type_invariant(&*self); }
         let result = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/set-fd-call.rs"));
+        proof {
+            broadcast use Seq::lemma_push_map_commute;
+            let slot = fd.slot();
+            assert(slot as i32 as u32 == slot) by (bit_vector);
+            assert(self.0.history().last().0 == Call::SetFlags(LINUX_FCNTL,slot as i32,flags as u64));
+            let prior = old(self).0.history().skip(self.2@ as int);
+            let after = self.0.history().skip(self.2@ as int);
+            assert(after =~= prior.push(self.0.history().last()));
+        }
         match result {
             Ok(()) => Ok(()),
             Err(errno) => Err(ProcessError::Os(errno)),
@@ -318,24 +325,18 @@ impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
 impl<K: SetFd<F>, F: OpenFile> DescriptorFlags for LinuxFlags<K,F> {
     type File = F;
     type Error = ProcessError;
-    type Frame = (i32,K::FlagFrame);
+    type Frame = (i32,K::FlagFrame,nat);
     type Actor = K;
     open spec fn actor(&self) -> K { self.0 }
-    open spec fn frame(&self) -> Self::Frame { (self.0.pid(),self.0.flag_frame()) }
+    open spec fn frame(&self) -> Self::Frame { (self.0.pid(),self.0.flag_frame(),self.2@) }
     open spec fn table(&self) -> DescriptorTable { self.0.table() }
-    closed spec fn calls(&self) -> Calls<ProcessError> {
-        self.0.changes().skip(self.2@ as int).map_values(|call:FlagCall| (call.slot,outcome(call.raw)))
+    open spec fn calls(&self) -> Calls<ProcessError> {
+        flags(self.0.history().skip(self.2@ as int))
     }
 
     fn set(&mut self, file: &F, close: bool) -> Result<(),ProcessError> {
         proof { use_type_invariant(&*self); }
         let r = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/set-fd.rs"));
-        proof {
-            broadcast use Seq::lemma_push_map_commute;
-            let prior = old(self).0.changes().skip(self.2@ as int);
-            let after = self.0.changes().skip(self.2@ as int);
-            assert(after =~= prior.push(self.0.changes().last()));
-        }
         r
     }
 }

@@ -185,9 +185,12 @@ verus! {
     pub(super) open spec fn store_success<N,D:Storage<N>>(
         storage:&D, end:&D, name:N, bytes:Seq<u8>, retained:D::File,
     ) -> bool {
-        exists|made:D, empty:D::File, filled:D::File|
+        &&& !storage.table().contains_key(retained.slot())
+        &&& end.table() =~= storage.table().insert(retained.slot(),
+            Descriptor { description:retained.description(), close_on_exec:true })
+        &&& exists|made:D, empty:D::File, filled:D::File|
             #[trigger] created(storage,&made,name,Ok(empty)) &&
-            #[trigger] made.writes(empty,bytes,Ok(filled)) &&
+            #[trigger] made.writes(empty,bytes,Ok(filled)) && same_descriptor(&empty,&filled) &&
             if filled.slot() < 3 { copy_then_release::<N,D>(&made,end,filled,Ok(retained)) }
             else { retained == filled && *end == made }
     }

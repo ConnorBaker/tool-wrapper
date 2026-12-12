@@ -231,6 +231,30 @@ verus! {
         })
     }
 
+    /// A failed operation stops publication and retains the operation and its error.
+    /// Installation uncertainty begins at rename, durability uncertainty after it.
+    pub(super) proof fn failure_attribution<P:PublicationPath,H,C,E>(
+        log:Seq<Event<P,H,C,E>>, staged:P, dest:P, mode:RenameMode, editor:C, result:Result<(),PublicationError<E>>,
+    )
+        requires finished(log,staged,dest,mode,editor,result),
+        ensures forall|i:int| 0 <= i < log.len() ==> {
+            let cause = match #[trigger] log[i] {
+                Event::Open(_,Err(e)) => Some(NotPublished(Io(OpenStagedFile,e))),
+                Event::Stat(_,Err(e)) => Some(NotPublished(Io(InspectStagedFile,e))),
+                Event::Edit(_,_,_,Err(e)) => Some(NotPublished(Io(PrepareArtifact,e))),
+                Event::Edit(_,_,_,Ok(Err(e))) => Some(NotPublished(Io(EditArtifact,e))),
+                Event::Sync(_,Err(e)) => Some(if i > 0 && log[i - 1] is Rename { PublishedDurabilityUnknown(e) }
+                    else { NotPublished(Io(SyncStagedFile,e)) }),
+                Event::Lookup(_,Lookup::Failed(e) | Lookup::Missing(e)) => Some(NotPublished(Io(RecheckStagedFile,e))),
+                Event::Parent(_,Err(e)) => Some(NotPublished(Io(OpenDestinationDirectory,e))),
+                Event::Destination(_,_,Lookup::Failed(e)) => Some(NotPublished(Io(RecheckDestination,e))),
+                Event::Rename(_,_,_,_,Err(e)) => Some(PublicationUnknown(e)),
+                _ => None,
+            };
+            cause matches Some(error) ==> i + 1 == log.len() && result == Err(error)
+        },
+    {}
+
     /// Interpret the acknowledged commit effects independently of the returned report.
     pub(super) proof fn publication_knowledge<P:PublicationPath,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:P,
         mode:RenameMode, editor:C, result:Result<(),PublicationError<E>>, world:ArtifactState)

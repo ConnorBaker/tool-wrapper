@@ -121,7 +121,7 @@ verus! {
         fn rt_sigtimedwait(&mut self, call: Request, info: &mut Option<i32>) -> (raw: i64)
             requires call == request(old(self).target().abi(),call.mask),
                 call.mask.members() == watched(), *old(info) is None,
-                wake::offered(old(self).schedule()),
+                wake::serviceable(old(self).schedule()),
             ensures final(self).chronology() == old(self).chronology().push(ChildObservation::Receive(Attempt {
                     request: call, raw, code: *final(info),
                 })),
@@ -194,6 +194,7 @@ verus! {
             old(io).target() is Musl && raw == -(EINTR as i64) ==>
                 final(io).receive_interrupts() < old(io).receive_interrupts(),
     {
+        proof { wake::waiting_gets_serviced(io.schedule()); }
         io.rt_sigtimedwait(Request { number, mask: *set, timeout, bytes },info)
     }
 
@@ -400,6 +401,7 @@ fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
         ({
             let received = signal_calls(final(io).chronology());
             let observed = received.last()->Receive_0;
+            &&& received.len() > 0 && received.last() is Receive
             &&& returned(old(io).chronology(),received,request(old(io).target().abi(),*watched_set),old(io).target())
             &&& final(io).chronology() == if observed.raw < 0 {
                 received.push(ChildObservation::ReadErrno((-observed.raw) as i32))

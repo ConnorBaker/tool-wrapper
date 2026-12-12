@@ -127,13 +127,19 @@ pub(super) fn visited<T, E>(result: Result<ControlFlow<(), T>, E>) -> Result<Con
     })
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures match result {
-        Ok(ControlFlow::Break(())) => r == Ok(None),
-        Ok(ControlFlow::Continue(out)) => r == Ok(out),
-        Err(error) => r == Err(error),
-    },
-))]
+verus! {
+    // Only a completed change yields a prepared command. A callback stop
+    // and an unchanged traversal share one public report.
+    pub(super) open spec fn rewrite_report<T,E>(outcome:Result<ControlFlow<(),Option<T>>,E>, report:Result<Option<T>,E>) -> bool {
+        match report {
+            Ok(Some(value)) => outcome == Ok(ControlFlow::Continue(Some(value))),
+            Ok(None) => (outcome matches Ok(ControlFlow::Break(_))) || outcome == Ok(ControlFlow::Continue(None)),
+            Err(error) => outcome == Err(error),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures rewrite_report(result,r),))]
 pub(super) fn rewritten<T, E>(
     result: Result<ControlFlow<(), Option<T>>, E>,
 ) -> Result<Option<T>, E> {
@@ -179,12 +185,26 @@ verus! {
         pub root_words: Words,
         pub bytes_left: usize,
         pub owners: Seq<Arc<F>>,
+        pub stage_slots: crate::inheritance::DescriptorTable,
         pub fault: Option<E>,
     }
 
     impl<E,F> Progress<E,F> {
         pub(super) open spec fn visits(self) -> Trace { obs::effects(self.history) }
         pub(super) open spec fn registrations(self) -> model::Registrations { obs::registrations(self.history) }
+        pub(super) open spec fn holds_stages(self) -> bool {
+            registered(self.registrations(),self.stage_slots)
+        }
+    }
+
+    // Only internally staged files have registrations. An editor can
+    // contribute additional owners under its own descriptor contract.
+    pub(super) open spec fn registered(regs:model::Registrations, table:crate::inheritance::DescriptorTable) -> bool {
+        forall|reg:model::Registration| #[trigger] regs.contains(reg) ==> {
+            let image = reg.image;
+            &&& image.slot >= 3 && table.contains_key(image.slot)
+            &&& table[image.slot] == (crate::inheritance::Descriptor { description:image.description, close_on_exec:true })
+        }
     }
 
     // Each reply ends at one point in the same history. The first failure is
@@ -192,6 +212,7 @@ verus! {
     pub(super) open spec fn observed<T,E,F>(before: Progress<E,F>, after: Progress<E,F>, events: Trace, reply: Result<T,E>) -> bool {
         &&& after.root_words == before.root_words
         &&& after.visits() == before.visits() + events
+        &&& before.holds_stages() ==> after.holds_stages()
         &&& after.fault == match reply { Ok(_) => None, Err(e) => Some(e) }
     }
 
@@ -220,6 +241,7 @@ verus! {
 
     pub(super) open spec fn keeps_owners<E,F:OpenFile>(before: Progress<E,F>, after: Progress<E,F>) -> bool {
         &&& prefix(before.owners,after.owners)
+        &&& before.holds_stages() ==> after.holds_stages()
         &&& model::backed(before.registrations(),before.owners) ==> model::backed(after.registrations(),after.owners)
     }
 }

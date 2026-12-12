@@ -691,7 +691,12 @@ When the parent rejects a launch with an OS error, the library report
 carries the same raw number. For a child's error this requires the same
 fork and private endpoints, an intact error packet and a successful reap.
 The error remains primary even if restoring the wrapper's signal state
-also fails. The CLI projects launch failure to 127.
+also fails. The CLI projects launch failure to 127. A returning parent
+admits the same child for supervision when there was no packet. A child
+can close its writer on exec, exit without sending, or fail to send.
+Only the status from supervision distinguishes how an admitted child
+terminated. A hard read error or a failed internal reap ends this part
+of Rust's launch protocol at a panic.
 
 Before the first hook the supervised child resets SIGPIPE to default. The
 first reset error stops launch. When only the built-in hooks run, successful

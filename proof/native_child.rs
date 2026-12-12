@@ -41,16 +41,6 @@ pub(super) struct LinuxChild<K: Kernel> {
     suspended: Ghost<Option<i32>>,
 }
 
-spec fn terminal_attempt<E>(phase: Phase<E>, history: Seq<Observation>) -> Option<wait::Attempt> {
-    match phase {
-        Phase::Reaped(_) | Phase::Cleaned(_,ChildCleanup::Reaped(_)) =>
-            if history.len() > 0 {
-                match history.last() { Observation::Wait(attempt) => Some(attempt), _ => None }
-            } else { None },
-        _ => None,
-    }
-}
-
 impl<K: Kernel> LinuxChild<K> {
     spec fn admitted(&self) -> bool {
         &&& self.native is Some
@@ -58,7 +48,6 @@ impl<K: Kernel> LinuxChild<K> {
         &&& (self.child.identity(),self.child.pid()) == self.native->Some_0.owner()
         &&& wake::guarded(&self.native->Some_0)
         &&& self.child.watched.members() == delivery::watched()
-        &&& supervision::wait_receipt(self.state(),self.terminal_attempt())
         &&& supervision::job_receipts(self.state(),self.chronology())
         &&& (self.job@.requested matches Some(signal) ==> catchable_stop(signal))
         &&& self.child.unrestored_stop is Some ==> self.phase@ is Failed || self.phase@ is Terminate
@@ -72,6 +61,8 @@ impl<K: Kernel> LinuxChild<K> {
     pub(super) fn into_handle(self) -> (r: (native_pipes::LinuxChild<Mask>,K))
         requires self.consistent(),
         ensures r.0.peers() == self.state().admission.peers, r.0.closed_input(),
+            (r.0.identity(),r.0.pid()) == (self.state().admission.handle,self.state().admission.pid),
+            r.1.owner() == (r.0.identity(),r.0.pid()), r.1.chronology() == self.chronology(),
             r.1.blocked().members() == self.calling_mask(),
             r.1.disposition(17) == self.state().admission.sigchld,
             observed_stop(r.0.unrestored_stop) == self.state().unrestored_stop,
@@ -86,7 +77,6 @@ impl<K: Kernel> LinuxChild<K> {
     fn observe(&mut self, Ghost(next): Ghost<Observations<i32,Error>>)
         requires old(self).consistent(), next.admission == old(self).state().admission,
             next.unrestored_stop == old(self).state().unrestored_stop,
-            supervision::wait_receipt(next,terminal_attempt(next.phase,old(self).native->Some_0.chronology())),
             supervision::job_receipts(next,old(self).chronology()),
             next.job.requested matches Some(signal) ==> catchable_stop(signal),
             next.unrestored_stop is Some ==> next.phase is Failed || next.phase is Terminate
@@ -102,10 +92,7 @@ impl<K: Kernel> LinuxChild<K> {
 }
 
 pub(super) open spec fn observed_stop(stop: Option<UnrestoredStop<i32>>) -> Option<UnrestoredStop<Error>> {
-    match stop {
-        Some(stop) => Some(UnrestoredStop { signal: stop.signal, error: Error::Os(stop.error) }),
-        None => None,
-    }
+    supervision::stop_error(stop)
 }
 
 pub(super) fn stop_error(stop: Option<UnrestoredStop<i32>>) -> (r: Option<UnrestoredStop<Error>>)
@@ -123,12 +110,8 @@ fn raw_os_error(error: Error) -> (r: Option<i32>)
     match error { Error::Os(value) => Some(value), _ => None }
 }
 
-spec fn os<T>(r: Result<T,i32>) -> Result<T,Error> {
-    match r { Ok(value) => Ok(value), Err(error) => Err(Error::Os(error)) }
-}
-
 fn os_result<T>(r: Result<T,i32>) -> (result: Result<T,Error>)
-    ensures result == os(r),
+    ensures result == supervision::from_os(r),
 {
     match r { Ok(value) => Ok(value), Err(error) => Err(Error::Os(error)) }
 }
@@ -153,10 +136,6 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     closed spec fn chronology(&self) -> Seq<Observation> { self.native->Some_0.chronology() }
     closed spec fn calling_mask(&self) -> ISet<i32> { self.native->Some_0.blocked().members() }
     open spec fn signal_number(signal: i32) -> i32 { signal }
-    closed spec fn terminal_attempt(&self) -> Option<wait::Attempt> {
-        terminal_attempt(self.phase@,self.native->Some_0.chronology())
-    }
-    proof fn observed_terminal(&self) {}
     proof fn observed_job(&self) {}
     closed spec fn lost(error: Error) -> bool { error.os_errno() == Some(ECHILD) }
     closed spec fn gone(error: Error) -> bool { error.os_errno() == Some(ESRCH) }
@@ -343,10 +322,8 @@ pub(super) fn account<K: Kernel>(child: &mut LinuxChild<K>, shared: bool) -> (r:
     requires old(child).consistent(), supervision::ready(old(child).state()), (old(child).state().admission.group is Shared) == shared,
     ensures final(child).consistent(), reap::completed::<LinuxChild<K>>(final(child).state().phase) == Some(r),
         final(child).state().admission == old(child).state().admission,
-        supervision::wait_receipt(final(child).state(),final(child).terminal_attempt()),
+        supervision::accounted(final(child).state().admission,r,final(child).chronology(),final(child).state().unrestored_stop),
         wake::prefix(old(child).chronology(), final(child).chronology()),
-        final(child).terminal_attempt() matches Some(attempt) ==>
-            final(child).chronology().len() > 0 && final(child).chronology().last() == Observation::Wait(attempt),
         r matches Err((_,ChildCleanup::Reaped(status))) ==> status == old(child).schedule().terminal,
         r matches Ok(status) ==> status == old(child).schedule().terminal
             && old(child).state().admission.pipes() == (false,false)
@@ -364,10 +341,8 @@ pub(super) fn account_spawned<K: Kernel>(
     requires child.closed_input(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(), wake::guarded(&native),
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
     ensures r.0.consistent(), reap::completed::<LinuxChild<K>>(r.0.state().phase) == Some(r.1),
-        supervision::wait_receipt(r.0.state(),r.0.terminal_attempt()),
+        supervision::accounted(r.0.state().admission,r.1,r.0.chronology(),r.0.state().unrestored_stop),
         wake::prefix(native.chronology(),r.0.chronology()),
-        r.0.terminal_attempt() matches Some(attempt) ==>
-            r.0.chronology().len() > 0 && r.0.chronology().last() == Observation::Wait(attempt),
         r.0.state().admission ==
             (Admission { handle: child.identity(), pid: child.pid(), group, peers: child.peers(), sigchld: native.disposition(17) }),
         r.1 matches Ok(status) ==> status == native.schedule().terminal && child.pipes() == (false,false),

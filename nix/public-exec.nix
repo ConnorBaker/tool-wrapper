@@ -23,20 +23,21 @@ runCommand "tool-wrapper-public-exec-source" { } ''
   body 'pub fn exec' "$reader" |
     sed 's/entry::overlay/attempt/;s/&mut LinuxExec(Cow::Borrowed(self.name()))/\&mut io/' > "$out/tool_exec.rs"
   body 'pub fn forward' "$reader" | sed \
-    -e 's/self.exec(/self.exec(kernel,/' \
+    -e 's/self.exec(/self.exec(kernel,self.finish_command(identity,Ghost(capture),Ghost(words),/' \
+    -e 's/^        ))$/        )))/' \
     -e 's/self.vendor.as_os_str().as_bytes()/self.vendor.as_slice()/' \
     -e 's/self.argv0.as_bytes()/self.argv0.as_slice()/' \
     -e 's/caller_state()/native_invocation::load(word,permission)/' | block > "$out/forward.rs"
 
   sed -n '/^impl entry::Exec for LinuxExec/,/^}$/p' "$reader" > "$TMPDIR/impl.rs"
   body 'fn exec' "$TMPDIR/impl.rs" |
-    sed 's/command.exec()/command_exec(\&mut io.kernel,\&mut command)/' > "$out/exec.rs"
+    sed 's/command.exec()/command_exec(\&mut io.kernel,command)/' > "$out/exec.rs"
   # Rust resumes this continuation only when CommandExt::exec returns.
   test "$(sed -n '/^pub(super) fn overlay</,/^}$/p' "${src}/src/process/entry.rs" | sed '1d;$d')" = '    let error = io.exec(&mut command);
       after_failure(io, command, error)'
   sed -n '/^impl entry::ExecFailure for LinuxExec/,/^}$/p' "$reader" > "$TMPDIR/impl.rs"
   body 'fn release' "$TMPDIR/impl.rs" | sed \
-    -e 's/command.get_program().as_bytes().to_vec()/copy_word(command.program_bytes())/' \
+    -e 's/command.get_program().as_bytes().to_vec()/copy_word(command.program_word())/' \
     -e 's/drop(command)/drop_command(\&mut self.kernel,command)/' | block > "$out/release.rs"
   body 'fn report' "$TMPDIR/impl.rs" | sed \
     -e 's/\&self.0, OsStr::from_bytes(\&program)/\&mut self.kernel, self.name, program.as_slice()/' \

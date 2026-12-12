@@ -47,7 +47,7 @@ pub(super) open spec fn effects<
     p: Inputs, c0: &C, c1: &C, i0: &I, i1: &I, g0: &G, g1: &G,
     replies: Seq<Result<(),i32>>,
 ) -> bool {
-    let ((_,group),_,_,(credentials,cwd)) = p.command.fork_fields();
+    let ((_,group),_,_,settings) = p.command.fork_fields();
     &&& c0.pid() == c1.pid()
     &&& native_pipes::same_high(c0.table(),c1.table())
     &&& native_pipes::routes(p.config.child.sources(),native_pipes::recorded(c0),
@@ -60,17 +60,14 @@ pub(super) open spec fn effects<
         let to = i1.credential_log();
         let observed = to.skip(from.len() as int);
         from.is_prefix_of(to)
-            && command_setup::completed(credentials,observed,replies[1])
+            && command_setup::completed(settings.credentials,observed,replies[1])
             && i1.credentials() == command_setup::credentials_at(i0.credentials(),observed)
     }
     &&& if replies.len() < 3 { native_pipes::preserves_launch_context(c0,c1) } else {
-        supervised_command::directory_change(c0,c1,cwd,replies[2])
+        supervised_command::directory_change(c0,c1,settings.cwd,replies[2])
     }
     &&& if replies.len() < 4 { g0 == g1 } else {
-        let pgid = group->Some_0;
-        g1.pid() == g0.pid() && g1.requests() == g0.requests().push((0,pgid))
-            && g1.group() == if replies[3] is Err { g0.group() }
-                else if pgid == 0 { g0.pid() } else { pgid }
+        native_group::assigned(g0,g1,group,replies[3])
     }
 }
 

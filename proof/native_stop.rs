@@ -312,7 +312,6 @@ verus! {
 
 impl<K: Kernel> StopIo for Stop<K> {
     type Action = Action;
-    type Error = i32;
 
     closed spec fn phase(&self) -> StopPhase<Action, i32> {
         self.stage@
@@ -421,7 +420,7 @@ spec fn queued<K:Kernel>(a:&K,b:&K,signal:i32,result:Outcome) -> bool {
 
 fn queue<K:Kernel>(native:&mut K,signal:i32) -> (r:Outcome)
     ensures wake::undisturbed(old(native),final(native)), queued(old(native),final(native),signal,r),
-        signals::stop_queue(old(native).chronology(),final(native).chronology(),r is Ok),
+        signals::stop_queue(old(native).chronology(),final(native).chronology(),r),
         final(native).blocked() == old(native).blocked(),
 {
     let numbers = machine_numbers(native.linux_target().architecture());
@@ -552,7 +551,7 @@ fn new_stop<K: Kernel>(native: K, signal: i32) -> Stop<K> {
     requires catchable_stop(signal), wake::guarded(&native),
     ensures reports(r.1.phase(),signal,*old(unrestored_stop),*final(unrestored_stop),r.0),
         wake::undisturbed(&native,&r.1.native),
-        signals::stop_history(native.chronology(),r.1.native.chronology(),signal),
+        signals::stop_history(native.chronology(),r.1.native.chronology(),signal,r.1.phase()),
         r.1.signal == signal,
         signals::stop_mask(r.1.phase(),signal,native.blocked(),r.1.native.blocked()),
         (*old(unrestored_stop)) is None ==> ((*final(unrestored_stop)) matches Some(stop)

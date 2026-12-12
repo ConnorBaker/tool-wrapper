@@ -2,6 +2,8 @@
 use super::{Tool, caller, command_words, copy_word, native_invocation};
 use crate::command_words::Image;
 use crate::entry::Executable;
+#[cfg(pinned_response)]
+use crate::native_pipes::Lease;
 use crate::staged::Owners;
 use std::sync::Arc;
 use vstd::{
@@ -50,6 +52,21 @@ impl<F> Tool<Owners<Arc<F>>> {
                 && r.inputs.0@ == self.inputs.0@ + p.inputs.0@,
         },
     { source!("with_prepared") }
+}
+
+#[cfg(pinned_response)]
+impl Tool<Owners<Arc<Lease>>> {
+    pub(crate) open spec fn prepared<F:OpenFile>(&self,prior:&Self,args:Vec<Vec<u8>>,owners:Owners<Arc<F>>) -> bool {
+        &&& *self == (Tool {args,inputs:self.inputs,..*prior})
+        &&& self.inputs.0@ == prior.inputs.0@ + owners.0@.map_values(|f:Arc<F>| Lease::view_of(f))
+    }
+
+    pub(crate) fn prepare<F:OpenFile>(self,args:Vec<Vec<u8>>,owners:&Owners<Arc<F>>) -> (r:Self)
+        ensures r.prepared(&self,args,*owners),
+    {
+        let files = Lease::inputs(owners.0.as_slice());
+        self.with_prepared_args(Some(PreparedArgs::new(args,Owners(files))))
+    }
 }
 
 // Conversion is a caller operation. Its result may depend on outside state;

@@ -244,7 +244,7 @@ pub(super) open spec fn retains<I:Observations>(before:&I, after:&I, fd:i32) -> 
             borrowed(#[trigger] after.slots_at(i),fd,current_slots(before)[fd as u32].descriptor.description)
 }
 
-proof fn retained_after_preparation<I:Observations>(before:&I, during:&I, after:&I, fd:i32)
+pub(super) proof fn retained_after_preparation<I:Observations>(before:&I, during:&I, after:&I, fd:i32)
     requires unchanged_slots(before,during), retains(during,after,fd),
         before.history().len() <= during.history().len() <= after.history().len(),
     ensures retains(before,after,fd),
@@ -337,7 +337,7 @@ spec fn inspection_history(abi:Abi, h:History) -> Seq<admission::Observation<Fil
     h.map_values(|receipt:(Call,Reply)| inspection(abi,receipt))
 }
 
-spec fn preparation(abi:Abi, before:History, after:History) -> Seq<admission::Observation<File,Error>> {
+pub(super) closed spec fn preparation(abi:Abi, before:History, after:History) -> Seq<admission::Observation<File,Error>> {
     inspection_history(abi,after).skip(before.len() as int)
 }
 
@@ -381,7 +381,7 @@ proof fn inspection_slots<I:NativeIo>(before:&I, after:&I, cut:int)
     }
 }
 
-struct Inspect<I:NativeIo> { kernel:I, abi:Abi, begin:Ghost<int> }
+pub(super) struct Inspect<I:NativeIo> { pub(super) kernel:I, pub(super) abi:Abi, pub(super) begin:Ghost<int> }
 
 impl<I:NativeIo> admission::Inspection<File,Error> for Inspect<I> {
     type Frame = (Abi,int,History,Seq<Slots>,bool);
@@ -424,7 +424,7 @@ impl<I:NativeIo> admission::Inspection<File,Error> for Inspect<I> {
     }
 }
 
-fn admit_native<I:NativeIo>(io:&mut Inspect<I>, abi:Abi, file:&File, expected:u64)
+pub(super) fn admit_native<I:NativeIo>(io:&mut Inspect<I>, abi:Abi, file:&File, expected:u64)
     -> (r:Result<u64,admission::Rejection<Error>>)
     requires old(io).abi == abi,
     ensures final(io).abi == abi, old(io).kernel.history().is_prefix_of(final(io).kernel.history()),
@@ -1197,6 +1197,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
     }
 
     #[verifier::rlimit(20)]
+    #[verifier::spinoff_prover]
     proof fn different_publication_owners(&self,file:Owner,parent:Owner)
         requires self.retired(), publication::owner_operands(self.events()),
             self.staged == Some(file), self.parent == Some(parent),

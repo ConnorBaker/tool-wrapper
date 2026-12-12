@@ -86,7 +86,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     sed -n '62,75p' sys/process/unix/unix.rs | sed \
       -e 's/self.capture_env()/supervised_command::capture_environment::<K::EnvMap>(\&command.env,\&mut command.saw_nul)/' \
       -e 's/self.saw_nul()/command.saw_nul/' \
-      -e 's/return Err(io::const_error!(/return Err(io.invalid_command());/' \
+      -e 's/return Err(io::const_error!(/return Err(K::Error::invalid_command());/' \
       -e '/                ErrorKind::InvalidInput,/d' \
       -e '/                "nul byte found in provided data",/d' \
       -e '/^            ));$/d' \

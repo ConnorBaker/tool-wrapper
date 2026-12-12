@@ -93,42 +93,74 @@ verus! {
 }
 
 verus! {
+    // The explicit result belongs to the completed cleanup. Dropping the
+    // consumed directory afterwards has no lease and emits no diagnostic.
     #[cfg(pinned_response)]
     fn release_owner<K:ReleaseKernel+Actor>(directory:ScratchDirectory<Owner>,kernel:K,target:Target)
-        ->(r:(K,Report<i32>))
+        ->(r:(K,Report<i32>,Ghost<LeasePhase<Owner,i32>>))
         where K::Stderr: scratch_diagnostic::Formatter,
         requires directory.lease matches Some(h) && live(descriptor_view(&kernel),h), native_ready(&kernel,directory.path@),
-        ensures native_commit::retains(&kernel,&r.0),
-            descriptor_view(&r.0)==descriptor_view(&kernel).remove(directory.lease.unwrap().slot()),
+        ensures before_warning(&kernel,&r.0,directory.lease,r.2@,Some(r.1)),
             !live(descriptor_view(&r.0),directory.lease.unwrap()),
     {
         let ScratchDirectory{path,mut lease}=directory;
         let io=ScratchLease{kernel,path:path.as_slice(),target,stage:Ghost(LeasePhase::Held)};
-        let (ScratchLease{kernel,..},report)=explicit(&mut lease,io);
+        let (ScratchLease{kernel,stage,..},report)=explicit(&mut lease,io);
         let ghost released=kernel;
         let (after,cut)=drop_owner(Some(ScratchDirectory{path,lease}),kernel,target);
         assert(cut@.before==released && cut@.after==released);
-        (after,report)
+        assert(cut@.report is None && cut@.warning is None);
+        (after,report,stage)
     }
     pub(crate) type ProducerScratch = Option<ScratchDirectory<Owner>>;
 
-    pub(crate) closed spec fn holds_owner<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
+    pub(crate) closed spec fn holds_owner<K:Physical>(kernel:&K,scratch:ProducerScratch) -> bool {
         match scratch {
             Some(directory) => directory.held_lease() matches Some(owner) ==> live(descriptor_view(kernel),owner),
             None => true,
         }
     }
 
-    pub(crate) proof fn no_scratch<K:ReleaseKernel>(kernel:&K)
-        ensures holds_owner(kernel,None),
+    pub(super) proof fn handoff<K:Physical>(kernel:&K,dir:ScratchDirectory<Owner>)
+        requires !dir.path@.contains(0u8), dir.lease matches Some(owner) && live(descriptor_view(kernel),owner),
+        ensures holds_owner(kernel,Some(dir)), release_spelling(Some(dir)),
     {}
 
-    pub(crate) closed spec fn release_ready<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
-        &&& holds_owner(kernel,scratch)
-        &&& match scratch {
+    pub(crate) proof fn no_scratch<K:ReleaseKernel>(kernel:&K)
+        ensures release_ready(kernel,None),
+    {}
+
+    pub(crate) open spec fn owner_slot_live<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
+        match scratch {
+            Some(dir) => dir.held_file() matches Some(file) ==> cleanup::owns_lease(
+                native_directory::descriptors(native_commit::current_slots(kernel)),file.slot(),file.description()),
+            None => true,
+        }
+    }
+
+    pub(crate) proof fn owner_slot<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch)
+        requires holds_owner(kernel,scratch),
+        ensures owner_slot_live(kernel,scratch),
+    { kernel.slots_at_current_cut(); }
+
+    pub(crate) proof fn owner_retained<K:ReleaseKernel>(before:&K,after:&K,scratch:ProducerScratch)
+        requires holds_owner(before,scratch), owner_slot_live(after,scratch),
+        ensures holds_owner(after,scratch),
+    { after.slots_at_current_cut(); }
+
+    pub(crate) open spec fn release_spelling(scratch:ProducerScratch) -> bool {
+        scratch matches Some(dir) ==> dir.held_lease() is Some ==> !dir.path_bytes().contains(0u8)
+    }
+
+    pub(crate) closed spec fn release_layout<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
+        match scratch {
             Some(directory) => (directory.held_lease() is Some) ==> native_ready(kernel,directory.path@),
             None => true,
         }
+    }
+
+    pub(crate) open spec fn release_ready<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
+        holds_owner(kernel,scratch) && release_layout(kernel,scratch)
     }
 
     #[cfg(pinned_response)]

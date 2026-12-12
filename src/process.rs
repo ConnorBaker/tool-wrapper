@@ -889,7 +889,6 @@ impl LinuxStop {
 
 impl signals::StopIo for LinuxStop {
     type Action = libc::sigaction;
-    type Error = i32;
 
     fn install_default(&mut self) -> Result<Self::Action, i32> {
         // SAFETY: The initialized buffers are disjoint and the signal is catchable.

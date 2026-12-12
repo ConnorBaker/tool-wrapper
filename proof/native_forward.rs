@@ -104,7 +104,8 @@ pub(super) fn errno(raw: u16) -> i32 {
     include!(concat!(env!("RUSTIX_FORWARD"), "/errno.rs"))
 }
 
-#[verus_spec(r => requires valid_reply(raw), ensures r == reply(raw), (r is Ok) == (raw == 0),)]
+#[verus_spec(r => requires valid_reply(raw), ensures r == reply(raw), (r is Ok) == (raw == 0),
+    crate::native_commit::unit_reply(r) == crate::native_commit::unit_word(raw),)]
 pub(super) fn decode(raw: i64) -> Result<(), i32> {
     include!(concat!(env!("RUSTIX_FORWARD"), "/reply.rs"))
 }

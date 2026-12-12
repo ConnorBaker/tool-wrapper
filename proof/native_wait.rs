@@ -29,6 +29,7 @@ verus! {
 
     impl WaitError for Error {
         closed spec fn fault(reason: InvalidWait) -> Self { Self::Invalid(reason) }
+        open spec fn os(errno: i32) -> Self { Self::Os(errno) }
         fn invalid(reason: InvalidWait) -> Self { Self::Invalid(reason) }
     }
 
@@ -47,14 +48,14 @@ verus! {
         &&& child::decoded(status.0) == Some(Child::Exited(status))
     }
 
-    pub(super) closed spec fn receipt(a: Attempt) -> Reply<i32> {
+    pub(super) open spec fn receipt(a: Attempt) -> Reply<i32> {
         if a.raw < 0 { Err((-a.raw) as i32) }
         else if a.raw == 0 { Ok(None) }
         else { Ok(Some((a.raw as i32, a.status->Some_0))) }
     }
 
-    pub(super) closed spec fn as_error(r: Reply<i32>) -> Reply<Error> {
-        match r { Ok(value) => Ok(value), Err(errno) => Err(Error::Os(errno)) }
+    pub(super) open spec fn as_error(r: Reply<i32>) -> Reply<Error> {
+        crate::supervision::from_os(r)
     }
 
     pub(super) closed spec fn sample(before: Schedule, after: Schedule, a: Attempt) -> bool {
@@ -162,15 +163,40 @@ fn waitpid<I: Kernel>(io: &mut I, pid: Option<i32>, waitopts: u32) -> Reply<i32>
 }
 
 verus! {
-    proof fn order(a: Schedule, b: Schedule, c: Schedule)
-        requires wake::undrained(a,b), wake::undrained(b,c),
-        ensures wake::undrained(a,c),
-    {}
+    proof fn carry(start:Seq<Observation>, before:Seq<Observation>, log:Seq<Observation>, owner:(int,i32))
+        requires wake::prefix(start,before), retiring(start,before,owner,before.len() as int),
+            complete(before,log,owner,0),
+        ensures wake::prefix(start,log), start.len() < log.len(), retiring(start,log,owner,log.len()-1),
+    {
+        wake::prefix_transitive(start,before,log);
+        assert forall|i:int| start.len() <= i < log.len()-1 implies (#[trigger] log[i] matches Observation::Wait(a)
+            && a.owner == owner && a.flags == 0 && continues(a)) by {
+            if i < before.len() { assert(before[i] == log[i]); }
+        }
+    }
 
     proof fn finish(boot: Schedule, begin: Schedule, end: Schedule, a: Attempt)
         requires wake::undrained(boot,begin), wake::undrained(begin,end), sample(begin,end,a),
         ensures sample(boot,end,a), wait_timing(boot,end,child::interpreted(a.owner.1, as_error(receipt(a)))),
-    { order(boot,begin,end); }
+    { wake::undrained_chain(boot,begin,end); }
+
+    // A blocking reap may retry an interruption or pass over a status
+    // other than an exit. It may never skip its first terminal word or error.
+    spec fn continues(a: Attempt) -> bool {
+        a.raw == -(EINTR as i64) || a.raw == a.owner.1 &&
+            (a.status matches Some(word) && (child::decoded(word) matches Some(state) && !(state is Exited)))
+    }
+
+    spec fn retiring(prior: Seq<Observation>, log: Seq<Observation>, owner: (int,i32), end: int) -> bool {
+        forall|i:int| prior.len() <= i < end ==> (#[trigger] log[i] matches Observation::Wait(a)
+            && a.owner == owner && a.flags == 0 && continues(a))
+    }
+
+    pub(super) closed spec fn reaping(prior: Seq<Observation>, log: Seq<Observation>, owner: (int,i32)) -> bool {
+        &&& wake::prefix(prior,log) && prior.len() < log.len()
+        &&& retiring(prior,log,owner,log.len()-1)
+        &&& log.last() matches Observation::Wait(a) && a.owner == owner && a.flags == 0 && !continues(a)
+    }
 
     pub(super) closed spec fn complete(prior: Seq<Observation>, log: Seq<Observation>, owner: (int,i32), flags: u32) -> bool {
         &&& log.len() > prior.len()
@@ -211,7 +237,7 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
         let observed = waitpid(io, pid, flags);
         proof! {
             let log = io.chronology();
-            order(boot, start, io.schedule());
+            wake::undrained_chain(boot, start, io.schedule());
             finish(boot, start, io.schedule(), last_wait(log));
             assert(log.len() == prior.len() + 1);
             assert(log.drop_last() =~= prior);
@@ -251,6 +277,7 @@ fn retry_on_intr<I: Kernel>(io: &mut I, pid: Option<i32>, flags: u32) -> Reply<i
             let last = last_wait(final(io).chronology());
             &&& last.owner == old(io).owner() && last.flags == FLAGS
             &&& r is Ok ==> last.raw >= 0
+            &&& last.raw > 0 ==> last.raw == old(io).owner().1 && last.status is Some
             &&& child::interpreted(old(io).owner().1,r) matches Ok(Child::Stopped(signal)) ==>
                 last.raw == old(io).owner().1 && (last.status matches Some(word)
                     && child::decoded(word) == Some(Child::Stopped(signal)))
@@ -294,6 +321,7 @@ pub(super) fn cleanup_probe<I: Kernel>(
         final(io).chronology().last() is Wait,
         last_wait(final(io).chronology()).owner == old(io).owner(),
         last_wait(final(io).chronology()).flags == 0,
+        reaping(old(io).chronology(),final(io).chronology(),old(io).owner()),
         r matches Ok(status) ==> status == old(io).schedule().terminal
             && final(io).schedule().now >= old(io).schedule().waitable_at
             && consumed(last_wait(final(io).chronology()),old(io).owner(),0,status),
@@ -308,11 +336,17 @@ pub(super) fn cleanup_reap<I: Kernel>(
     #[verus_spec(
         invariant io.owner().1 > 0, io.owner() == old(io).owner(), pid == io.owner().1,
             boot == old(io).schedule(), start == old(io).chronology(),
+            retiring(start,io.chronology(),io.owner(),io.chronology().len() as int),
             wake::undrained(boot,io.schedule()), wake::prefix(start,io.chronology()), wake::same_configuration(old(io),io),
         decreases io.schedule().to_exit(),
     )]
     loop {
         proof_decl! { let ghost before = io.schedule(); let ghost prior = io.chronology(); }
         include!(concat!(env!("RUSTIX_WAIT"), "/cleanup-loop.rs"));
+        proof! {
+            let log = io.chronology();
+            assert(log[log.len()-1] == log.last());
+            assert(continues(last_wait(log)));
+        }
     }
 }

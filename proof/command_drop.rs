@@ -1,9 +1,12 @@
 //! Destruction of the pinned Rust command's initialized callback array.
 
-use crate::inheritance::{self, Calls, DescriptorFlags, DescriptorTable};
+use crate::inheritance::{self, Calls, DescriptorFlags, DescriptorTable, HookTarget};
+use crate::native_arc::strong;
 use crate::native_commit::{self, Abi, Call, Observations, Reply, current_slots, retain, retains};
 use crate::native_direct_output::close_call;
-use crate::native_pipes::{self, Command, CommandHook, FileDesc, Lease, Stdio};
+use crate::native_pipes::{
+    self, Command, CommandHook, FileDesc, Lease, Stdio, retired_stdio, retired_stream,
+};
 use crate::native_wait::Error;
 use crate::public_exec::installed_drop;
 use crate::response_stage::{LinuxFlags, SetFd};
@@ -75,26 +78,201 @@ pub(super) closed spec fn complete(hooks:Seq<CommandHook>, trace:Seq<Receipt>,
     &&& final_table == if trace.len() == 0 { initial } else { trace.last().2 }
 }
 
+// Count references that have not yet reached the ordered slice drop.
+// The same slot in two hooks or twice in one hook counts twice.
+pub(super) open spec fn owners(hook:CommandHook) -> Seq<Arc<Lease>> {
+    match hook { CommandHook::Lease(h) => h.owners(), _ => Seq::empty() }
+}
+
+pub(super) closed spec fn pending(hooks:Seq<CommandHook>,i:int,slot:u32) -> nat
+    decreases hooks.len()-i,
+{
+    if i < 0 || i >= hooks.len() { 0 }
+    else { strong(owners(hooks[i]),slot) + pending(hooks,i+1,slot) }
+}
+
+// The runtime supplies the count at the atomic decrement. The command
+// accounts for the entire undropped suffix. Outside references may vary
+// between calls. Only their continued presence or absence matters here.
+pub(super) open spec fn accounted(hooks:Seq<CommandHook>,trace:Seq<Receipt>,slot:u32,shared:bool) -> bool {
+    forall|i:int,j:int| 0 <= i < hooks.len() && 0 <= j < owners(hooks[i]).len()
+        && (#[trigger] owners(hooks[i])[j]).slot() == slot ==> {
+        let local = strong(owners(hooks[i]).skip(j),slot) + pending(hooks,i+1,slot);
+        let prior = trace[i].1->Lease_2[j];
+        if shared { prior > local } else { prior == local }
+    }
+}
+
+proof fn last_in_slice(batch:Seq<Arc<Lease>>,priors:Seq<usize>,slot:u32,shared:bool,later:nat,k:int)
+    requires 0 <= k <= batch.len(), priors.len()==batch.len(),
+        forall|j:int| 0<=j<batch.len() && (#[trigger] batch[j]).slot()==slot ==> {
+            let local=strong(batch.skip(j),slot)+later;
+            if shared {priors[j] > local} else {priors[j]==local}
+        },
+    ensures (exists|j:int| k <= j < batch.len() && (#[trigger] batch[j]).slot()==slot && priors[j]==1)
+        <==> (!shared && later==0 && strong(batch.skip(k),slot)>0),
+    decreases batch.len()-k,
+{
+    if k == batch.len() {
+        assert(batch.skip(k) =~= Seq::empty());
+    } else {
+        last_in_slice(batch,priors,slot,shared,later,k+1);
+        let head=seq![batch[k]];
+        let tail=batch.skip(k+1);
+        assert(batch.skip(k) =~= head + tail);
+        crate::native_arc::occurrences(head,tail,slot);
+        crate::native_arc::one(batch[k],slot);
+        let now = batch[k].slot()==slot && priors[k]==1;
+        let next = exists|j:int| k+1<=j<batch.len() && (#[trigger] batch[j]).slot()==slot && priors[j]==1;
+        assert((exists|j:int| k<=j<batch.len() && (#[trigger] batch[j]).slot()==slot && priors[j]==1)
+            <==> (now || next)) by {
+            if now { assert(batch[k].slot()==slot); }
+            if next {
+                let j=choose|j:int| k+1<=j<batch.len() && (#[trigger] batch[j]).slot()==slot && priors[j]==1;
+                assert(k<=j && batch[j].slot()==slot);
+            }
+        }
+    }
+}
+
+pub(super) open spec fn binding(table:DescriptorTable,slot:u32) -> Option<int> {
+    if table.contains_key(slot) { Some(table[slot].description) } else { None }
+}
+
+pub(super) closed spec fn caller_preserves(trace:Seq<Receipt>,slot:u32) -> bool {
+    forall|i:int| 0<=i<trace.len() && (#[trigger] trace[i]).1 is Caller
+        ==> binding(trace[i].0,slot)==binding(trace[i].2,slot)
+}
+
+// Before the last local occurrence the slot is still held, even if a
+// previous hook released this same slot. Flags can change independently.
+proof fn disposition(hooks:Seq<CommandHook>,trace:Seq<Receipt>,start:DescriptorTable,finish:DescriptorTable,
+    slot:u32,shared:bool,i:int)
+    requires complete(hooks,trace,start,finish), 0<=i<=trace.len(),
+        caller_preserves(trace,slot), accounted(hooks,trace,slot,shared),
+    ensures pending(hooks,0,slot)>=pending(hooks,i,slot),
+        binding(if i==0 {start} else {trace[i-1].2},slot)==
+        if shared || pending(hooks,0,slot)==0 || pending(hooks,i,slot)>0 {binding(start,slot)} else {None},
+    decreases i,
+{
+    if i>0 {
+        let k=i-1;
+        disposition(hooks,trace,start,finish,slot,shared,k);
+        let step=trace[k];
+        let batch=owners(hooks[k]);
+        let remaining=pending(hooks,i,slot);
+        assert(pending(hooks,k,slot)==strong(batch,slot)+remaining);
+        if let CommandHook::Lease(hook)=hooks[k] {
+            let marked=step.1->Lease_1;
+            let priors=step.1->Lease_2;
+            assert(binding(step.0,slot)==binding(marked,slot));
+            assert(retired(batch,priors,marked,step.2));
+            last_in_slice(batch,priors,slot,shared,remaining,0);
+            assert(batch.skip(0) =~= batch);
+            assert(final_occurrence(batch,priors,slot) <==>
+                !shared && remaining==0 && strong(batch,slot)>0);
+        } else {
+            assert(batch.len()==0);
+            assert(strong(batch,slot)==0);
+            assert(binding(step.0,slot)==binding(step.2,slot));
+        }
+    }
+}
+
+// Apply this to the actual command destruction trace on any returning path.
+pub(super) proof fn lifetime(command:&Command, trace:Seq<Receipt>, before:DescriptorTable,
+    retired_table:DescriptorTable,after:DescriptorTable,slot:u32,shared:bool)
+    requires complete(command.hooks@,trace,before,retired_table),
+        after==native_pipes::retire_configured_stdio(retired_table,command),
+        caller_preserves(trace,slot), accounted(command.hooks@,trace,slot,shared),
+        !retired_stdio(command).contains(slot),
+    ensures if shared || pending(command.hooks@,0,slot)==0 {
+        binding(before,slot)==binding(after,slot)
+    } else { !after.contains_key(slot) },
+{
+    disposition(command.hooks@,trace,before,retired_table,slot,shared,trace.len() as int);
+    if let Some(Stdio::Fd(f))=command.stdin { assert(retired_stdio(command)[0]==f.owned_slot()); }
+    if let Some(Stdio::Fd(f))=command.stdout {
+        assert(retired_stdio(command)[retired_stream(command.stdin).len() as int]==f.owned_slot());
+    }
+    if let Some(Stdio::Fd(f))=command.stderr { assert(retired_stdio(command).last()==f.owned_slot()); }
+    assert(pending(command.hooks@,trace.len() as int,slot)==0);
+}
+
+// A separate Rust owner cannot already be an owned stream or lease
+// captured in the command. Only the copy is installed on successful dup.
+pub(super) open spec fn apart(command:&Command,slot:u32) -> bool {
+    &&& !retired_stdio(command).contains(slot)
+    &&& forall|i:int| 0 <= i < command.captures().len()
+        ==> !inheritance::captured(#[trigger] command.captures()[i],slot)
+}
+
+pub(super) proof fn original_survives<M,E>(
+    before:DescriptorTable, original:&Command, command:&Command, lease:Lease, stage:crate::launch::Stage<M,E>,
+    retiring:DescriptorTable, trace:Seq<Receipt>, retired_table:DescriptorTable, after:DescriptorTable,
+)
+    requires apart(original,lease.slot()), original.stdio()==command.stdio(),
+        crate::launch::placement(before,retiring,original,command,Some(lease),stage),
+        complete(command.hooks@,trace,retiring,retired_table), caller_preserves(trace,lease.slot()),
+        after==native_pipes::retire_configured_stdio(retired_table,command),
+    ensures binding(before,lease.slot())==binding(after,lease.slot()),
+{
+    let slot=lease.slot();
+    native_pipes::same_stream_owners(original,command);
+    let batches=command.captures();
+    assert forall|i:int| 0 <= i < batches.len() implies !inheritance::captured(#[trigger] batches[i],slot) by {
+        if i < original.captures().len() {
+            assert(batches[i] == original.captures()[i]);
+        } else {
+            assert(batches[i]==batches.last());
+            assert(batches[i][0].slot()!=slot);
+        }
+    }
+    let hooks=command.hooks@;
+    assert forall|i:int,j:int| 0 <= i < hooks.len() && 0 <= j < owners(hooks[i]).len()
+        implies (#[trigger] owners(hooks[i])[j]).slot()!=slot by {
+        command.lease_batch(i);
+        let k=choose|k:int| 0 <= k < batches.len() && batches[k]==owners(hooks[i]);
+        assert(batches[k][j]==owners(hooks[i])[j]);
+    }
+    assert(accounted(hooks,trace,slot,true));
+    lifetime(command,trace,retiring,retired_table,after,slot,true);
+}
+
 #[cfg(target_arch = "aarch64")]
 const ABI: Abi = Abi::Arm;
 #[cfg(target_arch = "x86_64")]
 const ABI: Abi = Abi::X86;
 
-// OwnedFd closes its original slot once and discards the reply.
-pub(super) closed spec fn closed_owner<K:Observations + ?Sized>(before:&K,after:&K,fd:u32,description:int) -> bool {
+// Even an invalid close has a trace. The call cannot establish ownership.
+pub(super) closed spec fn close_attempt<K:Observations + ?Sized>(before:&K,after:&K,fd:u32) -> bool {
     let reply = after.history().last().1;
-    &&& fd <= i32::MAX as u32 && native_commit::borrowed(current_slots(before),fd as i32,description)
     &&& (reply == Reply::Done || (reply matches Reply::Error(errno) && 0 < errno <= 4095))
     &&& after.history() == before.history().push((close_call(ABI,fd as i32),reply))
     &&& native_commit::carrying_close(before,after,fd as i32,reply)
 }
 
+pub(super) closed spec fn closed_owner<K:Observations + ?Sized>(before:&K,after:&K,fd:u32,description:int) -> bool {
+    &&& fd <= i32::MAX as u32 && native_commit::borrowed(current_slots(before),fd as i32,description)
+    &&& close_attempt(before,after,fd)
+}
+
+pub(super) open spec fn respected<K:Runtime>(trace:Seq<Receipt>) -> bool {
+    forall|slot:u32| #[trigger] K::borrowed(slot) ==> caller_preserves(trace,slot)
+}
+
 pub(super) trait Runtime: SetFd<Lease,FlagFrame=Seq<u32>> {
+    // Other owners live throughout this invocation. Only a caller-supplied
+    // destructor needs an external non-interference contract.
+    spec fn borrowed(slot:u32) -> bool;
+
     // Destructor effects of a caller-supplied stable trait-object identity.
     // A stop observes transfer before the initialized suffix can resume.
     // The current descriptor map is observed here, after the opaque effect.
     fn drop_caller(&mut self, key:Ghost<int>) -> (stop:Option<Stop>)
-        ensures final(self).pid() == old(self).pid(), final(self).changes() == old(self).changes(),
+        ensures forall|slot:u32| #[trigger] Self::borrowed(slot)
+                ==> binding(old(self).table(),slot)==binding(final(self).table(),slot),
+            final(self).pid() == old(self).pid(),
             final(self).flag_frame() == old(self).flag_frame(),
             native_commit::carries_slots(old(self),final(self)),
             final(self).history() == old(self).history().push((Call::CallerDropped(key@,stop is None),Reply::Done)),
@@ -115,7 +293,7 @@ pub(super) trait Runtime: SetFd<Lease,FlagFrame=Seq<u32>> {
     fn fetch_release(&mut self, owner:&Arc<Lease>, amount:usize) -> (prior:usize)
         requires amount == 1,
         ensures prior > 0, final(self).table() == old(self).table(),
-            final(self).pid() == old(self).pid(), final(self).changes() == old(self).changes(),
+            final(self).pid() == old(self).pid(),
             final(self).flag_frame() == old(self).flag_frame(),
             native_commit::unchanged_history(old(self),final(self)),
         no_unwind;
@@ -123,36 +301,39 @@ pub(super) trait Runtime: SetFd<Lease,FlagFrame=Seq<u32>> {
     fn acquire_last(&mut self, owner:&Arc<Lease>, prior:usize)
         requires prior == 1,
         ensures final(self).table() == old(self).table(),
-            final(self).pid() == old(self).pid(), final(self).changes() == old(self).changes(),
+            final(self).pid() == old(self).pid(),
             final(self).flag_frame() == old(self).flag_frame(),
             native_commit::unchanged_history(old(self),final(self)),
         no_unwind;
 
-    // Rust I/O ownership keeps the original binding live through this call.
-    // The final owned File consumes its numeric slot on Linux release.
+    // Linux supplies the actual close reply at the last strong drop.
     fn drop_file(&mut self, owner:&Arc<Lease>, prior:usize)
         requires prior == 1,
-        ensures closed_owner(old(self),final(self),owner.slot(),owner.description()),
+        ensures close_attempt(old(self),final(self),owner.slot()),
             final(self).table() == old(self).table().remove(owner.slot()),
-            final(self).pid() == old(self).pid(), final(self).changes() == old(self).changes(),
+            final(self).pid() == old(self).pid(),
             final(self).flag_frame() == old(self).flag_frame(),
         no_unwind;
 
     fn drop_stdio(&mut self,file:FileDesc)
-        ensures closed_owner(old(self),final(self),file.owned_slot(),file.owned_description()),
+        ensures close_attempt(old(self),final(self),file.owned_slot()),
             final(self).table() == old(self).table().remove(file.owned_slot()),
             final(self).flag_frame() == old(self).flag_frame().push(file.owned_slot()),
-            final(self).pid() == old(self).pid(), final(self).changes() == old(self).changes(),
+            final(self).pid() == old(self).pid(),
         no_unwind;
 }
 
 fn release_one<K:Runtime>(io:&mut K,owner:&Arc<Lease>) -> (prior:usize)
     ensures prior > 0,
-        if prior == 1 { closed_owner(old(io),final(io),owner.slot(),owner.description()) }
+        if prior == 1 {
+            &&& close_attempt(old(io),final(io),owner.slot())
+            &&& owner.slot() <= i32::MAX && native_commit::borrowed(current_slots(old(io)),owner.slot() as i32,owner.description())
+                ==> closed_owner(old(io),final(io),owner.slot(),owner.description())
+        }
         else { native_commit::unchanged_history(old(io),final(io)) },
         retains(old(io),final(io)),
         final(io).table() == if prior == 1 { old(io).table().remove(owner.slot()) } else { old(io).table() },
-        final(io).pid() == old(io).pid(), final(io).changes() == old(io).changes(),
+        final(io).pid() == old(io).pid(),
         final(io).flag_frame() == old(io).flag_frame(),
     no_unwind
 {
@@ -191,7 +372,7 @@ proof fn summarize(owners:Seq<Arc<Lease>>,log:Seq<usize>,owner:Arc<Lease>,prior:
 fn release_arcs<K:Runtime>(io:&mut K, owners:&[Arc<Lease>]) -> (r:Ghost<Seq<usize>>)
     ensures retired(owners@,r@,old(io).table(),final(io).table()),
         retains(old(io),final(io)),
-        final(io).pid() == old(io).pid(), final(io).changes() == old(io).changes(),
+        final(io).pid() == old(io).pid(),
         final(io).flag_frame() == old(io).flag_frame(),
     no_unwind
 {
@@ -207,7 +388,7 @@ fn release_arcs<K:Runtime>(io:&mut K, owners:&[Arc<Lease>]) -> (r:Ghost<Seq<usiz
     while i < owners.len()
         invariant i <= owners.len(), retired(owners@.take(i as int),status,initial,io.table()),
             retains(old(io),io),
-            io.pid() == old(io).pid(), io.changes() == old(io).changes(),
+            io.pid() == old(io).pid(),
             io.flag_frame() == old(io).flag_frame(),
         decreases owners.len() - i,
     {
@@ -229,6 +410,8 @@ fn release_arcs<K:Runtime>(io:&mut K, owners:&[Arc<Lease>]) -> (r:Ghost<Seq<usiz
 fn drop_box<K:Runtime>(flags:&mut LinuxFlags<K,Lease>, entry:&mut CommandHook)
     -> (r:(Ghost<Receipt>,Option<Stop>))
     ensures r.0@.0 == old(flags).table(), r.0@.2 == final(flags).table(),
+        r.0@.1 is Caller ==> (forall|slot:u32| #[trigger] K::borrowed(slot)
+            ==> binding(r.0@.0,slot)==binding(r.0@.2,slot)),
         callback(*old(entry),r.0@), final(flags).0.pid() == old(flags).0.pid(),
         retains(&old(flags).0,&final(flags).0),
         r.1 is Some ==> *old(entry) is Caller, stopped(r.0@) == r.1,
@@ -283,7 +466,7 @@ proof fn append_receipt(hooks:Seq<CommandHook>, trace:Seq<Receipt>, receipt:Rece
 fn drop_slice<K:Runtime>(flags:&mut LinuxFlags<K,Lease>, hooks:&mut Vec<CommandHook>, count:usize,
     owner:Ghost<Command>) -> (trace:Ghost<Seq<Receipt>>)
     requires count <= old(hooks).len(), owner@.hooks@ == old(hooks)@,
-    ensures complete(old(hooks)@.take(count as int),trace@,old(flags).table(),final(flags).table()),
+    ensures respected::<K>(trace@), complete(old(hooks)@.take(count as int),trace@,old(flags).table(),final(flags).table()),
         retains(&old(flags).0,&final(flags).0),
         final(flags).0.pid() == old(flags).0.pid(),
         final(flags).0.flag_frame() == old(flags).0.flag_frame(),
@@ -295,7 +478,7 @@ fn drop_slice<K:Runtime>(flags:&mut LinuxFlags<K,Lease>, hooks:&mut Vec<CommandH
     while i < count
         invariant i <= count <= hooks.len(), hooks@.len() == snapshot.len(), owner@.hooks@ == snapshot,
             forall|j:int| i <= j < hooks@.len() ==> #[trigger] hooks@[j] == snapshot[j],
-            complete(snapshot.take(i as int),result,initial,flags.table()),
+            respected::<K>(result), complete(snapshot.take(i as int),result,initial,flags.table()),
             retains(&old(flags).0,&flags.0),
             flags.0.pid() == old(flags).0.pid(),
             flags.0.flag_frame() == old(flags).0.flag_frame(),
@@ -316,6 +499,12 @@ fn drop_slice<K:Runtime>(flags:&mut LinuxFlags<K,Lease>, hooks:&mut Vec<CommandH
         proof {
             retain(&old(flags).0,&prefix,&flags.0);
             append_receipt(snapshot,result,prior@,initial,i as int);
+            assert forall|slot:u32| #[trigger] K::borrowed(slot) implies caller_preserves(result.push(prior@),slot) by {
+                assert forall|j:int| 0<=j<result.push(prior@).len() && (#[trigger] result.push(prior@)[j]).1 is Caller implies
+                    binding(result.push(prior@)[j].0,slot)==binding(result.push(prior@)[j].2,slot) by {
+                    if j < result.len() { assert(result.push(prior@)[j]==result[j]); }
+                }
+            }
             result = result.push(prior@);
         }
         i += 1;
@@ -323,19 +512,16 @@ fn drop_slice<K:Runtime>(flags:&mut LinuxFlags<K,Lease>, hooks:&mut Vec<CommandH
     Ghost(result)
 }
 
-spec fn retired_stream(stream:Option<Stdio>) -> Seq<u32> {
-    if let Some(Stdio::Fd(file)) = stream { seq![file.owned_slot()] } else { Seq::empty() }
-}
-
-pub(super) closed spec fn retired_stdio(command:&Command) -> Seq<u32> {
-    retired_stream(command.stdin) + retired_stream(command.stdout) + retired_stream(command.stderr)
-}
-
 fn drop_stream<K:Runtime>(kernel:&mut K, stream:Option<Stdio>)
     ensures final(kernel).pid() == old(kernel).pid(),
         retains(old(kernel),final(kernel)),
         final(kernel).table() == native_pipes::retire_configured_stream(old(kernel).table(),stream),
         final(kernel).flag_frame() == old(kernel).flag_frame() + retired_stream(stream),
+        stream matches Some(Stdio::Fd(file)) ==> {
+            &&& close_attempt(old(kernel),final(kernel),file.owned_slot())
+            &&& file.owned_slot() <= i32::MAX && native_commit::borrowed(current_slots(old(kernel)),file.owned_slot() as i32,file.owned_description())
+                ==> closed_owner(old(kernel),final(kernel),file.owned_slot(),file.owned_description())
+        },
 {
     if let Some(Stdio::Fd(file)) = stream {
         kernel.drop_stdio(file);
@@ -344,7 +530,7 @@ fn drop_stream<K:Runtime>(kernel:&mut K, stream:Option<Stdio>)
 
 pub(super) fn release<K:Runtime>(kernel:K, mut command:Command)
     -> (r:(K,Ghost<(Seq<Receipt>,DescriptorTable)>))
-    ensures complete(command.hooks@,r.1@.0,kernel.table(),r.1@.1),
+    ensures respected::<K>(r.1@.0), complete(command.hooks@,r.1@.0,kernel.table(),r.1@.1),
         retains(&kernel,&r.0),
         r.0.table() == native_pipes::retire_configured_stdio(r.1@.1,&command),
         r.0.pid() == kernel.pid(), r.0.flag_frame() == kernel.flag_frame() + retired_stdio(&command),

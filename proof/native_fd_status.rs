@@ -5,7 +5,7 @@ use crate::{
     native_directory_stat::{self as legacy, AT_EMPTY_PATH, BlockStat},
     native_fcntl::Target,
     native_fdopendir::State,
-    native_metadata::Stat,
+    native_metadata::{self, Stat},
     native_path_status::{self as path},
 };
 use vstd::prelude::*;
@@ -58,8 +58,10 @@ pub(super) fn fstat<K:Kernel>(io:&mut K,target:Target,input:i32)
     -> (r:(Result<Stat,i32>,Ghost<Receipt>))
     requires has_slot(old(io).slots(),input),
     ensures path::preserved(old(io),final(io)),
+        r.0 matches Ok(info) ==> native_metadata::matches(old(io),input,info),
         observed(target,old(io).linked(),input,r.1@,r.0),
 {
+    proof { old(io).slots_at_current_cut(); }
     let ghost link=io.linked();
     let ghost mut extended=Seq::empty();
     include!(concat!(env!("NATIVE_PATH_STATUS"), "/rust-file-attr.rs"))

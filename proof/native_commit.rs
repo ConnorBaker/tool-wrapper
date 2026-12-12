@@ -53,6 +53,7 @@ pub(super) enum Call {
     BuilderReturned(Seq<u8>, bool),
     UnusedBuilderDropped,
     CallerDropped(int, bool),
+    EditorReturned(nat),
 }
 
 pub(super) enum Reply { Opened(i32), PipeEnds(i32,i32), SocketPair(i32,i32), ProcessGroup(i32), Done, Error(i32), Metadata(Stat), Flags(u32) }
@@ -116,6 +117,11 @@ fn std_unit(raw: i64) -> (r: Result<(),i32>)
 }
 
 pub(super) trait Observations {
+    // A description identifies one open lifetime. Reopening the same inode
+    // can create a new description. Reusing an integer descriptor can
+    // select a different inode.
+    spec fn inode(description:int) -> crate::file_identity::FileIdentity;
+
     spec fn history(&self) -> Seq<(Call,Reply)>;
     // The Linux table at a prefix of this same observation history.
     spec fn slots_at(&self, cut:int) -> Slots;

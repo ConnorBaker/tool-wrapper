@@ -3,7 +3,7 @@
 use super::child::{self, Child, WaitError, WaitStatus};
 use super::supervision::DirectChild;
 #[cfg(verus_keep_ghost)]
-use super::supervision::{Observations, Phase};
+use super::supervision::{self, Admission, Observations, Phase};
 #[cfg(verus_keep_ghost)]
 use super::wake;
 #[cfg(verus_keep_ghost)]
@@ -27,6 +27,48 @@ pub enum ChildCleanup<E> {
 pub(super) type Completed<E> = Result<WaitStatus, (E, ChildCleanup<E>)>;
 
 verus! {
+    pub(super) open spec fn probe_result<E: WaitError>(admission: Admission, log: Seq<wake::Observation>,
+        result: Result<Option<WaitStatus>,E>,
+    ) -> bool {
+        let attempt = crate::native_wait::last_wait(log);
+        let observed = child::interpreted(admission.pid,supervision::from_os(crate::native_wait::receipt(attempt)));
+        &&& supervision::observed_wait(admission,log,1,observed)
+        &&& result == match observed {
+            Ok(Child::Exited(status)) => Ok(Some(status)),
+            Ok(_) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) open spec fn cleanup<E: WaitError>(admission: Admission, prior: Seq<wake::Observation>,
+        log: Seq<wake::Observation>, primary: E, report: ChildCleanup<E>,
+    ) -> bool {
+        if primary == E::os(10) { log == prior && report is OwnershipLost }
+        else {
+            let probe = prior.push(log[prior.len() as int]);
+            let kill = probe.push(log[probe.len() as int]);
+            &&& wake::prefix(prior,log) && prior.len() < log.len()
+            &&& if log == probe {
+                match report {
+                    ChildCleanup::ProbeFailed(e) => probe_result(admission,probe,Err(e)),
+                    ChildCleanup::Reaped(status) => probe_result::<E>(admission,probe,Ok(Some(status))),
+                    _ => false,
+                }
+            } else {
+                &&& probe_result::<E>(admission,probe,Ok(None))
+                &&& crate::native_forward::attempted(kill,probe,admission.pid,9)
+                &&& match supervision::from_os(crate::native_forward::reply(kill.last()->Kill_0.raw)) {
+                    Err(e) if e != E::os(3) => log == kill && report == ChildCleanup::KillFailed(e),
+                    _ => crate::native_wait::reaping(kill,log,(admission.handle,admission.pid)) && match report {
+                        ChildCleanup::WaitFailed(e) => supervision::observed_wait(admission,log,0,Err(e)),
+                        ChildCleanup::Reaped(status) => supervision::observed_wait::<E>(admission,log,0,Ok(Child::Exited(status))),
+                        _ => false,
+                    },
+                }
+            }
+        }
+    }
+
     pub(super) open spec fn completed<C: DirectChild>(phase: Phase<C::Error>) -> Option<Completed<C::Error>> {
         match phase {
             Phase::Reaped(status) => Some(Ok(status)),
@@ -90,6 +132,7 @@ pub(super) fn after_wait<E>(observed: Result<WaitStatus, E>) -> ChildCleanup<E> 
         C::lost(*error) ==> final(child).chronology() == old(child).chronology(),
         r matches ChildCleanup::Reaped(status) ==> status == old(child).schedule().terminal
             && final(child).schedule().now >= old(child).schedule().waitable_at,
+        cleanup(old(child).state().admission,old(child).chronology(),final(child).chronology(),*error,r),
         completed::<C>(final(child).state().phase) == Some(Err((*error,r))),
         final(child).state() == (Observations { phase: final(child).state().phase, ..old(child).state() }),
 ))]
@@ -105,6 +148,9 @@ pub(super) fn finish<C: DirectChild>(child: &mut C, error: &C::Error) -> ChildCl
     proof! {
         wake::undrained_chain(old(child).schedule(),after_probe,child.schedule());
         wake::prefix_transitive(old(child).chronology(),probe_trace,child.chronology());
+        let log = child.chronology();
+        assert(probe_trace == old(child).chronology().push(log[old(child).chronology().len() as int]));
+        assert(log =~= probe_trace.push(log[probe_trace.len() as int]));
     }
     match killed {
         Err(error) if !C::no_such_process(&error) => return ChildCleanup::KillFailed(error),
@@ -115,6 +161,9 @@ pub(super) fn finish<C: DirectChild>(child: &mut C, error: &C::Error) -> ChildCl
     proof! {
         wake::undrained_chain(old(child).schedule(),after_kill,child.schedule());
         wake::prefix_transitive(old(child).chronology(),kill_trace,child.chronology());
+        let log = child.chronology();
+        assert(probe_trace == old(child).chronology().push(log[old(child).chronology().len() as int]));
+        assert(kill_trace == probe_trace.push(log[probe_trace.len() as int]));
     }
     after_wait(waited)
 }

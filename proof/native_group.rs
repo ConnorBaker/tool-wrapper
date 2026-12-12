@@ -220,18 +220,34 @@ proof fn decision_cut<K:Observed>(before:&K, closed:&K, after:&K, open:int, fd:i
     assert(after.history().take(open) =~= closed.history().take(open));
 }
 
+pub(super) type Assignment = (i32,i32,Result<(),i32>);
+
+// An omitted request has no effect. Otherwise the command observes
+// the one setpgid reply, even when the group itself did not change.
+pub(super) open spec fn assigned<K:Child>(before:&K, after:&K, group:Option<i32>, reply:Result<(),i32>) -> bool {
+    &&& after.pid() == before.pid()
+    &&& match group {
+        None => reply == Ok(()) && after.group() == before.group()
+            && after.assignments() == before.assignments(),
+        Some(pgid) => after.assignments() == before.assignments().push((0,pgid,reply))
+            && (pgid < 0 ==> reply == Err(EINVAL))
+            && after.group() == if reply is Err { before.group() }
+                else if pgid == 0 { before.pid() } else { pgid },
+    }
+}
+
 pub(super) trait Child: Running {
     type Frame;
     spec fn group_frame(&self) -> Self::Frame;
     spec fn group(&self) -> i32;
-    spec fn requests(&self) -> Seq<(i32,i32)>;
+    spec fn assignments(&self) -> Seq<Assignment>;
 
     fn setpgid(&mut self, pid: i32, pgid: i32) -> (r: Result<(),i32>)
         requires pid == 0, old(self).pid() > 0,
         ensures final(self).pid() == old(self).pid(),
             final(self).group_frame() == old(self).group_frame(),
             pgid < 0 ==> r == Err(EINVAL),
-            final(self).requests() == old(self).requests().push((pid,pgid)),
+            final(self).assignments() == old(self).assignments().push((pid,pgid,r)),
             final(self).group() == if r is Ok {
                 if pgid == 0 { old(self).pid() } else { pgid }
             } else { old(self).group() };
@@ -345,16 +361,8 @@ pub(super) fn configure(command: &mut Command, group: Group) {
 
 #[verus_spec(r =>
     requires old(io).pid() > 0,
-    ensures final(io).pid() == old(io).pid(), final(io).group_frame() == old(io).group_frame(),
-        match command.pgroup {
-            None => r == Ok(()) && final(io).group() == old(io).group()
-                && final(io).requests() == old(io).requests(),
-            Some(pgid) => final(io).requests() == old(io).requests().push((0,pgid))
-                && (pgid < 0 ==> r == Err(EINVAL))
-                && final(io).group() == if r is Ok {
-                    if pgid == 0 { old(io).pid() } else { pgid }
-                } else { old(io).group() },
-        },
+    ensures final(io).group_frame() == old(io).group_frame(),
+        assigned(old(io),final(io),command.pgroup,r),
 )]
 pub(super) fn child_configure<K: Child>(io: &mut K, command: &Command) -> Result<(), i32> {
     include!(concat!(env!("NATIVE_GROUP"), "/child.rs"))

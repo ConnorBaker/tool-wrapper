@@ -13,6 +13,7 @@ use super::native_fcntl as fcntl;
 use super::native_invocation::libc;
 use super::native_pipes::{ChildPipes, FileDesc, Process};
 use super::stdio_guard::occupied;
+use crate::child::WaitError;
 use crate::launch_channel::{self, Event};
 use crate::native_task::Current;
 use vstd::iset::ISet;
@@ -52,11 +53,13 @@ impl Holder {
 }
 
 // The error type, not the syscall actor, determines the meaning of an errno.
-pub(super) trait LaunchError: Sized {
+pub(super) trait LaunchError: WaitError {
     spec fn embedded_nul() -> Self;
     spec fn os_errno(self) -> Option<i32>;
     fn from_errno(errno:i32) -> (r:Self)
-        ensures r.os_errno() == Some(errno);
+        ensures r == Self::os(errno), r.os_errno() == Some(errno);
+    fn invalid_command() -> (r:Self)
+        ensures r == Self::embedded_nul(), r.os_errno() is None;
 }
 
 impl LaunchError for crate::native_wait::Error {
@@ -65,6 +68,7 @@ impl LaunchError for crate::native_wait::Error {
         match self { Self::Os(n) => Some(n), _ => None }
     }
     fn from_errno(errno:i32) -> Self { Self::Os(errno) }
+    fn invalid_command() -> Self { Self::EmbeddedNul }
 }
 
 // Strip only cleanup and the zero-minimum duplicate probe. A libc
@@ -92,6 +96,11 @@ pub(super) open spec fn descriptor_failure<K:Linux>(from:nat, after:&K, error:K:
     }
 }
 
+pub(super) open spec fn reservation_failed<K:Linux>(io:&K,slot:u32) -> bool {
+    let call = decision(io.history(),io.checks_ub()).1;
+    call == status_flags(io.target(),slot as i32) || call == reservation_call(io.target().abi())
+}
+
 pub(super) open spec fn reserved<K:Linux>(from:nat, io:&K, slot:u32) -> bool {
     let (at,call,reply) = decision(io.history(),io.checks_ub());
     from <= at && match call {
@@ -111,18 +120,24 @@ pub(super) open spec fn setup_error<K:Linux>(before:&K, after:&K, error:K::Error
 }
 
 // These cuts are the actual parent observations bracketing ordinary_fork.
-pub(super) struct Rejection {
+pub(super) struct Channel {
     pub(super) begin: Seq<Event>,
     pub(super) end: Seq<Event>,
 }
 
-impl Rejection {
+impl Channel {
     pub(super) open spec fn mask(self) -> Option<crate::fork_mask::Receipt> {
         launch_channel::channel_mask(self.begin,self.end)
     }
 
     pub(super) open spec fn origin(self) -> Option<launch_channel::ForkOrigin> {
         launch_channel::channel_origin(self.begin,self.end)
+    }
+
+    pub(super) open spec fn admits(self,child:launch_channel::Birth) -> bool {
+        &&& self.origin() matches Some(origin) && origin.0 == child
+        &&& launch_channel::launch_trace(self.begin,self.end,
+            launch_channel::LaunchSide::Parent(launch_channel::Outcome::Admit(child.1)))
     }
 
     pub(super) open spec fn reports<E:LaunchError>(self,error:E) -> bool {
@@ -136,7 +151,7 @@ pub(super) struct PipeHistory<E> {
     pub(super) closed_input: Seq<FileDesc>,
     // An error can precede fork (no mask operations), be the fork error,
     // or arrive over the private channel after a successful fork.
-    pub(super) launches: Seq<(ChildPipes,Result<Process,(E,Rejection)>)>,
+    pub(super) launches: Seq<(ChildPipes,Result<Process,(E,Channel)>)>,
 }
 
 pub(super) open spec fn same_launches<K:Linux>(before:&K,after:&K) -> bool {
@@ -144,10 +159,25 @@ pub(super) open spec fn same_launches<K:Linux>(before:&K,after:&K) -> bool {
 }
 
 // A child may have sent a setup error before the parent obtained a handle.
+pub(super) open spec fn last_channel<K:Linux>(actor:&K) -> Channel {
+    match actor.pipe_history().launches.last().1 {
+        Ok(child) => child.channel(),
+        Err((_,channel)) => channel,
+    }
+}
+
 pub(super) open spec fn last_origin<K:Linux>(actor:&K) -> Option<launch_channel::ForkOrigin> {
-    let log = actor.pipe_history().launches;
-    if log.len() == 0 { None } else {
-        match log.last().1 { Ok(child) => Some(child.fork_origin()), Err((_,channel)) => channel.origin() }
+    if actor.pipe_history().launches.len() == 0 { None } else { last_channel(actor).origin() }
+}
+
+pub(super) open spec fn routed<K:Linux>(before:&K,after:&K,result:Option<Result<(int,i32),K::Error>>) -> bool {
+    let log = after.pipe_history().launches;
+    if same_launches(before,after) { !(result matches Some(Ok(_))) } else {
+        &&& log == before.pipe_history().launches.push(log.last())
+        &&& match log.last().1 {
+            Ok(child) => result == Some(Ok(child.key())) && child.channel().admits(child.key()),
+            Err((e,channel)) => result == Some(Err(e)) && channel.reports(e),
+        }
     }
 }
 
@@ -160,19 +190,11 @@ pub(super) open spec fn born<K:Linux>(before:&K,after:&K) -> bool {
 pub(super) open spec fn handoff<K:Linux>(before:&K,after:&K,result:Result<(int,i32),K::Error>,
     entry:ISet<i32>, returned:ISet<i32>) -> bool
 {
-    let old_log = before.pipe_history().launches;
-    let log = after.pipe_history().launches;
-    if log == old_log { result is Err && returned == entry } else {
-        let outcome = log.last().1;
-        let receipt = match outcome { Ok(child) => Some(child.fork_mask()), Err((_,channel)) => channel.mask() };
-        &&& log == old_log.push(log.last())
-        &&& outcome matches Err((error,channel)) ==> channel.reports(error)
-        &&& result == match outcome { Ok(child) => Ok(child.key()), Err((error,_)) => Err(error) }
-        &&& match receipt {
-            None => returned == entry,
-            Some(m) => crate::fork_mask::captured(m) && crate::fork_mask::saved(m)
-                && m.entry.members() == entry && m.returned.members() == returned,
-        }
+    &&& routed(before,after,Some(result))
+    &&& match if same_launches(before,after) { None } else { last_channel(after).mask() } {
+        None => returned == entry,
+        Some(m) => crate::fork_mask::captured(m) && crate::fork_mask::saved(m)
+            && m.entry.members() == entry && m.returned.members() == returned,
     }
 }
 
@@ -341,6 +363,7 @@ fn open_root<K: Linux>(io: &mut K, origin: Ghost<K>, expected: u32, path: &[u8],
             &&& final(io).table() == old(io).table().insert(owner.slot,owner.descriptor@)
         },
         Err(error) => descriptor_failure(origin@.history().len(),final(io),error)
+            && decision(final(io).history(),final(io).checks_ub()).1 == reservation_call(final(io).target().abi())
             && (error.os_errno() matches Some(n) && 1 <= n <= 4095) && final(io).table() == old(io).table()
             && current_slots(final(io)) == current_slots(old(io)),
     },
@@ -477,7 +500,7 @@ fn close_holder<K: Linux>(io: &mut K, owner: Holder) {
                 slot,current_slots(final(io))[slot]),
         Ok(None) => old(io).table().contains_key(slot) && final(io).table() == old(io).table()
             && current_slots(final(io)) == current_slots(old(io)),
-        Err(error) => descriptor_failure(old(io).history().len(),final(io),error)
+        Err(error) => reservation_failed(final(io),slot) && descriptor_failure(old(io).history().len(),final(io),error)
             && final(io).table() == old(io).table()
             && current_slots(final(io)) == current_slots(old(io)),
     },
