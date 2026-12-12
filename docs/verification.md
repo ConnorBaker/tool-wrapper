@@ -3578,6 +3578,12 @@ receipt and no competing cancellation, an existing blocked occurrence
 reaches the disposition sample. If still fatal, it prevents a successful
 unblock from returning even before a send can be tried. Omitting the
 pre-change retention premise breaks the reset proof.
+The universal part of `fatal_fallback` excludes every successful mask
+event in the propagation suffix that would expose a pending fatal signal.
+Even a failed musl self-send must account for a separate arrival before
+restoration. Omitting delivery at that restore fails this clause alone.
+This excludes an impossible return. Actual termination, scheduling and
+handler execution are Linux observations.
 Removing the return restriction
 on fatal sends fails `surviving_send`. The same delivery contract applies
 at the public unblock and at each private mask effect. Musl uses the

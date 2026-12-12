@@ -588,13 +588,28 @@ pub(super) open spec fn explains_return(state:State, n:i32, log:Seq<NativeEvent>
     }
 }
 
+// This observation alone places a cut at the successful mask change.
+// It uses neither later errno values nor the returned fallback byte.
+pub(super) open spec fn exposes(n:i32, event:NativeEvent) -> bool {
+    match event {
+        NativeEvent::Mask(call,raw,at) => raw == 0 && call.how == 1
+            && call.input.members().contains(n) && at.signals.contains(n),
+        NativeEvent::PrivateMask(call,at,_,raw) => raw == 0 && call.how == 2
+            && !call.input.members().contains(n) && at.signals.contains(n),
+        _ => false,
+    }
+}
+
 pub(super) open spec fn fatal_fallback<K:Kernel>(status:WaitStatus, before:&Exit<K>, after:&Exit<K>) -> bool {
     let a = before.thread();
     let log = after.thread().chronology();
     match status.cause() {
         Termination::Signal(n) => {
             let state = a.state(n);
-            abi::admitted(a.libc(),n) && action(State { disposition:0,..state },n,a.job_control()) is Terminated
+            let z = after.thread();
+            &&& action(z.state(n),n,z.job_control()) is Terminated ==>
+                forall|i:int| a.chronology().len() <= i < log.len() ==> !exposes(n,#[trigger] log[i])
+            &&& abi::admitted(a.libc(),n) && action(State { disposition:0,..state },n,a.job_control()) is Terminated
                 ==> exists|i:int| a.chronology().len() <= i < log.len() && #[trigger] explains_return(state,n,log,i)
         },
         _ => true,
@@ -614,8 +629,10 @@ pub(super) proof fn explain_fallback<K:Kernel>(status:WaitStatus, before:&Exit<K
         let a = before.thread();
         let z = after.thread();
         let state = a.state(n);
-        if abi::admitted(a.libc(),n) && action(State { disposition:0,..state },n,a.job_control()) is Terminated {
-            let (reset,mask) = choose|r:Exit<K>,m:Exit<K>| completion::signal_path(before,&r,&m,after,n);
+        let (reset,mask) = choose|r:Exit<K>,m:Exit<K>| completion::signal_path(before,&r,&m,after,n);
+        if !abi::admitted(a.libc(),n) {
+            assert(a.chronology() == z.chronology());
+        } else {
             let b = reset.thread();
             let c = mask.thread();
             let i = a.chronology().len() + if n == SIGABRT { 1int } else { 0int };
@@ -625,6 +642,18 @@ pub(super) proof fn explain_fallback<K:Kernel>(status:WaitStatus, before:&Exit<K
             assert(mask.phase() == ExitPhase::Unblocked(n));
             assert(log[i] == b.chronology()[i]);
             assert(log[j] == c.chronology().last());
+            if action(z.state(n),n,z.job_control()) is Terminated {
+                assert forall|at:int| a.chronology().len() <= at < log.len()
+                    implies !exposes(n,#[trigger] log[at]) by {
+                    if at < j {
+                        assert(log[at] == b.chronology()[at]);
+                        if at != i { assert(n == SIGABRT); }
+                    } else if at > j && at != k {
+                        assert(c.libc() is Musl);
+                    }
+                }
+            }
+            if !(action(State { disposition:0,..state },n,a.job_control()) is Terminated) { return; }
             if c.state(n).blocked.contains(n) {
                 assert(explains_return(state,n,log,j));
             } else {

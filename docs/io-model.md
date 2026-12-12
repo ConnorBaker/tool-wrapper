@@ -1773,7 +1773,12 @@ an occurrence arriving since reset. A blocked occurrence survives to
 that sample under exclusive receipt without an intervening purge. A failed
 unblock can leave the number blocked and allow another occurrence to
 arrive after the sample. If delivery terminates the process before the
-unblock returns, raise is never reached. GNU libc uses `tgkill` with the
+unblock returns, raise is never reached. No returning propagation
+history can include a successful mask change exposing a sampled pending
+signal whose installed action terminates the caller. This applies at
+the private restore after reset, the public unblock and the private
+restore after a send. An error at any other stage cannot excuse such
+an observation. GNU libc uses `tgkill` with the
 calling process and thread IDs. Musl temporarily blocks application
 signals, uses `tkill` with the calling thread ID, and attempts to restore the saved
 mask. Each returning send leaves one raw reply. Zero acknowledges a
