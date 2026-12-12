@@ -565,6 +565,56 @@ in
     touch "$out"
   '';
   kani =
+    let
+      inherit (pkgs) lib;
+      binaries = [
+        "exit_status"
+        "archive_fields"
+        "check_sigwaitinfo"
+        "signal_restore"
+        "caller_state"
+        "positioned_io"
+        "check_direct_close"
+        "check_elf_allocation"
+      ];
+      name = file: builtins.replaceStrings [ "_" ] [ "-" ] (lib.removePrefix "check_" file);
+      abi = map name (lib.remove "archive_fields" binaries);
+      targets = lib.concatMapStrings (file: ''
+        [[bin]]
+        name = "verify-${name file}"
+        path = "proof/${file}.rs"
+      '') binaries;
+      kaniSrc = lib.fileset.toSource {
+        root = ../.;
+        fileset = lib.fileset.unions (
+          [
+            ../src
+            ../proof/kani.rs
+            (lib.fileset.fileFilter (file: file.hasExt "c") ../proof)
+            # Rust resolves these modules from src under cfg(kani).
+            ../proof/completion_kani.rs
+            ../proof/direct_close.rs
+            ../proof/elf_allocation.rs
+            ../proof/kani_object.rs
+            ../proof/native_direct.rs
+            ../proof/native_publication.rs
+            ../proof/object_elf.rs
+            ../proof/producer_runner.rs
+            ../proof/response_loader.rs
+            ../proof/response_owners.rs
+            ../proof/response_storage.rs
+            ../proof/rustix_retry.rs
+            ../proof/signal_stop.rs
+            ../proof/sigwaitinfo.rs
+            # Nested modules. The archive and wire oracles also feed Verus.
+            ../proof/elf_pod.rs
+            ../proof/archive_leaves.rs
+            ../proof/elf_wire_rows.rs
+          ]
+          ++ map (file: ../proof + "/${file}.rs") binaries
+        );
+      };
+    in
     pkgs.runCommand "tool-wrapper-kani-check"
       {
         nativeBuildInputs = [
@@ -578,46 +628,16 @@ in
         cp ${installerCommands} "$out/installer-commands.txt"
         RUSTFLAGS='--edition=2024 --cfg=feature="wrapper"' kani \
           --target-dir "$TMPDIR/standalone" -Z unstable-options --export-json "$out/standalone.json" \
-          --output-format terse --solver kissat ${src}/proof/kani.rs
+          --output-format terse --solver kissat ${kaniSrc}/proof/kani.rs
         export CARGO_HOME="$TMPDIR/cargo-home"
         mkdir -p .cargo
         cat ${../Cargo.toml} - > Cargo.toml <<'EOF'
 
-        [[bin]]
-        name = "verify-exit-status"
-        path = "proof/exit_status.rs"
-
-        [[bin]]
-        name = "verify-archive-fields"
-        path = "proof/archive_fields.rs"
-
-        [[bin]]
-        name = "verify-sigwaitinfo"
-        path = "proof/check_sigwaitinfo.rs"
-
-        [[bin]]
-        name = "verify-signal-restore"
-        path = "proof/signal_restore.rs"
-
-        [[bin]]
-        name = "verify-caller-state"
-        path = "proof/caller_state.rs"
-
-        [[bin]]
-        name = "verify-positioned-io"
-        path = "proof/positioned_io.rs"
-
-        [[bin]]
-        name = "verify-direct-close"
-        path = "proof/check_direct_close.rs"
-
-        [[bin]]
-        name = "verify-elf-allocation"
-        path = "proof/check_elf_allocation.rs"
+        ${targets}
         EOF
         cp ${../Cargo.lock} Cargo.lock
-        ln -s ${src}/src src
-        ln -s ${src}/proof proof
+        ln -s ${kaniSrc}/src src
+        ln -s ${kaniSrc}/proof proof
         ln -s ${../examples} examples
         cat > .cargo/config.toml <<'EOF'
         [net]
@@ -635,7 +655,7 @@ in
           kani-driver kani --bin verify-archive-fields -Z stubbing -Z unstable-options \
           --export-json "$out/archive-fields.json" --solver kissat --output-format terse
         # Each binary links only its own libc model.
-        for boundary in exit-status sigwaitinfo signal-restore caller-state positioned-io direct-close elf-allocation; do
+        for boundary in ${lib.escapeShellArgs abi}; do
           kani-driver kani --bin "verify-$boundary" --features wrapper -Z stubbing -Z c-ffi \
             -Z unstable-options --c-lib "proof/''${boundary//-/_}.c" --export-json "$out/$boundary.json" \
             --solver kissat --output-format terse

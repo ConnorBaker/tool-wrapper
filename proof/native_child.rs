@@ -202,7 +202,9 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         let ghost start = self.state();
         let ghost prior = self.chronology();
         let native = self.native.as_mut().unwrap();
+        let ghost target = crate::native_task::Current::target(native);
         let receipt = adapter!("receive");
+        proof { delivery::arrivals(prior,native.chronology(),delivery::request(target.abi(),self.child.watched),target,receipt); }
         let result = os_result(receipt);
         let ghost returned = result;
         let ghost next = supervision::after_receive(start,returned);

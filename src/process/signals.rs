@@ -534,6 +534,15 @@ verus! {
         else { exists|queued:Seq<Observation>,eligible:Seq<Observation>,reblocked:Seq<Observation>|
             #[trigger] stop_tail(installed,queued,eligible,reblocked,log,signal,phase) }
     }
+
+    // Queueing a stop to this thread contributes no child poll,
+    // synchronous signal receipt or forwarding attempt to the caller's log.
+    pub(super) proof fn stop_events<A>(prior: Seq<Observation>, log: Seq<Observation>,
+        signal: i32, phase: StopPhase<A,i32>)
+        requires stop_history(prior,log,signal,phase),
+        ensures forall|i:int| prior.len() <= i < log.len() ==>
+            !(#[trigger] log[i] is Wait || log[i] is Receive || log[i] is Kill),
+    {}
 }
 
 #[cfg(verus_keep_ghost)]

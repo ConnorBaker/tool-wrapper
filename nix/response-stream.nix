@@ -6,9 +6,39 @@ runCommand "rust-response-stream" { } ''
   84931b2d0951b296805b6eb26c7c8d414796aacff32018fae8062c4c85dbfef2  alloc/src/io/read.rs
   f5a6965c6de65d94de0aed8848d3e02e5d6f05d8b1245f31d1c8c19ec24a82c0  alloc/src/io/util.rs
   9b645a64c42cf560e8ce58e7861c46424264a72cd9f441e080850757631ca93d  core/src/io/util.rs
+  f61c893fce373f4234a7a304ec1314984857189040431ff9a415b6a55b9fe8dc  core/src/io/error.rs
+  b7a1da21e96c0fbb74af31dfcf4904c8f74a974733aa62a69b0ae41c2107a196  core/src/result.rs
+  63a2d7f7cac44f9caa1e294562c976514f0839980b8153624a986a7010c09556  core/src/io/error/repr_bitpacked.rs
   EOF
-  sed -n '244p' alloc/src/io/error.rs | grep -Fq 'ErrorKind::OutOfMemory.into()'
   mkdir -p "$out"
+
+  # The Result residual applies From. The conversion ignores the allocation
+  # details and routes the selected kind through Repr::new_simple.
+  sed -n '2193p' core/src/result.rs | grep -Fq 'Err(e) => Err(From::from(e))'
+  sed -n '242p' alloc/src/io/error.rs | grep -Fq 'from(_: crate::collections::TryReserveError)'
+  sed -n '244s/ErrorKind::\(.*\)\.into()/Category::\1/p' alloc/src/io/error.rs > "$out/reserve_kind.rs"
+  sed -n '219s/Error { repr: Repr::\(.*\) }/E::\1/p' core/src/io/error.rs > "$out/new_simple.rs"
+
+  # The packed branch specializes usize to u64. Keep both its shifts
+  # and the preceding OS tag. NonNull preserves the nonzero address.
+  sed -n '11p' core/src/io/error.rs | grep -Fq 'target_pointer_width = "64"'
+  {
+    echo 'verus_proof_expr!({'
+    sed -n '112p;115,116p;185p;251s/ptr.as_ptr().addr()/utagged/p;252s/match \(.*\) {/let tag = \1;/p;258p' \
+      core/src/io/error/repr_bitpacked.rs | sed 's/const /let /;s/usize/u64/g'
+    echo 'bits!=0 && tag!=TAG_OS && tag==TAG_SIMPLE && kind_bits==kind'
+    echo '})'
+  } > "$out/simple_bits.rs"
+
+  # Select the Simple arms of raw_os_error, get_ref and kind. The
+  # exhaustive from_prim macro matches each variant's discriminant.
+  sed -n '1074p' core/src/io/error.rs | grep -Fq 'v == ($Enum::$Variant as _) => Some($Enum::$Variant)'
+  {
+    echo '('
+    sed -n '324p;362p;477p' core/src/io/error.rs | sed -n 's/^ *ErrorData::Simple(.*) => //p'
+    echo ')'
+  } > "$out/simple.rs"
+
   read=alloc/src/io/read.rs
   util=alloc/src/io/util.rs
 
@@ -110,6 +140,7 @@ runCommand "rust-response-stream" { } ''
       -e 's/buf.spare_capacity_mut().len()/buf.capacity() - buf.len()/' \
       -e 's/small_probe_read(r, buf)/small_probe_read(r, source, buf, Ghost(history), Ghost(original_limit))/'
     sed -n '905,944p' "$read" | sed \
+      -e 's/buf.try_reserve(PROBE_SIZE)?/buf.try_reserve(PROBE_SIZE).map_err(reserve_error::<R::Error,_>)?/' \
       -e 's/buf.spare_capacity_mut().len()/buf.capacity() - buf.len()/' \
       -e 's/const { assert!(PROBE_SIZE >= char::MAX_LEN_UTF8) }/assert!(PROBE_SIZE >= 4);/' \
       -e '/let mut spare = buf.spare_capacity_mut();/d' \

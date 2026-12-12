@@ -156,6 +156,32 @@ verus! {
         }
     }
 
+    // Only the final successful signal wait can contribute a delivery.
+    pub(super) proof fn arrivals(prior:Seq<ChildObservation>, log:Seq<ChildObservation>, call:Request,
+        target:Target, result:Receipt)
+        requires call==request(crate::native_task::HOST,call.mask), call.mask.members()==watched(), ({
+            let calls=signal_calls(log);
+            let observed=calls.last()->Receive_0;
+            &&& returned(prior,calls,call,target)
+            &&& log == if observed.raw<0 { calls.push(ChildObservation::ReadErrno((-observed.raw) as i32)) } else { calls }
+            &&& result==notice(observed)
+            &&& (result matches Ok(Notice::Signal(d)) ==> 0<observed.raw<=64 && observed.raw==d.signal
+                && observed.code is Some && watched().contains(d.signal))
+        }),
+        ensures crate::routing::arrival(prior,log,match result { Ok(Notice::Signal(d))=>Some(d), _=>None }),
+    {
+        let calls=signal_calls(log);
+        let observed=calls.last()->Receive_0;
+        assert forall|i:int| prior.len()<=i<log.len() implies {
+            let event=#[trigger] log[i];
+            &&& !(event is Wait || event is Kill)
+            &&& crate::routing::message(event)==(i+1==log.len() && (result matches Ok(Notice::Signal(_))))
+        } by {
+            if i+1<calls.len() { assert(log[i]==calls[i]); }
+            else if i+1==calls.len() { assert(log[i]==calls.last()); }
+        }
+    }
+
     spec fn signal_number(raw: i64) -> i32 { if raw < 0 { -1i32 } else { raw as i32 } }
 
     spec fn code(target: Target, value: Option<i32>) -> Option<i32> {
@@ -417,7 +443,8 @@ fn check_errno<I: Receiver>(io: &mut I, result: i32) -> Result<(), i32> {
         }),
         r matches Ok(Notice::Signal(d)) ==> final(io).chronology().len() > old(io).chronology().len()
             && (final(io).chronology().last() matches ChildObservation::Receive(attempt)
-                && attempt.raw == d.signal && attempt.code is Some && r == notice(attempt)),
+                && attempt.raw == d.signal && attempt.raw<=64 && watched().contains(d.signal)
+                && attempt.code is Some && r == notice(attempt)),
         r matches Ok(Notice::Signal(d)) ==> d.kind == kind(d.signal),
         match r {
             Ok(Notice::ChildChanged) => wake::consumed(old(io).schedule(),final(io).schedule()),

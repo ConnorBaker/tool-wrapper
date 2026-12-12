@@ -126,7 +126,11 @@ partial vector and leaves the caller’s inspection allowance unchanged.
 An OS read failure keeps its raw errno, including `ENOMEM`. A returning
 `Vec::try_reserve` refusal uses the standard `OutOfMemory` conversion,
 which has no raw errno and cannot be retried as an interruption. The
-proof relies on that representation contract at the failed reservation.
+[pinned conversion](../nix/response-stream.nix) selects the kind and
+constructs a simple error. The [bit-vector check](../proof/response_take.rs)
+establishes the simple tag and recovers every bit of the discriminant
+on the 64-bit branch. Rust supplies residual dispatch, pointer address
+preservation and the enum discriminant correspondence.
 Infallible growth may abort. Earlier successful includes retain their debit.
 
 Response admission and collection return if each underlying syscall and
@@ -2041,11 +2045,24 @@ A rejected launch goes directly to restoration in this signal history.
 Each raw mask or disposition reply supplies the errno on failure and the
 requested saved value on success. A musl private unmask can precede the
 disposition call. The disposition result comes from that call.
-A continue repoll occurs after the receipt. On ownership
-loss, no additional cleanup operation can add another observation.
-Linux supplies truthful initialized wait replies and exclusive reaping.
-Signal dispatch is an attempt. Libc's return and errno are the receive
-boundary of this history.
+
+The [routing law](../proof/routing.rs) matches ordinary sends to
+the successful `rt_sigtimedwait` that selected the signal. It checks
+the request, watched set, original number and kernel origin code.
+A received `SIGCHLD` or an interrupted wait creates no send. In a shared
+job, kernel `SIGINT`, `SIGQUIT`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` rely
+on terminal group delivery. A shared `SIGCONT` adds one child repoll,
+including any interruption retries, before the forwarding decision.
+The wrapper skips user `SIGCONT` without an outstanding stop in that job.
+In a separate job the group address is the negative child PID. The
+reserved address −1 yields no attempt. A failed send leaves its raw reply
+in the history and does not end supervision.
+
+The only other send to a process in this history is the cleanup `SIGKILL`
+to the direct child after a nonterminal probe. On ownership loss the
+wrapper performs no further child cleanup. Linux supplies truthful
+initialized wait and signal replies and exclusive reaping.
+
 A matching job-control stop installs the default action for that one signal.
 It samples the process and calling thread identities, queues the selected
 signal to that exact thread through Linux `tgkill`, and unblocks it only if

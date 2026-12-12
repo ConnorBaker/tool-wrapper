@@ -20,11 +20,25 @@ pub(crate) enum Category<K> {
 }
 pub(crate) type Diagnostic<E> = crate::issue::Cause<E,E,E,E>;
 
+// The packed branch must round-trip any u32 discriminant. NonNull
+// preserves the address and from_prim recognizes the original kind.
+#[verifier::inline]
+pub(crate) open spec fn simple_round_trip(kind:u32)->bool {
+    include!(concat!(env!("RUST_RESPONSE_STREAM"),"/simple_bits.rs"))
+}
+
 pub(crate) trait IoDiagnostic: Sized {
     type Rest;
     spec fn raw_errno(&self) -> Option<i32>;
     spec fn category(&self) -> Category<Self::Rest>;
     spec fn payload(&self) -> Option<Diagnostic<Self>>;
+
+    spec fn discriminant(kind:Category<Self::Rest>) -> u32;
+    spec fn simple(kind:Category<Self::Rest>) -> Self;
+    fn new_simple(kind:Category<Self::Rest>) -> (e:Self)
+        requires simple_round_trip(Self::discriminant(kind)),
+        ensures e==Self::simple(kind),
+            (e.raw_errno(),e.payload(),e.category())==include!(concat!(env!("RUST_RESPONSE_STREAM"),"/simple.rs"));
 
     fn raw_os_error(&self) -> (code:Option<i32>) ensures code==self.raw_errno();
     fn kind(&self) -> (k:Category<Self::Rest>) ensures k==self.category();

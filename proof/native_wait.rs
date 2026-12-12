@@ -221,6 +221,19 @@ verus! {
         &&& log.last() matches Observation::Wait(a) && a.owner == owner && a.flags == 0 && !continues(a)
     }
 
+    pub(super) proof fn reap_events(prior:Seq<Observation>,log:Seq<Observation>,owner:(int,i32))
+        requires reaping(prior,log,owner),
+        ensures forall|i:int| prior.len()<=i<log.len() ==> #[trigger] log[i] is Wait,
+    {}
+
+    pub(super) proof fn poll_events(prior:Seq<Observation>,log:Seq<Observation>,owner:(int,i32))
+        requires complete(prior,log,owner,FLAGS),
+        ensures wake::prefix(prior,log), prior.len()<log.len(),
+            log.last()->Wait_0.raw>0 ==> log.last()->Wait_0.status is Some,
+            forall|i:int| prior.len()<=i<log.len() ==> (#[trigger] log[i] matches Observation::Wait(w)
+                && w.owner==owner && w.flags==FLAGS && (i+1<log.len() ==> w.raw<0)),
+    {}
+
     pub(super) closed spec fn complete(prior: Seq<Observation>, log: Seq<Observation>, owner: (int,i32), flags: u32) -> bool {
         &&& log.len() > prior.len()
         &&& wake::prefix(prior,log)

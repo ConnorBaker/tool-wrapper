@@ -6,6 +6,17 @@ For this audit we compared executions that agree on a proposed summary. Can the 
 
 ## Process and descriptor lifetime
 
+**Which observation authorized this send?** A successful report once
+allowed inserting an arbitrary send immediately before an otherwise
+valid terminal wait. The loop already checked forwarding locally.
+The [return law](../proof/routing.rs) now rejects that history. Its
+[Linux projection](../proof/native_delivery.rs) includes every retry and
+the signal selected by the final request. Removing the send, ignoring
+kernel `SIGCONT`, forwarding every user `SIGCONT` or omitting the repoll
+fails. Replacing the stop queue’s self-send with a child poll, synchronous
+receipt or child send also fails. The direct-child cleanup attempt is
+identified by its own nonterminal probe.
+
 **Setup must meet restoration at the child's actual history.** Emptying
 the sampled pending sets, replacing errno by 5 and dropping the history
 across fork once passed. [The mask and action proofs](../proof/native_signals.rs)
@@ -353,6 +364,13 @@ keeps every bounded request and its reply, even on failure. The [buffer
 reservation](../proof/response_take.rs) has a separate diagnosis without an
 OS code. Keeping only the errno or changing a received byte breaks
 the proof.
+
+**Which component chooses the error kind?** Changing the shared
+reservation predicate to `Interrupted` once changed both the assumed
+allocator result and what the collector had to prove. The [buffer](../proof/response_take.rs)
+now reports an opaque failure. The [pinned standard conversion](../nix/response-stream.nix)
+alone selects its I/O kind, and the independent public law requires
+`OutOfMemory` without an OS code or response payload.
 
 **One errno can describe different storage failures.** The [hook
 trace](../nix/tests/descriptor_effects.py) injects `EMFILE` at creation

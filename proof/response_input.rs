@@ -46,7 +46,7 @@ pub(super) struct Call<E> { pub(super) fd: i32, pub(super) offset: i64, pub(supe
 // descriptor argument. The File owns the descriptor throughout the read.
 pub(super) trait Kernel {
     type Error: IoDiagnostic;
-    type Storage: Buffer<Self::Error>;
+    type Storage: Buffer;
 
     spec fn seek_calls(&self) -> Seq<Call<Self::Error>>;
     spec fn read_calls(&self) -> Seq<Transfer<Self::Error>>;
@@ -187,7 +187,7 @@ impl<K: Kernel> File<K> {
         &&& receipts(prior,self) && Self::ceiling(self.scope())==collected(prior).len()+limit
         &&& collected(prior).is_prefix_of(bytes) && bytes.len()<=collected(prior).len()+limit
         &&& if self.allocation_failed() {
-            reservation(answer,K::Storage::out_of_memory()) && pending(prior,self)
+            reservation(answer) && pending(prior,self)
         } else { terminal_read_error(prior.len(),self)==answer.err() }
         &&& answer matches Err(e) ==> self.allocation_failed()==(e.raw_errno() is None)
         &&& answer matches Ok(data) ==> bytes==collected(prior)+data && data.len()<=limit &&

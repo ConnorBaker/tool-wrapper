@@ -720,6 +720,22 @@ and only the synchronous receiver can consume it under the exclusive
 consumer premise.
 [Process effects](./io-model.md#process-effects)
 
+Each returning command accounts for every child or group signal attempt
+during that invocation. An ordinary send belongs to a single receipt.
+Repeated receipts of the same signal remain distinct and retain their
+order. The only other permitted send is direct-child recovery after a
+failed supervision and a live ownership probe.
+
+In a shared job, the terminal already addresses the group for kernel
+interrupts, quit and terminal stops. A shared `SIGCONT` requires another
+poll. A terminal word or a failed wait ends supervision first. With a
+nonterminal reply the wrapper forwards a kernel `SIGCONT` and forwards
+a user `SIGCONT` only with a current stopped observation. A private job
+receives signals at the group address when the child PID names one
+unambiguously. Forwarding records the Linux reply even on failure.
+Whether the recipient acts on it is external.
+[Caller proof](../proof/routing.rs)
+
 A matched stop belongs after the selected child's stopped wait observation
 and before the next synchronous signal receipt or failure cleanup. The
 calling thread's history retains the raw attempts in their execution order.
