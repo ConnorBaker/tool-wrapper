@@ -193,7 +193,10 @@ flag error stops before positioned writes. An accepted write inherits the
 exact positioned-write result and prefix on the original descriptor.
 The public rewrite checks edit mode before its snapshot or editor, then
 derives its read, optional resize, and write sequence from the editor's
-decision. The native resize proof checks the signed length conversion,
+decision. The native backing must witness that sequence on contiguous
+states. The snapshot uses the exact allocation and positioned-read result.
+Resize and write must each report the flag check failure or the subsequent
+operation's own result. The native resize proof checks the signed length conversion,
 every repeated `ftruncate64` operand and the first terminal error. A
 subsequent write failure retains a successful resize and updates the
 artifact's length. File descriptor bindings and status remain stable by
@@ -3529,6 +3532,11 @@ and pathname stability between lookup and unlink remain assumptions.
     even if the write fails. The contract records the bytes that may survive
     each outcome. The generic proof also handles a shorter logical prefix.
     The public constructor takes its length from the same descriptor it reads.
+    Each operation must have a [native witness](../proof/native_artifact.rs).
+    The previous proof accepted three changes together in the extracted
+    adapters. The snapshot reported EOF without reading, resize reported
+    EIO after the flag check without attempting truncation, and write
+    replaced every failure with `WriteZero`. Verus now rejects all three.
     [Rewrite driver](../src/artifact/rewrite.rs) [Backing adapters](../src/artifact.rs)
 
     Public range reads and the ELF magic probe also have checked native

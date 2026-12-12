@@ -445,6 +445,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     fn write_positioned(&mut self, offset: u64, bytes: &[u8]) -> (r: Result<(),Error>)
         requires offset + bytes.len() <= old(self).kernel.bytes().len(), offset + bytes.len() <= u64::MAX,
         ensures final(self).ready() == old(self).ready(), final(self).operations == old(self).operations,
+            final(self).allocator == old(self).allocator,
             same_descriptor(&old(self).kernel,&final(self).kernel),
             final(self).kernel.buffered() == old(self).kernel.buffered(),
             positioned_write(old(self).kernel.bytes(),offset,bytes@,final(self).kernel.bytes(),
@@ -476,6 +477,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     fn set_len(&mut self, size: u64) -> (r: Result<(),Error>)
         requires old(self).kernel.flags() & APPEND == 0,
         ensures final(self).ready() == old(self).ready(), final(self).operations == old(self).operations,
+            final(self).allocator == old(self).allocator,
             same_descriptor(&old(self).kernel,&final(self).kernel),
             final(self).kernel.buffered() == old(self).kernel.buffered(),
             final(self).kernel.bytes() == if r is Ok {
@@ -507,6 +509,12 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     }
 }
 
+spec fn resize_attempt<K:Kernel>(before:K, after:K, size:u64, r:Result<(),Error>) -> bool {
+    ||| r is Err && flag_event(before,after,r)
+    ||| exists|checked:K| flag_event(before,checked,Ok(())) &&
+        #[trigger] truncate_effect(checked,after,size,r)
+}
+
 impl<K: Kernel,A: read::Allocator> rewrite::Backing for Backing<K,A> {
     closed spec fn ready(&self) -> bool { self.ready() }
     closed spec fn descriptor(&self) -> Option<(u32,int,int,bool)> {
@@ -515,6 +523,7 @@ impl<K: Kernel,A: read::Allocator> rewrite::Backing for Backing<K,A> {
     closed spec fn image(&self) -> Seq<u8> { self.kernel.bytes() }
     closed spec fn buffered(&self) -> bool { self.kernel.buffered() }
     closed spec fn operations(&self) -> Seq<rewrite::Operation<Error>> { self.operations@ }
+    closed spec fn witnessed(&self, end:&Self) -> bool { self.history(end) }
     type Error = Error;
 
     fn snapshot(&mut self, size: u64) -> (r: Result<Vec<u8>,Error>) {
@@ -524,30 +533,75 @@ impl<K: Kernel,A: read::Allocator> rewrite::Backing for Backing<K,A> {
             if let Ok(bytes) = &result { assert(bytes@ =~= self.kernel.bytes().take(size as int)); }
         }
         self.operations = Ghost(self.operations@.push(observation));
+        proof {
+            let raw = choose|raw:Result<Vec<u8>,read::Error>|
+                #[trigger] read::exact_effect((pread::Scoped(old(self).kernel),old(self).allocator),
+                    (pread::Scoped(self.kernel),self.allocator),(0,size),raw) && result == read_result(raw);
+            assert(observation == rewrite::Operation::Read(size,match read_result(raw) { Ok(_) => Ok(()), Err(e) => Err(e) }));
+            old(self).extend(self,observation);
+        }
         result
     }
 
     fn resize(&mut self, size: u64) -> (r: Result<(),Error>) {
         let result = self.resize_checked(size);
         self.operations = Ghost(self.operations@.push(rewrite::Operation::Resize(size,result)));
+        proof { old(self).extend(self,rewrite::Operation::Resize(size,result)); }
         result
     }
 
     fn write(&mut self, offset: u64, bytes: &[u8]) -> (r: Result<(),Error>) {
         let result = native!("backup_write");
         self.operations = Ghost(self.operations@.push(rewrite::Operation::Write(offset,bytes@,result)));
+        proof { old(self).extend(self,rewrite::Operation::Write(offset,bytes@,result)); }
         result
     }
 }
 
 impl<K: Kernel,A: read::Allocator> Backing<K,A> {
+    spec fn observes(&self, after:&Self, op:rewrite::Operation<Error>) -> bool {
+        match op {
+            rewrite::Operation::Read(size,r) => exists|raw:Result<Vec<u8>,read::Error>|
+                #[trigger] read::exact_effect((pread::Scoped(self.kernel),self.allocator),
+                    (pread::Scoped(after.kernel),after.allocator),(0,size),raw) &&
+                r == match read_result(raw) { Ok(_) => Ok(()), Err(e) => Err(e) },
+            rewrite::Operation::Resize(size,r) => {
+                &&& self.allocator == after.allocator
+                &&& same_descriptor(&self.kernel,&after.kernel)
+                &&& self.kernel.buffered() == after.kernel.buffered()
+                &&& after.kernel.bytes() == if r is Ok {
+                    rewrite::resized(self.kernel.bytes(),size)
+                } else { self.kernel.bytes() }
+                &&& resize_attempt(self.kernel,after.kernel,size,r)
+            },
+            rewrite::Operation::Write(offset,bytes,r) => self.allocator == after.allocator &&
+                write_attempt(self.kernel,after.kernel,offset,bytes,r),
+        }
+    }
+
+    // Each operation starts exactly where its predecessor stopped.
+    spec fn history(&self, end:&Self) -> bool
+        decreases end.operations@.len(),
+    {
+        exists|prev: Self| #[trigger] prev.observes(end,end.operations@.last()) &&
+            end.operations@ == prev.operations@.push(end.operations@.last()) &&
+            (prev == *self || self.history(&prev))
+    }
+
+    proof fn extend(&self, end:&Self, op:rewrite::Operation<Error>)
+        requires self.observes(end,op), end.operations@ == self.operations@.push(op),
+        ensures rewrite::Backing::witnessed(self,end),
+            forall|start:&Self| rewrite::Backing::witnessed(start,self) ==> #[trigger] rewrite::Backing::witnessed(start,end),
+    {
+        assert forall|start:&Self| start == self || rewrite::Backing::witnessed(start,self)
+            implies #[trigger] rewrite::Backing::witnessed(start,end) by {
+            assert(self.observes(end,end.operations@.last()));
+        }
+    }
+
     fn resize_checked(&mut self, size:u64) -> (r:Result<(),Error>)
-        ensures final(self).ready() == old(self).ready(), final(self).operations == old(self).operations,
-            final(self).kernel.buffered() == old(self).kernel.buffered(),
-            same_descriptor(&old(self).kernel,&final(self).kernel),
-            final(self).kernel.bytes() == if r is Ok {
-                rewrite::resized(old(self).kernel.bytes(),size)
-            } else { old(self).kernel.bytes() },
+        ensures final(self).operations == old(self).operations,
+            old(self).observes(final(self),rewrite::Operation::Resize(size,r)),
     { native!("backup_resize") }
 }
 
@@ -670,7 +724,9 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
                 (Self::File(before),Self::File(after)) => {
                     ||| exists|state:K| #[trigger] flag_event(before.file.kernel,state,r) && r is Err &&
                         after.size == before.size && after.file.kernel == state
-                    ||| (exists|state:K| #[trigger] flag_event(before.file.kernel,state,Ok(()))) &&
+                    ||| (exists|start:Backing<K,A>| #[trigger] rewrite::Backing::witnessed(&start,&after.file) &&
+                        start.operations@.len() == 0 && start.allocator == before.file.allocator &&
+                        flag_event(before.file.kernel,start.kernel,Ok(()))) &&
                         rewrite::finished(edit,before.size,after.size,before.file.kernel.bytes(),
                         after.file.kernel.bytes(),before.file.kernel.buffered(),after.file.operations@,r)
                 },

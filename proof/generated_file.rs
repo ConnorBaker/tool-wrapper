@@ -54,7 +54,7 @@ verus! {
     fn file_bytes<B:Backing<Error=E>,C:FnOnce(&[u8])->Decision<E>,E:Fault>(io:&mut B,size:&mut u64,edit:C,actual:&mut Ghost<Actual<E>>)
         ->(r:Result<(),E>)
         requires old(io).ready(),*old(size)<=old(io).image().len(),old(io).operations().len()==0,old(actual)@ is None,callable(edit),
-        ensures final(io).descriptor()==old(io).descriptor(),final(io).ready(),byte_result(edit,final(actual)@,*old(size),*final(size),old(io).image(),final(io).image(),old(io).buffered(),final(io).operations(),r),
+        ensures old(io).witnessed(final(io)),final(io).descriptor()==old(io).descriptor(),final(io).ready(),byte_result(edit,final(actual)@,*old(size),*final(size),old(io).image(),final(io).image(),old(io).buffered(),final(io).operations(),r),
     {include!(concat!(env!("PUBLIC_VALUES"),"/generated_file.rs"))}
 
     trait Mode<E> {
@@ -72,7 +72,7 @@ verus! {
         requires old(io).ready(),*old(size)<=old(io).image().len(),old(io).operations().len()==0,old(actual)@ is None,callable(edit),
         ensures final(io).descriptor()==old(io).descriptor(),final(io).ready(), final(mode).inspected().0==fd,match permitted(final(mode).inspected().1) {
             Err(e)=>r==Err(e) && *final(io)==*old(io) && *final(size)==*old(size) && final(actual)@ is None,
-            Ok(())=>byte_result(edit,final(actual)@,*old(size),*final(size),old(io).image(),final(io).image(),old(io).buffered(),final(io).operations(),r),
+            Ok(())=>old(io).witnessed(final(io)) && byte_result(edit,final(actual)@,*old(size),*final(size),old(io).image(),final(io).image(),old(io).buffered(),final(io).operations(),r),
         },
     {include!(concat!(env!("PUBLIC_VALUES"),"/generated_bytes.rs"))}
 }
@@ -396,7 +396,7 @@ mod native {
                 final(mode).inspected().0==fd,
                 match permitted(final(mode).inspected().1) {
                     Err(e)=>r==Err(e) && *final(io)==*old(io) && *final(size)==*old(size) && final(actual)@ is None,
-                    Ok(())=>byte_result(edit,final(actual)@,*old(size),*final(size),old(io).image(),final(io).image(),
+                    Ok(())=>old(io).witnessed(final(io)) && byte_result(edit,final(actual)@,*old(size),*final(size),old(io).image(),final(io).image(),
                         old(io).buffered(),final(io).operations(),r),
                 },
         { bytes(mode,fd,io,size,edit,actual) }

@@ -19,9 +19,17 @@ write checks status anew and uses the same descriptor with positioned I/O.
 The descriptor slot, open file description, seek position and close-on-exec
 bit survive these operations.
 
-A rewrite reads at offset zero after its initial edit-mode check. Its
-resize adapter checks edit mode again, validates the requested length as
-signed `off64_t`, and retries `ftruncate64` only after `EINTR`. A terminal
+A rewrite reads at offset zero after its initial edit-mode check. Each
+reported operation must follow from the state left by its predecessor.
+The snapshot records its reservation and exact positioned reads, including
+the terminal cause on failure. Both resize and write repeat the flag check.
+A failing check supplies the reported cause. After a successful check, a
+resize must report the length conversion or truncate outcome and a write
+must report the positioned transfer outcome. An unchanged file alone
+cannot explain an error.
+
+The resize adapter validates the requested length as signed `off64_t` and
+retries `ftruncate64` only after `EINTR`. A terminal
 resize failure leaves the file unchanged. Successful shrinking preserves
 the retained prefix, and successful growth zero-fills the extension. A
 later write can fail after that resize has become observable. Ordinary

@@ -57,25 +57,30 @@ proof_trait! {
             open spec fn descriptor(&self) -> Option<(u32,int,int,bool)> { None }
             spec fn image(&self) -> Seq<u8>;
             spec fn buffered(&self) -> bool;
+            // Native evidence for exactly the operations since this state.
+            spec fn witnessed(&self, end: &Self) -> bool;
             spec fn operations(&self) -> Seq<Operation<Self::Error>>;
         }
         type Error;
         fn snapshot(&mut self, size: u64) -> (r: Result<Vec<u8>, Self::Error>) {
             requires old(self).ready(), size <= old(self).image().len(),
-            ensures final(self).ready(), final(self).descriptor() == old(self).descriptor(), final(self).image() == old(self).image(), final(self).buffered() == old(self).buffered(),
+            ensures old(self).witnessed(final(self)),
+                final(self).ready(), final(self).descriptor() == old(self).descriptor(), final(self).image() == old(self).image(), final(self).buffered() == old(self).buffered(),
                 final(self).operations() == old(self).operations().push(Operation::Read(size, match r {
                     Err(e) => Err(e), Ok(_) => Ok(()),
                 })), r matches Ok(bytes) ==> size <= old(self).image().len() && bytes@ == old(self).image().take(size as int),
         }
         fn resize(&mut self, size: u64) -> (r: Result<(), Self::Error>) {
             requires old(self).ready(),
-            ensures final(self).ready(), final(self).descriptor() == old(self).descriptor(), final(self).operations() == old(self).operations().push(Operation::Resize(size, r)),
+            ensures forall|start: &Self| start.witnessed(old(self)) ==> #[trigger] start.witnessed(final(self)),
+                final(self).ready(), final(self).descriptor() == old(self).descriptor(), final(self).operations() == old(self).operations().push(Operation::Resize(size, r)),
                 final(self).buffered() == old(self).buffered(),
                 final(self).image() == if r is Ok { resized(old(self).image(), size) } else { old(self).image() },
         }
         fn write(&mut self, offset: u64, bytes: &[u8]) -> (r: Result<(), Self::Error>) {
             requires offset == 0, bytes.len() <= old(self).image().len(), old(self).ready(),
-            ensures final(self).ready(), final(self).descriptor() == old(self).descriptor(), final(self).operations() == old(self).operations().push(Operation::Write(offset, bytes@, r)),
+            ensures forall|start: &Self| start.witnessed(old(self)) ==> #[trigger] start.witnessed(final(self)),
+                final(self).ready(), final(self).descriptor() == old(self).descriptor(), final(self).operations() == old(self).operations().push(Operation::Write(offset, bytes@, r)),
                 final(self).buffered() == old(self).buffered(),
                 positioned_write(old(self).image(), offset, bytes@, final(self).image(), old(self).buffered(), r),
         }
@@ -118,8 +123,9 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).operations().len() == 0, old(io).ready(), *old(size) <= old(io).image().len(),
-    ensures final(io).ready(), final(io).descriptor() == old(io).descriptor(), finished(edit, *old(size), *final(size), old(io).image(), final(io).image(),
-        old(io).buffered(), final(io).operations(), r),
+    ensures old(io).witnessed(final(io)), final(io).ready(), final(io).descriptor() == old(io).descriptor(),
+        finished(edit, *old(size), *final(size), old(io).image(), final(io).image(),
+            old(io).buffered(), final(io).operations(), r),
         *old(size) == old(io).image().len() ==> *final(size) == final(io).image().len(),
         *old(size) == old(io).image().len() && r is Ok ==> match edit.decision(old(io).image()) {
             Ok(Some(bytes)) => final(io).image() == bytes@ && *final(size) == bytes.len(),
