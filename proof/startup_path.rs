@@ -11,15 +11,19 @@ verus! {
         read.2 matches Ok(bytes) && bytes@.len() == read.1
     }
 
-    spec fn ordered<E>(log: Seq<Lookup<E>>, path: Seq<u8>) -> bool {
+    spec fn ordered<E>(log: Seq<Lookup<E>>, path: Seq<u8>, target:Seq<u8>) -> bool {
         &&& (log.len() > 0 ==> log[0].1 >= 256)
         &&& forall|i: int| 0 <= i < log.len() ==> (#[trigger] log[i]).0 == path
+        &&& forall|i: int| 0 <= i < log.len() ==> match (#[trigger] log[i]).2 {
+            Ok(bytes) => bytes@ == target.take(if log[i].1 <= target.len() { log[i].1 as int } else { target.len() as int }),
+            Err(_) => true,
+        }
         &&& forall|i: int| 0 <= i < log.len() - 1 ==>
             filled(#[trigger] log[i]) && log[i].1 < log[i + 1].1
     }
 
-    closed spec fn resolution<E>(log: Seq<Lookup<E>>, path: Seq<u8>, target: Seq<u8>, result: Result<Vec<u8>, E>) -> bool {
-        &&& log.len() > 0 && ordered(log,path)
+    pub(super) closed spec fn resolution<E>(log: Seq<Lookup<E>>, path: Seq<u8>, target: Seq<u8>, result: Result<Vec<u8>, E>) -> bool {
+        &&& log.len() > 0 && ordered(log,path,target)
         &&& log.last().2 == result
         &&& match result {
             Ok(bytes) => bytes@ == target && bytes.len() < log.last().1,
@@ -73,7 +77,7 @@ fn read_link<I: Link>(io: &mut I, p: &[u8]) -> Result<Vec<u8>, I::Error> {
     let mut capacity = include!(concat!(env!("RUST_EXEC_TAIL"), "/link_capacity.rs"));
     #[verus_spec(
         invariant io.target() == old(io).target(), io.frame() == old(io).frame(), io.address() == p@, io.ready(),
-            256 <= capacity <= isize::MAX, io.target().len() < isize::MAX, ordered(io.log(),p@),
+            256 <= capacity <= isize::MAX, io.target().len() < isize::MAX, ordered(io.log(),p@,io.target()),
             io.log().len() > 0 ==> filled(io.log().last()) && io.log().last().1 < capacity,
         decreases if capacity <= io.target().len() { io.target().len() + 1 - capacity } else { 0 },
     )]
@@ -105,10 +109,11 @@ fn read_link<I: Link>(io: &mut I, p: &[u8]) -> Result<Vec<u8>, I::Error> {
 #[verus_spec(result =>
     requires old(io).log().len() == 0, old(io).address() == (b"/proc/self/exe")@, old(io).ready(),
         old(io).target().len() < isize::MAX,
-    ensures resolution(final(io).log(), (b"/proc/self/exe")@, old(io).target(), result), final(io).frame() == old(io).frame(),
+    ensures resolution(final(io).log(), (b"/proc/self/exe")@, old(io).target(), result),
+        final(io).log().len() > 0, final(io).log().last().2 == result, final(io).frame() == old(io).frame(),
         final(io).ready(), result matches Err(e) ==> final(io).observed_error(e),
 )]
-fn installed_executable<I: Link>(io: &mut I) -> Result<Vec<u8>, I::Error> {
+pub(super) fn installed_executable<I: Link>(io: &mut I) -> Result<Vec<u8>, I::Error> {
     read_link(
         io,
         include!(concat!(env!("RUST_EXEC_TAIL"), "/self_exe.rs")),

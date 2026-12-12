@@ -594,7 +594,7 @@ verus! {
         Transferred(Ghost<(CallerState,Image)>),
     }
 
-    trait ExecLookup: KernelExec {
+    pub(super) trait ReadLink: Linux {
         spec fn installed_path(frame:(ProcessContext,Self::Auxiliary)) -> Seq<u8>;
 
         fn allocate(&self, min:usize) -> (capacity:usize)
@@ -620,12 +620,24 @@ verus! {
             no_unwind;
     }
 
-    struct LookupSession<K:ExecLookup> {
+    pub(super) struct LookupSession<K:ReadLink> {
         kernel:K,
         history:Ghost<Seq<Lookup<i32>>>,
     }
 
-    impl<K:ExecLookup> Link for LookupSession<K> {
+    impl<K:ReadLink> LookupSession<K> {
+        pub(super) closed spec fn actor(&self) -> K { self.kernel }
+    }
+
+    pub(super) fn begin_lookup<K:ReadLink>(kernel:K) -> (io:LookupSession<K>)
+        requires !(kernel.errno_state() is Pending),
+        ensures io.log().len() == 0, io.ready(), io.address() == b"/proc/self/exe"@,
+            io.target() == K::installed_path(kernel.frame()), io.actor() == kernel,
+    {
+        LookupSession { kernel, history:Ghost(Seq::empty()) }
+    }
+
+    impl<K:ReadLink> Link for LookupSession<K> {
         type Error = i32;
         type Frame = (Image,StartupFrame<K::Auxiliary>);
 
@@ -648,7 +660,7 @@ verus! {
         }
     }
 
-    spec fn entry_ready<K:ExecLookup>(kernel:K, argc:usize, argv:usize,
+    spec fn entry_ready<K:KernelExec + ReadLink>(kernel:K, argc:usize, argv:usize,
         envp:usize, name:int, parent:int) -> bool
     {
         let path = K::installed_path(kernel.frame());
@@ -668,7 +680,7 @@ verus! {
         path.take(name).push(b'.') + path.skip(name) + command_words::WRAPPED@
     }
 
-    spec fn transferred<K:ExecLookup>(entry:K, image:native_invocation::InstalledImage,
+    spec fn transferred<K:KernelExec + ReadLink>(entry:K, image:native_invocation::InstalledImage,
         argc:usize, argv:usize, name:int, basis:(CallerState,Image)) -> bool
     {
         let target = K::installed_path(entry.frame());
@@ -684,7 +696,7 @@ verus! {
                 && image.4 == entry.image().1 && same_stdio(image.3,entry.image().0)
     }
 
-    fn native_entry<K:ExecLookup>(
+    fn native_entry<K:KernelExec + ReadLink>(
         mut kernel:K, caller:CallerState, argc:usize, argv_address:usize,
         envp:usize,
         Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
@@ -722,7 +734,7 @@ verus! {
         let original = raw::copy(saved,kernel.memory());
         let ghost words = original@;
         let (first,arguments) = command_words::capture(original.into_iter());
-        let mut lookup = LookupSession { kernel, history:Ghost(Seq::empty()) };
+        let mut lookup = begin_lookup(kernel);
         let result = startup_path::adjacent(&mut lookup,first,Ghost(name),Ghost(parent));
         let kernel = lookup.kernel;
         let (basename,vendor,argv0) = match result {
@@ -781,7 +793,7 @@ verus! {
         ExecFailed(i32, i32, Option<WriteResult>, Ghost<K>),
     }
 
-    spec fn packaged_result<K:ExecLookup + diag::Linux + Formatter>(entry:K, outcome:(K,RunOutcome<K>),
+    spec fn packaged_result<K:KernelExec + ReadLink + diag::Linux + Formatter>(entry:K, outcome:(K,RunOutcome<K>),
         argc:usize, argv:usize, name:int) -> bool
     {
         &&& outcome.0.installed() is Some <==> outcome.1 is Transferred
@@ -811,7 +823,7 @@ verus! {
             }
     }
 
-    fn run_packaged<K:ExecLookup + diag::Linux + Formatter>(
+    fn run_packaged<K:KernelExec + ReadLink + diag::Linux + Formatter>(
         kernel:K, caller:CallerState, argc:usize, argv_address:usize,
         envp:usize,
         Ghost(name):Ghost<int>, Ghost(parent):Ghost<int>,
@@ -867,7 +879,7 @@ verus! {
         }
     }
 
-    struct Boot<'a,K:ExecLookup> {
+    struct Boot<'a,K:KernelExec + ReadLink> {
         kernel:Option<K>,
         initial:Ghost<K>,
         functions:&'a [usize],
@@ -878,7 +890,7 @@ verus! {
         events:Ghost<Seq<Event>>,
     }
 
-    impl<'a,K:ExecLookup> Boot<'a,K> {
+    impl<'a,K:KernelExec + ReadLink> Boot<'a,K> {
         fn note(&mut self, Ghost(event):Ghost<Event>)
             requires old(self).environ == installed_environ(old(self).events@.push(event)),
                 old(self).caller is Some <==> (did_capture(old(self).events@,old(self).save) || saves(event,old(self).save)),
@@ -894,7 +906,7 @@ verus! {
         }
     }
 
-    impl<'a,K:ExecLookup> crt::Runtime for Boot<'a,K> {
+    impl<'a,K:KernelExec + ReadLink> crt::Runtime for Boot<'a,K> {
         type Frame = (K,usize);
         closed spec fn frame(&self) -> Self::Frame { (self.initial@,self.save) }
         closed spec fn log(&self) -> Seq<Event> { self.events@ }
@@ -950,7 +962,7 @@ verus! {
         }
     }
 
-    trait PackagedProcess: ExecLookup + diag::Linux + Formatter + static_exit::Linux {
+    trait PackagedProcess: KernelExec + ReadLink + diag::Linux + Formatter + static_exit::Linux {
         proof fn exit_identity(&self)
             ensures self.pid() == self.frame().0.0;
     }

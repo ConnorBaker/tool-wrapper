@@ -7,13 +7,17 @@ use crate::{
 use vstd::{prelude::*, std_specs::iter::IteratorSpec};
 
 use crate::diagnostic_exit::WriteResult;
+use crate::exec_runtime::{ReadLink, begin_lookup};
 use crate::native_arguments::{self, Memory, Saved};
 use crate::native_diagnostic::{self as diag, ErrorLine};
+use crate::native_invocation::{Errno, Linux};
+use crate::startup_path::{self, Link, Lookup};
 
 verus! {
 
 pub enum Error<E> {
-    Executable(E),
+    Executable(i32),
+    Callback(E),
     LauncherOperand,
     InvalidName,
 }
@@ -56,16 +60,38 @@ pub open spec fn split(words: Seq<Vec<u8>>, argv0: Option<Vec<u8>>, args: Seq<Ve
     match argv0 { Some(first) => words == seq![first] + args, None => words.len() == 0 && args.len() == 0 }
 }
 
+spec fn observed(log:Seq<Lookup<i32>>, target:Seq<u8>) -> bool {
+    &&& log.len() > 0
+    &&& startup_path::resolution(log,b"/proc/self/exe"@,target,log.last().2)
+}
+
+fn executable<P:Path,R:ReadLink,E>(kernel:R, log:&mut Ghost<Seq<Lookup<i32>>>)
+    -> (r:Result<P,Error<E>>)
+    requires old(log)@.len() == 0, !(kernel.errno_state() is Pending), R::installed_path(kernel.frame()).len() < isize::MAX,
+    ensures observed(final(log)@,R::installed_path(kernel.frame())), match final(log)@.last().2 {
+        Err(e) => r == Err(Error::Executable(e)),
+        Ok(bytes) => r matches Ok(path) && path.bytes() == bytes@,
+    },
+{
+    let mut io = begin_lookup(kernel);
+    let result = startup_path::installed_executable(&mut io);
+    *log = Ghost(io.log());
+    match result {
+        Ok(bytes) => Ok(P::from_word(bytes)),
+        Err(e) => Err(Error::Executable(e)),
+    }
+}
+
 spec fn resolved<P: Path,E>(
-    mode: Invocation, words: Seq<Vec<u8>>, executable: Result<P,Error<E>>, result: Result<Launch<P>,Error<E>>,
+    mode: Invocation, words: Seq<Vec<u8>>, target:Seq<u8>, log:Seq<Lookup<i32>>, result: Result<Launch<P>,Error<E>>,
 ) -> bool {
     match mode {
-        Invocation::Standalone(_) => match executable {
-            Err(error) => result == Err(error),
-            Ok(path) => result matches Ok((argv0, launch)) && launch.path == path
+        Invocation::Standalone(_) => observed(log,target) && match log.last().2 {
+            Err(e) => result == Err(Error::Executable(e)),
+            Ok(bytes) => result matches Ok((argv0, launch)) && launch.path.bytes() == bytes@
                 && launch.options.len() == 0 && split(words, argv0, launch.arguments@),
         },
-        Invocation::Launcher => match result {
+        Invocation::Launcher => log.len() == 0 && match result {
             Ok((argv0, launch)) => {
                 let path = launch.path.bytes();
                     &&& path.len() > 0 && path[0] == b'/' && P::named(path)
@@ -131,13 +157,14 @@ fn read_launcher<P: Path,E>(args: Vec<Vec<u8>>) -> (result: Result<LauncherArgs<
 }
 
 pub(crate) trait Runtime<P: Path,E>: Sized {
-    spec fn resolved_executable(&self) -> Result<P,Error<E>>;
+    spec fn target(&self) -> Seq<u8>;
+    type Reader: ReadLink;
+    fn reader(&self) -> (io:Self::Reader)
+        ensures !(io.errno_state() is Pending), Self::Reader::installed_path(io.frame()) == self.target(),
+            self.target().len() < isize::MAX;
     type Stderr: ErrorLine<Error<E>>;
     fn stderr(&self) -> (io:Self::Stderr)
         ensures diag::returning_ready(&io);
-
-    fn executable(&self) -> (path: Result<P,Error<E>>)
-        ensures path == self.resolved_executable(), path matches Err(e) ==> e is Executable;
 }
 
 // Acquire the live writer only when an error is reported. The callback
@@ -177,9 +204,10 @@ struct Startup<I,P> {
 }
 
 impl<I,P> Startup<I,P> {
-    fn resolve_startup<E>(&self, original: Vec<Vec<u8>>) -> (result: Result<Launch<P>,Error<E>>)
+    fn resolve_startup<E>(&self, original: Vec<Vec<u8>>,log:&mut Ghost<Seq<Lookup<i32>>>) -> (result: Result<Launch<P>,Error<E>>)
         where I: Runtime<P,E>, P: Path,
-        ensures resolved(self.invocation, original@, self.io.resolved_executable(), result),
+        requires old(log)@.len() == 0,
+        ensures resolved(self.invocation,original@,self.io.target(),final(log)@,result),
     {
         include!(concat!(env!("LIBRARY_ENTRY"), "/resolve.rs"))
     }
@@ -212,7 +240,7 @@ impl<I,P> Startup<I,P> {
 
 
 type Events<P,C,E> = Seq<entry::Event<Launch<P>,Tool,C,Error<E>>>;
-type Frame<P,E> = (Invocation, Seq<Vec<u8>>, Result<P,Error<E>>);
+type Frame = (Invocation, Seq<Vec<u8>>, Seq<u8>);
 
 spec fn launcher_path<P,E>(mode: Invocation, launch: Option<Launch<P>>) -> Option<P> {
     match (mode, launch) { (Invocation::Launcher, Some((_,launch))) => Some(launch.path), _ => None }
@@ -228,11 +256,11 @@ spec fn trace_launcher<P, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(mode: Invo
 }
 
 spec fn valid_event<P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(
-    frame: Frame<P,E>, event: entry::Event<Launch<P>,Tool,C,Error<E>>,
+    frame: Frame, log:Seq<Lookup<i32>>, event: entry::Event<Launch<P>,Tool,C,Error<E>>,
 ) -> bool {
-    let (invocation, words, executable) = frame;
+    let (invocation, words, target) = frame;
     match event {
-        entry::Event::Resolved(result) => resolved(invocation, words, executable, result),
+        entry::Event::Resolved(result) => resolved(invocation,words,target,log,result),
         entry::Event::Prepared((argv0, launch), result) =>
             named_tool(&launch.path, invocation.explicit(), argv0, launch.options@, launch.arguments@, result),
         entry::Event::Called(_, _, _) => true,
@@ -241,7 +269,7 @@ spec fn valid_event<P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(
 }
 
 spec fn diagnostic<P:Path,C:FnOnce(Tool) -> Result<i32,Error<E>>,E,W:ErrorLine<Error<E>>>(
-    frame:Frame<P,E>, events:Events<P,C,E>, line:Option<Line<W,E>>,
+    frame:Frame, events:Events<P,C,E>, line:Option<Line<W,E>>,
 ) -> bool {
     if events.len() > 0 && events.last() is Reported {
         line matches Some(attempt) && reported(attempt,diagnostic_label(frame.0,trace_launcher(frame.0,events)),events.last()->Reported_0)
@@ -253,6 +281,7 @@ struct Checked<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>
     startup: Startup<I,P>,
     initial_words: Ghost<Seq<Vec<u8>>>,
     original: Option<Vec<Vec<u8>>>,
+    log: Ghost<Seq<Lookup<i32>>>,
     line: Ghost<Option<Line<I::Stderr,E>>>,
     events: Ghost<Events<P,C,E>>,
 }
@@ -261,10 +290,11 @@ impl<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry
     type Launch = Launch<P>;
     type Tool = Tool;
     type Error = Error<E>;
-    type Frame = Frame<P,E>;
+    type Frame = Frame;
 
     closed spec fn ready(&self) -> bool {
-        &&& forall|i:int| 0 <= i < self.events@.len() ==> valid_event(self.frame(), #[trigger] self.events@[i])
+        &&& forall|i:int| 0 <= i < self.events@.len() ==> valid_event(self.frame(),self.log@, #[trigger] self.events@[i])
+        &&& self.events@.len() == 0 ==> self.log@.len() == 0
         &&& self.events@.len() == 0 ==> (self.original matches Some(words) && words@ == self.initial_words@)
         &&& diagnostic(self.frame(),self.events@,self.line@)
         &&& self.startup.launcher == trace_launcher(self.startup.invocation,self.events@)
@@ -284,12 +314,12 @@ impl<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry
 
     closed spec fn events(&self) -> Events<P,C,E> { self.events@ }
 
-    closed spec fn frame(&self) -> Frame<P,E> {
-        (self.startup.invocation,self.initial_words@,self.startup.io.resolved_executable())
+    closed spec fn frame(&self) -> Frame {
+        (self.startup.invocation,self.initial_words@,self.startup.io.target())
     }
 
     fn resolve(&mut self) -> (result: Result<Launch<P>,Error<E>>) {
-        let result = self.startup.resolve_startup(self.original.take().unwrap());
+        let result = self.startup.resolve_startup(self.original.take().unwrap(),&mut self.log);
         self.events = Ghost(self.events@.push(entry::Event::Resolved(result)));
         result
     }
@@ -315,10 +345,10 @@ impl<I: Runtime<P,E>, P: Path, C: FnOnce(Tool) -> Result<i32,Error<E>>, E> entry
 
 #[verifier::prophetic]
 spec fn returned<P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E,W:ErrorLine<Error<E>>>(
-    frame: Frame<P,E>, callback: C, status: u8, events: Events<P,C,E>, line:Option<Line<W,E>>,
+    frame: Frame, callback: C, status: u8, events: Events<P,C,E>, log:Seq<Lookup<i32>>, line:Option<Line<W,E>>,
 ) -> bool {
     &&& entry::returned(events,callback,status)
-    &&& forall|i:int| 0 <= i < events.len() ==> valid_event(frame,#[trigger] events[i])
+    &&& forall|i:int| 0 <= i < events.len() ==> valid_event(frame,log,#[trigger] events[i])
     &&& events.len() > 2 ==> match events[2] {
         entry::Event::Called(tool,used,result) => used.ensures((tool,),result),
         _ => true,
@@ -328,22 +358,22 @@ spec fn returned<P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E,W:ErrorLine<E
 
 fn checked_run<I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
     startup: Startup<I,P>, wrapper: C, original: Vec<Vec<u8>>,
-) -> (output: (u8,Ghost<(Events<P,C,E>,Option<Line<I::Stderr,E>>)>))
+) -> (output: (u8,Ghost<(Events<P,C,E>,Seq<Lookup<i32>>,Option<Line<I::Stderr,E>>)>))
     requires startup.launcher is None, forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
-    ensures returned((startup.invocation,original@,startup.io.resolved_executable()),
-        wrapper,output.0,output.1@.0,output.1@.1),
+    ensures returned((startup.invocation,original@,startup.io.target()),
+        wrapper,output.0,output.1@.0,output.1@.1,output.1@.2),
 {
-    let mut checked = Checked { initial_words: Ghost(original@), original: Some(original), line: Ghost(None), startup, events: Ghost(Seq::empty()) };
+    let mut checked = Checked { initial_words: Ghost(original@), original: Some(original), log:Ghost(Seq::empty()), line: Ghost(None), startup, events: Ghost(Seq::empty()) };
     let byte = entry::run(&mut checked,wrapper);
-    (byte,Ghost((checked.events@,checked.line@)))
+    (byte,Ghost((checked.events@,checked.log@,checked.line@)))
 }
 
 fn wrapper_main<M: Memory,I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
     invocation: Invocation, wrapper: C, io: I, saved: &Saved, memory: &M,
-) -> (output: (u8,Ghost<(Events<P,C,E>,Option<Line<I::Stderr,E>>)>))
+) -> (output: (u8,Ghost<(Events<P,C,E>,Seq<Lookup<i32>>,Option<Line<I::Stderr,E>>)>))
     requires native_arguments::admitted(*saved,memory), forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
     ensures exists|words: Seq<Vec<u8>>| #[trigger] native_arguments::original(*saved,memory,words) &&
-        returned((invocation,words,io.resolved_executable()),wrapper,output.0,output.1@.0,output.1@.1),
+        returned((invocation,words,io.target()),wrapper,output.0,output.1@.0,output.1@.1,output.1@.2),
 {
     include!(concat!(env!("LIBRARY_ENTRY"), "/wrapper.rs"))
 }
@@ -353,11 +383,11 @@ fn wrapper_main<M: Memory,I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,
 // GNU constructor store. The callback can itself change external state.
 fn main_after_arguments<M: Memory,I: Runtime<P,E>,P: Path,C: FnOnce(Tool) -> Result<i32,Error<E>>,E>(
     invocation: Invocation, wrapper: C, io: I, memory: &M, mut prior: Saved, argc: isize, argv: usize,
-) -> (output: (u8,Ghost<(Events<P,C,E>,Option<Line<I::Stderr,E>>)>))
+) -> (output: (u8,Ghost<(Events<P,C,E>,Seq<Lookup<i32>>,Option<Line<I::Stderr,E>>)>))
     requires native_arguments::admitted(Saved { argc, argv },memory),
         forall|tool: Tool| #[trigger] wrapper.requires((tool,)),
     ensures exists|words: Seq<Vec<u8>>| #[trigger] native_arguments::original(Saved { argc, argv },memory,words) &&
-        returned((invocation,words,io.resolved_executable()),wrapper,output.0,output.1@.0,output.1@.1),
+        returned((invocation,words,io.target()),wrapper,output.0,output.1@.0,output.1@.1,output.1@.2),
 {
     prior.rust_init(argc,argv);
     wrapper_main(invocation,wrapper,io,&prior,memory)

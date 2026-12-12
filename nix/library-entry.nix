@@ -51,7 +51,7 @@ runCommand "library-wrapper-entry" { } ''
     s/PathBuf::from(OsString::from_vec(names.installed))/names.installed/;
     s/PathBuf::from(OsString::from_vec(names.vendor))/names.vendor/;
     s/inputs: InputFiles::default()/inputs: crate::staged::Owners(Vec::new())/' "$out/tool.rs"
-  sed -i 's/original_arguments()/original.into_iter()/; s/executable()/self.io.executable()/;
+  sed -i 's/original_arguments()/original.into_iter()/; s/executable()/executable::<P,_,E>(self.io.reader(),log)/;
     /let (argv0, args) =/a\
     proof {\
         let words = original@;\

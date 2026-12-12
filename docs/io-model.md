@@ -1794,6 +1794,15 @@ operands, returning failures and the post-rejection early return.
 [Native signal refinement](../proof/native_exit_signal.rs) · [Kani ABI](../proof/exit_status.rs) ·
 [Linux delivery](https://man7.org/linux/man-pages/man7/signal.7.html) · [Linux thread signal](https://man7.org/linux/man-pages/man2/tgkill.2.html)
 
+The library standalone entry uses the entire target of `/proc/self/exe`
+or returns the error from its first failed read. A full buffer is
+inconclusive even when its size equals the target length. Each such
+observation must contain the corresponding target prefix and requires
+another read with greater capacity. This progress
+argument requires a stable finite link target below the allocation limit
+and successful growth. Launcher mode resolves its operand without this
+lookup, even when the operand is missing.
+
 A returning `wrapper_main` failure attempts one line on the stderr
 description live when it acquires the lock. The requested text is the
 lossy label, ` wrapper: error: `, the original error's Display bytes and

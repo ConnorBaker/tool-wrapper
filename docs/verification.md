@@ -635,7 +635,16 @@ environment pointer for its argument pointer. The Linux Rust main initializer
 sets both argument coordinates on GNU and musl. GNU also provides the
 initializer through its constructor array. The proof assumes completed
 initialization visible to this reader, stable valid native memory, the C
-`strlen` contract and successful allocation. Returning executable lookup and path views have separate contracts.
+`strlen` contract and successful allocation. Standalone resolution now uses the same native link session and pinned
+Rust loop as the static executable. Every request names `/proc/self/exe`.
+The log retains capacities and the initialized target prefix of each
+successful call. A full buffer forces growth. The first error reads the
+current errno and reaches the entry as that exact lookup failure.
+A launcher reads no link. Inserting a lookup whose result is discarded
+breaks the launcher's history on success and invalid input. This depends
+on a stable link target below the allocation limit, returning libc
+readlink and errno, and successful allocation. Unix path views remain a
+separate contract. [Lookup](../proof/startup_path.rs) · [Libc adapter](../proof/exec_runtime.rs)
 The entry obtains a live stderr view at report time, after any callback.
 Its single optional receipt identifies the label, original error, writer
 before and after the attempt, and reply. The same fragment proof as the
