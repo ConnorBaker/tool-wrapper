@@ -52,7 +52,7 @@ done
 {
     echo '{'
     sed -n '167,177p' "$reader" | sed 's/libc::SIG_IGN/SIG_IGN/g; s/libc::SIG_DFL/SIG_DFL/g; s/ON_BROKEN_PIPE_USED.store(true, crate::sync::atomic::Ordering::Relaxed)/io.set_broken_pipe_used()/'
-    sed -n '178s/rtassert!(signal(libc::SIGPIPE, handler) != libc::SIG_ERR);/io.set_signal(SIGPIPE, handler)?;/p' "$reader"
+    sed -n '178s/rtassert!(signal(libc::SIGPIPE, handler) != libc::SIG_ERR);/if io.signal(SIGPIPE, handler) == SIG_ERR { return Err(Fatal::Sigpipe); }/p' "$reader"
     echo '}'
     echo 'Ok(())'
     echo '}'
@@ -63,9 +63,9 @@ sed -n '53s/let mut opened_devnull = \(-1\);/\1/p' "$reader" > "$out/devnull_ini
 {
     echo '{'
     sed -n '61,73p' "$reader" | sed -e 's/if libc::dup(opened_devnull) != -1 {/if let Ok(fd) = io.dup(opened_devnull) {/' \
-        -e 's/return;/proof! { repair_below(before, io.table(), fd, hole@); } return Ok(fd);/' \
+        -e 's/return;/proof! { repair_below(before, io.image().0, fd, hole@); } return Ok(fd);/' \
         -e 's/opened_devnull = open(c"\([^"]*\)".as_ptr(), libc::O_RDWR, 0);/let result = io.open("\1", O_RDWR, 0);/' \
-        -e 's/if opened_devnull == -1 {/if let Ok(fd) = result { *opened_devnull = fd; proof! { repair_below(before, io.table(), fd, hole@); } return Ok(fd); } else {/' \
+        -e 's/if opened_devnull == -1 {/if let Ok(fd) = result { *opened_devnull = fd; proof! { repair_below(before, io.image().0, fd, hole@); } return Ok(fd); } else {/' \
         -e 's/if opened_devnull != -1/if *opened_devnull != -1/;s/io.dup(opened_devnull)/io.dup(*opened_devnull)/' \
         -e 's/libc::abort();/return Err(Fatal::DevNull);/'
     echo '}'

@@ -6,6 +6,20 @@ For this audit we compared executions that agree on a proposed summary. Can the 
 
 ## Process and descriptor lifetime
 
+**Setup must meet restoration at the child's actual history.** Emptying
+the sampled pending sets, replacing errno by 5 and dropping the history
+across fork once passed. [The mask and action proofs](../proof/native_signals.rs)
+now use each raw sample. The [parent](../proof/native_parent.rs) retains
+the setup prefix through rejection or supervision. The same controls fail,
+as do dropping the supervised suffix and moving the restoration boundary.
+
+**The startup category needs a witness.** A runtime error labeled as a stack
+failure regardless of the failed operation once passed. The [last runtime
+check](../proof/rust_startup.rs) distinguishes poll, descriptor repair,
+signal and stack failures. The [packaged entry](../proof/exec_runtime.rs)
+also rejects skipping the observed self lookup or repeating the default
+SIGPIPE request.
+
 **Admission depends on the record, even for an exit of 1.** Focused
 [paired-channel](../proof/launch_channel.rs) witnesses admitted an explicit
 exit with no packet, acknowledged and failed sends, hard read errors and
@@ -203,6 +217,34 @@ own lookup is outside the shim trace.
 | Descriptor slots, open-file descriptions, per-call outcomes and order | We proved a collision with Verus for two distinct correctly owned slots that already have close-on-exec set. Two successful restoration calls in either order yield the original table. Only the original owner order satisfies the contract. With two failures, reversing their order can also change the first returned errno. The flag-pass proof retains operand order. A standard iterator now accumulates the first error with `Result::and`. A comparison proof established the old and new flag-pass contracts agree for arbitrary lengths, tables and outcomes. [Descriptor inheritance](../src/files/inheritance.rs) |
 
 ## Files and byte processing
+
+**An error can change before the conversion.** At marker inspection,
+child classification, marker creation, candidate binding and listing
+open, a constant errno 5 passed an earlier refinement. Recording the
+converted error caught a later change but still admitted a substitution
+immediately before conversion. [The native checks](../proof/scratch_acquire.rs)
+now use the corresponding status, marker lifecycle or stream opening.
+All five earlier substitutions fail. Clearing the error at either
+destructor also fails. [The public law](../src/scratch/acquire.rs)
+uses the last status sample of the current call on a permission refusal.
+A witness about some other handle would allow an unobserved handle to
+supply a default mode. A second caller check requires zero removals for
+an initially missing or invalid marker.
+
+**A listing is a borrowed view of the same descriptor history.** A
+separate listing table could contain a candidate absent from the actual
+table. [Open and close](../proof/scratch_lease.rs) and [iteration](../proof/scratch_acquire.rs)
+use the same Linux history. A wrong spelling, missing flag write, extra
+metadata sample, omitted rollback and changed setup error all fail.
+[Root selection](../proof/scratch_tree.rs) uses only the observed
+binding and a live listing's direct child. An arbitrary coordinate or
+a matching device and inode cannot establish the same mount view.
+
+**A break has to come from the callback.** Switching a failed read or
+stage to a break, changing its source error and substituting a different
+request once passed. [The GNU session](../proof/response_walker.rs)
+uses the terminal occurrence and [replay](../src/response/replay.rs)
+carries its cause. These controls now fail.
 
 **A possible status is different from the observed status.** Two valid
 musl AArch64 descriptor schedules with the same slot and different inode

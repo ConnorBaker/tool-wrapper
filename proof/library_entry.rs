@@ -10,7 +10,7 @@ use crate::diagnostic_exit::WriteResult;
 use crate::exec_runtime::{ReadLink, begin_lookup};
 use crate::native_arguments::{self, Memory, Saved};
 use crate::native_diagnostic::{self as diag, ErrorLine};
-use crate::native_invocation::{Errno, Linux};
+use crate::native_invocation::{Errno, ProcessView};
 use crate::startup_path::{self, Link, Lookup};
 
 verus! {

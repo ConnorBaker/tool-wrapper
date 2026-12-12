@@ -71,7 +71,11 @@ fn owned<F:OpenFile>(raw:Raw<F>) -> (r:Result<F,Error>)
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/owned.rs"))
 }
 
-pub(super) trait Fcntl<F: OpenFile>: Table + Observations {
+pub(super) open spec fn descriptor_table<K:Observations + ?Sized>(io:&K) -> DescriptorTable {
+    native_directory::descriptors(current_slots(io))
+}
+
+pub(super) trait Fcntl<F: OpenFile>: Observations {
     type DuplicateFrame;
     spec fn duplicate_frame(&self) -> Self::DuplicateFrame;
     spec fn duplicated(&self, nr:u32, fd:u32, cmd:u32, min:i32, r:Result<F,Error>) -> bool;
@@ -81,11 +85,9 @@ pub(super) trait Fcntl<F: OpenFile>: Table + Observations {
         ensures raw.valid(), old(self).duplicated(nr,fd.slot(),cmd,min,raw.result()),
             raw.result() matches Ok(copy) ==> staged::duplicate_of(fd,&copy)
                 && fd.slot() <= i32::MAX
-                && inheritance::first_vacancy(old(self).table(),min as u32,copy.slot())
-                && old(self).table()[fd.slot()].description == fd.description(),
+                && inheritance::first_vacancy(descriptor_table(old(self)),min as u32,copy.slot())
+                && native_commit::borrowed(current_slots(old(self)),fd.slot() as i32,fd.description()),
             final(self).duplicate_frame() == old(self).duplicate_frame(),
-            old(self).table() == native_directory::descriptors(current_slots(old(self))),
-            final(self).table() == native_directory::descriptors(current_slots(final(self))),
             final(self).history() == old(self).history().push((
                 Call::Duplicate(nr,fd.slot() as i32,cmd,min), native_commit::fd_word(raw.returned()))),
             carries_slots(old(self),final(self)),
@@ -101,18 +103,15 @@ pub(super) trait Kernel: Fcntl<Scoped<Self::File>, DuplicateFrame=Seq<(u32,int)>
             raw.result() matches Ok(file) ==> file.bytes().len() == 0 && file.offset() == 0 && file.close_on_exec()
                 && native_commit::borrowed(current_slots(final(self)),file.slot() as i32,file.description())
                 && current_slots(final(self))[file.slot()].directory is None,
-            old(self).table() == native_directory::descriptors(current_slots(old(self))),
-            final(self).table() == native_directory::descriptors(current_slots(final(self))),
             final(self).history() == old(self).history().push((
                 Call::Memfd(nr,name@,flags),native_commit::fd_word(raw.returned()))),
             native_commit::opening(old(self),final(self),Call::Memfd(nr,name@,flags),native_commit::fd_word(raw.returned()));
 
     fn close(&mut self, file:Scoped<Self::File>)
-        requires file.slot() <= i32::MAX, old(self).table().contains_key(file.slot()),
-            old(self).table()[file.slot()].description == file.description(),
+        requires file.slot() <= i32::MAX,
+            native_commit::borrowed(current_slots(old(self)),file.slot() as i32,file.description()),
         ensures final(self).duplicate_frame() == old(self).duplicate_frame().push((file.slot(),file.description())),
-            crate::command_drop::closed_owner(old(self),final(self),file.slot(),file.description()),
-            final(self).table() == old(self).table().remove(file.slot());
+            crate::command_drop::closed_owner(old(self),final(self),file.slot(),file.description());
 }
 
 pub(super) struct LinuxDescriptors<K>(pub(super) K);
@@ -144,9 +143,15 @@ impl<K: Kernel> LinuxDescriptors<K> {
             old(self).table()[file.slot()].description == file.description(),
         ensures final(self).0.duplicate_frame() == old(self).0.duplicate_frame().push((file.slot(),file.description())),
             crate::command_drop::closed_owner(&old(self).0,&final(self).0,file.slot(),file.description()),
+            native_commit::retains(&old(self).0,&final(self).0),
             final(self).table() == old(self).table().remove(file.slot()),
     {
-        include!(concat!(env!("RUST_RESPONSE_STAGE"), "/close.rs"))
+        let ghost owner = file;
+        include!(concat!(env!("RUST_RESPONSE_STAGE"), "/close.rs"));
+        proof {
+            crate::command_drop::kept_on_close(&old(self).0,&self.0,owner.slot(),owner.description());
+            native_directory::project_close(current_slots(&old(self).0),owner.slot() as i32);
+        }
     }
 }
 
@@ -175,14 +180,14 @@ fn fcntl<F: OpenFile,K: Fcntl<F>>(io: &mut K, nr:u32, fd:&F, cmd:u32, min:i32) -
         final(io).history() == old(io).history().push((
             Call::Duplicate(nr,fd.slot() as i32,cmd,min),native_commit::fd_word(raw.number))),
         native_commit::retains(old(io),final(io)),
-        inheritance::duplicated_table(old(io).table(),final(io).table(),fd,raw.result()),
+        inheritance::duplicated_table(descriptor_table(old(io)),descriptor_table(final(io)),fd,raw.result()),
 {
     let raw = io.fcntl(nr,fd,cmd,min);
     proof {
         if let Ok(file) = raw.result() {
-            let prior = old(io).table();
+            let prior = descriptor_table(old(io));
             let entry = Descriptor { description: fd.description(), close_on_exec: true };
-            assert(io.table() =~= prior.insert(file.slot(),entry));
+            assert(descriptor_table(io) =~= prior.insert(file.slot(),entry));
         }
         assert(io.history().take(old(io).history().len() as int) =~= old(io).history());
     }
@@ -197,7 +202,7 @@ fn duplicate<F: OpenFile,K: Fcntl<F>>(io: &mut K, fd:&F, min:i32) -> (r:Result<F
         native_commit::retains(old(io),final(io)),
         final(io).history() == old(io).history().push((
             copy_call(fd.slot()),copy_reply(r))),
-        inheritance::duplicated_table(old(io).table(),final(io).table(),fd,r),
+        inheritance::duplicated_table(descriptor_table(old(io)),descriptor_table(final(io)),fd,r),
 {
     let r = include!(concat!(env!("RUST_RESPONSE_STAGE"), "/fcntl.rs"));
     r
@@ -210,7 +215,7 @@ pub(super) fn above_stdio<F: OpenFile,K: Fcntl<F>>(io: &mut K, file:&F) -> (r: R
         native_commit::retains(old(io),final(io)),
         final(io).history() == old(io).history().push((
             copy_call(file.slot()),copy_reply(r))),
-        inheritance::duplicated_table(old(io).table(),final(io).table(),file,r),
+        inheritance::duplicated_table(descriptor_table(old(io)),descriptor_table(final(io)),file,r),
 {
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/dup.rs"))
 }
@@ -342,6 +347,8 @@ impl<K: SetFd<F>, F: OpenFile> DescriptorFlags for LinuxFlags<K,F> {
 }
 
 impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
+    type Native = K;
+    open spec fn descriptor_actor(&self) -> Self::Native { self.0 }
     type File = Scoped<K::File>;
     type Error = Error;
 
@@ -349,8 +356,9 @@ impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
         copied(&self.0,file,r)
     }
 
-    closed spec fn table(&self) -> DescriptorTable { self.0.table() }
+    open spec fn table(&self) -> DescriptorTable { descriptor_table(&self.0) }
     open spec fn duplicate_scope(&self, after: &Self, file:&Self::File, result:Result<Self::File,Error>) -> bool {
+        &&& native_commit::retains(&self.0,&after.0)
         &&& self.0.duplicate_frame() == after.0.duplicate_frame()
         &&& result matches Err(error) ==> (error matches Error::Os(e) && 1 <= e <= 4095)
         &&& after.0.history() == self.0.history().push((

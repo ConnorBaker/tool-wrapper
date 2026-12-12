@@ -2,10 +2,12 @@
 runCommand "rust-response-stream" { } ''
   cd ${rustPlatform.rustLibSrc}
   sha256sum --check --strict <<'EOF'
+  41822cb262712d9657e6d600b1eda8b6203fabf051e9a468440c34312a6f6ccc  alloc/src/io/error.rs
   84931b2d0951b296805b6eb26c7c8d414796aacff32018fae8062c4c85dbfef2  alloc/src/io/read.rs
   f5a6965c6de65d94de0aed8848d3e02e5d6f05d8b1245f31d1c8c19ec24a82c0  alloc/src/io/util.rs
   9b645a64c42cf560e8ce58e7861c46424264a72cd9f441e080850757631ca93d  core/src/io/util.rs
   EOF
+  sed -n '244p' alloc/src/io/error.rs | grep -Fq 'ErrorKind::OutOfMemory.into()'
   mkdir -p "$out"
   read=alloc/src/io/read.rs
   util=alloc/src/io/util.rs
@@ -48,19 +50,42 @@ runCommand "rust-response-stream" { } ''
     sed -n '855,857p' "$read" | sed 's/loop {/loop/'
     cat <<'EOF'
       invariant
-        terminal_read_error(prior_calls, source) is None,
-        prior_calls <= source.reads().len(),
+        pending(history,source), source.fd()==old(source).fd(), !buf.reservation_failed(),
       source.scope() == scope,
         old_contents == buf.bytes(), old_room == buf.room(), valid(buf), r.limit == old_limit,
         collected(source.reads()) == before_reads,
       decreases source.interruptions_left(),
     {
   EOF
-    sed -n '867,868p' "$read" | sed 's/r.read(\&mut probe)/r.read(source, \&mut probe)/'
+    echo '            let ghost before=*source;'
+    sed -n '867p' "$read" | sed 's/match r.read(\&mut probe) {/let status=r.read(source, \&mut probe);/'
+    echo '            proof {advance(history,&before,source);} match status {'
+    sed -n '868p' "$read"
     sed -n '878p' "$read" | sed 's/buf.extend_from_slice(\&probe\[\.\.n\])/buf.extend(\&probe, n)/'
+    echo '          proof { assert(collected(source.reads()) =~= collected(history)+buf.bytes()); }'
     sed -n '881,886p' "$read" | sed 's/e.is_interrupted()/R::interrupted(e)/'
     echo '})'
   } > "$out/small_probe.rs"
+
+  # Check the inner retry loop at a fresh cursor, keeping it independent
+  # of allocation and growth of the enclosing vector.
+  {
+    echo 'verus_exec_expr!({'
+    sed -n '946p' "$read" | sed 's/let result = loop {/loop/'
+    cat <<'EOF'
+      invariant
+        pending(history,source), source.scope()==old(source).scope(), source.fd()==old(source).fd(),
+        cursor.valid(), cursor.used==0, cursor.available==old(cursor).available,
+        collected(source.reads())==collected(old(source).reads()), r.limit==old(r).limit,
+      decreases source.interruptions_left(),
+    {
+      let ghost before=*source;
+  EOF
+    sed -n '947p' "$read" | sed 's/match r.read_buf(cursor.reborrow()) {/let status = r.read_buf(source, cursor);/'
+    echo '      proof { advance(history,&before,source); } match status {'
+    sed -n '948,953p' "$read" | sed -e 's/e.is_interrupted()/R::interrupted(\&e)/' -e 's/break res/return res/'
+    echo '})'
+  } > "$out/retry.rs"
 
   # The pinned Read default passes no size hint. Keep its probe, reserve,
   # retry, commit and return branches, and add invariants at the two loops.
@@ -69,39 +94,21 @@ runCommand "rust-response-stream" { } ''
     sed -n '841,842p' "$read"
     printf '%s\n' '    let size_hint: Option<usize> = None;' '    let mut max_read_size: usize = DEFAULT_BUF_SIZE;'
     sed -n '850,852p;889,898p' "$read" | sed \
-      -e 's/small_probe_read(r, buf)/small_probe_read(r, source, buf, Ghost(prior_calls))/' \
+      -e 's/small_probe_read(r, buf)/small_probe_read(r, source, buf, Ghost(history), Ghost(original_limit))/' \
       -e 's/^    loop {/    loop/'
     cat <<'EOF'
       invariant
-        terminal_read_error(prior_calls, source) is None,
-        prior_calls <= source.reads().len(), max_read_size > 0,
+        pending(history,source), source.fd()==old(source).fd(), !buf.reservation_failed(), max_read_size > 0,
       source.scope() == scope,
-        valid(buf), start_len == initial.len(),
+        valid(buf), start_len == 0,
         initialized(buf, init_until),
-        accounts(r, source, buf, initial, prior, original_limit, Seq::<u8>::empty()),
+        accounts(r, source, buf, prior, original_limit),
       decreases r.limit,
   {
   EOF
-    sed -n '899,903p' "$read" | sed 's/buf.spare_capacity_mut().len()/buf.capacity() - buf.len()/'
-    printf '%s\n' '            let ghost before_probe = buf.bytes();' \
-      '            let ghost before_bytes = collected(source.reads());' '            let ghost before_limit = r.limit;'
-    sed -n '904p' "$read" | sed 's/small_probe_read(r, buf)/small_probe_read(r, source, buf, Ghost(prior_calls))/'
-    cat <<'EOF'
-            proof {
-                appended_after_prefix(initial, before_probe, buf.bytes());
-                let extra = buf.bytes().skip(before_probe.len() as int);
-                let stored = buf.bytes().skip(initial.len() as int);
-                let before_stored = before_probe.skip(initial.len() as int);
-                assert(before_limit + before_stored.len() == original_limit);
-                assert(before_limit == r.limit + extra.len());
-                assert(stored.len() == before_stored.len() + extra.len());
-                assert(r.limit + stored.len() == original_limit);
-                assert(before_bytes == prior + before_stored);
-                assert(collected(source.reads()) == before_bytes + extra);
-                assert(collected(source.reads()) =~= prior + stored);
-                assert(accounts(r, source, buf, initial, prior, original_limit, Seq::<u8>::empty()));
-            }
-  EOF
+    sed -n '899,904p' "$read" | sed \
+      -e 's/buf.spare_capacity_mut().len()/buf.capacity() - buf.len()/' \
+      -e 's/small_probe_read(r, buf)/small_probe_read(r, source, buf, Ghost(history), Ghost(original_limit))/'
     sed -n '905,944p' "$read" | sed \
       -e 's/buf.spare_capacity_mut().len()/buf.capacity() - buf.len()/' \
       -e 's/const { assert!(PROBE_SIZE >= char::MAX_LEN_UTF8) }/assert!(PROBE_SIZE >= 4);/' \
@@ -109,48 +116,14 @@ runCommand "rust-response-stream" { } ''
       -e '/spare = \&mut spare\[/d' \
       -e "s/let mut read_buf: BorrowedBuf<'_, u8> = spare.into();/let mut cursor = Cursor::empty(buf_len);/" \
       -e 's/unsafe { read_buf.set_init() }/cursor.set_init()/'
-    sed -n '946p' "$read" | sed 's/loop {/#[verifier::allow_complex_invariants] loop/'
-    cat <<'EOF'
-      invariant_except_break terminal_read_error(prior_calls, source) is None,
-    invariant
-        source.scope() == scope,
-        prior_calls <= source.reads().len(),
-        valid(buf), cursor.valid(), cursor.available + cursor.used == buf_len,
-        buf.bytes().len() + buf_len <= buf.room(),
-        initialized(buf, init_until),
-        accounts(r, source, buf, initial, prior, original_limit, cursor.bytes@),
-    decreases source.interruptions_left(),
-  {
-            let ghost before_attempt = cursor.bytes@;
-            let ghost before_bytes = collected(source.reads());
-            let ghost before_limit = r.limit;
-  EOF
-    sed -n '947p' "$read" | sed 's/match r.read_buf(cursor.reborrow()) {/let status = r.read_buf(source, \&mut cursor);/'
-    cat <<'EOF'
-            proof {
-                let extra = cursor.bytes@.skip(before_attempt.len() as int);
-                assert(cursor.bytes@ =~= before_attempt + extra);
-                let stored = buf.bytes().skip(initial.len() as int);
-                assert(before_limit + stored.len() + before_attempt.len() == original_limit);
-                assert(before_limit == r.limit + extra.len());
-                assert(r.limit + stored.len() + cursor.bytes@.len() == original_limit);
-                assert(before_bytes == prior + stored + before_attempt);
-                assert(collected(source.reads()) == before_bytes + extra);
-                assert(collected(source.reads()) =~= prior + stored + cursor.bytes@);
-                assert(accounts(r, source, buf, initial, prior, original_limit, cursor.bytes@));
-            }
-            match status {
-  EOF
-    sed -n '948,961p' "$read" | sed -e 's/e.is_interrupted()/R::interrupted(\&e)/' -e 's/read_buf.is_init()/cursor.is_init()/'
+    echo '        let result = retry(r,source,&mut cursor,Ghost(history));'
+    sed -n '954,961p' "$read" | sed 's/read_buf.is_init()/cursor.is_init()/'
     sed -n '962p;964p' "$read"
-    printf '%s\n' '            let ghost before_commit = buf.bytes();'
     sed -n '965p' "$read" | sed 's/buf.set_len(new_len);/buf.set_len(new_len, \&cursor);/'
     cat <<'EOF'
             proof {
-                appended_after_prefix(initial, before_commit, buf.bytes());
-                assert(buf.bytes().skip(before_commit.len() as int) =~= cursor.bytes@);
-                assert(collected(source.reads()) =~= prior + buf.bytes().skip(initial.len() as int));
-                assert(accounts(r, source, buf, initial, prior, original_limit, Seq::<u8>::empty()));
+                assert(collected(source.reads()) =~= prior+buf.bytes());
+                assert(accounts(r,source,buf,prior,original_limit));
             }
   EOF
     sed -n '967,994p' "$read"

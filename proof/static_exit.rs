@@ -45,18 +45,23 @@ pub(super) open spec fn stopped(phase: Phase, reason: Stop) -> Seq<Event> {
     completed(cleanup_order().index_of(phase)).push(Event::Interrupted(phase,reason))
 }
 
-pub(super) trait Linux {
+// The application and shutdown share the same history. Only the return
+// from main can start the ordered cleanup suffix.
+pub(super) trait History {
+    spec fn shutdown(&self) -> Seq<Event>;
+}
+
+pub(super) trait Linux: History {
     spec fn pid(&self) -> i32;
-    spec fn log(&self) -> Seq<Event>;
 
     // A pending step supplies a finite observed prefix. It may include a
     // blocked exit claim or a handler or flush that has not returned.
     fn step(&mut self, phase: Phase) -> (result: Result<(),(Phase,Stop)>)
         ensures final(self).pid() == old(self).pid(),
             match result {
-                Ok(()) => final(self).log() == old(self).log().push(Event::Completed(phase)),
+                Ok(()) => final(self).shutdown() == old(self).shutdown().push(Event::Completed(phase)),
                 Err((which,why)) => which == phase
-                    && final(self).log() == old(self).log().push(Event::Interrupted(phase,why)),
+                    && final(self).shutdown() == old(self).shutdown().push(Event::Interrupted(phase,why)),
             };
 
     // The verification interpreter returns a receipt for a syscall that
@@ -65,7 +70,7 @@ pub(super) trait Linux {
     fn exit_group(&mut self, arch: Arch, number: i32, code: i32) -> (r: Terminated)
         requires number == arch.exit_group_number(),
         ensures final(self).pid() == old(self).pid(), r.pid == old(self).pid(),
-            final(self).log() == old(self).log().push(Event::ExitGroup(number,code)),
+            final(self).shutdown() == old(self).shutdown().push(Event::ExitGroup(number,code)),
             r.wait_word == (code & 255) << 8;
 }
 
@@ -98,7 +103,7 @@ fn exit_group_number(arch: Arch) -> (r: i32) ensures r == arch.exit_group_number
 
 fn exit_syscall<K: Linux>(io: &mut K, arch: Arch, ec: i32) -> (r: Terminated)
     ensures final(io).pid() == old(io).pid(), r.pid == old(io).pid(),
-        final(io).log() == old(io).log().push(Event::ExitGroup(arch.exit_group_number(),ec)),
+        final(io).shutdown() == old(io).shutdown().push(Event::ExitGroup(arch.exit_group_number(),ec)),
         r.wait_word == (ec & 255) << 8,
 { include!(concat!(env!("STATIC_EXIT"), "/group.rs")) }
 
@@ -117,8 +122,8 @@ pub(super) fn finish<K: Linux>(io: &mut K, arch: Arch, code: u8)
     ensures final(io).pid() == old(io).pid(),
         match r {
             Ok(exit) => exit.pid == old(io).pid() && exit.wait_word as int == code as int * 256
-                && final(io).log() == old(io).log() + completed(cleanup_order().len() as int).push(Event::ExitGroup(arch.exit_group_number(),code as i32)),
-            Err((phase, reason)) => final(io).log() == old(io).log() + stopped(phase,reason),
+                && final(io).shutdown() == old(io).shutdown() + completed(cleanup_order().len() as int).push(Event::ExitGroup(arch.exit_group_number(),code as i32)),
+            Err((phase, reason)) => final(io).shutdown() == old(io).shutdown() + stopped(phase,reason),
         },
 {
     let ret_code = report_main(code_from(code));

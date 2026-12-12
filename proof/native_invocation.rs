@@ -40,12 +40,20 @@ pub(super) enum Errno { Clear, Pending(i32), Read(i32) }
 // and setup preserve the process frame and every attempted execve.
 pub(super) type PipeCalls = Seq<(usize,usize)>;
 pub(super) type Links = Seq<crate::startup_path::Lookup<i32>>;
-pub(super) type ExecFrame<A> = ((ProcessContext,A),Seq<crate::execvp::Call>,Links);
-pub(super) open spec fn exec_frame<K:Linux>(kernel:&K) -> ExecFrame<K::Auxiliary> {
-    (kernel.frame(),kernel.native_calls(),kernel.self_links())
+pub(super) type ExecFrame<A> = ((ProcessContext,A),Seq<crate::execvp::Call>,Links,Seq<crate::static_exit::Event>);
+pub(super) open spec fn exec_frame<K:ProcessView+?Sized>(kernel:&K) -> ExecFrame<K::Auxiliary> {
+    (kernel.frame(),kernel.native_calls(),kernel.self_links(),kernel.shutdown())
 }
 
-pub(super) trait Linux: crate::execvp::Observed {
+// A libc signal call does not write the Rust runtime's startup cells.
+pub(super) struct StartupCells {
+    pub(super) broken_pipe_used:bool,
+    pub(super) arguments:Option<(isize,usize)>,
+    pub(super) entered:bool,
+}
+
+pub(super) trait ProcessView: crate::execvp::Observed + crate::static_exit::History {
+    spec fn startup(&self)->StartupCells;
     type Auxiliary;
     spec fn image(&self) -> Image;
     spec fn frame(&self) -> (ProcessContext,Self::Auxiliary);
@@ -62,6 +70,9 @@ pub(super) trait Linux: crate::execvp::Observed {
     spec fn interrupts(&self) -> nat;
     spec fn faithful_capture(&self) -> bool;
 
+}
+
+pub(super) trait Linux: ProcessView {
     // The calling code uses one linked fcntl ABI for every descriptor.
     spec fn fcntl_target() -> fcntl::Target;
     fn fcntl_target_word(&self) -> (target: fcntl::Target)
@@ -78,8 +89,7 @@ pub(super) trait Linux: crate::execvp::Observed {
                     result: if raw < 0 { -1i32 } else { raw as i32 },
                     errno: if raw < 0 { (-(raw as int)) as i32 } else { 0i32 }, handler:0,
                 })),
-            final(self).installed() == old(self).installed(), final(self).frame() == old(self).frame(),
-            final(self).native_calls() == old(self).native_calls(), final(self).self_links() == old(self).self_links(),
+            final(self).installed() == old(self).installed(), exec_frame(final(self))==exec_frame(old(self)),
             final(self).faithful_capture() == old(self).faithful_capture(),
             final(self).errno_state() == Errno::Clear,
             request.command == libc::F_GETFD && old(self).faithful_capture() && raw != -(libc::EINTR as int) ==>
@@ -93,8 +103,7 @@ pub(super) trait Linux: crate::execvp::Observed {
         ensures final(self).errno_state() == Errno::Pending(errno),
             final(self).queries() == old(self).queries(),
             final(self).image() == old(self).image(), final(self).installed() == old(self).installed(),
-            final(self).frame() == old(self).frame(), final(self).interrupts() == old(self).interrupts(),
-            final(self).native_calls() == old(self).native_calls(), final(self).self_links() == old(self).self_links(),
+            final(self).interrupts() == old(self).interrupts(), exec_frame(final(self))==exec_frame(old(self)),
             final(self).faithful_capture() == old(self).faithful_capture(),
             final(self).pipe_calls() == old(self).pipe_calls(),
         no_unwind;
@@ -102,8 +111,9 @@ pub(super) trait Linux: crate::execvp::Observed {
     fn sigaction(&mut self, signal:i32, input:Option<Action>, output:&mut Option<Action>) -> (raw:i32)
         requires signal == SIGPIPE, input is None, (*old(output)) is None, !(old(self).errno_state() is Pending),
         ensures final(self).image() == old(self).image(), final(self).installed() == old(self).installed(),
-            final(self).frame() == old(self).frame(), final(self).native_calls() == old(self).native_calls(), final(self).self_links() == old(self).self_links(),
+            exec_frame(final(self))==exec_frame(old(self)),
             final(self).faithful_capture() == old(self).faithful_capture(),
+            final(self).pipe_calls() == old(self).pipe_calls(),
             final(self).queries() == old(self).queries().push((Probe::Pipe,Reading {
                 result:raw, errno:if raw < 0 { final(self).errno_state()->Pending_0 } else { 0i32 },
                 handler:if raw == 0 { old(self).image().1 } else { 0usize },
@@ -120,8 +130,9 @@ pub(super) trait Linux: crate::execvp::Observed {
             old(self).image().1 != libc::SIG_ERR,
         ensures (raw == libc::SIG_ERR) == (final(self).errno_state() is Pending),
             final(self).pipe_calls() == old(self).pipe_calls().push((action,raw)),
+            final(self).startup() == old(self).startup(),
             final(self).installed() == old(self).installed(),
-            final(self).frame() == old(self).frame(), final(self).native_calls() == old(self).native_calls(), final(self).self_links() == old(self).self_links(),
+            exec_frame(final(self))==exec_frame(old(self)),
             raw != libc::SIG_ERR ==> raw == old(self).image().1 && final(self).errno_state() == Errno::Clear,
             final(self).image() == (old(self).image().0, if raw == libc::SIG_ERR { old(self).image().1 } else { action }),
         no_unwind;
@@ -132,7 +143,7 @@ pub(super) trait Linux: crate::execvp::Observed {
             old(self).errno_state() == Errno::Pending(errno), final(self).errno_state() == Errno::Read(errno),
             final(self).pipe_calls() == old(self).pipe_calls(),
             final(self).installed() == old(self).installed(),
-            final(self).frame() == old(self).frame(), final(self).native_calls() == old(self).native_calls(), final(self).self_links() == old(self).self_links(),
+            exec_frame(final(self))==exec_frame(old(self)),
             final(self).image() == old(self).image(), final(self).interrupts() == old(self).interrupts(),
             final(self).faithful_capture() == old(self).faithful_capture(),
         no_unwind;
@@ -168,7 +179,7 @@ fn descriptor_flags<K: Linux>(kernel: &mut K, fd: i32) -> (raw: i32)
     ensures final(kernel).queries() == old(kernel).queries().push((Probe::Flags(fd),
             Reading { result:raw, errno:if raw < 0 { final(kernel).errno_state()->Pending_0 } else { 0i32 }, handler:0 })),
         final(kernel).image() == old(kernel).image(), final(kernel).installed() == old(kernel).installed(),
-        exec_frame(final(kernel)) == exec_frame(old(kernel)),
+        exec_frame(final(kernel)) == exec_frame(old(kernel)), final(kernel).pipe_calls()==old(kernel).pipe_calls(),
         final(kernel).faithful_capture() == old(kernel).faithful_capture(),
         (raw < 0) == (final(kernel).errno_state() is Pending),
         raw >= 0 ==> final(kernel).errno_state() == Errno::Clear,
@@ -216,7 +227,7 @@ fn observe<K:Linux>(kernel:&mut K, probe:Probe) -> (r:Reading)
     ensures final(kernel).image() == old(kernel).image(), describes(old(kernel).image(),(probe,r)),
         final(kernel).queries() == old(kernel).queries().push((probe,r)),
         final(kernel).installed() == old(kernel).installed(),
-        exec_frame(final(kernel)) == exec_frame(old(kernel)),
+        exec_frame(final(kernel)) == exec_frame(old(kernel)), final(kernel).pipe_calls()==old(kernel).pipe_calls(),
         final(kernel).faithful_capture() == old(kernel).faithful_capture(),
         old(kernel).faithful_capture() ==> reliable_reply(old(kernel).image(),(probe,r)),
         final(kernel).errno_state() == if r.result < 0 { Errno::Read(r.errno) } else { Errno::Clear },
@@ -247,12 +258,12 @@ impl<K:Linux> StartupQueries<K> {
 }
 
 impl<K:Linux> Capture for StartupQueries<K> {
-    type Observation = (Observations,bool,Image, (bool,Option<InstalledImage>), ExecFrame<K::Auxiliary>);
+    type Observation = (Observations,bool,Image, (bool,Option<InstalledImage>), ExecFrame<K::Auxiliary>, PipeCalls);
     // The capture driver starts at an empty local log. Each append
     // preserves its equality to the suffix of actual primitive replies.
     closed spec fn observed(&self) -> Self::Observation {
         (self.prior@,self.kernel.queries() == self.prior@ + self.log@,
-            self.kernel.image(),self.initial@,exec_frame(&self.kernel))
+            self.kernel.image(),self.initial@,exec_frame(&self.kernel),self.kernel.pipe_calls())
     }
     closed spec fn reads(&self) -> Observations { self.log@ }
     closed spec fn stored(&self) -> Option<u8> {
@@ -303,6 +314,20 @@ pub(super) fn load(word:&AtomicU8, permission:Tracked<&PermissionU8>) -> (state:
     ensures caller::decodes(permission@.value(),state),
 { include!(concat!(env!("NATIVE_INVOCATION"), "/load.rs")) }
 
+// The no-hook path reads the actual static initializer before any save.
+pub(super) fn without_hook() -> (state:CallerState)
+    ensures !caller::restore_needed(state),
+{
+    let (word,permission)=include!(concat!(env!("NATIVE_INVOCATION"),"/word.rs"));
+    let state=load(&word,Tracked(permission.borrow()));
+    assert(permission@.value()==0);
+    assert(0u8 & 1==0 && 0u8 & 2==0 && 0u8 & 4==0 && 0u8 & 8==0) by(bit_vector);
+    assert forall|fd:int| 0<=fd<3 implies !#[trigger] state.closed_stdio@[fd] by {
+        assert(fd==0 || fd==1 || fd==2);
+    }
+    state
+}
+
 proof fn answer_sources(image:Image, log:Observations, faithful:bool)
     requires caller::scheduled(log),
         forall|i:int| 0 <= i < log.len() ==> describes(image, #[trigger] log[i]),
@@ -328,7 +353,7 @@ proof fn answer_sources(image:Image, log:Observations, faithful:bool)
 pub(super) open spec fn recorded<K:Linux>(initial:&K, after:&K, receipt:CaptureRecord, state:CallerState) -> bool {
     let (log,bits) = receipt;
     &&& after.queries() == initial.queries() + log
-    &&& exec_frame(after) == exec_frame(initial)
+    &&& exec_frame(after) == exec_frame(initial) && after.pipe_calls()==initial.pipe_calls()
     &&& caller::captured(log,libc::SIG_IGN,bits) && caller::decodes(bits,state)
     &&& forall|i:int| 0 <= i < log.len() ==> describes(initial.image(), #[trigger] log[i])
 }
@@ -442,8 +467,15 @@ fn mark<K:Linux>(kernel:&mut K,fd:u32) -> (r:Result<(),i32>)
     out
 }
 
+// Writing stderr may change the write trace but cannot perform any of these operations.
+pub(super) open spec fn same_activity<K:Linux>(before:&K,after:&K)->bool {
+    &&& before.native_calls()==after.native_calls()
+    &&& before.self_links()==after.self_links()
+    &&& before.shutdown()==after.shutdown()
+}
+
 pub(super) open spec fn guard_attempt<K:Linux>(before:&K, after:&K, success:bool) -> bool {
-    pipe_attempt(before,after,libc::SIG_IGN,success) && before.native_calls() == after.native_calls()
+    pipe_attempt(before,after,libc::SIG_IGN,success) && same_activity(before,after)
 }
 
 pub(super) fn ignore_sigpipe<K:Linux>(kernel:&mut K) -> (r:Result<(),i32>)

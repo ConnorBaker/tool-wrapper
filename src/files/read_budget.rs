@@ -51,21 +51,29 @@ fn io<T, E>(reply: Result<T, E>) -> Result<T, ReadError<E>> {
 
 proof_trait! {
     trait ReadSource {
-        spec { spec fn state(&self) -> ReadState<Self::Error>; spec fn handle(&self) -> int; }
+        spec {
+            spec fn state(&self) -> ReadState<Self::Error>;
+            spec fn handle(&self) -> int;
+            type Initial;
+            spec fn initial(&self) -> Self::Initial;
+            spec fn witnessed(&self) -> bool;
+        }
 
         type Error;
 
         fn seek_end(&mut self) -> (result: Result<u64, Self::Error>) {
-            requires old(self).state() is Open,
-            ensures final(self).handle() == old(self).handle(), final(self).state() == match result {
+            requires old(self).witnessed(), old(self).state() is Open,
+            ensures final(self).initial()==old(self).initial(), final(self).handle()==old(self).handle(),
+                final(self).witnessed(), final(self).state() == match result {
                 Ok(length) => ReadState::AtEnd(length),
                 Err(error) => ReadState::Failed(error),
             },
         }
 
         fn rewind(&mut self) -> (result: Result<(), Self::Error>) {
-            requires old(self).state() is AtEnd,
-            ensures final(self).handle() == old(self).handle(), final(self).state() == match result {
+            requires old(self).witnessed(), old(self).state() is AtEnd,
+            ensures final(self).initial()==old(self).initial(), final(self).handle()==old(self).handle(),
+                final(self).witnessed(), final(self).state() == match result {
                 Ok(()) => ReadState::Rewound(old(self).state()->AtEnd_0),
                 Err(error) => ReadState::Failed(error),
             },
@@ -73,9 +81,10 @@ proof_trait! {
 
         fn read_capped(&mut self, limit: u64) -> (result: Result<Vec<u8>, Self::Error>) {
             requires
-                old(self).state() is Rewound,
+                old(self).witnessed(), old(self).state() is Rewound,
                 limit as int == read_cap(old(self).state()->Rewound_0),
-            ensures final(self).handle() == old(self).handle(), match result {
+            ensures final(self).initial()==old(self).initial(), final(self).handle()==old(self).handle(),
+                final(self).witnessed(), match result {
                 Ok(bytes) => bytes@.len() <= limit
                     && final(self).state() == ReadState::Observed(old(self).state()->Rewound_0, bytes@),
                 Err(error) => final(self).state() == ReadState::Failed(error),
@@ -85,8 +94,9 @@ proof_trait! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(reader).state() is Open,
-    ensures final(reader).handle() == old(reader).handle(),
+    requires old(reader).witnessed(), old(reader).state() is Open,
+    ensures final(reader).initial()==old(reader).initial(), final(reader).handle()==old(reader).handle(),
+        final(reader).witnessed(),
         settled(final(reader).state(),*old(remaining),*final(remaining),
             match result { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) },
             |e| ReadError::Io(e), ReadError::TooLarge, ReadError::LengthMismatch),
@@ -120,6 +130,10 @@ verus! {
 proof_trait! {
     trait RegularFiles {
         spec {
+            // One origin ties all events to the same native descriptor history.
+            type Origin;
+            spec fn origin(&self) -> Self::Origin;
+            spec fn recorded(&self) -> bool;
             spec fn events(&self) -> Seq<FileEvent<Self::Metadata,Self::Error>>;
             spec fn not_regular_error(path: Seq<u8>) -> Self::Error;
             spec fn too_large_error() -> Self::Error;
@@ -130,21 +144,26 @@ proof_trait! {
         type File: ReadSource<Error = Self::Error>;
 
         fn path_regular(&mut self, path: &[u8]) -> (r: Result<bool, Self::Error>) {
-            ensures final(self).events() == old(self).events().push(FileEvent::Path(path@,r)),
+            requires old(self).events().len()==0,
+            ensures final(self).origin()==old(self).origin(), final(self).recorded(),
+                final(self).events() == old(self).events().push(FileEvent::Path(path@,r)),
         }
         fn open(&mut self, path: &[u8]) -> (r: Result<Self::File, Self::Error>) {
-            requires old(self).events().last() == FileEvent::Path(path@,Ok(true)),
-            ensures final(self).events() == old(self).events().push(FileEvent::Open(path@, match r {
+            requires old(self).recorded(), old(self).events().len()>0, old(self).events().last() == FileEvent::Path(path@,Ok(true)),
+            ensures final(self).origin()==old(self).origin(), final(self).recorded(),
+                final(self).events() == old(self).events().push(FileEvent::Open(path@, match r {
                 Err(e) => Err(e), Ok(h) => Ok(h.handle()),
-            })), r matches Ok(h) ==> h.state() is Open,
+            })), r matches Ok(h) ==> h.state() is Open && h.witnessed(),
         }
         fn stat(&mut self, file: &Self::File) -> (r: Result<(Self::Metadata, bool), Self::Error>) {
-            requires old(self).events().last() matches FileEvent::Open(_, Ok(handle)) && handle == file.handle(),
-            ensures final(self).events() == old(self).events().push(FileEvent::Stat(file.handle(), r)),
+            requires old(self).recorded(), old(self).events().len()>0, old(self).events().last() matches FileEvent::Open(_, Ok(handle)) && handle == file.handle(),
+            ensures final(self).origin()==old(self).origin(), final(self).recorded(),
+                final(self).events() == old(self).events().push(FileEvent::Stat(file.handle(), r)),
         }
         fn close(&mut self, file: Self::File) -> (r: ()) {
-            requires old(self).events().last() matches FileEvent::Stat(h, _) && h == file.handle(),
-            ensures final(self).events() == old(self).events().push(FileEvent::Closed(file.handle(),file.state())),
+            requires file.witnessed(), old(self).recorded(), old(self).events().len()>0, old(self).events().last() matches FileEvent::Stat(h, _) && h == file.handle(),
+            ensures final(self).origin()==old(self).origin(), final(self).recorded(),
+                final(self).events() == old(self).events().push(FileEvent::Closed(file.handle(),file.state())),
         }
         fn not_regular(path: &[u8]) -> (e: Self::Error) { ensures e == Self::not_regular_error(path@), }
         fn too_large() -> (e: Self::Error) { ensures e == Self::too_large_error(), }
@@ -193,8 +212,9 @@ pub(super) type OpenResult<I> =
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).events().len() == 0,
-    ensures opened::<I>(final(io).events(),path@,match r { Ok((h,m)) => Ok((h.handle(),m)), Err(e) => Err(e) }),
-        r matches Ok((h,_)) ==> h.state() is Open,
+    ensures final(io).origin()==old(io).origin(), final(io).recorded(),
+        opened::<I>(final(io).events(),path@,match r { Ok((h,m)) => Ok((h.handle(),m)), Err(e) => Err(e) }),
+        r matches Ok((h,_)) ==> h.state() is Open && h.witnessed(),
 ))]
 pub(super) fn open<I: RegularFiles>(io: &mut I, path: &[u8]) -> OpenResult<I> {
     // Check before opening special devices, then check the descriptor to handle rebinding.
@@ -213,7 +233,8 @@ pub(super) fn open<I: RegularFiles>(io: &mut I, path: &[u8]) -> OpenResult<I> {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).events().len() == 0,
-    ensures read_result::<I>(final(io).events(),path@,*old(remaining),*final(remaining),
+    ensures final(io).origin()==old(io).origin(), final(io).recorded(),
+        read_result::<I>(final(io).events(),path@,*old(remaining),*final(remaining),
         match r { Ok(data) => Ok(data@), Err(e) => Err(e) }),
 ))]
 pub(super) fn regular<I: RegularFiles>(

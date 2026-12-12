@@ -2,6 +2,8 @@
 
 #[cfg(verus_keep_ghost)]
 use crate::inheritance::{Descriptor, DescriptorTable, duplicated_table};
+#[cfg(verus_keep_ghost)]
+use crate::native_commit::{Observations, retains};
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -88,6 +90,8 @@ pub(super) fn register<F: OpenFile>(files: &mut Vec<Arc<F>>, file: Arc<F>) -> Ve
 proof_trait! {
     pub(crate) trait Duplicate {
         spec {
+            type Native: Observations;
+            spec fn descriptor_actor(&self) -> Self::Native;
             spec fn duplicates(&self, file: Self::File, result: Result<Self::File,Self::Error>) -> bool;
             spec fn duplicate_scope(&self, after: &Self, file: &Self::File, result: Result<Self::File,Self::Error>) -> bool;
             spec fn table(&self) -> DescriptorTable;
@@ -96,7 +100,8 @@ proof_trait! {
         type File: OpenFile;
         type Error;
         fn above_stdio(&mut self, file: &Self::File) -> (r: Result<Self::File, Self::Error>) {
-            ensures old(self).duplicates(*file,r), r matches Ok(copy) ==> duplicate_of(file,&copy),
+            ensures retains(&old(self).descriptor_actor(),&final(self).descriptor_actor()),
+                old(self).duplicates(*file,r), r matches Ok(copy) ==> duplicate_of(file,&copy),
                 final(self).releases() == old(self).releases(), old(self).duplicate_scope(final(self),file,r),
                 duplicated_table(old(self).table(),final(self).table(),file,r),
         }
@@ -113,7 +118,8 @@ proof_trait! {
                 result:Result<Self::File,Self::Error>) -> bool;
         }
         fn create(&mut self, name: N) -> (r: Result<Self::File, Self::Error>) {
-            ensures old(self).creates(final(self),name,r), final(self).releases() == old(self).releases(),
+            ensures retains(&old(self).descriptor_actor(),&final(self).descriptor_actor()),
+                old(self).creates(final(self),name,r), final(self).releases() == old(self).releases(),
                 created_table(old(self).table(),final(self).table(),r),
         }
         fn write_at_zero(&self, file: &mut Self::File, contents: &[u8]) -> (r: Result<(), Self::Error>) {
@@ -124,7 +130,8 @@ proof_trait! {
         fn release(&mut self, file: Self::File) -> (r: ()) {
             requires file.slot() <= i32::MAX, old(self).table().contains_key(file.slot()),
                 old(self).table()[file.slot()].description == file.description(),
-            ensures old(self).closes(final(self),file.slot(),file.description()),
+            ensures retains(&old(self).descriptor_actor(),&final(self).descriptor_actor()),
+                old(self).closes(final(self),file.slot(),file.description()),
                 final(self).table() == old(self).table().remove(file.slot()),
                 final(self).releases() == old(self).releases().push((file.slot(),file.description())),
         }
@@ -173,6 +180,7 @@ verus! {
     pub(super) open spec fn store_error<N,D:Storage<N>>(
         storage:&D, end:&D, name:N, bytes:Seq<u8>, error:D::Error,
     ) -> bool {
+        &&& retains(&storage.descriptor_actor(),&end.descriptor_actor())
         &&& end.table() == storage.table()
         &&& created(storage,end,name,Err(error)) || exists|made:D,empty:D::File|
             #[trigger] created(storage,&made,name,Ok(empty)) && (
@@ -185,6 +193,7 @@ verus! {
     pub(super) open spec fn store_success<N,D:Storage<N>>(
         storage:&D, end:&D, name:N, bytes:Seq<u8>, retained:D::File,
     ) -> bool {
+        &&& retains(&storage.descriptor_actor(),&end.descriptor_actor())
         &&& !storage.table().contains_key(retained.slot())
         &&& end.table() =~= storage.table().insert(retained.slot(),
             Descriptor { description:retained.description(), close_on_exec:true })

@@ -25,7 +25,8 @@ use crate::producer::{self, GateResult, RunResult};
 use crate::public_publication::DiscardEditor;
 use crate::signals::SignalIo as _;
 use crate::{
-    artifact_admission as admission, generated_file, native_artifact, rewrite::Backing as _,
+    artifact_admission as admission, generated_file, native_artifact,
+    rewrite::{self, Backing as _},
 };
 use crate::{command_drop, launch, native_child, signals};
 use vstd::prelude::*;
@@ -130,22 +131,22 @@ spec fn binding<K:NativeIo>(io:&K,file:File,descriptor:Option<(u32,int,int,bool)
 }
 
 spec fn view<K:NativeIo,B:crate::rewrite::Backing>(io:&K,file:File,size:u64,fd:u32,b:&B,image:Seq<u8>) -> bool {
-    &&& b.ready() && b.operations().len() == 0 && b.image().len() == size && b.image() == image
+    &&& b.ready() && b.image().len() == size && b.image() == image
     &&& b.descriptor() matches Some((slot,_,_,_)) && slot == fd
     &&& binding(io,file,b.descriptor())
 }
 
-type Decision = generated_file::Decision<FileError>;
+type Decision = rewrite::Decision<FileError>;
 struct Text<C:FnOnce(&[u8])->Decision>(C);
 
 impl<C:FnOnce(&[u8])->Decision> Text<C> {
     #[verifier::prophetic]
     #[verifier::type_invariant]
-    spec fn total(&self) -> bool { generated_file::callable(self.0) }
+    spec fn total(&self) -> bool { forall|s:&[u8]| #[trigger] self.0.requires((s,)) }
 }
 
 struct Mutation<K:ByteIo> {
-    start:K, fd:u32, before:Buffer<K>, after:Buffer<K>, size:u64, actual:generated_file::Actual<FileError>,
+    start:K, fd:u32, before:Buffer<K>, after:Buffer<K>, size:u64, actual:rewrite::Actual<FileError>,
 }
 
 #[verifier::prophetic]
@@ -159,7 +160,7 @@ spec fn rewritten<K:ByteIo,C:FnOnce(&[u8])->Decision>(
     &&& has_slot(current_slots(before),file.descriptor) ==> w.fd == file.descriptor
     &&& w.before.descriptor() == w.after.descriptor() && crate::rewrite::Backing::ready(&w.after)
     &&& w.after.image() == io.image(file.descriptor)
-    &&& generated_file::sequence(&w.before,&w.after,w.fd,initial,w.size,edit,w.actual,r)
+    &&& native_artifact::rewritten(&w.before,&w.after,initial,w.size,edit,w.actual,r)
 }
 
 fn invoke_bytes<K:ByteIo,C:FnOnce(&[u8])->Decision>(
@@ -171,13 +172,14 @@ fn invoke_bytes<K:ByteIo,C:FnOnce(&[u8])->Decision>(
             && rewritten(&verified@.1,final(io),verified@.0,*file,size,editor.0,w,r),
 {
     proof { use_type_invariant(&editor); }
-    let (fd,mut output) = io.borrow(file,size,verified);
-    let ghost before = output;
-    let mut length = size;
+    let (fd,file_view) = io.borrow(file,size,verified);
+    let ghost before = file_view;
+    let mut output = native_artifact::Artifact::File(native_artifact::FileArtifact {file:file_view,size});
     let mut actual = Ghost(None);
-    let reply = generated_file::bytes(&mut output,fd,&mut length,editor.0,&mut actual);
-    *record = Ghost(Some(Mutation {start:*io,fd,before,after:output,size:length,actual:actual@}));
-    io.resume(file,output);
+    let reply = output.rewrite(editor.0,&mut actual);
+    let native_artifact::Artifact::File(open) = output else { unreachable!() };
+    *record = Ghost(Some(Mutation {start:*io,fd,before,after:open.file,size:open.size,actual:actual@}));
+    io.resume(file,open.file);
     proof {
         retain(&verified@.1,old(io),io);
         native_publication_io::retained_after_preparation(&verified@.1,old(io),io,file.descriptor);
@@ -681,7 +683,7 @@ spec fn generated_result<K:NativeIo,C:DirectEditor<K>>(actor:K,target:Target,gen
 
 impl GeneratedFile<Vec<u8>> {
     fn rewrite_text<K:ByteIo,C:FnOnce(&[u8])->Decision>(self,actor:K,target:Target,rewrite:C) -> (r:Edited<K,Text<C>>)
-        requires generated_file::callable(rewrite),
+        requires forall|s:&[u8]| #[trigger] rewrite.requires((s,)),
         ensures generated_result(actor,target,self,Text(rewrite),r),
     { include!(concat!(env!("PUBLIC_VALUES"),"/generated_rewrite.rs")) }
 }

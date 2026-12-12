@@ -440,6 +440,12 @@ verus! {
     }
 
     impl<I:ThreadSetup> Setup<I> {
+        pub(crate) proof fn preserved(self,initial:I,loader:Loader,envp:usize,above:bool)
+            requires self.from(initial,loader,envp,above),
+            ensures self.kernel.observed()==initial.observed(),
+        {}
+
+
         pub(crate) closed spec fn from(self, initial:I, loader:Loader, envp:usize, above:bool) -> bool {
             &&& self.kernel.observed() == initial.observed()
             &&& self.environ == envp && self.auxp == envp + loader.environment@.len()*WORD

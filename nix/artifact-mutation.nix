@@ -60,11 +60,11 @@ runCommand "native-artifact-mutation" { } ''
     emit '    pub fn write(' 's/positioned(open.file)?.write_all_at(bytes, \(.*\))/open.file.write_positioned(\1, bytes)/' write
 
     # Whole-artifact dispatch and Backing methods, keeping only the modeled
-    # type and receiver changes.
+    # receiver changes and passing the erased callback receipt.
     {
       echo '{'
-      awk '/^    pub fn rewrite\(/,/^    }/' "$source" | sed '1,4d;$d' | sed \
-        's/Self::File(open) => rewrite::file(\&mut open.file, \&mut open.size, edit)/Self::File(open) => { open.file.operations = Ghost(Seq::empty()); rewrite::file(\&mut open.file, \&mut open.size, edit) }/'
+      fragment '    pub fn rewrite(' | awk 'inside {print} /[{]$/ {inside=1}' | \
+        sed '$d; /rewrite::/s/, edit)/, edit, actual)/'
       echo '}'
     } > "$out/rewrite.rs"
     sed -i '1s/{/verus_exec_expr!({/; $s/}/})/' "$out/rewrite.rs"
@@ -94,14 +94,12 @@ runCommand "native-artifact-mutation" { } ''
     } > "$out/truncate_step.rs"
     grep -Fxq '        cvt_r(|| unsafe { ftruncate64(self.as_raw_fd(), size) }).map(drop)' "$std/sys/fs/unix.rs"
 
-    # These adapter leaves project the exact standard error or the callback.
+    # These adapter leaves project the exact standard errors.
     cd "$TMPDIR"
     fragment 'fn admission_error(' > admission-error
-    fragment '    fn edit(self, snapshot:' > editor-call
     fragment '    fn wrong_length()' > length-error
     sha256sum --check --strict <<'CHECKED'
   0f8646342276962d1e29e557a5f1bba0ce080bcf1c88e93811b25a03e09a0f27  admission-error
-  ae74cb6504d3e8cc3a573d88aecc3f6025c93bcd1547c71fdf9627ec8956efce  editor-call
   7b6fd537a04551b1dcfc9dc312a0e8107d33724726182645f0f5f1b0358043a8  length-error
   CHECKED
 ''

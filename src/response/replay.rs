@@ -12,6 +12,11 @@ use super::{
     paths,
 };
 use crate::staged::{OpenFile, Owners};
+#[cfg(verus_keep_ghost)]
+use crate::{
+    native_commit::{Observations, current_slots, retains},
+    native_directory::descriptors,
+};
 use core::ops::ControlFlow;
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
@@ -181,17 +186,19 @@ verus! {
     }
 
     #[verifier::reject_recursive_types(E)]
-    pub(super) struct Progress<E,F> {
+    pub(super) struct Progress<E,F,K:Observations> {
         pub history: History,
         pub root_words: Words,
         pub bytes_left: usize,
         pub owners: Seq<Arc<F>>,
-        pub stage_slots: crate::inheritance::DescriptorTable,
+        pub storage: K,
+        // A certified prefix identifies the first input context of this walk.
+        pub first_input: Option<int>,
         pub fault: Option<E>,
         pub fault_at: spec_fn(History,Words,E) -> bool,
     }
 
-    impl<E,F> Progress<E,F> {
+    impl<E,F,K:Observations> Progress<E,F,K> {
         pub(super) open spec fn reports<T>(self,result:Result<T,E>) -> bool {
             match result {
                 Ok(_) => self.fault is None,
@@ -201,7 +208,7 @@ verus! {
         pub(super) open spec fn visits(self) -> Trace { obs::effects(self.history) }
         pub(super) open spec fn registrations(self) -> model::Registrations { obs::registrations(self.history) }
         pub(super) open spec fn holds_stages(self) -> bool {
-            registered(self.registrations(),self.stage_slots)
+            registered(self.registrations(),descriptors(current_slots(&self.storage)))
         }
     }
 
@@ -217,15 +224,18 @@ verus! {
 
     // Each reply ends at one point in the same history. The first failure is
     // meaningful together with that history and carries no second copy of it.
-    pub(super) open spec fn observed<T,E,F>(before: Progress<E,F>, after: Progress<E,F>, events: Trace, reply: Result<T,E>) -> bool {
+    pub(super) open spec fn observed<T,E,F,K:Observations>(before: Progress<E,F,K>, after: Progress<E,F,K>, events: Trace, reply: Result<T,E>) -> bool {
         &&& after.root_words == before.root_words
         &&& after.visits() == before.visits() + events
         &&& before.holds_stages() ==> after.holds_stages()
+        &&& retains(&before.storage,&after.storage)
+        &&& before.first_input is Some ==> after.first_input == before.first_input
         &&& after.reports(reply)
     }
 
-    pub(super) open spec fn local<T,E,F>(before: Progress<E,F>, after: Progress<E,F>, events: Trace, reply: Result<T,E>) -> bool {
+    pub(super) open spec fn local<T,E,F,K:Observations>(gnu:bool, before: Progress<E,F,K>, after: Progress<E,F,K>, events: Trace, reply: Result<T,E>) -> bool {
         &&& observed(before, after, events, reply)
+        &&& gnu ==> after.storage == before.storage
         &&& after.bytes_left == before.bytes_left
         &&& after.registrations() == before.registrations()
         &&& after.owners == before.owners
@@ -247,8 +257,10 @@ verus! {
         })
     }
 
-    pub(super) open spec fn keeps_owners<E,F:OpenFile>(before: Progress<E,F>, after: Progress<E,F>) -> bool {
+    pub(super) open spec fn keeps_owners<E,F:OpenFile,K:Observations>(before: Progress<E,F,K>, after: Progress<E,F,K>) -> bool {
         &&& prefix(before.owners,after.owners)
+        &&& retains(&before.storage,&after.storage)
+        &&& before.first_input is Some ==> after.first_input == before.first_input
         &&& before.holds_stages() ==> after.holds_stages()
         &&& model::backed(before.registrations(),before.owners) ==> model::backed(after.registrations(),after.owners)
     }
@@ -259,7 +271,9 @@ proof_trait! {
         spec {
             #[verifier::prophetic]
             spec fn delivered(&self, word: Self::Word<'_>, after: &Self, r: Result<Option<Vec<u8>>, Self::Error>) -> bool;
-            spec fn progress(&self) -> Progress<Self::Error,Self::File>;
+            spec fn staged(&self, child:&F, after:&Self, r:Result<Vec<u8>,Self::Error>) -> bool;
+            type Native: Observations;
+            spec fn progress(&self) -> Progress<Self::Error,Self::File,Self::Native>;
             spec fn file_relative() -> bool;
             spec fn gnu() -> bool;
             spec fn source_path(frame: &F) -> Option<Seq<u8>>;
@@ -281,7 +295,7 @@ proof_trait! {
             requires old(self).progress().fault is None, index < Self::argv(frame).len(),
                 Self::gnu() ==> obs::original(old(self).progress().history,old(self).progress().root_words,Self::address(frame),index as int)
                     == Some(Self::argv(frame)[index as int]),
-            ensures local(old(self).progress(), final(self).progress(), Seq::empty(), r),
+            ensures local(Self::gnu(), old(self).progress(), final(self).progress(), Seq::empty(), r),
                 final(self).progress().history == old(self).progress().history.push(group_reply(Self::address(frame),index as int,r)),
                 r matches Ok((next, group)) ==> index < next <= Self::argv(frame).len() && next == index + group.words,
                 Self::gnu() ==> match r {
@@ -313,7 +327,7 @@ proof_trait! {
                 Self::gnu() ==> old(self).progress().history.len() > 0 &&
                     (old(self).progress().history.last() matches Reply::Word(at,_,call) && call.replacement == Some(word@)
                         && Self::source_path(frame) == obs::origin(old(self).progress().history,at)),
-            ensures local(old(self).progress(), final(self).progress(), Seq::empty(), r),
+            ensures local(Self::gnu(), old(self).progress(), final(self).progress(), Seq::empty(), r),
                 final(self).progress().history == old(self).progress().history,
                 r is Ok ==> !word@.contains(0) && Self::ordinary(word@),
         }
@@ -335,6 +349,7 @@ proof_trait! {
         fn load(&mut self, parent: &F, group: usize, start: usize, path: &[u8]) -> (r: Result<F, Self::Error>) {
             requires old(self).progress().fault is None,
             ensures observed(old(self).progress(), final(self).progress(), seq![model::Event::Read(Self::address(parent).push((group as int,start as int)),path@)], r),
+                Self::gnu() ==> final(self).progress().storage == old(self).progress().storage,
                 final(self).progress().history == old(self).progress().history.push(Reply::Read(
                     Self::address(parent).push((group as int,start as int)),path@,
                     match r { Ok(child) => Self::input(&child), Err(_) => None })),
@@ -351,6 +366,7 @@ proof_trait! {
                 Self::gnu() ==> (obs::child_input(old(self).progress().history,Self::address(&child))
                     matches Some(input) && Self::source_path(&child) == Some(input.source)),
             ensures observed(old(self).progress(), final(self).progress(), Seq::empty(), r),
+                old(self).staged(&child,final(self),r),
                 final(self).progress().history == old(self).progress().history.push(match r {
                     Ok(path) => Reply::Stage(obs::owned_stage(Self::address(&child),depth as nat,
                         path@,Self::argv(&child),final(self).progress().owners.last())),
@@ -371,7 +387,7 @@ proof_trait! {
             requires old(self).progress().fault is None, cursor <= input.len(),
                 Self::gnu() ==> (obs::original(old(self).progress().history,old(self).progress().root_words,Self::address(frame),group as int)
                     matches Some(raw) && obs::gnu_include(raw) && raw.skip(1) == input@ && separator is None),
-            ensures local(old(self).progress(), final(self).progress(), seq![model::Event::NextField(Self::address(frame),group as int,cursor as int)], r),
+            ensures local(Self::gnu(), old(self).progress(), final(self).progress(), seq![model::Event::NextField(Self::address(frame),group as int,cursor as int)], r),
                 Self::gnu() ==> (r matches Ok(Some(field)) ==> field.valid(cursor as int,input@.len())),
                 final(self).progress().history == old(self).progress().history.push(Reply::Field(
                     Self::address(frame),group as int,cursor as int,match r { Ok(f) => Ok(f), Err(_) => Err(()) })),
@@ -379,7 +395,7 @@ proof_trait! {
         fn encode_file(&mut self, frame:&F, group:usize, start:usize, path:Vec<u8>, separator:Option<u8>) -> (r:Option<Vec<u8>>) {
             requires old(self).progress().fault is None,
                 Self::gnu() ==> separator is None && path.len() > 0,
-            ensures local::<(),_,_>(old(self).progress(), final(self).progress(), Seq::empty(), Ok(())),
+            ensures local::<(),_,_,_>(Self::gnu(), old(self).progress(), final(self).progress(), Seq::empty(), Ok(())),
                 Self::gnu() ==> r == Some(path),
                 final(self).progress().history == old(self).progress().history.push(Reply::Encode(
                     Self::address(frame),group as int,start as int,path@,match r { Some(b) => Some(b@), None => None })),
@@ -388,7 +404,7 @@ proof_trait! {
             requires old(self).progress().fault is None,
                 Self::gnu() ==> (reason matches Rejection::Depth(path) &&
                     obs::pending_include(old(self).progress().history,old(self).progress().root_words,path@)),
-            ensures local::<(),_,_>(old(self).progress(), final(self).progress(), Seq::empty(), Err(e)),
+            ensures local::<(),_,_,_>(Self::gnu(), old(self).progress(), final(self).progress(), Seq::empty(), Err(e)),
                 final(self).progress().history == old(self).progress().history,
         }
     }
@@ -398,7 +414,7 @@ verus! {
     // The fixed initial state and each recorded primitive reply determine the
     // observed prefix. The budget and registrations remain monotone even if the
     // last observation returns an error.
-    pub(super) open spec fn traversal_result<T,E,F:OpenFile>(before: Progress<E,F>, after: Progress<E,F>, result: Result<T,E>) -> bool {
+    pub(super) open spec fn traversal_result<T,E,F:OpenFile,K:Observations>(before: Progress<E,F,K>, after: Progress<E,F,K>, result: Result<T,E>) -> bool {
         &&& after.root_words == before.root_words
         &&& after.bytes_left <= before.bytes_left
         &&& before.registrations().subset_of(after.registrations())

@@ -951,6 +951,8 @@ pub(crate) open spec fn lease_denied<K:ForkTimeline>(before:&K,after:&K,slot:u32
 
 #[cfg(pinned_response)]
 impl<K: ForkTimeline> Duplicate for Guarded<K> {
+    type Native = K;
+    closed spec fn descriptor_actor(&self) -> Self::Native { self.kernel }
     type File = Lease;
     type Error = Error;
 
@@ -973,9 +975,9 @@ impl<K: ForkTimeline> Duplicate for Guarded<K> {
     }
 
     fn above_stdio(&mut self, lease: &Lease) -> Result<Lease,Error> {
-        proof { self.kernel.observe_duplicate_frame(); }
+        proof { self.kernel.observe_duplicate_frame(); self.kernel.descriptor_cut(); }
         let result = response_stage::above_stdio(&mut self.kernel,lease);
-        proof { self.kernel.observe_duplicate_frame(); }
+        proof { self.kernel.observe_duplicate_frame(); self.kernel.descriptor_cut(); }
         match result {
             Ok(file) => Ok(file),
             Err(artifact_exact_write::Error::Os(errno)) => Err(Error::Os(errno)),

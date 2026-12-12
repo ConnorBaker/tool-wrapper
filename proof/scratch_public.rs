@@ -29,22 +29,12 @@ verus! {
 
     pub(super) open spec fn acquisition<A:Location>(initial:A,after:A,uid:u32,marker:Seq<u8>,raw:Record<A::Handle,A::Error>,
         prep:Option<acquire::Preparation<A::Error>>,public:Result<ScratchDirectory<A::Handle>,ScratchAcquireError<A::Error>>)->bool {
-        &&& after.consistent() && after.original()==initial.original() && after.listing_cursor() is None
-        &&& after.failed()==acquire::failure(raw)
-        &&& after.candidate() == match raw {Ok(h)=>Some(h),Err(_)=>None}
-        &&& native_commit::retains(&initial.physical(),&after.physical())
-        &&& acquire::retained::<A>(initial.descriptors(),after.descriptors(),after.candidate())
-        &&& !after.anchored() ==> after.spelling()==initial.spelling()
+        &&& acquire::acquired(initial,after,uid,marker,raw,prep)
         &&& match (public,raw) {
-            (Ok(dir),Ok(h))=>dir.path@==after.spelling() && dir.lease==Some(h) && after.locked()==Some(h) &&
-                after.binding()==Some(after.observed(h).identity) && after.observed(h).uid==uid && after.observed(h).mode & 0o777==0o700 &&
-                (prep matches Some(p) && p.result is Ok && acquire::prepared(p,after.observed(h).identity,marker)),
+            (Ok(dir),Ok(h))=>dir.path@==after.spelling() && dir.lease==Some(h),
             (Err(e),Err(reason))=>e.reason==reason && e.path@==after.spelling(),
             _=>false,
         }
-        &&& !prepare::component(marker) ==> initial==after && raw==Err(Reason::InvalidMarkerName)
-        &&& prep matches Some(p) ==> acquire::prepared(p,p.listing.context.directory,marker) &&
-            (raw matches Err(reason) ==> p.result==Err(reason))
     }
     impl<H> ScratchDirectory<H> {
         pub(super) fn acquire_with_marker<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<Option<acquire::Preparation<A::Error>>>,

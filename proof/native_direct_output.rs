@@ -185,7 +185,7 @@ pub(super) open spec fn followed_entry(
 
 fn statat_bytes<I:PathIo>(io:&mut I, abi:Abi, cwd:i32, path:&[u8], flags:u32)
     -> (r:Result<Stat,i32>)
-    ensures if path@.contains(0u8) {
+    ensures unchanged_slots(old(io),final(io)), if path@.contains(0u8) {
         final(io).history() == old(io).history() && r == Err(22)
     } else {
         final(io).history() == old(io).history().push((stat_at(abi,cwd,path@,flags),stat_reply(r)))
@@ -197,7 +197,7 @@ fn statat_bytes<I:PathIo>(io:&mut I, abi:Abi, cwd:i32, path:&[u8], flags:u32)
 }
 
 pub(super) fn entry_follow<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<Entry,i32>)
-    ensures old(io).history().is_prefix_of(final(io).history()),
+    ensures unchanged_slots(old(io),final(io)), old(io).history().is_prefix_of(final(io).history()),
         followed_entry(abi,path@,final(io).history().skip(old(io).history().len() as int),r),
 {
     let cwd = match abi { Abi::Arm => arm::AT_FDCWD, Abi::X86 => x86::AT_FDCWD };
@@ -308,6 +308,7 @@ pub(super) open spec fn opened<I:PathIo>(
 pub(super) fn drop_file<I:PathIo>(io:&mut I, abi:Abi, file:File)
     ensures final(io).history() == old(io).history().push(
         (close_call(abi,file.descriptor),final(io).history().last().1)),
+        carrying_close(old(io),final(io),file.descriptor,final(io).history().last().1),
 {
     let opcode = if matches!(abi, Abi::Arm) { arm::__NR_CLOSE } else { x86::__NR_CLOSE };
     pinned!("drop-file.rs")

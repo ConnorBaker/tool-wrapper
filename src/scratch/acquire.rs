@@ -22,15 +22,15 @@ verus! {
     }
 
     pub(super) struct Preparation<E> {
-        pub initial: prepare::Contents,
+        pub initial: prepare::Listing<E>,
         pub listing: prepare::Listing<E>,
         pub result: Result<(), ScratchFailure<E>>,
     }
 
     pub(super) open spec fn prepared<E>(p: Preparation<E>, id: FileIdentity, name: Seq<u8>) -> bool {
         &&& p.listing.context.directory == id && p.listing.context.marker_name == name
-        &&& prepare::history(p.initial, p.listing.contents, p.listing.removals, id, name)
-        &&& p.result is Ok ==> p.listing.marker == prepare::Marker::Valid && p.listing.contents.dom().is_empty()
+        &&& p.initial.removals.len() == 0 && p.initial.selected is None
+        &&& prepare::prepared(p.initial, p.listing, p.result)
     }
 
     pub(super) open spec fn retained<A:Acquire>(prior:DescriptorTable,after:DescriptorTable,handle:Option<A::Handle>)->bool {
@@ -113,9 +113,11 @@ proof_trait! {
             spec fn candidate(&self) -> Option<Self::Handle>;
             spec fn listing_cursor(&self) -> Option<<Self::Listing as Entries>::Cursor>;
             spec fn binding(&self) -> Option<FileIdentity>;
-            spec fn initial_contents(&self, h: Self::Handle) -> prepare::Contents;
-            // Number of opens remaining until a stable binding or a terminal error.
-            spec fn attempts(&self) -> nat;
+            // Count lost bindings, never successful acquisitions. An open can
+            // race immediately. A later mismatch retries only after close.
+            spec fn rebindings(&self) -> nat;
+            spec fn opened(&self, start: Self, h: Self::Handle) -> bool;
+            spec fn superseded(&self, start: Self, h: Self::Handle) -> bool;
         }
         type Handle;
         type Error;
@@ -124,6 +126,7 @@ proof_trait! {
         fn anchor(&mut self) -> (r: Result<(),ScratchFailure<Self::Error>>) {
             requires old(self).consistent(), old(self).failed() is None, old(self).fresh(), !old(self).anchored(),
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
+                final(self).admission()==old(self).admission(),
                 final(self).failed()==failure(r), final(self).consistent(), final(self).original()==old(self).original(), final(self).anchored() == (r is Ok), final(self).candidate() == old(self).candidate(),
                 final(self).descriptors()==old(self).descriptors(), final(self).listing_cursor()==old(self).listing_cursor(),
                 r matches Err(e) ==> final(self).spelling() == old(self).spelling() && (e is InvalidDirectoryPath || e is Io),
@@ -132,6 +135,7 @@ proof_trait! {
         fn open(&mut self) -> (result: Result<Option<Self::Handle>, Self::Error>) {
             requires old(self).consistent(), old(self).failed() is None, old(self).anchored(), old(self).candidate() is None, old(self).listing_cursor() is None,
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
+                final(self).admission()==old(self).admission(),
                 final(self).failed()==result.err(), final(self).consistent(), final(self).original()==old(self).original(), final(self).anchored(), final(self).spelling()==old(self).spelling(), final(self).locked() is None,
                 final(self).candidate() == match result { Ok(h) => h, Err(_) => None },
                 final(self).listing_cursor()==old(self).listing_cursor(),
@@ -141,15 +145,17 @@ proof_trait! {
                         final(self).descriptors()==old(self).descriptors().insert(Self::slot(h),
                             Descriptor{description:Self::description(h),close_on_exec:true}),
                 },
-                result is Ok ==> final(self).attempts() < old(self).attempts(),
+                result == Ok(None) ==> final(self).rebindings() < old(self).rebindings(),
+                result matches Ok(Some(h)) ==> final(self).opened(*old(self),h),
         }
 
         fn discard(&mut self, h: Self::Handle) -> (r: ()) {
             requires old(self).consistent(), old(self).candidate() == Some(h), old(self).listing_cursor() is None,
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
+                final(self).admission()==old(self).admission(),
                 final(self).failed()==old(self).failed(), final(self).consistent(), final(self).original()==old(self).original(), final(self).candidate() is None, final(self).locked() is None,
                 final(self).anchored() == old(self).anchored(), final(self).spelling() == old(self).spelling(),
-                final(self).attempts() == old(self).attempts(),
+                forall|start:Self| #[trigger] old(self).superseded(start,h) ==> final(self).rebindings()<start.rebindings(),
                 final(self).observed(h) == old(self).observed(h),
                 final(self).descriptors()==old(self).descriptors().remove(Self::slot(h)),
                 final(self).listing_cursor()==old(self).listing_cursor(),
@@ -163,7 +169,7 @@ proof_trait! {
                 result matches Ok(d) ==> d == final(self).observed(*h),
                 final(self).candidate() == old(self).candidate(), final(self).locked() == old(self).locked(),
                 final(self).anchored() == old(self).anchored(), final(self).spelling() == old(self).spelling(),
-                final(self).attempts() == old(self).attempts(),
+                forall|start:Self| #[trigger] old(self).opened(start,*h) ==> final(self).opened(start,*h),
         }
 
         fn lock(&mut self, h: &Self::Handle) -> (result: Result<(), Self::Error>) {
@@ -175,17 +181,23 @@ proof_trait! {
                 final(self).candidate() == old(self).candidate(),
                 final(self).spelling()==old(self).spelling(),
                 result is Ok ==> final(self).locked() == Some(*h),
-                final(self).attempts() <= old(self).attempts(),
+                forall|start:Self| #[trigger] old(self).opened(start,*h) ==> final(self).opened(start,*h),
         }
 
         fn path_identity(&mut self) -> (result: Result<Option<FileIdentity>, Self::Error>) {
             requires old(self).consistent(), old(self).failed() is None, old(self).locked() is Some, old(self).listing_cursor() is None,
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
+                final(self).admission()==old(self).admission(),
                 final(self).failed()==result.err(), final(self).consistent(), final(self).original()==old(self).original(), final(self).locked()==old(self).locked(),
                 final(self).descriptors()==old(self).descriptors(), final(self).listing_cursor()==old(self).listing_cursor(), final(self).candidate()==old(self).candidate(), final(self).anchored()==old(self).anchored(),
-                final(self).spelling()==old(self).spelling(), final(self).attempts()==old(self).attempts(),
+                final(self).spelling()==old(self).spelling(),
                 final(self).observed(old(self).locked().unwrap())==old(self).observed(old(self).locked().unwrap()),
                 result matches Ok(binding) ==> binding == final(self).binding(),
+                result matches Ok(binding) ==> {
+                    let h=old(self).locked().unwrap();
+                    binding != Some(old(self).observed(h).identity) ==>
+                        forall|start:Self| #[trigger] old(self).opened(start,h) ==> final(self).superseded(start,h)
+                },
         }
 
         fn entries(&mut self, h: &Self::Handle, owner: u32, marker: &[u8]) -> (result: Result<Self::Listing, Self::Error>) {
@@ -193,23 +205,25 @@ proof_trait! {
                 old(self).binding() == Some(old(self).observed(*h).identity), old(self).observed(*h).uid == owner,
                 old(self).observed(*h).mode & 0o777 == 0o700, prepare::component(marker@),
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
+                final(self).admission()==old(self).admission(),
                 final(self).failed()==result.err(), final(self).consistent(), final(self).original()==old(self).original(), final(self).locked()==old(self).locked(),
                 final(self).descriptors()==old(self).descriptors(),
                 final(self).listing_cursor()==match result {Ok(list)=>Some(list.cursor()),Err(_)=>None}, final(self).candidate()==old(self).candidate(), final(self).anchored()==old(self).anchored(),
-                final(self).spelling()==old(self).spelling(), final(self).attempts()==old(self).attempts(),
+                final(self).spelling()==old(self).spelling(),
                 final(self).binding()==old(self).binding(), final(self).observed(*h)==old(self).observed(*h),
                 result matches Ok(list) ==> list.connected() && list.failed() is None && list@.context.directory == final(self).observed(*h).identity &&
                     list@.context.marker_name == marker@ && list@.context.owner == owner && list@.selected is None &&
-                    list@.contents == final(self).initial_contents(*h) && list@.removals.len() == 0,
+                    list@.removals.len() == 0,
         }
 
         fn finish_entries(&mut self, list:Self::Listing) -> (r:()) {
             requires old(self).consistent(), old(self).failed() is None, list.connected(), old(self).listing_cursor()==Some(list.cursor()),
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
+                final(self).admission()==old(self).admission(),
                 final(self).failed()==list.failed(), final(self).consistent(), final(self).original()==old(self).original(), final(self).listing_cursor() is None,
                 final(self).descriptors()==old(self).descriptors(), final(self).candidate()==old(self).candidate(),
                 final(self).locked()==old(self).locked(), final(self).anchored()==old(self).anchored(),
-                final(self).spelling()==old(self).spelling(), final(self).attempts()==old(self).attempts(),
+                final(self).spelling()==old(self).spelling(),
                 final(self).binding()==old(self).binding(),
                 old(self).candidate() matches Some(h) ==> final(self).observed(h)==old(self).observed(h),
         }
@@ -229,7 +243,7 @@ pub(super) fn private(directory: &Directory, owner: u32) -> bool {
 verus! {
     pub(super) enum Check<H,E> { Status(H,Result<Directory,E>), Lock(H,Result<(),E>) }
 
-    spec fn admitted<H,E>(calls:Seq<Check<H,E>>, h:H, owner:u32, r:Result<Directory,ScratchFailure<E>>)->bool {
+    pub(super) open spec fn admitted<H,E>(calls:Seq<Check<H,E>>, h:H, owner:u32, r:Result<Directory,ScratchFailure<E>>)->bool {
         calls.len()>0 && match calls[0] {
             Check::Status(first,before) if first==h => match before {
                 Err(e)=>calls.len()==1 && r==Err(ScratchFailure::Io(e)),
@@ -250,17 +264,25 @@ verus! {
             _=>false,
         }
     }
+    pub(super) open spec fn refusal<A:Acquire>(before:A,after:A,owner:u32)->bool {
+        let visits=after.admission();
+        &&& visits.len()>before.admission().len()
+        &&& visits.last() matches Check::Status(h,Ok(d)) && d==after.observed(h) && !permitted(&d,owner)
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).consistent(), old(io).failed() is None, old(io).anchored(), old(io).locked() is None, old(io).candidate()==Some(*dir), old(io).listing_cursor() is None,
     ensures native_commit::retains(&old(io).physical(),&final(io).physical()),
         final(io).failed()==failure(r), final(io).consistent(), final(io).original()==old(io).original(), admitted(final(io).admission().skip(old(io).admission().len() as int),*dir,owner,r),
-        final(io).anchored(), final(io).spelling()==old(io).spelling(), final(io).attempts() <= old(io).attempts(),
+        final(io).anchored(), final(io).spelling()==old(io).spelling(),
+        forall|start:A| #[trigger] old(io).opened(start,*dir) ==> final(io).opened(start,*dir),
         final(io).candidate() == old(io).candidate(), final(io).descriptors()==old(io).descriptors(),
         final(io).listing_cursor()==old(io).listing_cursor(),
         r matches Ok(d) ==> final(io).locked() == Some(*dir) && d == final(io).observed(*dir) && permitted(&d,owner),
-        r == Err(ScratchFailure::UnsafeDirectory) ==> !permitted(&final(io).observed(*dir),owner),
+        r == Err(ScratchFailure::UnsafeDirectory) ==> refusal(*old(io),*final(io),owner)
+            && (final(io).admission().last() matches Check::Status(h,_) && h==*dir),
+        final(io).admission().len()>old(io).admission().len(),
 ))]
 fn lock_private<A: Acquire>(
     io: &mut A,
@@ -292,30 +314,34 @@ fn lock_private<A: Acquire>(
     Ok(metadata)
 }
 
+verus! {
+    pub(super) open spec fn acquired<A:Acquire>(
+        before:A, after:A, owner:u32, marker:Seq<u8>,
+        result:Result<A::Handle,ScratchFailure<A::Error>>, receipt:Option<Preparation<A::Error>>,
+    )->bool {
+        &&& native_commit::retains(&before.physical(),&after.physical())
+        &&& after.failed()==failure(result) && after.consistent() && after.original()==before.original()
+        &&& after.candidate()==match result {Ok(h)=>Some(h),Err(_)=>None}
+        &&& after.listing_cursor() is None && retained::<A>(before.descriptors(),after.descriptors(),after.candidate())
+        &&& result matches Ok(h) ==> after.anchored() && after.locked()==Some(h)
+            && after.binding()==Some(after.observed(h).identity) && permitted(&after.observed(h),owner)
+            && (receipt matches Some(p) && p.result is Ok && prepared(p,after.observed(h).identity,marker))
+        &&& receipt matches Some(p) ==> prepared(p,p.listing.context.directory,marker) &&
+            p.listing.context.owner==owner && match result {Ok(_)=>p.result is Ok,Err(e)=>p.result==Err(e)}
+        &&& (result==Err(ScratchFailure::InvalidMarkerName)) == !prepare::component(marker)
+        &&& !prepare::component(marker) ==> after==before
+        &&& !after.anchored() ==> after.spelling()==before.spelling() && receipt is None &&
+            (result matches Err(e) && (e is InvalidMarkerName || e is InvalidDirectoryPath || e is Io))
+        &&& result==Err(ScratchFailure::InvalidDirectoryPath) ==> !after.anchored()
+        &&& result==Err(ScratchFailure::UnsafeDirectory) ==> refusal(before,after,owner)
+        &&& result==Err(ScratchFailure::InvalidMarker) || result==Err(ScratchFailure::UnmarkedContents)
+            ==> receipt is Some
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(receipt)@ is None, old(io).failed() is None, old(io).candidate() is None, old(io).listing_cursor() is None, !old(io).anchored(), old(io).fresh(), old(io).consistent(),
-    ensures native_commit::retains(&old(io).physical(),&final(io).physical()),
-        final(io).failed()==failure(result), final(io).consistent(), final(io).original()==old(io).original(), final(io).candidate() == match result { Ok(h) => Some(h), Err(_) => None },
-        final(io).listing_cursor() is None,
-        retained::<A>(old(io).descriptors(),final(io).descriptors(),final(io).candidate()),
-        !final(io).anchored() ==> final(io).spelling()==old(io).spelling(),
-        result matches Ok(h) ==> final(io).anchored() && final(io).locked() == Some(h) && prepare::component(marker@)
-        && final(io).binding() == Some(final(io).observed(h).identity)
-        && final(io).observed(h).uid == owner && final(io).observed(h).mode & 0o777 == 0o700
-        && (final(receipt)@ matches Some(p) && p.result is Ok && prepared(p, final(io).observed(h).identity, marker@)),
-        final(receipt)@ matches Some(p) ==> prepared(p, p.listing.context.directory, marker@) &&
-            match result { Ok(_) => p.result is Ok, Err(e) => p.result == Err(e) },
-        (result == Err(ScratchFailure::InvalidMarkerName)) == !prepare::component(marker@),
-        !prepare::component(marker@) ==> *final(io) == *old(io),
-        !final(io).anchored() ==> final(receipt)@ is None &&
-            (result matches Err(e) && (e is InvalidMarkerName || e is InvalidDirectoryPath || e is Io)),
-        result == Err(ScratchFailure::InvalidDirectoryPath) ==> !final(io).anchored(),
-        result == Err(ScratchFailure::UnsafeDirectory) ==> exists|h:A::Handle| {
-            let d = #[trigger] final(io).observed(h);
-            d.uid != owner || d.mode & 0o777 != 0o700
-        },
-        result == Err(ScratchFailure::InvalidMarker) || result == Err(ScratchFailure::UnmarkedContents)
-            ==> final(receipt)@ is Some,
+    ensures acquired(*old(io),*final(io),owner,marker@,result,final(receipt)@),
 ))]
 pub(super) fn acquire<A: Acquire>(
     io: &mut A,
@@ -330,7 +356,7 @@ pub(super) fn acquire<A: Acquire>(
     io.anchor()?;
     #[cfg(verus_keep_ghost)]
     let anchored = verus_exec_expr!(Ghost(io.spelling()));
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant native_commit::retains(&old(io).physical(),&io.physical()), io.failed() is None, io.consistent(), io.original()==old(io).original(), io.listing_cursor() is None, io.descriptors()==old(io).descriptors(), io.anchored(), io.spelling()==anchored@, prepare::component(marker@), receipt@ is None, io.candidate() is None, decreases io.attempts()))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant native_commit::retains(&old(io).physical(),&io.physical()), old(io).admission().len()<=io.admission().len(), io.failed() is None, io.consistent(), io.original()==old(io).original(), io.listing_cursor() is None, io.descriptors()==old(io).descriptors(), io.anchored(), io.spelling()==anchored@, prepare::component(marker@), receipt@ is None, io.candidate() is None, decreases io.rebindings()))]
     loop {
         let Some(dir) = io.open()? else {
             continue;
@@ -358,16 +384,19 @@ pub(super) fn acquire<A: Acquire>(
         prepare::component(marker@), old(receipt)@ is None,
     ensures native_commit::retains(&old(io).physical(),&final(io).physical()),
         final(io).failed()==failure(r), final(io).consistent(), final(io).original()==old(io).original(), final(io).anchored(), final(io).spelling() == old(io).spelling(),
-        final(io).candidate() == Some(*dir), final(io).attempts() <= old(io).attempts(),
+        final(io).candidate() == Some(*dir),
+        r==Ok(false) ==> forall|start:A| #[trigger] old(io).opened(start,*dir) ==> final(io).superseded(start,*dir),
         final(io).descriptors()==old(io).descriptors(), final(io).listing_cursor() is None,
         r == Ok(false) ==> final(receipt)@ is None,
         r == Ok(true) ==> final(io).locked() == Some(*dir)
             && final(io).binding() == Some(final(io).observed(*dir).identity)
             && final(io).observed(*dir).uid == owner && final(io).observed(*dir).mode & 0o777 == 0o700
             && (final(receipt)@ matches Some(p) && p.result is Ok && prepared(p, final(io).observed(*dir).identity, marker@)),
-        final(receipt)@ matches Some(p) ==> prepared(p, p.listing.context.directory, marker@) &&
+        final(receipt)@ matches Some(p) ==> p.listing.context.owner==owner && prepared(p, p.listing.context.directory, marker@) &&
             match r { Ok(_) => p.result is Ok, Err(e) => p.result == Err(e) },
-        r == Err(ScratchFailure::UnsafeDirectory) ==> !permitted(&final(io).observed(*dir),owner),
+        r == Err(ScratchFailure::UnsafeDirectory) ==> refusal(*old(io),*final(io),owner)
+            && (final(io).admission().last() matches Check::Status(h,_) && h==*dir),
+        final(io).admission().len()>old(io).admission().len(),
         r != Err(ScratchFailure::InvalidMarkerName) && r != Err(ScratchFailure::InvalidDirectoryPath),
         r == Err(ScratchFailure::InvalidMarker) || r == Err(ScratchFailure::UnmarkedContents)
             ==> final(receipt)@ is Some,
@@ -387,10 +416,11 @@ fn prepare_candidate<A: Acquire>(
         return Ok(false);
     }
     let mut entries = io.entries(dir, owner, marker)?;
+    proof_decl! { let ghost initial = entries@; }
     let result = prepare::prepare(&mut entries, marker, owner);
     proof! {
         *receipt = Ghost(Some(Preparation {
-            initial: io.initial_contents(*dir), listing: entries@, result,
+            initial, listing: entries@, result,
         }));
     }
     io.finish_entries(entries);

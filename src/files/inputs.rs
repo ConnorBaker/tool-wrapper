@@ -91,7 +91,8 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(reader).events().len() == 0, (*old(pending)) is Some,
         forall|input:&[u8]| #[trigger] (*old(pending))->Some_0.requires((input,)),
-    ensures old(storage).releases().is_prefix_of(final(storage).releases()),
+    ensures final(reader).origin()==old(reader).origin(), final(reader).recorded(),
+        old(storage).releases().is_prefix_of(final(storage).releases()),
         exists|remaining:usize, read:Result<Seq<u8>,I::Error>|
             #[trigger] read_budget::read_result::<I>(final(reader).events(),path@,usize::MAX,remaining,read)
             && edited(old(storage),final(storage),name,

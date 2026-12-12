@@ -40,9 +40,10 @@ type Reserved<K> = Result<(Vec<u8>, Scoped<<K as Kernel>::File>), Error>;
 
 fn open_regular<N:Namespace>(io:&mut RegularInput<N>, path:&[u8]) -> (r:read_budget::OpenResult<RegularInput<N>>)
     requires old(io).events().len() == 0,
-    ensures read_budget::opened::<RegularInput<N>>(final(io).events(),path@,match r {
+    ensures final(io).origin()==old(io).origin(), final(io).recorded(),
+        read_budget::opened::<RegularInput<N>>(final(io).events(),path@,match r {
         Ok((file,info)) => Ok((file.handle(),info)), Err(e) => Err(e),
-    }), r matches Ok((file,_)) ==> file.state() is Open,
+    }), r matches Ok((file,_)) ==> file.state() is Open && file.witnessed(),
 {
     include!(concat!(env!("RUST_RESPONSE_OPEN"), "/public_open.rs"))
 }
@@ -66,7 +67,8 @@ fn stage_rewrite<N:Namespace,K:Kernel,C:FnOnce(&[u8])->Result<Option<Vec<u8>>,Er
 ) -> (r:(Result<Option<Vec<u8>>,Error>,Ghost<Option<C>>))
     where N::Handle: response_input::Kernel<Error=Error>
     requires old(reader).events().len() == 0, forall|input:&[u8]| #[trigger] rewrite.requires((input,)),
-    ensures old(storage).releases().is_prefix_of(final(storage).releases()),
+    ensures final(reader).origin()==old(reader).origin(), final(reader).recorded(),
+        old(storage).releases().is_prefix_of(final(storage).releases()),
         exists|remaining:usize, read:Result<Seq<u8>,Os<N>>|
             #[trigger] read_budget::read_result::<RegularInput<N>>(final(reader).events(),path@,usize::MAX,remaining,read)
             && inputs::edited(old(storage),final(storage),name,

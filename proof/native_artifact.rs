@@ -420,6 +420,7 @@ spec fn retries(calls:Seq<Control>, from:int, fd:u32, size:i64) -> bool {
 }
 
 spec fn truncate_effect<K:Kernel>(before:K, after:K, size:u64, r:Result<(),Error>) -> bool {
+    &&& before.flags() == after.flags()
     &&& transfers_unchanged(&before,&after)
     &&& before.control().is_prefix_of(after.control())
     &&& if size > i64::MAX {
@@ -530,7 +531,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         let kernel = &mut self.kernel;
         let fd = kernel.raw_slot();
         loop
-            invariant fd == kernel.slot(), 0 <= size, kernel.flags() & APPEND == 0,
+            invariant fd == kernel.slot(), 0 <= size, kernel.flags() == old(self).kernel.flags(),
                 transfers_unchanged(&old(self).kernel,kernel),
                 same_descriptor(&old(self).kernel,kernel), kernel.bytes() == old(self).kernel.bytes(),
                 kernel.buffered() == old(self).kernel.buffered(), size as int == wanted,
@@ -556,27 +557,17 @@ spec fn resize_attempt<K:Kernel>(before:K, after:K, size:u64, r:Result<(),Error>
         #[trigger] truncate_effect(checked,after,size,r)
 }
 
-// GeneratedFile::rewrite_text checks edit mode on the file it will read.
-impl<K:Kernel,A:read::Allocator> crate::generated_file::Mode<Error> for Backing<K,A> {
-    closed spec fn inspected(&self,before:&Self,fd:u32,reply:Result<bool,Error>) -> bool {
-        &&& before.kernel.slot() == fd && self.allocator == before.allocator
-        &&& reply matches Err(e) ==> e is Os
-        &&& flag_event(before.kernel,self.kernel,match reply {
-            Ok(true) => Err(Error::Append), Ok(false) => Ok(()), Err(e) => Err(e),
-        })
-    }
-
-    fn appends(&mut self, _fd:u32) -> Result<bool,Error> {
-        appends(&mut self.kernel)
-    }
+impl rewrite::FixedSizeError for Error {
+    closed spec fn length_error() -> Self { Self::WrongLength }
+    fn wrong_length() -> Self { Self::WrongLength }
 }
 
 impl<K: Kernel,A: read::Allocator> rewrite::Backing for Backing<K,A> {
-    closed spec fn ready(&self) -> bool { self.ready() }
-    closed spec fn descriptor(&self) -> Option<(u32,int,int,bool)> {
+    open spec fn ready(&self) -> bool { self.ready() }
+    open spec fn descriptor(&self) -> Option<(u32,int,int,bool)> {
         Some((self.kernel.slot(),self.kernel.description(),self.kernel.offset(),self.kernel.close_on_exec()))
     }
-    closed spec fn image(&self) -> Seq<u8> { self.kernel.bytes() }
+    open spec fn image(&self) -> Seq<u8> { self.kernel.bytes() }
     closed spec fn buffered(&self) -> bool { self.kernel.buffered() }
     closed spec fn operations(&self) -> Seq<rewrite::Operation<Error>> { self.operations@ }
     closed spec fn witnessed(&self, end:&Self) -> bool { self.history(end) }
@@ -639,7 +630,8 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     spec fn history(&self, end:&Self) -> bool
         decreases end.operations@.len(),
     {
-        exists|prev: Self| #[trigger] prev.observes(end,end.operations@.last()) &&
+        &&& self.kernel.flags() == end.kernel.flags()
+        &&& exists|prev: Self| #[trigger] prev.observes(end,end.operations@.last()) &&
             end.operations@ == prev.operations@.push(end.operations@.last()) &&
             (prev == *self || self.history(&prev))
     }
@@ -649,6 +641,9 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         ensures rewrite::Backing::witnessed(self,end),
             forall|start:&Self| rewrite::Backing::witnessed(start,self) ==> #[trigger] rewrite::Backing::witnessed(start,end),
     {
+        self.kernel.live();
+        end.kernel.live();
+        assert(self.kernel.flags() == end.kernel.flags());
         assert forall|start:&Self| start == self || rewrite::Backing::witnessed(start,self)
             implies #[trigger] rewrite::Backing::witnessed(start,end) by {
             assert(self.observes(end,end.operations@.last()));
@@ -659,6 +654,26 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         ensures final(self).operations == old(self).operations,
             old(self).observes(final(self),rewrite::Operation::Resize(size,r)),
     { native!("backup_resize") }
+}
+
+// The mode gate and the snapshot are consecutive operations on one descriptor.
+// Interpret just this invocation's suffix, retaining any previous rewrite.
+#[verifier::prophetic]
+pub(crate) closed spec fn rewritten<K:Kernel,A:read::Allocator,C:FnOnce(&[u8])->rewrite::Decision<Error>>(
+    before:&Backing<K,A>, after:&Backing<K,A>, initial:u64, size:u64, edit:C,
+    actual:rewrite::Actual<Error>, r:Result<(),Error>,
+) -> bool {
+    &&& before.kernel.flags() == after.kernel.flags()
+    &&& exists|checked:Backing<K,A>,gate:Result<(),Error>|
+        #[trigger] flag_event(before.kernel,checked.kernel,gate) &&
+        checked.operations == before.operations && checked.allocator == before.allocator &&
+        match gate {
+            Err(e) => r == Err(e) && *after == checked && size == initial && actual is None,
+            Ok(()) => rewrite::Backing::witnessed(&checked,after) &&
+                before.operations@.is_prefix_of(after.operations@) &&
+                rewrite::finished(edit,actual,initial,size,before.kernel.bytes(),after.kernel.bytes(),
+                    before.kernel.buffered(),after.operations@.skip(before.operations@.len() as int),r),
+        }
 }
 
 impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
@@ -757,7 +772,7 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
             if offset + bytes.len() > old(self).image().len() {
                 r == Err(Error::Outside) && final(self).image() == old(self).image() &&
                     (match (&*old(self),&*final(self)) {
-                        (Self::File(before),Self::File(after)) => before.file.kernel == after.file.kernel,
+                        (Self::File(before),Self::File(after)) => *before == *after,
                         _ => true,
                     })
             } else {
@@ -765,35 +780,29 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
                 &&& positioned_write(old(self).image(),offset,bytes@,final(self).image(),old(self).buffered(),r)
                 &&& match (&*old(self),&*final(self)) {
                     (Self::File(before),Self::File(after)) => before.file.allocator == after.file.allocator &&
+                        before.file.operations == after.file.operations &&
+                        before.file.kernel.flags() == after.file.kernel.flags() &&
                         write_attempt(before.file.kernel,after.file.kernel,offset,bytes@,r),
                     _ => true,
                 }
             },
     { native!("write") }
 
-    fn rewrite<E: rewrite::Editor<Error=Error>>(&mut self, edit:E) -> (r:Result<(),Error>)
-        requires old(self).ready(),
+    pub(crate) fn rewrite<C: FnOnce(&[u8]) -> rewrite::Decision<Error>>(
+        &mut self, edit:C, actual:&mut Ghost<rewrite::Actual<Error>>,
+    ) -> (r:Result<(),Error>)
+        requires old(self).ready(), old(actual)@ is None, rewrite::callable(edit,old(self).image()),
         ensures final(self).ready(), final(self).descriptor() == old(self).descriptor(),
             match (&*old(self),&*final(self)) {
-                (Self::Bytes(before),Self::Bytes(after)) => match edit.decision(before@) {
-                    Err(error) => r == Err(error) && after@ == before@,
-                    Ok(None) => r == Ok(()) && after@ == before@,
-                    Ok(Some(bytes)) => if bytes@.len() == before@.len() {
-                        r == Ok(()) && after@ == bytes@
-                    } else { r == Err(E::length_error()) && after@ == before@ },
-                },
-                (Self::File(before),Self::File(after)) => {
-                    ||| exists|state:K| #[trigger] flag_event(before.file.kernel,state,r) && r is Err &&
-                        after.size == before.size && after.file.kernel == state
-                    ||| (exists|start:Backing<K,A>| #[trigger] rewrite::Backing::witnessed(&start,&after.file) &&
-                        start.operations@.len() == 0 && start.allocator == before.file.allocator &&
-                        flag_event(before.file.kernel,start.kernel,Ok(()))) &&
-                        rewrite::finished(edit,before.size,after.size,before.file.kernel.bytes(),
-                        after.file.kernel.bytes(),before.file.kernel.buffered(),after.file.operations@,r)
-                },
+                (Self::Bytes(before),Self::Bytes(after)) => rewrite::fixed(edit,final(actual)@,before@,after@,r),
+                (Self::File(before),Self::File(after)) => rewritten(&before.file,&after.file,
+                    before.size,after.size,edit,final(actual)@,r),
                 _ => false,
             },
-    { native!("rewrite") }
+    {
+        proof { assert(old(self).image().take(old(self).image().len() as int) =~= old(self).image()); }
+        native!("rewrite")
+    }
 
     pub(crate) open spec fn descriptor(&self) -> Option<(u32,int,int,bool)> {
         match self {

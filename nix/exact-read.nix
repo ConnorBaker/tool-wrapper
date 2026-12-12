@@ -126,7 +126,6 @@ runCommand "rust-unix-exact-read" { } ''
       -e '1s/^ *libc::read(/let raw = kernel.read_slice(/' \
       -e 's/self.as_raw_fd()/fd/' -e 's/buf.as_mut_ptr() as \*mut libc::c_void/buf, max/' \
       -e 's/cmp::min(buf.len(), READ_LIMIT)/count/' -e '$s/)/);/'
-    echo 'proof { projected_push(history, kernel.read_calls().last()); }'
     echo 'let ret = include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/cvt.rs"))?;'
     sed -n '146p' sys/fd/unix.rs
     echo '})'
@@ -141,7 +140,6 @@ runCommand "rust-unix-exact-read" { } ''
       -e 's/self.as_raw_fd()/fd/' -e 's/cursor.as_mut().as_mut_ptr().cast::<libc::c_void>()/cursor/' \
       -e 's/cmp::min(cursor.capacity(), READ_LIMIT)/count/' -e '$s/)/);/'
     echo 'proof {
-      projected_push(history, kernel.read_calls().last());
       assert(cursor.bytes@.skip(cursor.used as int) =~= Seq::<u8>::empty());
     }'
     echo 'let ret = include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/cvt.rs"))?;'
@@ -175,12 +173,12 @@ runCommand "rust-unix-exact-read" { } ''
   sed -n '5p' read_source > "$out/response_seek_end.rs"
   sed -n '9p' read_source | sed 's/Seek::rewind(self)/self.default_rewind()/' > "$out/response_rewind.rs"
   {
-    echo '{'
+    echo 'verus_exec_expr!({'
     sed -n '13,15p' read_source | sed \
       -e 's/Vec::new()/K::Storage::fresh()/' \
-      -e 's/self\.take(limit)\.read_to_end(\&mut bytes)/read_to_end_capped(self, limit, \&mut bytes)/' \
+      -e 's/self\.take(limit)\.read_to_end(\&mut bytes)/let read=read_to_end_capped(self, limit, \&mut bytes); self.reservation_failed=Ghost(bytes.reservation_failed()); read/' \
       -e 's/Ok(bytes)/Ok(bytes.into_vec())/'
-    echo '}'
+    echo '})'
   } > "$out/response_read_capped.rs"
 
   # Extract both local functions too. Bind the allocator and the exact-read

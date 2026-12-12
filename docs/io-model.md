@@ -170,6 +170,14 @@ failure from EOF. The comparison concerns callback word order. Staged bytes,
 retained owners, errors and syscall ordering have their own laws.
 [Pinned vendor C](https://raw.githubusercontent.com/NixOS/nixpkgs/885ba4d038f1/pkgs/by-name/ex/expand-response-params/expand-response-params.c) · [Lexer correspondence](../proof/tujob_gnu.rs) · [Linux empty pathname](https://man7.org/linux/man-pages/man7/path_resolution.7.html)
 
+Only a callback can break the GNU walk. The first failed read names
+its requested spelling. A failed stage names the source of that child.
+A rejected replacement uses its enclosing file, if any. Depth exhaustion
+identifies the selected include before reading it. A callback error
+keeps the caller's own cause. The public rewrite maps a break to
+unchanged even if earlier callbacks proposed replacements.
+[Stopping rule](../proof/response_walker.rs) · [Public projection](../src/response/replay.rs)
+
 A successful rewrite stages every child subtree containing a callback
 replacement. The chronological law ties the field encoder's accepted input to
 that stage’s exact procfs path. The public response result keeps the backing
@@ -1830,7 +1838,14 @@ A report that leaves the child outstanding or has lost ownership
 contains no terminal observation. Child waits, raw synchronous receive
 attempts, errno reads, forwarding and job-control effects share one
 ordered history. The calling thread retains its raw action and mask
-observations across fork admission. A continue repoll occurs after the receipt. On ownership
+observations across fork admission. A failed initial block ends setup.
+A failed SIGCHLD change adds the rollback mask attempt. On successful
+setup the history continues through the child's returned wait or cleanup.
+A rejected launch goes directly to restoration in this signal history.
+Each raw mask or disposition reply supplies the errno on failure and the
+requested saved value on success. A musl private unmask can precede the
+disposition call. The disposition result comes from that call.
+A continue repoll occurs after the receipt. On ownership
 loss, no additional cleanup operation can add another observation.
 Linux supplies truthful initialized wait replies and exclusive reaping.
 Signal dispatch is an attempt. Libc's return and errno are the receive

@@ -893,6 +893,7 @@ proof fn staged_child(log:History,end:int,child:Address,argv:Words)
     render::arguments_outside(log.take(end),log,child,argv,|key:obs::Key| !lane(key));
 }
 
+#[verifier::spinoff_prover]
 proof fn edited_include(log:History,start:int,end:int,root:Address,original:Words,files:Files,
     at:Address,argv:Words,depth:nat,index:int,entry:Reply,rendered:bool)
     requires

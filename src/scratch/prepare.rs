@@ -206,25 +206,30 @@ proof_trait! {
     }
 }
 
+verus! {
+    pub(super) open spec fn prepared<E>(before: Listing<E>, after: Listing<E>, r: Result<(), ScratchFailure<E>>) -> bool {
+        &&& after.context == before.context
+        &&& history(before.contents, after.contents, after.removals, before.context.directory, before.context.marker_name)
+        &&& after.removals.len() > 0 && after.removals.last().result is Err
+            ==> r == Err(ScratchFailure::Io(after.removals.last().result->Err_0))
+        &&& r is Ok ==> after.marker == Marker::Valid && after.contents.dom().is_empty()
+        &&& r == Err(ScratchFailure::InvalidMarker) ==> before.marker == Marker::Invalid ||
+            (before.marker == Marker::Missing && before.contents.dom().is_empty() && after.marker == Marker::Invalid)
+        &&& r == Err(ScratchFailure::UnmarkedContents) ==> before.marker == Marker::Missing && !before.contents.dom().is_empty()
+        &&& r != Err(ScratchFailure::InvalidMarkerName) && r != Err(ScratchFailure::InvalidDirectoryPath)
+            && r != Err(ScratchFailure::UnsafeDirectory)
+        &&& before.marker == Marker::Valid ==> after.marker == Marker::Valid
+        &&& before.marker == Marker::Invalid || (before.marker == Marker::Missing && !before.contents.dom().is_empty()) ==>
+            after.contents == before.contents && after.marker == before.marker && r is Err
+        &&& before.marker != Marker::Valid ==> after.removals.len()==0
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).connected(), old(io).failed() is None, old(io)@.context.owner == owner, old(io)@.selected is None, old(io)@.context.marker_name == marker@,
         component(marker@), old(io)@.removals.len() == 0,
     ensures final(io).connected(), final(io).cursor()==old(io).cursor(), final(io).failed() == match r {Err(ScratchFailure::Io(e)) => Some(e), _ => None},
-        final(io)@.context == old(io)@.context,
-        history(old(io)@.contents, final(io)@.contents, final(io)@.removals, old(io)@.context.directory, marker@),
-        final(io)@.removals.len() > 0 && final(io)@.removals.last().result is Err
-            ==> r == Err(ScratchFailure::Io(final(io)@.removals.last().result->Err_0)),
-        r is Ok ==> final(io)@.marker == Marker::Valid && final(io)@.contents.dom().is_empty(),
-        r == Err(ScratchFailure::InvalidMarker) ==> old(io)@.marker == Marker::Invalid ||
-            (old(io)@.marker == Marker::Missing && old(io)@.contents.dom().is_empty() && final(io)@.marker == Marker::Invalid),
-        r == Err(ScratchFailure::UnmarkedContents) ==> old(io)@.marker == Marker::Missing && !old(io)@.contents.dom().is_empty(),
-        r != Err(ScratchFailure::InvalidMarkerName) && r != Err(ScratchFailure::InvalidDirectoryPath)
-            && r != Err(ScratchFailure::UnsafeDirectory),
-        old(io)@.marker == Marker::Valid ==> final(io)@.marker == Marker::Valid,
-        old(io)@.marker == Marker::Invalid ==> final(io)@.contents == old(io)@.contents
-            && final(io)@.marker == old(io)@.marker && r is Err,
-        old(io)@.marker == Marker::Missing && !old(io)@.contents.dom().is_empty() ==>
-            final(io)@.contents == old(io)@.contents && final(io)@.marker == Marker::Missing && r is Err,
+        prepared(old(io)@,final(io)@,r),
 ))]
 pub(super) fn prepare<A: Entries>(
     io: &mut A,

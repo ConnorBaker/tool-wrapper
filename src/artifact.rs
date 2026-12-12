@@ -172,13 +172,7 @@ impl<'a> Artifact<'a> {
     }
 }
 
-impl<F: FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>> rewrite::Editor for F {
-    type Error = io::Error;
-
-    fn edit(self, snapshot: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        self(snapshot)
-    }
-
+impl rewrite::FixedSizeError for io::Error {
     fn wrong_length() -> io::Error {
         io::Error::new(
             io::ErrorKind::InvalidInput,

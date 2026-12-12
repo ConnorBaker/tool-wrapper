@@ -125,7 +125,9 @@ verus! {
 }
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(files).events().len() == 0, old(grammar).events().len() == 0,
-    ensures *final(remaining) <= *old(remaining), loaded::<I>(relative,spelling@,final(files).events(),final(grammar).events(),
+    ensures final(files).origin()==old(files).origin(),
+        if relative && final(files).events().len()==0 { *final(files)==*old(files) } else { final(files).recorded() },
+        *final(remaining) <= *old(remaining), loaded::<I>(relative,spelling@,final(files).events(),final(grammar).events(),
         *old(remaining),*final(remaining),projected(r)),
         r matches Ok((path,words)) ==> child_input(input(final(files).events(),final(grammar).events()),
             relative,spelling@,path@,argv(words@),*old(remaining),*final(remaining)),

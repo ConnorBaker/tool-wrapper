@@ -5,31 +5,72 @@ use crate::file_bytes::positioned_write;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+pub(super) type Decision<E> = Result<Option<Vec<u8>>, E>;
+
 proof_trait! {
-    trait Editor: Sized {
-        spec {
-            spec fn decision(&self, snapshot: Seq<u8>) -> Result<Option<Vec<u8>>, Self::Error>;
-            spec fn length_error() -> Self::Error;
+    trait FixedSizeError: Sized {
+        spec { spec fn length_error() -> Self; }
+        fn wrong_length() -> (r: Self) { ensures r == Self::length_error(), }
+    }
+}
+
+verus! {
+    // No receipt means that the mode check or snapshot failed before the call.
+    pub(super) type Actual<E> = Option<(Seq<u8>, Decision<E>)>;
+
+    #[verifier::prophetic]
+    pub(super) open spec fn callable<E,C:FnOnce(&[u8])->Decision<E>>(edit:C, input:Seq<u8>) -> bool {
+        forall|s:&[u8]| s@ == input ==> #[trigger] edit.requires((s,))
+    }
+
+    #[verifier::prophetic]
+    pub(super) open spec fn returned<E,C:FnOnce(&[u8])->Decision<E>>(edit:C, input:Seq<u8>, reply:Decision<E>) -> bool {
+        exists|s:&[u8]| s@ == input && #[trigger] edit.ensures((s,),reply)
+    }
+
+    #[verifier::prophetic]
+    pub(super) open spec fn fixed<E:FixedSizeError,C:FnOnce(&[u8])->Decision<E>>(
+        edit:C, actual:Actual<E>, before:Seq<u8>, after:Seq<u8>, r:Result<(),E>,
+    ) -> bool {
+        actual matches Some((input,reply)) && input == before && returned(edit,input,reply) && match reply {
+            Err(e) => r == Err(e) && after == before,
+            Ok(None) => r == Ok(()) && after == before,
+            Ok(Some(bytes)) => if bytes.len() == before.len() {
+                r == Ok(()) && after == bytes@
+            } else { r == Err(E::length_error()) && after == before },
         }
-        type Error;
-        fn edit(self, snapshot: &[u8]) -> (r: Result<Option<Vec<u8>>, Self::Error>) {
-            ensures r == self.decision(snapshot@),
-        }
-        fn wrong_length() -> (r: Self::Error) { ensures r == Self::length_error(), }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures match edit.decision(old(output)@) {
-        Err(e) => r == Err(e) && final(output)@ == old(output)@,
-        Ok(None) => r == Ok(()) && final(output)@ == old(output)@,
-        Ok(Some(bytes)) => if bytes.len() == old(output).len() {
-            r == Ok(()) && final(output)@ == bytes@
-        } else { r == Err(E::length_error()) && final(output)@ == old(output)@ },
-    },
+    requires callable(edit,snapshot@), old(actual)@ is None,
+    ensures final(actual)@ == Some((snapshot@,r)), returned(edit,snapshot@,r),
 ))]
-pub(super) fn borrowed<E: Editor>(output: &mut [u8], edit: E) -> Result<(), E::Error> {
-    if let Some(bytes) = edit.edit(output)? {
+fn call<E, C: FnOnce(&[u8]) -> Decision<E>>(
+    edit: C,
+    snapshot: &[u8],
+    #[cfg(verus_keep_ghost)] actual: &mut Ghost<Actual<E>>,
+) -> Decision<E> {
+    let reply = edit(snapshot);
+    proof! { *actual = Ghost(Some((snapshot@,reply))); }
+    reply
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires callable(edit,old(output)@), old(actual)@ is None,
+    ensures fixed(edit,final(actual)@,old(output)@,final(output)@,r),
+))]
+pub(super) fn borrowed<E: FixedSizeError, C: FnOnce(&[u8]) -> Decision<E>>(
+    output: &mut [u8],
+    edit: C,
+    #[cfg(verus_keep_ghost)] actual: &mut Ghost<Actual<E>>,
+) -> Result<(), E> {
+    if let Some(bytes) = call(
+        edit,
+        output,
+        #[cfg(verus_keep_ghost)]
+        actual,
+    )? {
         if bytes.len() != output.len() {
             return Err(E::wrong_length());
         }
@@ -88,14 +129,18 @@ proof_trait! {
 }
 
 verus! {
-    pub(super) open spec fn finished<E: Editor>(edit: E, original: u64, size: u64, before: Seq<u8>,
-        after: Seq<u8>, buffered: bool, operations: Seq<Operation<E::Error>>, result: Result<(), E::Error>) -> bool {
+    #[verifier::prophetic]
+    pub(super) open spec fn finished<E,C:FnOnce(&[u8])->Decision<E>>(
+        edit:C, actual:Actual<E>, original:u64, size:u64, before:Seq<u8>, after:Seq<u8>,
+        buffered:bool, operations:Seq<Operation<E>>, result:Result<(), E>,
+    ) -> bool {
         let unchanged = before == after && original == size;
         &&& operations.len() >= 1
         &&& match operations[0] {
-            Operation::Read(n, Err(e)) => n == original && operations.len() == 1 && result == Err(e) && unchanged,
-            Operation::Read(n, Ok(())) => n == original && n <= before.len() &&
-                match edit.decision(before.take(n as int)) {
+            Operation::Read(n, Err(e)) => actual is None && n == original && operations.len() == 1 && result == Err(e) && unchanged,
+            Operation::Read(n, Ok(())) => actual matches Some((input,reply)) && n == original && n <= before.len() &&
+                input == before.take(n as int) && returned(edit,input,reply) &&
+                match reply {
                     Err(e) => operations.len() == 1 && unchanged && result == Err(e),
                     Ok(None) => operations.len() == 1 && unchanged && result == Ok(()),
                     Ok(Some(bytes)) => {
@@ -122,28 +167,37 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).operations().len() == 0, old(io).ready(), *old(size) <= old(io).image().len(),
+    requires old(io).ready(), *old(size) <= old(io).image().len(), old(actual)@ is None,
+        callable(edit,old(io).image().take(*old(size) as int)),
     ensures old(io).witnessed(final(io)), final(io).ready(), final(io).descriptor() == old(io).descriptor(),
-        finished(edit, *old(size), *final(size), old(io).image(), final(io).image(),
-            old(io).buffered(), final(io).operations(), r),
+        old(io).operations().is_prefix_of(final(io).operations()),
+        finished(edit, final(actual)@, *old(size), *final(size), old(io).image(), final(io).image(),
+            old(io).buffered(), final(io).operations().skip(old(io).operations().len() as int), r),
         *old(size) == old(io).image().len() ==> *final(size) == final(io).image().len(),
-        *old(size) == old(io).image().len() && r is Ok ==> match edit.decision(old(io).image()) {
+        *old(size) == old(io).image().len() && r is Ok ==> final(actual)@ is Some && match final(actual)@.unwrap().1 {
             Ok(Some(bytes)) => final(io).image() == bytes@ && *final(size) == bytes.len(),
             Ok(None) => final(io).image() == old(io).image() && *final(size) == *old(size),
             _ => false,
         },
 ))]
-pub(super) fn file<F: Backing, E: Editor<Error = F::Error>>(
+pub(super) fn file<F: Backing, C: FnOnce(&[u8]) -> Decision<F::Error>>(
     io: &mut F,
     size: &mut u64,
-    edit: E,
+    edit: C,
+    #[cfg(verus_keep_ghost)] actual: &mut Ghost<Actual<F::Error>>,
 ) -> Result<(), F::Error> {
     proof! {
         if *size == io.image().len() {
             assert(io.image().take(*size as int) =~= io.image());
         }
     }
-    let Some(bytes) = edit.edit(&io.snapshot(*size)?)? else {
+    let Some(bytes) = call(
+        edit,
+        &io.snapshot(*size)?,
+        #[cfg(verus_keep_ghost)]
+        actual,
+    )?
+    else {
         return Ok(());
     };
     let new_size = bytes.len() as u64;

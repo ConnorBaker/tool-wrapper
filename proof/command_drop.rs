@@ -304,6 +304,13 @@ pub(super) closed spec fn closed_owner<K:Observations + ?Sized>(before:&K,after:
     &&& close_attempt(before,after,fd)
 }
 
+pub(super) proof fn kept_on_close<K:Observations>(before:&K,after:&K,slot:u32,description:int)
+    requires closed_owner(before,after,slot,description),
+    ensures retains(before,after), current_slots(after)==current_slots(before).remove(slot),
+{
+    assert(before.slots_at(before.history().len() as int)==after.slots_at(before.history().len() as int));
+}
+
 pub(super) open spec fn respected<K:Runtime>(trace:Seq<Receipt>) -> bool {
     forall|slot:u32| #[trigger] K::borrowed(slot) ==> caller_preserves(trace,slot)
 }

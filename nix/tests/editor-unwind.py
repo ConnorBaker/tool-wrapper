@@ -269,6 +269,9 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
     body = Body(mir, signature)
     target = body.call(call)
     _, (*statements, exit) = body.blocks[target]
+    if signature.startswith((r"^file\(", r"^rewrite::borrowed\(", r"::rewrite\(_1: &mut Artifact")):
+        # Every direct byte callback must pass through the checked receipt.
+        assert ">::call_once(" not in body.body, (body.name, "unrecorded rewrite callback")
     if file:
         # The callback receives a borrow of the same owned slot that is dropped.
         borrows = [re.fullmatch(r"(_\d+) = &(_\d+);", line) for line in statements]
@@ -639,8 +642,10 @@ def check(path, abort):
         (r"::rewrite_text\(_1: GeneratedFile,", r"\bGeneratedFile::edit::<", ()),
         (r"::rewrite_text::\{closure#0\}\(", r"\bArtifact::<'_>::rewrite::<", ()),
         (r"::rewrite\(_1: &mut Artifact", r"= file::<&std::fs::File,", ()),
-        (r"^file\(_1: &mut F,", r"\bEditor>::edit\(", ("_10",)),
-        (r"::edit\(_1: F, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
+        (r"::rewrite\(_1: &mut Artifact", r"= rewrite::borrowed::<", ()),
+        (r"^file\(_1: &mut F,", r"\brewrite::call::<", ("_10",)),
+        (r"^rewrite::borrowed\(", r"\brewrite::call::<", ()),
+        (r"^rewrite::call\(_1: C, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::update\(_1: &mut DirectOutput,", r"\bArtifact::<'_>::edit_checked::<", ()),
         (r"::edit\(_1: &mut Filesystem, _2: &std::fs::File", r"\bArtifact::<'_>::edit_checked::<", ()),
         (r"::edit_checked\(_1: &std::fs::File", r"= edit_checked::<std::fs::File,", ()),

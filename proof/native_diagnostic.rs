@@ -3,7 +3,7 @@
 use crate::diagnostic_exit::WriteResult;
 use crate::native_commit::{self, Observations, current_slots};
 use crate::native_directory::descriptors;
-use crate::native_invocation::{self, Errno, Image, Linux as Invocation, Running};
+use crate::native_invocation::{self, Errno, Image, Linux as Invocation, ProcessView, Running};
 use crate::native_wait::Error as IoError;
 use crate::public_exec::FormatError;
 use native_invocation::libc::{SIG_DFL, SIG_IGN, SIGPIPE};
@@ -61,7 +61,7 @@ pub(super) open spec fn terminates_on_pipe<K: Invocation>(io: &K) -> bool {
 pub(super) open spec fn same_image<K: Invocation>(before: &K, after: &K) -> bool {
     before.image() == after.image() && before.frame().0 == after.frame().0
         && before.installed() == after.installed() && before.pipe_calls() == after.pipe_calls()
-        && before.native_calls() == after.native_calls()
+        && crate::native_invocation::same_activity(before,after)
 }
 
 pub(super) trait Linux: Invocation<Auxiliary=Seq<Call>> + Sized {
@@ -204,7 +204,7 @@ pub(super) open spec fn stderr_effect<K: Linux>(before: &K, after: &K) -> bool {
     let end = after.frame().1;
     &&& before.image().0 == after.image().0 && before.frame().0 == after.frame().0
     &&& before.installed() == after.installed() && returning_ready(after)
-    &&& before.native_calls() == after.native_calls()
+    &&& crate::native_invocation::same_activity(before,after)
     &&& start.is_prefix_of(end)
     &&& forall|i:int| start.len() <= i < end.len() ==> sink(#[trigger] end[i],before.image(),2)
 }
@@ -549,7 +549,7 @@ pub(super) fn report_exec<K: Linux + Formatter>(io: &mut K, name: &[u8], program
 pub(super) proof fn through_guard<K: Linux>(before: &K, guarded: &K, after: &K,
     text: Seq<u8>, outcome: (Result<(),Error>,Ghost<bool>))
     requires before.frame() == guarded.frame(), before.image().0 == guarded.image().0,
-        before.native_calls() == guarded.native_calls(),
+        crate::native_invocation::same_activity(before,guarded),
         before.installed() == guarded.installed(), stderr_after(guarded,after), printed(guarded,after,text,outcome),
     ensures stderr_after(before,after), printed(before,after,text,outcome),
 {}
