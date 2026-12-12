@@ -1744,8 +1744,10 @@ of a newly ignored signal. Its default-ignore class is `SIGCHLD`,
 `SIGCONT`, `SIGURG` and `SIGWINCH` for both target architectures. `SIGKILL`
 and `SIGSTOP` reject a request to install a disposition. The syscall-time
 pending sample is distinct from the pending set observed after return. A
-sampled occurrence that survives the reset remains pending across a
-continuously blocked interval when nobody else consumes it.
+continuously blocked occurrence must be present in the pre-change
+sample and, if it survives the disposition change, remains pending up
+to unblock. This requires exclusive receipt and no external cancellation,
+including replacement of a stop by a continue or vice versa.
 Each private block saves the unfiltered kernel mask and each private
 restore uses that exact word with no output buffer. The raw history must
 place both operations around the protected action or send. These libc

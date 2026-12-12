@@ -3548,7 +3548,13 @@ including the public producer receipt. For a libc-admitted signal with
 fatal default action, returning requires a negative raw reply in this
 attempt. A reset failure can explain the return only with a prior
 nondefault disposition, and an unblock failure only with a prior block.
-Otherwise the self-send must have failed. Removing the return restriction
+Otherwise the self-send must have failed. That explanation also requires
+that the signal was not already blocked and pending on entry. With exclusive
+receipt and no competing cancellation, an existing blocked occurrence
+reaches the disposition sample. If still fatal, it prevents a successful
+unblock from returning even before a send can be tried. Omitting the
+pre-change retention premise breaks the reset proof.
+Removing the return restriction
 on fatal sends fails `surviving_send`. The same delivery contract applies
 at the public unblock and at each private mask effect. Musl uses the
 pending set sampled at entry to its temporary block, so an intervening

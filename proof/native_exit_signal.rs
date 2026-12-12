@@ -99,6 +99,8 @@ pub(super) trait Kernel: StateView {
             self.chronology().last() matches NativeEvent::Action(call,raw,at)
                 && call.signal == number && call.input.handler == 0 && raw == word && at == sample,
         ensures fixed(before,self),
+            before.state(number).blocked.contains(number) && before.state(number).pending
+                ==> sample.signals.contains(number),
             self.blocked().members().contains(number) && sampled_pending(number,sample,word == 0)
                 ==> self.pending().contains(number);
 
@@ -293,6 +295,8 @@ pub(super) open spec fn reset_effect<K: StateView>(before: &K, after: &K, n: i32
     } else {
         let native = after.chronology()[before.chronology().len() + (if n == SIGABRT { 1int } else { 0int })];
         &&& reset_event(before,n,default_request(before.libc(),n,before.siginterrupt(n)),succeeded,native)
+        &&& before.state(n).blocked.contains(n) && before.state(n).pending
+            ==> native->Action_2.signals.contains(n)
         &&& if n == SIGABRT {
             let restored = after.chronology().last()->PrivateMask_1;
             let disposition = reset_disposition(before.state(n),succeeded);
@@ -333,6 +337,8 @@ pub(super) open spec fn installed_default<K: StateView>(before: &K, after: &K, n
     &&& after.blocked() == before.blocked()
     &&& after.chronology() == before.chronology().push(event)
     &&& reset_event(before,n,input,succeeded,event)
+    &&& before.state(n).blocked.contains(n) && before.state(n).pending
+        ==> event->Action_2.signals.contains(n)
     &&& after.state(n).disposition == reset_disposition(before.state(n),succeeded)
     &&& after.state(n).blocked.contains(n) && sampled_pending(n,event->Action_2,succeeded) ==> after.state(n).pending
 }
@@ -358,6 +364,7 @@ proof fn finish_reset<K: StateView>(start: &K, pre_action: &K, post_action: &K, 
         start.state(n).disposition == pre_action.state(n).disposition,
         if n == SIGABRT {
             &&& pre_action.state(n).blocked.contains(n)
+            &&& delivery_at_mask(start,pre_action,n,pre_action.chronology().last()->PrivateMask_1)
             &&& pre_action.chronology() == start.chronology().push(pre_action.chronology().last())
             &&& private_event(start,n,0,Mask {word:u64::MAX},pre_action.chronology().last())
             &&& end.chronology() == post_action.chronology().push(end.chronology().last())
@@ -564,7 +571,7 @@ pub(super) open spec fn explains_return(state:State, n:i32, event:NativeEvent) -
     match event {
         NativeEvent::Action(_,raw,_) => raw < 0 && state.disposition != 0,
         NativeEvent::Mask(_,raw,_) => raw < 0 && state.blocked.contains(n),
-        NativeEvent::ExitSend(call) => call.raw < 0,
+        NativeEvent::ExitSend(call) => call.raw < 0 && !(state.pending && state.blocked.contains(n)),
         _ => false,
     }
 }
@@ -606,12 +613,19 @@ pub(super) proof fn explain_fallback<K:Kernel>(status:WaitStatus, before:&Exit<K
             assert(mask.phase() == ExitPhase::Unblocked(n));
             assert(log[i] == b.chronology()[i]);
             assert(log[j] == c.chronology().last());
-            if raise_effect(&c,&z,n,false) {
-                assert(explains_return(state,n,log[k]));
-            } else if c.state(n).blocked.contains(n) {
+            if c.state(n).blocked.contains(n) {
                 assert(explains_return(state,n,log[j]));
             } else {
-                surviving_send(&c,&z,n);
+                if raise_effect(&c,&z,n,true) {
+                    surviving_send(&c,&z,n);
+                } else if !state.pending || !state.blocked.contains(n) {
+                    assert(explains_return(state,n,log[k]));
+                    return;
+                } else if action(b.state(n),n,b.job_control()) is Terminated {
+                    assert(b.state(n).pending);
+                    terminal_at_unblock(&b,&c,n);
+                    assert(false);
+                }
                 assert(explains_return(state,n,log[i]));
             }
         }

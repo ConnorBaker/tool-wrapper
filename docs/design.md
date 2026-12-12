@@ -708,6 +708,10 @@ Either the self-send failed, the unblock failed while the signal was blocked,
 or the reset failed while a nondefault disposition was installed. An error
 from an earlier phase cannot explain this return. In particular, a failed
 reset alone cannot account for survival with an already fatal default.
+If that signal was already pending and blocked when propagation began,
+a failed send cannot by itself explain survival either. Under exclusive
+receipt and continuous blocking up to the unblock, that occurrence must
+reach the unblock regardless of the outcome of any later send.
 [Linux effects](./io-model.md#process-effects)
 
 
