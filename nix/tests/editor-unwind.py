@@ -657,7 +657,27 @@ def check(path, abort):
     ):
         boundary(mir, abort, signature, call, drops, file=drops == ("file",))
     publication_retirement(mir)
+    direct_preflight_retirement(mir)
     print(f"{path.name}: parent signal unwind, terminal retirement, reservation, builder, editor and publication cleanup laws hold")
+
+
+def direct_preflight_retirement(mir):
+    produce = Body(mir, r"^direct::produce\(")
+    assert "debug editor => _6;" in produce.body and "debug launch => _4;" in produce.body
+    rejected = produce.call(r"::from_residual\(")
+    returned = produce.call(r"^return;")
+    command = produce.call(r"^drop\(_4\)")
+    edit = "drop(_6)"
+    launch = "drop(_4)"
+    forbidden = ("gate::<", "direct::edit::<")
+    failures = list(produce.at(rejected, before=("::lookup(", " = observe::"),
+                               forbidden=(*forbidden, edit, launch)))
+    assert failures, (produce.name, "unreachable preflight rejection")
+    for flags in failures:
+        exit = produce.blocks[rejected][1][-1]
+        entry = (re.search(RETURN, exit)[1], flags)
+        assert list(produce.at(command, before=(edit,), forbidden=forbidden, entry=entry))
+        assert list(produce.at(returned, before=(edit, launch), forbidden=forbidden, entry=entry))
 
 
 def check_descriptor_drop(rust_source):

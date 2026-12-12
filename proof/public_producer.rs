@@ -254,7 +254,7 @@ verus! {
         command: R::Command, path: Vec<u8>, editor: C) -> (result: Edit<R::Error>)
         where R: Runner<Scratch=Option<S>>, F: Output<Vec<u8>,H,C,R::Error>,
             G: for<'p> Resources<(&'p Vec<u8>,Option<crate::file_identity::Version>,C), Error=R::Error,Scratch=Option<S>>,
-        requires old(fs).events().len() == 0, old(runner).run() is None, old(resources).state() is Pending,
+        requires old(fs).events().len() == 0, old(fs).active(), old(runner).run() is None, old(resources).state() is Pending,
         ensures public_result(path,inner(result),result),
             direct::produced(final(fs).events(),path,command,None,editor,final(runner).run(),inner(result)),
     {
@@ -272,7 +272,7 @@ verus! {
         command: R::Command, output: Vec<u8>, edit: C) -> (result: Edit<R::Error>)
         where R: Runner<Scratch=Option<S>>, R::Command: Command, F: Output<Vec<u8>,H,C,R::Error>,
             G: for<'p> Resources<(&'p Vec<u8>,Option<crate::file_identity::Version>,C), Error=R::Error,Scratch=Option<S>>,
-        requires old(fs).events().len() == 0, old(runner).run() is None, old(resources).state() is Pending,
+        requires old(fs).events().len() == 0, old(fs).active(), old(runner).run() is None, old(resources).state() is Pending,
         ensures ({
             let path = coordinate(command.cwd(), output@);
             &&& result matches Err(error) ==> error.path@ == path
@@ -284,3 +284,7 @@ verus! {
         include!(concat!(env!("PUBLIC_PRODUCER"), "/edit-output.rs"))
     }
 }
+
+#[cfg(all(pinned_response, pinned_elf))]
+#[path = "public_producer_direct.rs"]
+mod direct_native;

@@ -110,12 +110,13 @@ verus! {
             },
         {include!(concat!(env!("PUBLIC_VALUES"),"/generated_new.rs"))}
         fn edit<H,C,E,I:direct::Output<P,H,C,E>>(self,io:&mut I,update:C)->(r:Result<(),DirectEditError<P,E>>)
+            requires old(io).active(),
             ensures final(io).events().take(old(io).events().len() as int)==old(io).events(),
                 public_result(self.path,inner(r),r) &&
                     direct::finished(final(io).events().skip(old(io).events().len() as int),self.path,self.before,update,inner(r)),
         {include!(concat!(env!("PUBLIC_VALUES"),"/generated_edit.rs"))}
         fn rewrite_text<H,C:FnOnce(&[u8])->Decision<E>,E,I:direct::Output<P,H,Text<C,E>,E>>(self,io:&mut I,rewrite:C)->(r:Result<(),DirectEditError<P,E>>)
-            requires callable(rewrite),
+            requires callable(rewrite), old(io).active(),
             ensures final(io).events().take(old(io).events().len() as int)==old(io).events(),
                 public_result(self.path,inner(r),r) &&
                     direct::finished(final(io).events().skip(old(io).events().len() as int),self.path,self.before,Text(rewrite),inner(r)),
@@ -305,6 +306,9 @@ verus! {
         }
     }
     impl<P,C:FnOnce(&[u8])->Decision<E>,E:Fault,I:Runtime<P,E>> direct::Output<P,u32,Text<C,E>,E> for Checked<P,C,E,I> {
+        type Scope = ();
+        closed spec fn scope(&self) -> () { () }
+        open spec fn active(&self) -> bool { true }
         closed spec fn events(&self)->Seq<Event<P,C,E>>{self.log@}
         fn lookup(&mut self,path:&P)->(r:Result<Option<Entry>,E>) {
             let r=self.io.lookup(path);self.note(Ghost(direct::Event::Lookup(*path,r)),Ghost(None));r

@@ -454,7 +454,7 @@ fn admit_native<I:NativeIo>(io:&mut Inspect<I>, abi:Abi, file:&File, expected:u6
     reply
 }
 
-spec fn edit_observed<C:Editor>(
+pub(super) closed spec fn edit_observed<C:Editor>(
     abi:Abi,before:History,after:History,file:File,size:u64,editor:C,called:Option<int>,r:EditResult,
 ) -> bool {
     match r {
@@ -477,6 +477,19 @@ fn checked_edit<I:NativeIo,C:Editor<Io=I>>(
 {
     let ghost baseline = io.kernel;
     pinned!("publication-checked-edit.rs")
+}
+
+pub(super) fn checked_on_actor<I:NativeIo,C:Editor<Io=I>>(
+    kernel:I,abi:Abi,file:&File,size:u64,editor:C,
+) -> (r:(I,EditResult,Ghost<Option<int>>))
+    ensures crate::native_commit::retains(&kernel,&r.0),
+        edit_observed(abi,kernel.history(),r.0.history(),*file,size,editor,r.2@,r.1),
+        retains(&kernel,&r.0,file.descriptor),
+{
+    let mut io = Inspect { kernel,abi,begin:Ghost(0) };
+    let mut called = Ghost(None);
+    let reply = checked_edit(&mut io,abi,file,size,editor,&mut called);
+    (io.kernel,reply,called)
 }
 
 spec fn os_result<T>(r:Result<T,i32>) -> Result<T,Error> {

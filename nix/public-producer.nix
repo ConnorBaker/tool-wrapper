@@ -75,6 +75,32 @@ runCommand "linux-public-producer" { } ''
     echo '}'
   } > "$out/edit-after.rs"
 
+  sed -e 's/edit_after(fs, runner, resources, /edit_after_native(actor, signals, process, target, /' \
+    -e 's/\.get_current_dir()/\.get_cwd()/' \
+    "$out/edit-output.rs" > "$out/native-edit-output.rs"
+  sed -e '/^[[:space:]]*runner,$/d' -e '/^[[:space:]]*resources,$/d' \
+    -e 's/direct::produce(/produce_native(/' \
+    -e 's/(command, None),/command, signals, process, target, preflight, returned,/' \
+    "$out/edit-after.rs" > "$out/native-edit-after.rs"
+
+  {
+    echo '{'
+    awk '/^pub[(]super[)] fn produce</ { selected=1 }
+         selected && /^{$/ { body=1; next }
+         body && /^}$/ { exit }
+         body { print }' ${../src/files/direct.rs} |
+      sed -e 's/let seen = fs.lookup(path);/let seen = fs.lookup_path(path); proof! { fs.actor.unwrap().stderr_parent_context(); }/' \
+        -e 's/let before = observe(seen)?;/let (before, command, editor) = preflight_result(fs, seen, command, editor, preflight)?;/' \
+        -e 's/match producer::gate(/match gate_native(/' \
+        -e '/^[[:space:]]*io,$/d; /^[[:space:]]*resources,$/d' \
+        -e 's/launch\.0,/fs, command, signals, process, target, returned,/' \
+        -e 's/launch\.1,/None,/' \
+        -e 's/let result = edit(/let result = direct::edit(/'
+    echo '}'
+  } > "$out/native-direct-produce.rs"
+  grep -Fq 'preflight_result(fs, seen, command, editor, preflight)?' "$out/native-direct-produce.rs"
+  grep -Fq 'match gate_native(' "$out/native-direct-produce.rs"
+
   awk '/^    pub fn supervise[(]/,/^    }/' "$process" |
     sed '1d;$d' > "$TMPDIR/supervise"
   test "$(cat "$TMPDIR/supervise")" = '        self.run_then(self.command(&self.args), None, || Ok(()))'

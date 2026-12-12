@@ -1774,7 +1774,8 @@ installation remains available across a continuously blocked interval
 with exclusive receipt. For `SIGABRT` the returning restoration settles
 the selected occurrence using the saved mask. The GNU `siginterrupt`
 state read, abort lock, internal mask operations and kernel delivery
-remain environmental contracts.
+remain environmental contracts. Omitting GNU's singleton handler mask
+from the extracted action fails the exact request check.
 [Native exit proof](../proof/native_exit_signal.rs) ·
 [Pinned libc sources](../nix/native-delivery.nix)
 
@@ -3325,6 +3326,23 @@ no scratch owner and a successful empty completion. The adapter checks the
 returning `FnOnce` call and explicit Rust drop sites. It relies on stability
 of cwd and path bindings. Ignoring the configured cwd fails the public
 postcondition. [Producer composition](../proof/public_producer.rs)
+
+The native direct producer links the source of `Tool::edit_output`,
+`edit_after` and `direct::produce` to one returning parent history. The
+nofollow preflight preserves the parent descriptor table. Its resulting actor
+starts supervision of the same command with no scratch and no diagnostic.
+The complete report and retirement cut authorize the shared direct edit only
+after clean zero. Every decline preserves the original report and skips the
+second lookup. The actual command-retired history anchors the admitted edit,
+including checked artifact admission with the same file and size. Using the
+pre-launch actor as that anchor fails the native composition. The pinned
+Rust MIR checks that a returning preflight error drops the original editor
+before the untouched command under both panic strategies. Reversing those
+normal drop operands fails the order check. Returning
+editor effects, implicit edit-branch drops, and the native open, explicit
+close and unlink contracts remain boundary obligations. These contracts
+retain the earlier history and do not imply atomic pathname cleanup.
+[Native direct composition](../proof/public_producer_direct.rs) · [Public source binding](../nix/public-producer.nix) · [MIR order check](../nix/tests/editor-unwind.py)
 
 26. **Direct-output failure and cleanup.** The expected path uses the command's
     cwd for a nonempty relative name. Preflight records the original version.

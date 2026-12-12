@@ -832,7 +832,8 @@ pub(crate) fn run_public<K,S,P,const MUSL:bool>(
     ensures launch::reported(r.1@.stage,delivery::watched_mask(),Error::ImplicitPipes,r.0),
         launch::signal_reported(r.1@.stage,&r.1@.restored,r.0), *final(signals) == r.1@.restored,
         r.0.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(r.1@.stage,status),
-        r.1@.diagnosed::<Silent>(None), r.1@.command.identity@ == command.identity@,
+        r.1@.diagnostic is None, r.1@.supervised == r.1@.retiring,
+        r.1@.command.identity@ == command.identity@,
         r.1@.stage is Spawned ==> match lease {
             Some(file) => files::lease_capture(*file,command.captures(),r.1@.command.captures()),
             None => r.1@.command.captures() == command.captures(),

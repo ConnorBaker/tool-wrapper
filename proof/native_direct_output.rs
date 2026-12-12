@@ -230,6 +230,7 @@ fn output_metadata<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:PathReply)
         h == old(io).history().push((stat_at(abi,-100i32,path@,256),h.last().1))
             && lookup_reply(r,h.last().1)
     }),
+        unchanged_slots(old(io),final(io)),
 {
     pinned!("output-metadata.rs")
 }
@@ -241,8 +242,31 @@ fn lookup<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:PathReply)
         h == old(io).history().push((stat_at(abi,-100i32,path@,256),h.last().1))
             && lookup_reply(r,h.last().1)
     }),
+        unchanged_slots(old(io),final(io)),
 {
     pinned!("direct-lookup.rs")
+}
+
+pub(super) closed spec fn direct_lookup(abi:Abi,path:Seq<u8>,trace:Seq<(Call,Reply)>,r:PathReply) -> bool {
+    if path.contains(0u8) { trace.len() == 0 && r == Err(22) }
+    else { trace.len() == 1 && trace[0].0 == stat_at(abi,-100i32,path,256)
+        && lookup_reply(r,trace[0].1) }
+}
+
+pub(super) fn lookup_bytes<I:PathIo>(io:&mut I,abi:Abi,path:&[u8]) -> (r:PathReply)
+    ensures old(io).history().is_prefix_of(final(io).history()),
+        unchanged_slots(old(io),final(io)),
+        direct_lookup(abi,path@,final(io).history().skip(old(io).history().len() as int),r),
+{
+    if path.contains(&0) { Err(22) } else {
+        let r = lookup(io,abi,path);
+        proof {
+            let old_len = old(io).history().len() as int;
+            assert(io.history().skip(old_len) =~= seq![io.history().last()]);
+            assert(io.history().take(old_len) =~= old(io).history());
+        }
+        r
+    }
 }
 
 pub(super) open spec fn direct_open(abi: Abi, path: Seq<u8>) -> Call {
@@ -250,7 +274,7 @@ pub(super) open spec fn direct_open(abi: Abi, path: Seq<u8>) -> Call {
     else { Call::Open(2,None,path,0o2504402,0) }
 }
 
-spec fn opened(
+pub(super) open spec fn opened(
     abi:Abi, path:Seq<u8>, start:Seq<(Call,Reply)>, trace:Seq<(Call,Reply)>,
     r:Result<(File,Entry),i32>,
 ) -> bool {

@@ -179,7 +179,7 @@ verus! {
 }
 
 observed_trait! {
-    trait Output<P,H,C,E> observes Event {
+    trait Output<P,H,C,E> observes Event scope active {
         fn lookup(path: borrowed P) -> Result<Option<Entry>,E> => Lookup;
         fn open(path: borrowed P) -> Result<(H,Entry),E> => Open;
         fn update(file: borrowed H, size: owned u64, editor: owned C) -> Result<Result<(),E>,E> => Edit;
@@ -189,7 +189,8 @@ observed_trait! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures {
+    requires old(io).active(),
+    ensures final(io).active(), final(io).scope() == old(io).scope(), {
         let start = old(io).events().len();
         &&& final(io).events().len() >= start && final(io).events().take(start as int) == old(io).events()
         &&& finished(final(io).events().skip(start as int), *path, before, editor, r)
@@ -213,9 +214,9 @@ use crate::{
 };
 
 verus! {
-    pub(super) open spec fn produced<P,H,C,E,Cmd,S>(log: Seq<Event<P,H,C,E>>, path:P, command:Cmd,
-        scratch:S, editor:C, run:Option<(Cmd,S,producer::RunResult<E>)>,
-        result:Result<DirectEditOutcome<producer::RunResult<E>>,DirectEditCause<E>>) -> bool {
+    pub(super) open spec fn produced<P,H,C,E,W,Cmd,S>(log: Seq<Event<P,H,C,E>>, path:P, command:Cmd,
+        scratch:S, editor:C, run:Option<(Cmd,S,producer::RunResult<W>)>,
+        result:Result<DirectEditOutcome<producer::RunResult<W>>,DirectEditCause<E>>) -> bool {
         &&& log.len() > 0
         &&& log[0] matches Event::Lookup(p,seen) && p == path && match initial(seen) {
             Err(e) => run is None && log.len() == 1 && result == Err(e),
@@ -234,9 +235,10 @@ verus! {
 /// Snapshot the actual output path before running the command. Only a successful
 /// producer returns its original snapshot and editor to the direct edit protocol.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(fs).events().len() == 0, old(io).run() is None,
+    requires old(fs).events().len() == 0, old(fs).active(), old(io).run() is None,
         old(resources).state() is Pending,
-    ensures produced(final(fs).events(), *path, launch.0, launch.1, editor, final(io).run(), r),
+    ensures final(fs).active(), final(fs).scope() == old(fs).scope(),
+        produced(final(fs).events(), *path, launch.0, launch.1, editor, final(io).run(), r),
         match final(io).run() {
             None => *final(resources) == *old(resources),
             Some((_,_,report)) => if report.result() == Ok(Outcome::Exited(WaitStatus(0))) {

@@ -52,15 +52,15 @@ macro_rules! proof_trait {
 // Each primitive contributes one event containing its arguments and its reply.
 #[cfg(any(verus_keep_ghost, feature = "wrapper"))]
 macro_rules! observed_trait {
-    (trait $trait:ident <$($parameter:ident),+> observes $event:ident $(scope $active:ident $retired:ident $finish:ident)? {
+    (trait $trait:ident <$($parameter:ident),+> observes $event:ident $(scope $active:ident $($retired:ident $finish:ident)?)? {
         $(fn $fn:ident($($arg:ident: $pass:ident $ty:ty),*) -> $reply:ty => $variant:ident;)*
     }) => {
-        observed_trait!(@spec [$($active $retired $finish)?] [$($active)?]
+        observed_trait!(@spec [$($active $($retired $finish)?)?] [$($active)?]
             trait $trait <$($parameter),+> observes $event {
             $(fn $fn($($arg: $pass $ty),*) -> $reply => $variant;)*
         });
     };
-    (@spec [$($active:ident $retired:ident $finish:ident)?] $guard:tt
+    (@spec [$($active:ident $($retired:ident $finish:ident)?)?] $guard:tt
         trait $trait:ident <$($parameter:ident),+> observes $event:ident {
         $(fn $fn:ident($($arg:ident: $pass:ident $ty:ty),*) -> $reply:ty => $variant:ident;)*
     }) => {
@@ -82,11 +82,11 @@ macro_rules! observed_trait {
                     $(type Scope;
                       spec fn scope(&self) -> Self::Scope;
                       spec fn $active(&self) -> bool;
-                      spec fn $retired(&self) -> bool;
+                      $(spec fn $retired(&self) -> bool;
                       fn $finish(&mut self)
                         requires old(self).$active(),
                         ensures final(self).$retired(), final(self).events() == old(self).events(), final(self).scope() == old(self).scope(),
-                      ;)?
+                      ;)? )?
                 }
                 $(fn $fn(&mut self $(, $arg: observed_trait!(@type $pass $ty))*) -> (r: $reply) {
                     requires observed_trait!(@active [old(self)] $guard),
