@@ -4,7 +4,9 @@
   vendor,
 }:
 runCommand "memchr-2.8.3-search" { } ''
-  reader=${vendor}/memchr-2.8.3/src/arch/generic/memchr.rs
+  src=${vendor}/memchr-2.8.3/src
+  reader=$src/arch/generic/memchr.rs
+  echo "614f778a41e88a29ea0ceb8e92c839dbb6b5a61c967f8bfd962975e18f932c71  $src/lib.rs" | sha256sum --check --strict
   echo "ee2a77afcbf506655e352eb3cd42451a70cc2c39e3da487b2985638bc09ced3e  $reader" | sha256sum --check --strict
   mkdir -p "$out"
 
@@ -16,26 +18,50 @@ runCommand "memchr-2.8.3-search" { } ''
     fi
   }
 
+  api=$src/memchr.rs
+  ext=$src/ext.rs
+  echo "6ae779ec5d00f443075316e0105edf30b489a38e2e96325bec14ccecd014145b  $api" | sha256sum --check --strict
+  echo "210f89d1e32211bc64414cbd56e97b4f56ce8a8832d321d77a9fe519634e27ea  $ext" | sha256sum --check --strict
+  for line in 31 96; do
+    expect_source "$api" "$line" 'generic::search_slice_with_raw(haystack, |start, end| {'
+  done
+  expect_source "$api" 32 'memchr_raw(needle, start, end)'
+  expect_source "$api" 97 'memchr2_raw(needle1, needle2, start, end)'
+  expect_source "$api" 515 'crate::arch::x86_64::memchr::memchr_raw(needle, start, end)'
+  expect_source "$api" 523 'crate::arch::aarch64::memchr::memchr_raw(needle, start, end)'
+  expect_source "$api" 582 'crate::arch::x86_64::memchr::memchr2_raw(needle1, needle2, start, end)'
+  expect_source "$api" 590 'crate::arch::aarch64::memchr::memchr2_raw(needle1, needle2, start, end)'
+  # The loop projections return offsets. Reconstruct the pointer at the
+  # call site and discharge both unchecked operations in the slice wrapper.
+  { echo '{'; sed -n '1132,1141p' "$reader" | sed \
+    -e 's/haystack.as_ptr()/V::thin(haystack)/;s/start.add(/V::advance(haystack,start,/' \
+    -e 's/let found = find_raw(start, end)?;/let offset = find_raw(input_address(haystack,start,end));\n    proof! { domain_result(haystack@,n1,n2,offset); }\n    let found = V::advance(haystack,start,offset?);/' \
+    -e 's/found.distance(start)/distance(haystack,found,start)/' \
+    -e 's/core::hint::unreachable_unchecked();/proof! { assert(false); }/'
+    echo '}'; } > "$out/search_slice.rs"
+  sed -n '23s/self.offset_from(origin)/((found as usize) - (origin as usize)) as isize/p' "$ext" |
+    sed 's/unwrap_unchecked()/unwrap()/' > "$out/distance.rs"
+
   # Keep the matched-chunk order, mask operations and cursor updates. Model
   # raw pointers by in-slice byte offsets and vector values by their lanes.
   block() {
     { echo '{'; sed -n "$1" "$reader" | sed \
-      -e 's/V::load_aligned(cur.add(\([123]\) \* V::BYTES))/V::load(s, cur + \1 * width, width, low, true)/' \
+      -e 's/V::load_aligned(cur.add(\([123]\) \* V::BYTES))/V::load(s, cur + \1 * width, width, true)/' \
       -e 's/cur.add(\([123]\) \* V::BYTES).add(topos(mask))/cur + \1 * width + mask.first_offset()/' \
-      -e 's/V::load_aligned(cur.add(V::BYTES))/V::load(s, cur + width, width, low, true)/' \
-      -e 's/V::load_unaligned(cur)/V::load(s, cur, width, 0, false)/; s/V::load_aligned(cur)/V::load(s, cur, width, low, true)/' \
+      -e 's/V::load_aligned(cur.add(V::BYTES))/V::load(s, cur + width, width, true)/' \
+      -e 's/V::load_unaligned(cur)/V::load(s, cur, width, false)/; s/V::load_aligned(cur)/V::load(s, cur, width, true)/' \
       -e 's/self.v1.cmpeq(\([^)]*\))/\1.cmpeq(n1)/; s/self.v2.cmpeq(\([^)]*\))/\1.cmpeq(n2)/' \
       -e 's/\.has_non_zero()/\.any()/g' \
       -e 's/cur.add(V::BYTES).add(topos(mask))/cur + width + mask.first_offset()/; s/cur.add(topos(mask))/cur + mask.first_offset()/' \
       -e 's/cur.add(Self::LOOP_SIZE)/cur + 2 * width/; s/cur.add(V::BYTES)/cur + width/' \
-      -e 's/start.add(V::BYTES - (start.as_usize() \& V::ALIGN))/width - low/' \
+      -e 's/start.add(V::BYTES - (start.as_usize() \& V::ALIGN))/aligned_step(base,width)/' \
       -e 's/end.distance(cur)/end - cur/g; s/cur.sub(V::BYTES - end - cur)/cur - (width - (end - cur))/' \
       -e 's/V::BYTES/width/g; s/end.sub(width)/end - width/g' \
       -e 's/self.search_chunk(start, topos)/chunk::<V>(s, 0, width, n1, n2)/' \
       -e 's/self.search_chunk(cur, topos)/chunk::<V>(s, cur, width, n1, n2)/'; echo '}'; } > "$out/$2.rs"
   }
   block '515,517p' two_head
-  sed -n '519s/.*let mut cur = start.add(V::BYTES - (start.as_usize() \& V::ALIGN));/width - low/p' "$reader" > "$out/two_align.rs"
+  sed -n '519s/.*let mut cur = start.add(V::BYTES - (start.as_usize() \& V::ALIGN));/aligned_step(base,width)/p' "$reader" > "$out/two_align.rs"
   sed -n '521s/.*if len >= Self::LOOP_SIZE {/end >= 2 * width/p' "$reader" > "$out/two_unroll.rs"
   sed -n '522s/.*while cur <= end.sub(Self::LOOP_SIZE) {/cur <= end - 2 * width/p' "$reader" > "$out/two_has_pair.rs"
   sed -n '550s/.*while cur <= end.sub(V::BYTES) {/cur <= end - width/p' "$reader" > "$out/two_has_vector.rs"
@@ -57,7 +83,7 @@ runCommand "memchr-2.8.3-search" { } ''
   block '214,217p' one_single
   block '223,229p' one_tail
   block '421,427p' one_chunk
-  sed -n '169s/.*let mut cur = start.add(V::BYTES - (start.as_usize() \& V::ALIGN));/width - low/p' "$reader" > "$out/one_align.rs"
+  sed -n '169s/.*let mut cur = start.add(V::BYTES - (start.as_usize() \& V::ALIGN));/aligned_step(base,width)/p' "$reader" > "$out/one_align.rs"
   sed -n '212s/.*while cur <= end.sub(V::BYTES) {/cur <= end - width/p' "$reader" > "$out/one_has_vector.rs"
   sed -n '206s/.*cur = cur.add(Self::LOOP_SIZE);/{ cur = cur + 4 * width; }/p' "$reader" > "$out/one_step.rs"
   sed -n '171s/.*if len >= Self::LOOP_SIZE {/end >= 4 * width/p' "$reader" > "$out/one_unroll.rs"
@@ -71,19 +97,20 @@ runCommand "memchr-2.8.3-search" { } ''
     sed -i "/let mask = eq$lane.movemask();/a\        proof! { mask_defines_hit(mask.lanes(),s@,cur+$base*width,cur+($base+1)*width,n1,n1); }" "$out/one_four.rs"
   done
 
-  neon=\${vendor}/memchr-2.8.3/src/arch/aarch64/neon/memchr.rs
+  neon=$src/arch/aarch64/neon/memchr.rs
   echo "e8c00b8fb2c7e2711832ae3cedefe59f32ebedd7dfa4d0ec6de2a566c979daea  $neon" | sha256sum --check --strict
   expect_source "$neon" 167 'b == self.0.needle1()'
   expect_source "$neon" 515 'b == self.0.needle1() || b == self.0.needle2()'
   { echo '{'; sed -n '161,173p' "$neon" | sed \
     -e 's/start >= end/s.len() == 0/; s/end.distance(start) < uint8x16_t::BYTES/s.len() < 16/' \
     -e '/b == self.0.needle1()/d; /});/d' \
-    -e 's/return generic::fwd_byte_by_byte(start, end, |b| {/return scalar(s, needle, needle);/' \
-    -e 's/self.find_raw_impl(start, end)/neon_one_vectors::<V>(s, low, needle)/'; echo '}'; } > "$out/neon_one.rs"
-  sed -n '274s/self.0.find_raw(start, end)/one_vectors::<V>(s, low, 16, needle)/p' "$neon" > "$out/neon_one_vectors.rs"
+    -e 's/return generic::fwd_byte_by_byte(start, end, |b| {/return scalar(s.bytes(), needle, needle);/' \
+    -e 's/self.find_raw_impl(start, end)/neon_one_vectors::<V>(s, base, needle)/'; echo '}'; } > "$out/neon_one.rs"
+  sed -n '274s/self.0.find_raw(start, end)/one_vectors::<V>(s, base, 16, needle)/p' "$neon" > "$out/neon_one_vectors.rs"
 
-  portable=${vendor}/memchr-2.8.3/src/arch/all/memchr.rs
+  portable=$src/arch/all/memchr.rs
   echo "b0b1214aa573ed5d02ae62a77c42c773065566b50274d4096e37817d65ab1594  $portable" | sha256sum --check --strict
+  expect_source "$portable" 31 'const USIZE_ALIGN: usize = USIZE_BYTES - 1;'
   expect_source "$portable" 135 'let confirm = |b| self.confirm(b);'
   expect_source "$portable" 445 'let confirm = |b| self.confirm(b);'
   expect_source "$portable" 287 'self.s1 == haystack_byte'
@@ -100,16 +127,16 @@ runCommand "memchr-2.8.3-search" { } ''
     { echo '{'; sed -n "$1" "$portable" | sed \
       -e '/let confirm/d; /let len/d' \
       -e 's/start >= end/end == 0/; s/len < USIZE_BYTES/end < WIDTH/' \
-      -e 's/generic::fwd_byte_by_byte(start, end, confirm)/scalar_from(s, 0, n1, n2)/' \
-      -e 's/generic::fwd_byte_by_byte(cur, end, confirm)/scalar_from(s, cur, n1, n2)/' \
-      -e 's/start.cast::<usize>().read_unaligned()/word(s, 0, low, false)/' \
-      -e 's/cur.cast::<usize>().read()/word(s, cur, low, true)/' \
-      -e 's/cur.add(USIZE_BYTES).cast::<usize>().read()/word(s, cur + WIDTH, low, true)/' \
+      -e 's/generic::fwd_byte_by_byte(start, end, confirm)/scalar_from(s.bytes(), 0, n1, n2)/' \
+      -e 's/generic::fwd_byte_by_byte(cur, end, confirm)/scalar_from(s.bytes(), cur, n1, n2)/' \
+      -e 's/start.cast::<usize>().read_unaligned()/word(s, 0, false)/' \
+      -e 's/cur.cast::<usize>().read()/word(s, cur, true)/' \
+      -e 's/cur.add(USIZE_BYTES).cast::<usize>().read()/word(s, cur + WIDTH, true)/' \
       -e 's/self.has_needle(chunk)/either(chunk, n1, n2)/' \
       -e 's/cur.add(USIZE_BYTES)/cur + WIDTH/'; echo '}'; } > "$out/$2.rs"
   }
   portable_block '442,456p' swar_head
-  sed -n '464s/.*start.add(USIZE_BYTES - (start.as_usize() \& USIZE_ALIGN));/WIDTH - low/p' "$portable" > "$out/swar_align.rs"
+  sed -n '464s/.*start.add(USIZE_BYTES - (start.as_usize() \& USIZE_ALIGN));/aligned_step(base,WIDTH)/p' "$portable" > "$out/swar_align.rs"
   sed -n '467s/.*while cur <= end.sub(USIZE_BYTES) {/cur <= end - WIDTH/p' "$portable" > "$out/swar_has_word.rs"
   portable_block '470,474p' swar_step
   sed -i '$i\  proof! { clear_word(s@,0,n1,n2); }' "$out/swar_head.rs"
@@ -118,13 +145,13 @@ runCommand "memchr-2.8.3-search" { } ''
 
   sed -n '47s/.*v1: \(splat(needle)\).*/\1/p' "$portable" > "$out/swar_one_needle.rs"
   sed -n '282s/self.v1/v1/p' "$portable" > "$out/swar_one_word.rs"
-  sed -n '154s/.*start.add(USIZE_BYTES - (start.as_usize() \& USIZE_ALIGN));/WIDTH - low/p' "$portable" > "$out/swar_one_align.rs"
+  sed -n '154s/.*start.add(USIZE_BYTES - (start.as_usize() \& USIZE_ALIGN));/aligned_step(base,WIDTH)/p' "$portable" > "$out/swar_one_align.rs"
   sed -n '160s/.*while cur <= end.sub(One::LOOP_BYTES) {/cur <= end - 2 * WIDTH/p' "$portable" > "$out/swar_one_has_pair.rs"
   portable_block '132,146p' swar_one_head
   portable_block '156,158p' swar_one_short
   portable_block '163,168p' swar_one_pair
   portable_block '170p' swar_one_tail
-  sed -i 's/scalar_from(s, \([0a-z]*\), n1, n2)/scalar_from(s, \1, n1, n1)/g;
+  sed -i 's/scalar_from(s.bytes(), \([0a-z]*\), n1, n2)/scalar_from(s.bytes(), \1, n1, n1)/g;
     s/either(chunk, n1, n2)/one_word(chunk, n1)/; s/len <= One::LOOP_BYTES/end <= 2 * WIDTH/' "$out"/swar_one_{head,short,tail}.rs
   sed -i 's/self.has_needle(\([ab]\))/one_word(\1, n1)/g;
     s/cur.add(One::LOOP_BYTES)/cur + 2 * WIDTH/' "$out/swar_one_pair.rs"
@@ -134,22 +161,24 @@ runCommand "memchr-2.8.3-search" { } ''
   { echo '{'; sed -n '509,521p' "$neon" | sed \
     -e 's/start >= end/s.len() == 0/; s/end.distance(start) < uint8x16_t::BYTES/s.len() < 16/' \
     -e '/b == self.0.needle1()/d; /});/d' \
-    -e 's/return generic::fwd_byte_by_byte(start, end, |b| {/return scalar(s, n1, n2);/' \
-    -e 's/self.find_raw_impl(start, end)/two_vectors::<V>(s, low, 16, n1, n2)/'; echo '}'; } > "$out/neon_two.rs"
+    -e 's/return generic::fwd_byte_by_byte(start, end, |b| {/return scalar(s.bytes(), n1, n2);/' \
+    -e 's/self.find_raw_impl(start, end)/two_vectors::<V>(s, base, 16, n1, n2)/'; echo '}'; } > "$out/neon_two.rs"
 
-  dispatch=${vendor}/memchr-2.8.3/src/arch/aarch64/memchr.rs
+  dispatch=$src/arch/aarch64/memchr.rs
   echo "5bb70f915084e629d940dbc322f5b9096b2e658cf63fea8a2f6e7550412e73a0  $dispatch" | sha256sum --check --strict
+  expect_source "$dispatch" 46 'defraw!(One, find_raw, start, end, n1)'
+  expect_source "$dispatch" 75 'defraw!(Two, find_raw, start, end, n1, n2)'
   # The cfg predicate is an input to the proof so both builds are checked.
   aarch64_dispatch() {
     { echo '{'; sed -n '11p;20,22p;30,31p' "$dispatch" | sed \
       -e 's/#\[cfg(target_feature = "neon")\]/if neon {/; s/#\[cfg(not(target_feature = "neon"))\]/else {/' \
-      -e "s/[\$]ty::new_unchecked(.*)/$1::<V>(s, low, $3)/" \
-      -e "s/[\$]ty::new(.*)/$2(s, low, $3)/"; echo '}'; } > "$out/$4.rs"
+      -e "s/[\$]ty::new_unchecked(.*)/$1::<V>(s, base, $3)/" \
+      -e "s/[\$]ty::new(.*)/$2(s, base, $3)/"; echo '}'; } > "$out/$4.rs"
   }
   aarch64_dispatch neon_one portable_one needle aarch64_one
   aarch64_dispatch neon_two portable 'n1, n2' aarch64_two
 
-  x86=${vendor}/memchr-2.8.3/src/arch/x86_64
+  x86=$src/arch/x86_64
   echo "4cf0611c926c3016d1b640880ef14e5654a8d1c1b480fe9a5965956be7eeeeef  $x86/memchr.rs" | sha256sum --check --strict
   echo "576ec0c30f49874f7fd9f6caeb490d56132c0fbbaa4d877b1aa532cafce19323  $x86/avx2/memchr.rs" | sha256sum --check --strict
   echo "0de0444e26d885eaf866220578752aac871e03bebee7b4f5de7fe8a35f5fa97f  $x86/sse2/memchr.rs" | sha256sum --check --strict
@@ -163,11 +192,11 @@ runCommand "memchr-2.8.3-search" { } ''
       -e '/^[[:space:]]*});\?$/d' \
       -e 's/start >= end/s.len() == 0/; s/end.distance(start) < __m128i::BYTES/s.len() < 16/' \
       -e 's/len < __m256i::BYTES/s.len() < 32/; s/len < __m128i::BYTES/s.len() < 16/' \
-      -e "s/return generic::fwd_byte_by_byte(start, end, |b| {/return scalar(s, $3);/" \
-      -e "s/generic::fwd_byte_by_byte(start, end, |b| {/scalar(s, $3)/" \
-      -e "s/self.find_raw_impl(start, end)/''${4}_vectors::<V>(s, low, 16, $5)/" \
-      -e "s/self.find_raw_sse2(start, end)/''${4}_vectors::<S>(s, low % 16, 16, $5)/" \
-      -e "s/self.find_raw_avx2(start, end)/''${4}_vectors::<A>(s, low, 32, $5)/"; echo '}'; } > "$out/$2_$4.rs"
+      -e "s/return generic::fwd_byte_by_byte(start, end, |b| {/return scalar(s.bytes(), $3);/" \
+      -e "s/generic::fwd_byte_by_byte(start, end, |b| {/scalar(s.bytes(), $3)/" \
+      -e "s/self.find_raw_impl(start, end)/''${4}_vectors::<V>(s, base, 16, $5)/" \
+      -e "s/self.find_raw_sse2(start, end)/''${4}_vectors::<S>(s, base, 16, $5)/" \
+      -e "s/self.find_raw_avx2(start, end)/''${4}_vectors::<A>(s, base, 32, $5)/"; echo '}'; } > "$out/$2_$4.rs"
   }
   x86_wrapper '161,185p' sse2 'n1, n1' one n1
   x86_wrapper '525,549p' sse2 'n1, n2' two 'n1, n2'
@@ -200,8 +229,11 @@ runCommand "memchr-2.8.3-search" { } ''
   { echo '{'; sed -n '152s/FN.load(Ordering::Relaxed)/cache.load()/p;
       153s/core::mem::transmute::<Fn, RealFn>(\([a-z0-9_]*\))(/C::restore(\1)/p' "$cache"; echo '}'; } > "$out/x86_cache_load.rs"
 
-  vector=${vendor}/memchr-2.8.3/src/vector.rs
+  vector=$src/vector.rs
   echo "9b104d0bda9b8e18b10c41633513637af84346282bf113f3be3813725605fe31  $vector" | sha256sum --check --strict
+  for line in 202 251 300; do
+    expect_source "$vector" "$line" 'const ALIGN: usize = Self::BYTES - 1;'
+  done
   expect_source "$vector" 299 'const BYTES: usize = 16;'
   expect_source "$vector" 300 'const ALIGN: usize = Self::BYTES - 1;'
   expect_source "$vector" 313 'Self::load_unaligned(data)'
@@ -234,7 +266,7 @@ runCommand "memchr-2.8.3-search" { } ''
     leaf() {
       sed -n "$1"p "$vector" | sed -E '
         s/_mm(256)?_/I::/; s/_si(128|256)/_si/;
-        s/data as \*const __m(128|256)i/s, at, low/;
+        s/data as \*const __m(128|256)i/s, at/;
         s/SensibleMoveMask\((.*)\)/\1/;
         s/\(self, vector2\)/(self.0, vector2)/; s/\(self\)/(self.0)/;
         s/\<byte\>/needle/g'

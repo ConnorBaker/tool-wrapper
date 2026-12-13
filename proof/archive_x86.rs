@@ -1,6 +1,6 @@
 //! SSE2 and AVX2 vector wrappers in the locked memchr forward search.
 
-use super::{Mask, Vector};
+use super::{Mask, Slice, Vector};
 use vstd::assert_seqs_equal;
 use vstd::prelude::*;
 use vstd::std_specs::bits::{axiom_u32_trailing_zeros, u32_trailing_zeros};
@@ -14,12 +14,12 @@ pub(super) trait Instructions<const N:usize>: Copy {
 
     spec fn bytes(a:Self::Register) -> Seq<u8>;
 
-    fn load_si(s:&[u8], at:usize, low:usize) -> (r:Self::Register)
-        requires N > 0, (at as int + low) % (N as int) == 0, at as int + N <= s.len(),
+    fn load_si(s:Slice<'_>, at:usize) -> (r:Self::Register)
+        requires N > 0, (at as int + s.pointer()@.addr) % (N as int) == 0, at as int + N <= s@.len(),
         ensures Self::bytes(r) == s@.subrange(at as int,at+N);
 
-    fn loadu_si(s:&[u8], at:usize, low:usize) -> (r:Self::Register)
-        requires at as int + N <= s.len(),
+    fn loadu_si(s:Slice<'_>, at:usize) -> (r:Self::Register)
+        requires at as int + N <= s@.len(),
         ensures Self::bytes(r) == s@.subrange(at as int,at+N);
 
     fn set1_epi8(byte:i8) -> (r:Self::Register)
@@ -133,7 +133,7 @@ impl<I:Instructions<N>, const N:usize> Vector for Dense<I,N> {
     open spec fn width() -> usize { N }
     closed spec fn lanes(self) -> Seq<u8> { I::bytes(self.0) }
 
-    fn load(s:&[u8], at:usize, width:usize, low:usize, aligned:bool) -> (r:Self) {
+    fn load(s:Slice<'_>, at:usize, width:usize, aligned:bool) -> (r:Self) {
         let v = if aligned {
             include!(concat!(env!("MEMCHR_SEARCH"),"/x86_aligned.rs"))
         } else {

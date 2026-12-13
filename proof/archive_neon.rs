@@ -1,6 +1,6 @@
 //! Little-endian aarch64 NEON operations in the locked memchr forward search.
 
-use super::{Mask, Vector, marked};
+use super::{Mask, Slice, Vector, marked};
 use core::marker::PhantomData;
 use vstd::assert_seqs_equal;
 use vstd::prelude::*;
@@ -15,8 +15,8 @@ pub(super) open(super) spec fn octet(bits:u128,i:u64) -> u8 { ((bits >> (8*i) as
 spec fn selected(bits:u64,i:u64) -> bool { (bits >> (4*i+3) as u64) & 1 != 0 }
 
 pub(super) trait Instructions: Copy {
-    fn vld1q_u8(s:&[u8], at:usize) -> (r:u128)
-        requires at as int + 16 <= s.len(),
+    fn vld1q_u8(s:Slice<'_>, at:usize) -> (r:u128)
+        requires at as int + 16 <= s@.len(),
         ensures forall|i:u64| i < 16 ==> #[trigger] octet(r,i) == s@[at+i];
 
     fn vdupq_n_u8(needle:u8) -> (r:u128)
@@ -190,7 +190,7 @@ impl<I:Instructions> Vector for Neon<I> {
     open spec fn width() -> usize { 16 }
     closed spec fn lanes(self) -> Seq<u8> { Seq::new(16,|i| octet(self.0,i as u64)) }
 
-    fn load(s:&[u8], at:usize, width:usize, low:usize, aligned:bool) -> (r:Self) {
+    fn load(s:Slice<'_>, at:usize, width:usize, aligned:bool) -> (r:Self) {
         let v = include!(concat!(env!("MEMCHR_SEARCH"),"/neon_load.rs"));
         let r = Neon(v,PhantomData);
         proof { assert_seqs_equal!(r.lanes() == s@.subrange(at as int,at+16)); }

@@ -231,6 +231,10 @@ finite tree and can leave a partial tree on failure.
   their allocation and byte offset in the input or [cache](../src/artifact/metadata_cache.rs).
   [Kani](../proof/object_elf.rs) checks equal bytes at distinct offsets.
 
+- **Byte search.** The [pinned loops](../nix/memchr-search.nix) return
+  the first matching index or no match. The [proof](../proof/archive_search.rs)
+  rejects a wrong alignment mask or an offset from a different allocation.
+
 - **Archives.** [Physical headers](../proof/archive_api.rs) stop at a break.
   The pinned reader’s [decimal loop](../proof/archive_leaves.rs) rejects
   overflow. Its [inline names](../proof/archive_names.rs) give slash
@@ -290,10 +294,9 @@ These assumptions limit what either run establishes.
 
 - **Runtime and CPU.** The loader, compiler, stack and TLS layout, live
   buffers, pointer provenance, allocation, atomics and instruction effects
-  remain trusted. The [archive search](../proof/archive_search.rs) also
-  needs accurate feature detection, same-cell loads and function-pointer
-  round trips. CPU initialization must return
-  without changing the saved invocation or inherited process state.
+  remain trusted. Byte search needs accurate feature detection, same-cell
+  loads and function-pointer round trips. CPU initialization must preserve
+  the saved invocation and inherited process state and return.
 
 - **Filesystem.** Keep file bytes, lengths and flags stable outside the
   specified edits. A checked name can change before unlink or rename.
@@ -309,8 +312,9 @@ These assumptions limit what either run establishes.
   not cover arbitrary panic or abort.
 
 - **Dependencies.** Rust supplies live data pointers. [ELF views](../proof/elf_wire_tables.rs)
-  must preserve initialized bytes and their origin through typed borrows. [Deduplication](../proof/archive_hash_provider.rs)
-  needs equal hashes for equal seeded inputs. Review changed source,
+  must preserve initialized bytes and their origin through typed borrows.
+  [Deduplication](../proof/archive_hash_provider.rs) needs equal hashes for
+  equal seeded inputs. Review changed source,
   configuration and ABI when [pins](../nix/rust-sources.sha256) move.
   Installation assumes shell expansion, utility behavior outside the
   model, stable bindings and atomic exchange.
