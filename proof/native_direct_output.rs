@@ -155,10 +155,10 @@ pub(super) open spec fn entry_reply(r:Result<Entry,i32>, raw:Reply) -> bool {
     }
 }
 
-fn entry_result(stat:Result<Stat,i32>) -> (r:Result<Entry,i32>)
-    ensures entry_reply(r,stat_reply(stat)),
+fn entry_errno(err:i32) -> (r:i32)
+    ensures r == err,
 {
-    match stat { Ok(s) => Ok(from_stat(s)), Err(e) => Err(e) }
+    pinned!("entry-errno.rs")
 }
 
 pub(super) fn entry_at<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<Entry,i32>)

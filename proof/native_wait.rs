@@ -43,6 +43,25 @@ verus! {
         pub(super) at: nat,
     }
 
+    // Linux delivers the same status encoding to a fork-channel wait
+    // and to ordinary supervision, regardless of which caller exited.
+    pub(super) open spec fn exit_word(code:i32) -> i32 { (code & 255) << 8 }
+
+    // An untraced, blocking wait with no job-control options returns
+    // an exit code or a signal with an optional core bit.
+    pub(super) open spec fn terminal_encoding(word:i32) -> bool {
+        word == exit_word(word >> 8) || (0 <= word < 256 && 1 <= (word & 127) <= 64)
+    }
+
+    pub(super) proof fn terminal_decode(word:i32)
+        requires terminal_encoding(word),
+        ensures child::decoded(word) == Some(Child::Exited(WaitStatus(word))),
+    {
+        assert((word as u8 & 127u8) != 127u8 && word as u8 != 127u8 && word != 65535i32) by(bit_vector)
+            requires word == (((word >> 8) & 255i32) << 8) ||
+                (0 <= word < 256 && 1 <= (word & 127i32) <= 64);
+    }
+
     // A consuming return supplies both the admitted owner and its full wait word.
     pub(super) open spec fn consumed(a: Attempt, owner: (int,i32), flags: u32, status: WaitStatus) -> bool {
         &&& a.owner == owner && owner.1 > 0

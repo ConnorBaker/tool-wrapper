@@ -37,6 +37,7 @@ runCommand "tool-wrapper-archive-api-source" { } ''
       sed 's/^        malformed()$/        Error::Malformed/' > "$out/malformed.rs"
     body '^    fn read_header[(]' |
       sed 's/\&mut self.read/\&mut self.archive.read/' > "$out/read_header.rs"
+    body '^    fn candidate[(]&self, offset:' > "$out/candidate.rs"
     body '^    fn len[(]self[)] -> Result<u64' > "$out/snapshot_len.rs"
     body '^    fn read_bytes_at[(]self' |
       sed 's/(self.table.start, \&self.table.bytes)/self.table/;s/\&THIN_MAGIC/self.magic/' > "$out/snapshot_read.rs"

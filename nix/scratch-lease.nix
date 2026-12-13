@@ -406,10 +406,19 @@ runCommand "rust-linux-scratch-lease" { } ''
   } > "$out/release_binding_projection.rs"
   body '^    fn path_identity[(]&mut self, _: &File[)]' '^    }$' | sed \
     's/path_identity(self.0)/release_binding(\&mut self.kernel,self.target,self.path,\&mut witness)/' > "$out/release_binding.rs"
-  grep -Fx '        path_identity(&self.0)' "$local_source" | sed 's/path_identity(\&self.0)/binding(self.path.1.as_mut().unwrap(),self.target,\&self.path.0)/' > "$out/acquire_binding.rs"
-  body '^    fn remove[(]self, _: &File[)]' '^    }$' > "$TMPDIR/release-remove"
-  test "$(tail -1 "$TMPDIR/release-remove")" = '        (self, reply)'
-  sed -n 's/let reply = fs::remove_dir_all(self.0);/run_named(kernel,target,path,observed)/p' "$TMPDIR/release-remove" > "$out/release_remove.rs"
+  {
+    echo '{'
+    body '^    fn path_identity[(]&mut self[)]' '^    }$' | sed \
+      's/path_identity(\&self.0)/binding(self.path.1.as_mut().unwrap(),self.target,\&self.path.0)/'
+    echo '}'
+  } > "$out/acquire_binding.rs"
+  {
+    echo '{'
+    body '^    fn remove[(]self, _: &File[)]' '^    }$' | sed \
+      -e 's/let reply = fs::remove_dir_all(self.0);/let (kernel,removed) = run_named(kernel,target,path,observed); let reply = removed;/' \
+      -e 's/(self, /((kernel,removed), /'
+    echo '}'
+  } > "$out/release_remove.rs"
   body '^    fn retire[(]' '^    }$' | sed 's/drop(file);/close_owned(\&mut self.kernel,self.target,file)/' > "$out/retire.rs"
   body '^    fn anchor[(]' '^    }$' > "$TMPDIR/anchor"
   sed -n '1,2p' "$TMPDIR/anchor" | sed 's/let entry = //;s/self.0.as_os_str().as_bytes()/self.0.as_slice()/;s/?;$//' > "$out/public_entry.rs"
@@ -418,10 +427,15 @@ runCommand "rust-linux-scratch-lease" { } ''
   # Only standard-library representation changes and ghost receipts are projected.
   body '^    pub fn acquire_with_marker[(]' '^    }$' > "$TMPDIR/public"
   test "$(head -1 "$TMPDIR/public")" = '        let mut location = ScratchPath(path);'
-  sed -n '/let result = /,/^        );/p' "$TMPDIR/public" | sed -e 's/let result = //' \
-    -e 's/\&mut location/location/;s/rustix::process::geteuid().as_raw()/effective_uid(uid)/;s/marker.as_bytes()/marker/' \
-    -e '/#\[cfg(verus_keep_ghost)\]/d' -e 's/\&mut vstd::prelude::verus_exec_expr!(vstd::prelude::Ghost(None))/receipt/' -e 's/);$/)/' > "$out/public_request.rs"
-  sed -n '/match result/,$p' "$TMPDIR/public" | sed 's/location\.0/location.export()/g' > "$out/public_pack.rs"
+  {
+    echo '{'
+    sed '1d' "$TMPDIR/public" | sed \
+      -e 's/\&mut location/location/;s/rustix::process::geteuid().as_raw()/effective_uid(uid)/;s/marker.as_bytes()/marker/' \
+      -e '/#\[cfg(verus_keep_ghost)\]/d' -e 's/\&mut vstd::prelude::verus_exec_expr!(vstd::prelude::Ghost(None))/receipt/' \
+      -e '/^        );$/a\        proof! { { *observed = Ghost(Some(result)); } }' \
+      -e 's/location\.0/location.export()/g'
+    echo '}'
+  } > "$out/public_acquire.rs"
   body '^    pub fn acquire[(]' '^    }$' | sed 's/Self::acquire_with_marker(path, "/Self::acquire_with_marker(location,uid,receipt,observed,b"/' > "$out/public_default.rs"
   body '^    pub fn path[(]' '^    }$' > "$out/public_path.rs"
   body '^    pub const fn lease[(]' '^    }$' > "$out/public_lease.rs"

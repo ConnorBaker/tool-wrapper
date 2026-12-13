@@ -42,9 +42,7 @@ verus! {
             requires old(receipt)@ is None, old(location).failed() is None, old(location).candidate() is None, old(location).listing_cursor() is None, !old(location).anchored(), old(location).consistent(), old(location).fresh(),
             ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),marker@,raw,final(receipt)@,r),
         {
-            let result=include!(concat!(env!("RUST_SCRATCH"),"/public_request.rs"));
-            proof{*observed=Ghost(Some(result));}
-            include!(concat!(env!("RUST_SCRATCH"),"/public_pack.rs"))
+            include!(concat!(env!("RUST_SCRATCH"),"/public_acquire.rs"))
         }
         pub(super) fn acquire<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<Option<acquire::Preparation<A::Error>>>,
             observed:&mut Ghost<Option<Record<H,A::Error>>>)->(r:Result<Self,ScratchAcquireError<A::Error>>)

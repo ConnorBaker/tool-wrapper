@@ -350,7 +350,7 @@ proof fn stop_result<E:WaitError>(a:Admission,prior:Log,log:Log,s:i32,
     }
 }
 
-proof fn exit_criterion<E:WaitError>(a:Admission,r:reap::Completed<E>,log:Log,end:wake::Schedule,
+pub(super) proof fn exit_criterion<E:WaitError>(a:Admission,r:reap::Completed<E>,log:Log,end:wake::Schedule,
     stop:Option<UnrestoredStop<E>>)
     requires a.pid>0, a.pipes()==(false,false), supervision::accounted(a,r,log,end,stop),
     ensures r==Ok(end.terminal) <==> no_fault(a.first,log),

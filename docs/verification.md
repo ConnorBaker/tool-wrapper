@@ -63,7 +63,9 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
   rejects an extra environment change. The [stdio guard](../proof/native_stdio_guard.rs)
   reserves missing slots. [Launch](../proof/launch_channel.rs) ties the
   error packet or child to one fork. Filtering out [parent PID 1](../proof/pre_exec.rs)
-  breaks the proof. EOF permits supervision even if the child died before exec.
+  breaks the proof. A [traced stop](../proof/launch_channel.rs) distinguishes
+  a returning wait from a terminal status. EOF permits supervision. If the
+  hook's exit takes effect, status 127 prevents the success callback.
 
 - **Signal state.** [Setup and restoration](../src/process/signals.rs)
   preserve the original error and each attempted recovery. The
@@ -162,8 +164,9 @@ hooks must preserve any binding the application relies on.
 
 - **Editor input.** [Admission](../proof/native_publication_io.rs)
   ties the [callback](../proof/public_producer_direct.rs) to the approved
-  device, inode, size, open description and flags. Substituting an equally
-  long file in the same slot breaks the proof even after cleanup.
+  device, inode, size, open description and flags. [Status](../proof/native_direct_output.rs)
+  preserves the requested lookup and its errno. Substituting an equally
+  long file in the same slot breaks the proof.
 
 - **Direct edits.** [Generated files and producers](../proof/public_producer_direct.rs)
   require a new or changed, singly linked regular entry matching the open file.
@@ -181,10 +184,12 @@ hooks must preserve any binding the application relies on.
   error cannot establish that the old entry remains.
 
 - **Scratch.** [Acquisition](../proof/scratch_acquire.rs) ties the directory,
-  lock, owner and marker to one candidate. Unmarked contents prevent
+  lock, owner and marker to one candidate. The [public constructor](../proof/scratch_public.rs)
+  preserves the driver's answer and name. Unmarked contents prevent
   clearing. An empty directory can receive a marker. [Release](../proof/scratch_lease.rs)
-  checks the lock and pathname identity again. A competing holder prevents
-  removal. [Stable IDs](../src/scratch/stable_id.rs) can collide.
+  rechecks the lock and name. A competing holder prevents removal.
+  Hiding a removal error fails verification. [Stable IDs](../src/scratch/stable_id.rs)
+  can collide.
 
 ### Editor panic and descriptor scope
 
@@ -239,8 +244,9 @@ finite tree and can leave a partial tree on failure.
   precedence over space. Kani checks bounded [fields](../proof/archive_fields.rs)
   and [equal names at different offsets](../proof/kani_object.rs). After
   [layout validation](../proof/archive_thin_api.rs), each [thin visit](../src/archive/thin.rs)
-  borrows the matching header field or the declared offset in the reader's
-  table buffer. With successful I/O and allocation,
+  borrows the matching header field or table slice. Skipping later
+  [member lookups](../proof/archive_admission.rs) fails verification.
+  With successful I/O and allocation,
   [normalization](../proof/archive_metadata.rs) must implement the plan or
   report malformed input exactly when no plan exists. A second pass
   [needs no writes](../proof/archive_normal_form.rs).

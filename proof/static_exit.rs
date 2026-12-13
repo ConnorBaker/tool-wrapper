@@ -80,7 +80,7 @@ pub(super) trait Linux: ProcessView {
         requires number == arch.exit_group_number(),
         ensures application(final(self)) == application(old(self)), r.pid == old(self).frame().0.0,
             final(self).shutdown() == old(self).shutdown().push(Event::ExitGroup(number,code)),
-            r.wait_word == (code & 255) << 8;
+            r.wait_word == crate::native_wait::exit_word(code);
 }
 
 // Both pinned ExitCode newtypes have the same underlying u8. The source
@@ -113,7 +113,7 @@ fn exit_group_number(arch: Arch) -> (r: i32) ensures r == arch.exit_group_number
 fn exit_syscall<K: Linux>(io: &mut K, arch: Arch, ec: i32) -> (r: Terminated)
     ensures application(final(io)) == application(old(io)), r.pid == old(io).frame().0.0,
         final(io).shutdown() == old(io).shutdown().push(Event::ExitGroup(arch.exit_group_number(),ec)),
-        r.wait_word == (ec & 255) << 8,
+        r.wait_word == crate::native_wait::exit_word(ec),
 { include!(concat!(env!("STATIC_EXIT"), "/group.rs")) }
 
 pub(super) open spec fn uninterrupted(start:nat, log:Seq<Event>) -> bool {

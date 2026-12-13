@@ -38,7 +38,9 @@ runCommand "native-publication-commit" { } ''
   grep -Fxq '        ManuallyDrop::new(self).fd.as_inner()' os/fd/owned.rs
   sed -n '153p' sys/io/error/unix.rs | sed 's/libc::EINTR => Interrupted,/errno == EINTR/' > "$out/direct-interrupted.rs"
   sed -n '157p' sys/io/error/unix.rs | sed 's/libc::ENOENT => NotFound,/errno == 2/' > "$out/not-found.rs"
-  grep -Fq 'Self::from_raw_os_error(err.raw_os_error() as _)' ${vendor}/rustix-1.1.6/src/io/errno.rs
+  sed -n '/^impl From<Errno> for std::io::Error {/,/^}/p' ${vendor}/rustix-1.1.6/src/io/errno.rs |
+    sed -n '/^    fn from(err: Errno) -> Self {/,/^    }/p' |
+    sed '1s/.*/{/;s/Self::from_raw_os_error(err.raw_os_error() as _)/err/' > "$out/entry-errno.rs"
   block '220p' os/fd/owned.rs | sed 's/libc::close(self.fd.as_inner())/io.kernel_close(opcode, file.descriptor)/' > "$out/drop-file.rs"
 
   grep -Fxq 'pub const EINTR: c_int = 4;' ${vendor}/libc-0.2.191/src/unix/linux_like/linux_l4re_shared.rs
@@ -183,6 +185,9 @@ runCommand "native-publication-commit" { } ''
     echo '_ => false, } }'
   } > "$out/regular-mode.rs"
 
+  fragment() {
+    awk -v start="$1" '$0 ~ start,$0 ~ (start ~ /^\^    / ? "^    }" : "^}")' "$2" | sed '1d;$d'
+  }
   identity=${src}/src/file_identity.rs
   {
     echo '{'
@@ -194,7 +199,15 @@ runCommand "native-publication-commit" { } ''
       -e 's/FileType::from_raw_mode(info.st_mode) == FileType::RegularFile/regular_mode(info.mode)/'
     echo '}'
   } > "$out/entry-fields.rs"
-  awk '/^    pub[(]crate[)] fn at[(]/,/^    }/' "$identity" | sed -n 's/statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)/entry_result(statat(io, abi, cwd, path, nofollow))/p' > "$out/entry-at.rs"
+  # Preserve each method's entire result pipeline. In this view both
+  # Rustix Errno and its io::Error conversion carry the same OS number.
+  entry() {
+    fragment "^    pub[(]crate[)] fn $1[(]" "$identity" | sed \
+      -e '/^        use rustix::fs::{AtFlags, CWD, statat};$/d' \
+      -e 's/Self::from_stat/from_stat/g;s/Into::into/entry_errno/g' \
+      -e "$2" | { echo '{'; cat; echo '}'; }
+  }
+  entry at 's/statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)/statat(io, abi, cwd, path, nofollow)/' > "$out/entry-at.rs"
   # Both Rustix byte-slice paths give the callback the unchanged bytes
   # with one final NUL, or reject an embedded NUL before the callback.
   sed -n '/^impl Arg for &PathBuf {/,/^}/p' path/arg.rs | grep -Fxq '        self.as_os_str().into_with_c_str(f)'
@@ -205,20 +218,10 @@ runCommand "native-publication-commit" { } ''
   grep -Fxq '        f(&CString::new(bytes).map_err(|_cstr_err| io::Errno::INVAL)?)' path/arg.rs
   grep -Fq "buf_ptr.add(bytes.len()).write(b'" path/arg.rs
   grep -Fxq '        Err(_) => Err(io::Errno::INVAL),' path/arg.rs
-  awk '/^    pub[(]crate[)] fn follow[(]/,/^    }/' "$identity" | sed '1d;$d' | sed \
-    -e '/use rustix::fs::{AtFlags, CWD, statat};/d' \
-    -e 's/statat(CWD, path, AtFlags::empty())/entry_result(statat_bytes(io, abi, cwd, path, 0))/' \
-    -e 's/statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)/entry_result(statat_bytes(io, abi, cwd, path, 256))/' \
-    -e '/^[[:space:]]*\.map(Self::from_stat)$/d; /^[[:space:]]*\.map_err(Into::into)$/d' \
-    > "$out/entry-follow.rs"
-  awk '/^    pub[(]crate[)] fn from_file[(]/,/^    }/' "$identity" | sed -n 's/rustix::fs::fstat(file)/entry_result(fstat(io, abi, file))/p' > "$out/entry-file.rs"
-  grep -Fxq '            .map(Self::from_stat)' "$identity"
-  grep -Fxq '            .map_err(Into::into)' "$identity"
+  entry follow 's/statat(CWD, path, AtFlags::empty())/statat_bytes(io, abi, cwd, path, 0)/' > "$out/entry-follow.rs"
+  entry from_file 's/rustix::fs::fstat(file)/fstat(io, abi, file)/' > "$out/entry-file.rs"
 
   files=${src}/src/files.rs
-  fragment() {
-    awk -v start="$1" '$0 ~ start,$0 ~ (start ~ /^\^    / ? "^    }" : "^}")' "$2" | sed '1d;$d'
-  }
   {
     echo '{'
     fragment '^fn output_metadata[(]' "$files" | sed \

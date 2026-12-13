@@ -10,7 +10,7 @@ mod names;
 use crate::archive_api::{MAGIC, THIN_MAGIC};
 use crate::{
     index,
-    thin::{Members as _, PROBE_HEADERS},
+    thin::{self, Members as _, PROBE_HEADERS},
 };
 use vstd::prelude::*;
 use vstd::std_specs::cmp::PartialEqSpec;
@@ -339,8 +339,8 @@ impl<'a,R:Reader<'a>> ArchiveFile<'a,R> {
 }
 impl<'a,R:Reader<'a>> crate::thin::Members for ArchiveFile<'a,R> {
     closed spec fn candidates(&self) -> spec_fn(u64)->Option<Seq<u8>> { |at:u64| self.candidate_at(at) }
-    fn candidate(&self, at:u64) -> (r:Option<&[u8]>) {
-        crate::thin::external_name!(self,at)
+    fn candidate(&self, offset:u64) -> (r:Option<&[u8]>) {
+        include!(concat!(env!("NATIVE_ARCHIVE_API"), "/candidate.rs"))
     }
 }
 

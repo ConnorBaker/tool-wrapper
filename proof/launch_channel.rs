@@ -768,7 +768,7 @@ fn wait_retry<K: Linux>(io: &mut K,pid: i32,status: &mut i32,flags: i32)
     pinned!("wait-retry")
 }
 
-spec fn reaped(trace: Seq<Event>,start: Seq<Event>,pid: i32,reply: Result<i32,i32>) -> bool {
+spec fn wait_returned(trace: Seq<Event>,start: Seq<Event>,pid: i32,reply: Result<i32,i32>) -> bool {
     let (r,status) = match reply { Ok(word) => (Ok(pid),Some(word)), Err(e) => (Err(e),None) };
     completed(trace,start,Event::Wait(pid,0,Err(EINTR),None),Event::Wait(pid,0,r,status))
 }
@@ -776,7 +776,7 @@ spec fn reaped(trace: Seq<Event>,start: Seq<Event>,pid: i32,reply: Result<i32,i3
 fn reap<K: Linux>(io: &mut K,pid: i32) -> (r: Result<i32,i32>)
     requires pid > 0,
     ensures final(io).pipe_history() == old(io).pipe_history(),
-        final(io).table() == old(io).table(), reaped(final(io).trace(),old(io).trace(),pid,r),
+        final(io).table() == old(io).table(), wait_returned(final(io).trace(),old(io).trace(),pid,r),
         unchanged_slots(old(io),final(io)), native_commit::retains(old(io),final(io)),
 {
     pinned!("wait")
@@ -820,7 +820,7 @@ fn resolve<K: Linux>(io: &mut K,pid: i32,read: Result<usize,i32>,bytes: &[u8;8])
         final(io).table() == old(io).table(), unchanged_slots(old(io),final(io)),
         native_commit::retains(old(io),final(io)),
         if needs_wait(read,bytes@) {
-            exists|w: Result<i32,i32>| #[trigger] reaped(final(io).trace(),old(io).trace(),pid,w)
+            exists|w: Result<i32,i32>| #[trigger] wait_returned(final(io).trace(),old(io).trace(),pid,w)
                 && outcome == observed(read,bytes@,pid,Some(w))
         } else {
             final(io).trace() == old(io).trace() && outcome == observed(read,bytes@,pid,None)
@@ -897,7 +897,8 @@ spec fn terminal_writer(trace: Seq<Event>, before: Seq<Event>, output: i32,
     if trace == before {
         match end {
             None => step == Some(Ok(crate::launch::ChildStep::Exec)),
-            Some((ChildEnd::Exit(code),cause)) => cause@ is None && step == Some(Ok(crate::launch::ChildStep::Exit(code))),
+            Some((ChildEnd::Exit(code),cause)) => cause@ is None && code == 127
+                && step == Some(Ok(crate::launch::ChildStep::Exit(code))),
             Some((ChildEnd::Abort,_)) => false,
         }
     } else {
@@ -1283,7 +1284,7 @@ spec fn resolved(start: Seq<Event>, trace: Seq<Event>,
 {
     &&& bytes.len() == 8
     &&& if needs_wait(r,bytes) {
-        exists|w: Result<i32,i32>| #[trigger] reaped(trace,start,pid,w)
+        exists|w: Result<i32,i32>| #[trigger] wait_returned(trace,start,pid,w)
             && outcome == observed(r,bytes,pid,Some(w))
     } else {
         trace == start && outcome == observed(r,bytes,pid,None)
@@ -1332,7 +1333,7 @@ proof fn prove_report_prefix(start: Seq<Event>, trace: Seq<Event>,
         }
     }
     if needs_wait(reply,body) {
-        let w = choose|w: Result<i32,i32>| #[trigger] reaped(settled,read,pid,w)
+        let w = choose|w: Result<i32,i32>| #[trigger] wait_returned(settled,read,pid,w)
             && result == observed(reply,body,pid,Some(w));
         assert(read.is_prefix_of(settled.drop_last()));
         assert(settled.drop_last().is_prefix_of(settled));
@@ -1556,6 +1557,16 @@ spec fn intact(start:Seq<Event>, cut:Seq<Event>, child:Seq<Event>, parent:Seq<Ev
     }
 }
 
+// Rust tests only the success of wait(). An exclusive, untraced wait
+// additionally supplies the Linux terminal encoding for this child.
+spec fn packet_wait(trace:Seq<Event>, pid:i32) -> bool {
+    &&& trace.len() >= 2
+    &&& trace.drop_last().last() matches Event::Wait(target,0,Ok(seen),Some(word))
+        && target == pid && seen == pid
+        && (crate::native_wait::terminal_encoding(word) ==>
+            crate::child::decoded(word) == Some(crate::child::Child::Exited(crate::child::WaitStatus(word))))
+}
+
 proof fn paired_reply(start:Seq<Event>, cut:Seq<Event>, child:Seq<Event>, parent:Seq<Event>,
     origin:ForkOrigin, input:i32, output:i32, end:Option<Failure>,
     step:Option<Result<crate::launch::ChildStep,i32>>, result:Outcome)
@@ -1564,8 +1575,7 @@ proof fn paired_reply(start:Seq<Event>, cut:Seq<Event>, child:Seq<Event>, parent
     ensures match result {
         Outcome::Admit(pid) => queued(cut,child) is None && pid == origin.0.1,
         Outcome::Error(e) => queued(cut,child) is Some && end == Some((ChildEnd::Exit(1),Ghost(Some(e))))
-            && (parent.drop_last().last() matches Event::Wait(pid,0,Ok(reaped_pid),Some(_))
-                && pid == origin.0.1 && reaped_pid == pid),
+            && packet_wait(parent,origin.0.1),
         Outcome::Panic(Fault::Wait(e)) => parent.last() == Event::Wait(origin.0.1,0,Err(e),None),
         Outcome::Panic(Fault::Read(e)) => e != EINTR
             && exists|i:int| start.len() <= i < parent.len() && #[trigger] parent[i] == Event::Receive(input,0,Err(e),None),
@@ -1582,10 +1592,51 @@ proof fn paired_reply(start:Seq<Event>, cut:Seq<Event>, child:Seq<Event>, parent
     assert(from_peer(message,message is None,reply,body));
     ordinary_receive(message,message is None,cause(end),reply,body);
     if needs_wait(reply,body) {
-        let w = choose|w:Result<i32,i32>| #[trigger] reaped(settled,read,pid,w) &&
+        let w = choose|w:Result<i32,i32>| #[trigger] wait_returned(settled,read,pid,w) &&
             result == observed(reply,body,pid,Some(w));
+        if let Ok(word) = w {
+            if crate::native_wait::terminal_encoding(word) { crate::native_wait::terminal_decode(word); }
+        }
         if let Err(e) = reply { assert(parent[read.len()-1] == Event::Receive(input,0,Err(e),None)); }
     }
+}
+
+// A successful wait on a traced child can describe a stop. It still
+// satisfies Rust's success test and propagates the setup error.
+proof fn traced_stop(bytes:Seq<u8>, errno:i32)
+    requires packet(bytes,errno),
+    ensures resolved(seq![],seq![Event::Wait(2,0,Ok(2),Some(0x137f))],2,Ok(8),bytes,Outcome::Error(errno)),
+        crate::child::decoded(0x137f) == Some(crate::child::Child::Stopped(19)),
+        !crate::native_wait::terminal_encoding(0x137f),
+{
+    packet_roundtrip(bytes,errno);
+    assert(0x137fi32 as u8 == 127u8 && ((0x137fi32 >> 8) as u8) == 19u8
+        && (((0x137fi32 >> 8) & 255i32) << 8) == 0x1300i32) by(bit_vector);
+    let trace = seq![Event::Wait(2,0,Ok(2),Some(0x137f))];
+    assert(wait_returned(trace,seq![],2,Ok(0x137f)));
+}
+
+#[cfg(pinned_response)]
+spec fn exit_observed(a:crate::supervision::Admission, done:crate::launch::Finished<crate::native_wait::Error>,
+    report:crate::launch::Report<crate::native_wait::Error>, word:crate::child::WaitStatus) -> bool {
+    &&& (report.outcome == crate::launch::CommandResult::Exited(word) <==>
+        a.pipes() == (false,false) && crate::primary::no_fault(a.first,done.chronology))
+    &&& forall|w| #[trigger] crate::primary::reports(report.outcome,w) ==> w == word
+    &&& report.result() != Ok(crate::child::Outcome::Exited(crate::child::WaitStatus(0)))
+}
+
+#[cfg(pinned_response)]
+spec fn packetless_report(
+    stage:crate::launch::Stage<crate::native_delivery::Mask,crate::native_wait::Error>,
+    report:crate::launch::Report<crate::native_wait::Error>, code:i32,
+) -> bool {
+    let word = crate::child::WaitStatus(crate::native_wait::exit_word(code));
+    if let crate::launch::Stage::Spawned(a,_,Some(done)) = stage {
+        a.start.terminal == word && word.0 != 0
+            && crate::launch::reported(stage,crate::native_delivery::watched_mask(),
+                crate::native_wait::Error::ImplicitPipes,report)
+            ==> exit_observed(a,done,report,word)
+    } else { true }
 }
 
 // Derive the public branch without assuming either admission or rejection.
@@ -1604,6 +1655,7 @@ proof fn reported_child<K:native_parent::ForkTimeline,S,C,G>(
     ensures if end.failure() matches Some((ChildEnd::Exit(1),why)) && why@ is Some {
         let e = cause(end.failure())->Some_0;
         &&& queued(cut,child) is Some
+        &&& packet_wait(crate::native_stdio_guard::last_channel(&release.supervised).end,origin.0.1)
         &&& release.stage is Failed
         &&& report.outcome == crate::launch::CommandResult::LaunchFailed(crate::native_wait::Error::Os(e))
         &&& report.result() == Ok(crate::child::Outcome::LaunchFailed(crate::native_wait::Error::Os(e)))
@@ -1611,6 +1663,13 @@ proof fn reported_child<K:native_parent::ForkTimeline,S,C,G>(
         &&& queued(cut,child) is None
         &&& release.stage matches crate::launch::Stage::Spawned(admission,_,_)
             && origin.0 == (admission.handle,admission.pid)
+        // EOF does not identify the cause. If the child took the hook's
+        // _exit and that call determined the kernel's final word, every
+        // returned status and the producer gate must agree with it.
+        &&& (step matches Some(Ok(crate::launch::ChildStep::Exit(code))) ==> (
+            code == 127 && end.failure() == Some((ChildEnd::Exit(code),Ghost(None)))
+            && packetless_report(release.stage,report,code)
+        ))
     },
 {
     let channel = crate::native_stdio_guard::last_channel(&release.supervised);
@@ -1619,6 +1678,24 @@ proof fn reported_child<K:native_parent::ForkTimeline,S,C,G>(
         Err((error,_)) => Outcome::Error(error->Os_0),
     };
     paired_reply(channel.begin,cut,child,channel.end,origin,input,output,end.failure(),step,result);
+    if let Some(Ok(crate::launch::ChildStep::Exit(code))) = step {
+        assert(terminal_writer(child,cut,output,end.failure(),step));
+        assert(child == cut);
+        assert(end.failure() == Some((ChildEnd::Exit(code),Ghost(None))));
+        let word = crate::child::WaitStatus(crate::native_wait::exit_word(code));
+        if let crate::launch::Stage::Spawned(a,_,Some(done)) = release.stage {
+            if a.start.terminal == word && word.0 != 0 && crate::launch::reported(release.stage,
+                crate::native_delivery::watched_mask(),crate::native_wait::Error::ImplicitPipes,report)
+            {
+                assert(done.schedule.terminal == word);
+                if a.pipes() == (false,false) {
+                    crate::primary::exit_criterion(a,done.completed,done.chronology,done.schedule,done.stop);
+                }
+                assert(exit_observed(a,done,report,word));
+            }
+        }
+        assert(packetless_report(release.stage,report,code));
+    }
 }
 
 pub(super) open spec fn fork_cut<I:Observations>(before:&I, after:&I) -> int {

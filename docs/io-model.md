@@ -345,11 +345,16 @@ must also account for sibling processes.
    descendants do not inherit the parent-death setting.
 4. A [private channel](../proof/launch_channel.rs) separates a received setup
    error from child status. An intact error packet followed by a successful
-   reap gives a launch error. A hook error without an errno maps to `EINVAL`
-   here. EOF permits supervision even if the child exited before exec. A
-   retained writer can delay EOF. Hard receive or reap failures can panic.
-   This channel assumes isolated socket endpoints and truthful packet delivery
-   on successful reads. A successful send alone cannot establish receipt.
+   wait gives a launch error. The wait proves termination when it consumes
+   a terminal status. A traced child's stop can also satisfy Rust's wait
+   test. A hook error without an errno maps to `EINVAL` here. EOF permits
+   supervision even if the child exited before exec. If the hook's
+   `_exit(127)` determines termination, any reported status preserves
+   the full word `127 << 8` and the success callback cannot run.
+   A retained writer can delay EOF. Hard receive or wait failures can panic.
+   The channel assumes isolated endpoints and truthful packet delivery on
+   successful reads. A successful send alone cannot establish receipt.
+   See the [Linux wait and exit encodings](https://man7.org/linux/man-pages/man2/waitpid.2.html).
 
 ### Wait and delivery effects
 

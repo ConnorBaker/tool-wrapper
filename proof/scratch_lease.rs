@@ -470,9 +470,9 @@ verus! {
             let ghost before=named_tree(&kernel).unwrap();
             let observed=crate::native_named_entry::probe(&mut kernel,target,path);
             proof {traversal::same_named_scope(&self.kernel,&kernel,path@);}
-            let (kernel,reply)=include!(concat!(env!("RUST_SCRATCH"),"/release_remove.rs"));
+            let ((kernel,removed),reply)=include!(concat!(env!("RUST_SCRATCH"),"/release_remove.rs"));
             let ghost after=named_tree(&kernel);
-            let stage=Ghost(LeasePhase::Cleaning(stage@->Cleaning_0,*file,Observation::Remove(K::inode(file.description()),reply,before,after,stage@->Cleaning_2->Path_2)));
+            let stage=Ghost(LeasePhase::Cleaning(stage@->Cleaning_0,*file,Observation::Remove(K::inode(file.description()),removed,before,after,stage@->Cleaning_2->Path_2)));
             (ScratchLease{kernel,path,target,stage},reply)
         }
         fn retire(&mut self,file:Owner) {
