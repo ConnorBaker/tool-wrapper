@@ -168,10 +168,10 @@ truncate failure leaves the old length in place.
 
 - For [ELF edits](../src/artifact/elf.rs), `object` supplies section names
   and file ranges. A caller can accept an extra ELF version before table
-  validation. All versions face the same isolation checks before any payload
-  editor runs. Selection uses the original names. An accepted edit writes the
-  same number of bytes at that section's offset. Earlier edits can survive a
-  later failure.
+  validation. Planning counts successful reservations separately for regions
+  and selected ranges. Both vectors only grow and planning stops at the first
+  failure. After isolation checks, each approval writes the same number of
+  bytes at the original offset. Earlier edits can survive a later failure.
 - For [thin archives](../src/archive.rs), the opener captures magic and size.
   The caller must provide consistent physical reads from byte eight onward.
   [Borrowing](../src/archive/index.rs) relies on Rust exposing each header

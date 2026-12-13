@@ -91,8 +91,8 @@ proof_trait! {
             spec fn entry(&self) -> Self::Entry;
             spec fn descriptor(&self) -> Option<(u32,int,int,bool)>;
             spec fn witnessed(&self) -> bool;
-            /// In-bounds payload reads and writes succeed for the duration of this edit.
-            spec fn payload_io_available(&self) -> bool;
+            /// Native replies so far meet the transfer conditions.
+            spec fn advancing(&self) -> bool;
             spec fn buffered(&self) -> bool;
             spec fn payload(&self) -> Payload<Self::Error>;
             spec fn visits(&self) -> Seq<Visit>;
@@ -106,7 +106,7 @@ proof_trait! {
                 final(self).payload() == match r {
                     Err(e) => Payload::ReadFailed(offset,size,e), Ok(data) => Payload::Read(offset,data@),
                 },
-                old(self).payload_io_available() ==> final(self).payload_io_available() && r is Ok,
+                size <= usize::MAX && final(self).advancing() ==> r is Ok,
                 final(self).visits() == old(self).visits(),
                 old(self).descriptor() is None && r is Err ==> r == Err(Self::allocation_error()),
                 r matches Ok(data) ==> data@ == old(self).image().subrange(offset as int,offset+size),
@@ -120,7 +120,6 @@ proof_trait! {
                 final(self).payload() == if selected { Payload::AwaitingWrite } else { Payload::Ready },
                 final(self).buffered() == old(self).buffered(),
                 final(self).image() == old(self).image(), final(data)@.len() == old(data)@.len(),
-                old(self).payload_io_available() ==> final(self).payload_io_available(),
                 final(self).visits() == old(self).visits().push(Visit {
                 offset: old(self).payload()->Read_0, before: old(data)@, after: final(data)@, selected,
             }),
@@ -134,7 +133,7 @@ proof_trait! {
                 final(self).buffered() == old(self).buffered(),
                 final(self).payload() == match r { Err(e) => Payload::WriteFailed(e), Ok(()) => Payload::Ready },
                 final(self).visits() == old(self).visits(),
-                old(self).payload_io_available() ==> final(self).payload_io_available() && r is Ok,
+                final(self).advancing() ==> r is Ok,
                 old(self).descriptor() is None ==> r is Ok,
                 positioned_write(old(self).image(), offset, data@, final(self).image(), old(self).buffered(), r),
         }
@@ -169,7 +168,9 @@ verus! {
                 &&& r matches Ok(changed) ==> n == ranges.len() &&
                     changed == any_approved(after.visits())
                 &&& (r is Ok) == (after.payload() is Ready)
-                &&& before.payload_io_available() ==> r is Ok
+                &&& after.advancing() &&
+                    (forall|i:int| 0 <= i < ranges.len() ==> (#[trigger] ranges[i]).1 <= usize::MAX)
+                    ==> r is Ok
             }
         }
     }
@@ -199,7 +200,7 @@ pub(super) fn edit<E: Edits>(
             callbacks(old(io).callback(),io.callback(),io.visits()),
             accepts_visits(old(io).callback()),
             io.payload() is Ready, io.buffered() == old(io).buffered(),
-            edit_image(old(io).image(), io.image(), io.visits(), i as int), old(io).payload_io_available() ==> io.payload_io_available(),
+            edit_image(old(io).image(), io.image(), io.visits(), i as int),
             i == io.visits().len(), follows(io.visits(), ranges@),
             changed == any_approved(io.visits()),
         decreases ranges.len() - i,

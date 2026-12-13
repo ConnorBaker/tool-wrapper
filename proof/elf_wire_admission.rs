@@ -336,7 +336,7 @@ proof fn loaded_retains<K:Kernel,A:exact::Allocator>(
 )
     requires loaded(origin,current,blocks,failed),
     ensures artifact::retains(&origin.0.0,&current.0.0),
-        origin.1.reservations().len() <= current.1.reservations().len(),
+        origin.1.reservations().is_prefix_of(current.1.reservations()),
         artifact::readable(origin.0.0,current.0.0) && artifact::reserved(origin.1,current.1)
             ==> (failed matches Some((key,Some(e))) ==> key.1 > usize::MAX && e == ReadFailure::AddressRange),
     decreases blocks.len(), if failed matches Some((_,Some(_))) { 1int } else { 0int },
@@ -523,17 +523,15 @@ proof fn no_exhaustion<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<
     }
 }
 
-spec fn valid<'a,R:Image<'a>>(data:R) -> bool {
-    let h = candidate(data);
+spec fn admission_result(image:Seq<u8>, policy:spec_fn(ElfHeaderVersion)->bool,
+    terminal:Terminal, result:Result<TableValues<WireRow>,Error>,
+) -> bool {
+    let h = wire_header(image.take(64));
     let v = h.version.version;
-    &&& data.size() >= 64 && supported(h.ident)
-    &&& (v == 1 || v > 1 && data.accepts(h.version))
-    &&& wire::valid(h.header,data,h.header_size as u64)
-}
-
-spec fn admission_result<'a,R:Image<'a>>(data:R, terminal:Terminal, result:Result<TableValues<WireRow>,Error>) -> bool {
-    &&& result.is_ok() == (terminal is None && valid(data))
-    &&& result matches Ok(t) ==> t.0.header_size == candidate(data).header_size && wire::from_image(candidate(data).header,data,t)
+    &&& result.is_ok() == (terminal is None && image.len() >= 64 && supported(h.ident)
+        && (v == 1 || v > 1 && policy(h.version))
+        && wire::valid(h.header,&image,h.header_size as u64))
+    &&& result matches Ok(t) ==> t.0.header_size == h.header_size && wire::from_image(h.header,&image,t)
 }
 
 // Interpret the actual admitted tables before the editor starts its payload effects.
@@ -548,7 +546,8 @@ fn admit_image<'a,R:Image<'a>>(data:R, state:&mut R::State, visit:&mut Ghost<Opt
         final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls(),final(state).terminal()),
         data.ready(final(state)),
         wire::trace_law(&candidate(data).project(data).source,final(state).calls(),final(state).terminal()),
-        admission_result(data,final(state).terminal(),table_driver::map_ok(metadata,|t| table_driver::table_values(t))),
+        admission_result(data.image(),|f| data.accepts(f),final(state).terminal(),
+            table_driver::map_ok(metadata,|t| table_driver::table_values(t))),
 {
     let tables = native!("admit");
     proof {
@@ -599,6 +598,17 @@ type Rewrites = Seq<crate::rewrite::Operation<artifact::Error>>;
 // A file's metadata endpoint is the initial payload state. A borrowed
 // slice uses only the allocator. Each payload read consumes a reservation.
 type State<K,A> = (Option<K>,A);
+
+// Conditions on the actual calls from metadata completion to the last
+// payload effect. The count of reads, writes and callbacks remains open.
+spec fn advancing<K:Kernel,A:exact::Allocator>(start:State<K,A>,end:State<K,A>) -> bool {
+    &&& artifact::reserved(start.1,end.1)
+    &&& match (start.0,end.0) {
+        (Some(a),Some(b)) => artifact::readable(a,b) && artifact::writable(a,b),
+        (None,None) => true,
+        _ => false,
+    }
+}
 
 spec fn delivered(r:Result<Vec<u8>,Error>) -> Result<Seq<u8>,Error> {
     match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }
@@ -747,6 +757,8 @@ impl<'f,K:Kernel,A:exact::Allocator,F,B> SectionEditor<'f,K,A,F,B> {
     fn read_owned(&mut self, offset:u64, size:u64) -> (r:Result<Vec<u8>,Error>)
         requires old(self).admitted(), offset + size <= old(self).output.unwrap().image().len(),
         ensures loaded_payload(old(self).state(),final(self).state(),offset,size,delivered(r)),
+            old(self).state().1.reservations().is_prefix_of(final(self).state().1.reservations()),
+            size <= usize::MAX && advancing(old(self).state(),final(self).state()) ==> r is Ok,
             final(self).admitted(), final(self).entry == old(self).entry,
             final(self).payload == old(self).payload, final(self).visits == old(self).visits, final(self).update == old(self).update,
             final(self).rewrites() == old(self).rewrites(),
@@ -760,6 +772,11 @@ impl<'f,K:Kernel,A:exact::Allocator,F,B> SectionEditor<'f,K,A,F,B> {
         let output = self.output.as_mut().unwrap();
         let raw = output.read(&mut self.buffer_allocator,offset,size);
         if let Artifact::Bytes(_) = output {
+            proof {
+                let i = old(self).state().1.reservations().len() as int;
+                let log = self.state().1.reservations();
+                assert(log.last() == log[i]);
+            }
             raw.map_err(buffer_error)
         } else {
             let r = raw.map_err(native_error);
@@ -823,16 +840,19 @@ impl<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations> sectio
     closed spec fn descriptor(&self) -> Option<(u32,int,int,bool)> { self.output.unwrap().descriptor() }
     closed spec fn buffered(&self) -> bool { self.output.unwrap().buffered() }
     closed spec fn witnessed(&self) -> bool {
-        &&& self.entry@.1 is Some && effects(self.origin(),self.state(),self.visits@,self.payload@)
+        let first = self.origin();
+        let last = self.state();
+        &&& self.entry@.1 is Some && effects(first,last,self.visits@,self.payload@)
+        &&& first.1.reservations().is_prefix_of(last.1.reservations())
+        &&& match (first.0,last.0) {
+            (Some(a),Some(b)) => artifact::retains(&a,&b),
+            (None,None) => true,
+            _ => false,
+        }
         &&& self.file_ready() ==> (self.entry@.0 matches Some(Admission::File(open,_,_))
             && artifact::retains(&open,&self.current().file.kernel))
     }
-    closed spec fn payload_io_available(&self) -> bool {
-        &&& self.output.unwrap().memory()
-        &&& self.buffer_allocator matches Some(a)
-            && forall|log:Seq<exact::Reservation>| #[trigger] a.permitted_reservations().contains(log)
-                && log.len()>0 ==> log.last().1 is Some
-    }
+    closed spec fn advancing(&self) -> bool { advancing(self.origin(),self.state()) }
     closed spec fn payload(&self) -> Payload<Error> { self.payload@ }
     closed spec fn visits(&self) -> Seq<Visit> { self.visits@ }
 
@@ -842,7 +862,10 @@ impl<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations> sectio
             Ok(data) => Payload::Read(offset,data@),
             Err(e) => Payload::ReadFailed(offset,size,*e),
         });
-        proof { assert(transfer(old(self).state(),self.state(),self.visits@,self.payload@)); }
+        proof {
+            assert(transfer(old(self).state(),self.state(),self.visits@,self.payload@));
+            assert(advancing(self.origin(),self.state()) ==> advancing(old(self).state(),self.state()));
+        }
         r
     }
 
@@ -860,7 +883,10 @@ impl<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations> sectio
     fn write(&mut self, offset:u64, bytes:&[u8]) -> (r:Result<(),Error>) {
         let r = native!("payload_write");
         self.payload = Ghost(match r { Ok(()) => Payload::Ready, Err(e) => Payload::WriteFailed(e) });
-        proof { assert(transfer(old(self).state(),self.state(),self.visits@,self.payload@)); }
+        proof {
+            assert(transfer(old(self).state(),self.state(),self.visits@,self.payload@));
+            assert(advancing(self.origin(),self.state()) ==> advancing(old(self).state(),self.state()));
+        }
         r
     }
 }
@@ -886,9 +912,12 @@ spec fn metadata_run<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A:ex
     &&& keys == history::retained(run.before.0.image().len(),run.requests,run.terminal is Some)
     &&& run.after.0.image() == run.before.0.image()
     &&& loaded(run.before,run.after,run.retained,run.terminal)
+    &&& artifact::retains(&run.before.0.0,&run.after.0.0)
+    &&& run.before.1.reservations().is_prefix_of(run.after.1.reservations())
     &&& exists|data:FileImage<'a,C,V,Scoped<K>,A,P>|
         data.origin@ == run.before && data.size() == run.before.0.image().len() && data.policy == policy
         && #[trigger] observed_tables(data,run)
+    &&& admission_result(run.before.0.image(),|f| policy.accepts(f),run.terminal,run.observed)
     &&& !(run.terminal matches Some((_,None)))
     &&& artifact::readable(run.before.0.0,run.after.0.0) && artifact::reserved(run.before.1,run.after.1)
         ==> run.terminal is None ||
@@ -904,7 +933,6 @@ spec fn observed_tables<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A
     let expected = table_driver::admission(Initial { data }).0;
     &&& table_driver::refines(expected,run.observed,run.requests,run.terminal,|e| wire::read_failure(e))
     &&& run.version == table_driver::policy_visit(Initial { data },run.requests,run.terminal)
-    &&& admission_result(data,run.terminal,run.observed)
 }
 
 // Cache borrows expire before payload I/O. Bind their table values, the
@@ -917,6 +945,7 @@ spec fn selected<K:Kernel,A:exact::Allocator,F,B:Reservations>(
         source.admitted() && source.image() == before.image() && source.allocation == before.allocation
         && table_driver::map_ok(tables,|t| table_driver::table_values(t)) == observed
         && #[trigger] editor::plan(&source,name,tables) == planned
+        && (tables matches Ok(t) ==> t.eligible(&source,name) == planned.ok())
 }
 
 spec fn memory_run<'a,V:Views<'a>,P:Versions,K:Kernel,A:exact::Allocator>(
@@ -924,9 +953,9 @@ spec fn memory_run<'a,V:Views<'a>,P:Versions,K:Kernel,A:exact::Allocator>(
 ) -> bool {
     input matches Some(Artifact::Bytes(bytes)) && {
         &&& run.version == version_visit(bytes@,policy,run.request.1,None)
+        &&& admission_result(bytes@,|f| policy.accepts(f),None,run.request.0)
         &&& exists|data:MemoryImage<'a,V,P>| data.image() == bytes@ && data.policy == policy
             && data.bytes.pointer() == V::destination(bytes)
-            && admission_result(data,None,run.request.0)
             && #[trigger] table_driver::admission(Initial { data }) == (run.request,run.version)
     }
 }
@@ -953,6 +982,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,K:
             && metadata_run::<C,V,K,A,P>(run,accept_additional_version)
             && selected(old(io),name@,run.observed,run.planned)
             && run.before == (Scoped(old(io).current().file.kernel),old(io).current().file.allocator)
+            && run.before.0.image() == old(io).image()
             && run.after == (Scoped(final(io).current().file.kernel),final(io).current().file.allocator)
             && editor::meaning(plan) == run.planned
         } else {
@@ -1053,7 +1083,7 @@ spec fn finished<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
         &&& after.file_ready()
         &&& artifact::retains(&before.current().file.kernel,&after.current().file.kernel)
         &&& after.entry@.0 matches Some(Admission::File(open,checked,gate))
-        && open == before.current().file.kernel && artifact::flag_event(open,checked,gate)
+        && open == before.current().file.kernel && artifact::flag_event(open,checked,gate) && artifact::retains(&open,&checked)
         && match gate {
             Err(e) => r == Err(Error::Native(e)) && after.entry@.1 is None
                 && after.image() == before.image() && after.visits() == before.visits()
@@ -1062,11 +1092,54 @@ spec fn finished<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
                 && metadata_run::<C,V,K,A,P>(run,policy)
                 && selected(before,name,run.observed,run.planned)
                 && run.before.0.0 == checked && run.before.1 == before.current().file.allocator
+                && run.before.0.image() == before.image()
                 && sections::edited(before,after,run.planned,r)
                 && (run.planned is Err ==> after.current().file.kernel == run.after.0.0 &&
                     after.current().file.allocator == run.after.1),
         }
     }
+}
+
+// The caller sees one interval of native replies, including the initial
+// flag check and the cache fill. Nothing assumes a plan was accepted.
+proof fn progress<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
+    K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations,P:Versions>(
+    before:&SectionEditor<'_,K,A,F,B>, after:&SectionEditor<'_,K,A,F,B>, name:Seq<u8>, policy:P, r:Result<bool,Error>,
+)
+    requires before.admitted(), before.visits().len() == 0,
+        finished::<C,V,K,A,F,B,P>(before,after,name,policy,r),
+        usize::MAX == u64::MAX, advancing(before.state(),after.state()),
+    ensures after.entry@.1 is Some, after.advancing(),
+        after.entry@.1 matches Some(Metadata::File(run)) ==> run.terminal is None,
+        ({
+            let (observed,planned) = match after.entry@.1.unwrap() {
+                Metadata::File(run) => (run.observed,run.planned),
+                Metadata::Memory(run,_) => (run.request.0,run.planned),
+            };
+            &&& admission_result(before.image(),|f| policy.accepts(f),None,observed)
+            &&& selected(before,name,observed,planned)
+            &&& match planned {
+                Err(e) => r == Err(e) && after.image() == before.image() && after.visits().len() == 0,
+                Ok(ranges) => {
+                    let vs = after.visits();
+                    &&& r == Ok(sections::any_approved(vs))
+                    &&& vs.len() == ranges.len() && sections::follows(vs,ranges)
+                    &&& sections::edit_image(before.image(),after.image(),vs,vs.len() as int)
+                },
+            }
+        }),
+{
+    if let Admission::File(open,checked,gate) = after.entry@.0.unwrap() {
+        if gate is Err {
+            artifact::mode_progress(open,checked,gate);
+        }
+        let run = after.entry@.1.unwrap()->File_0;
+        if run.terminal is Some {
+            assert(artifact::readable(checked,run.after.0.0));
+            assert(artifact::reserved(run.before.1,run.after.1));
+        }
+    }
+    assert(after.advancing());
 }
 
 fn edit_elf_sections_with_versions<V:for<'a> Views<'a>,

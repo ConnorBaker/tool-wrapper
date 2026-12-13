@@ -116,10 +116,6 @@ impl<T> ReadError<T> for Result<T, Error> {
     }
 }
 
-pub(super) open spec fn as_option<T, E>(r: Result<T, E>) -> Option<T> {
-    match r { Ok(value) => Some(value), Err(_) => None }
-}
-
 fn some<T>(value: T) -> (r: Option<T>) ensures r == Some(value) { Some(value) }
 
 // The native POD bridge supplies typed values at these exact wire offsets.
@@ -127,6 +123,11 @@ fn some<T>(value: T) -> (r: Option<T>) ensures r == Some(value) { Some(value) }
 pub(super) trait ImageData: Copy {
     spec fn size(self) -> u64;
     spec fn image(self) -> Seq<u8>;
+}
+
+impl ImageData for &Seq<u8> {
+    open spec fn size(self) -> u64 { self.len() as u64 }
+    open spec fn image(self) -> Seq<u8> { *self }
 }
 
 pub(super) open spec fn available<R: ImageData>(data: R, at: u64, len: u64) -> bool {
@@ -478,7 +479,7 @@ impl WireRow {
         requires old(state).terminal() is None, Slices::ready(*data,old(state)),
         ensures finished(data, match elf_wire_rows::file_range(self.0@) {
             None => { let nothing:&[u8] = &[]; Some(nothing@) },
-            Some((at, len)) => as_option(byte_reply(*data,at,len)),
+            Some((at, len)) => byte_reply(*data,at,len).ok(),
         }, map_ok(r, |bytes:&[u8]| bytes@), maybe(elf_wire_rows::file_range(self.0@)), old(state), final(state)),
     {
         broadcast use append_empty;
@@ -609,7 +610,7 @@ pub(super) proof fn structural_trace<'a,R:Slices<'a>>(s: &WireTables<R>, h: Decl
 
 // The physical shape accepted by the metadata reader. Counts and indices
 // use object's extended numbering. Payload isolation belongs to the planner.
-pub(super) closed spec fn valid<R:ImageData>(h:Header, data:R, header_size:u64) -> bool {
+pub(super) closed spec fn valid(h:Header, data:&Seq<u8>, header_size:u64) -> bool {
     let image = data.image();
     let n = h.section_count(data)->Some_0;
     let i = h.name_index(data)->Some_0;
@@ -633,9 +634,9 @@ pub(super) proof fn inspection_law<'a,R:Slices<'a>>(s:&WireTables<R>, shape:Decl
         shape.direct_sections == s.header.e_shnum, shape.section_offset == s.header.e_shoff,
         shape.program_offset == s.header.e_phoff, shape.program_stride == s.header.e_phentsize,
     ensures table_driver::inspection(s,shape,seq![(0u64,64u64)]).0.is_ok()
-        == valid(s.header,s.data,shape.header_size),
+        == valid(s.header,&s.data.image(),shape.header_size),
         table_driver::inspection(s,shape,seq![(0u64,64u64)]).0 matches Ok(t) ==>
-            t.0.header_size == shape.header_size && from_image(s.header,s.data,t),
+            t.0.header_size == shape.header_size && from_image(s.header,&s.data.image(),t),
 {
     let h = s.header;
     let image = s.data.image();
@@ -650,7 +651,7 @@ pub(super) proof fn inspection_law<'a,R:Slices<'a>>(s:&WireTables<R>, shape:Decl
     }
 }
 
-pub(super) closed spec fn from_image<R: ImageData>(header: Header, data: R, t: TableValues<WireRow>) -> bool {
+pub(super) closed spec fn from_image(header: Header, data: &Seq<u8>, t: TableValues<WireRow>) -> bool {
     let (headers, rows, names) = t;
     let (offset, len) = headers.section_headers;
     let index = header.name_index(data)->Some_0 as int;
@@ -669,11 +670,11 @@ pub(super) closed spec fn from_image<R: ImageData>(header: Header, data: R, t: T
     &&& names.len() == size && located(image, at as int, names)
 }
 
-proof fn admitted_name<'a, R: Slices<'a>>(image: Seq<u8>, header: Header, data: R, t: Tables<'a, WireRow>, i: int)
-    requires image == data.image(), from_image(header, data, table_driver::table_values(t)),
+proof fn admitted_name(image: Seq<u8>, header: Header, t: Tables<'_, WireRow>, i: int)
+    requires from_image(header, &image, table_driver::table_values(t)),
         0 <= i < t.rows.len(),
     ensures ({
-        let index = header.name_index(data)->Some_0 as int;
+        let index = header.name_index(&image)->Some_0 as int;
         let table_at = elf_wire_rows::file_range(t.rows@[index].0@)->Some_0.0;
         let start = table_at + elf_wire_rows::name_index(t.rows@[i].0@);
         match elf_wire_rows::observation(t.rows@[i].0@, t.names@) {
@@ -682,7 +683,7 @@ proof fn admitted_name<'a, R: Slices<'a>>(image: Seq<u8>, header: Header, data: 
         }
     }),
 {
-    let index = header.name_index(data)->Some_0 as int;
+    let index = header.name_index(&image)->Some_0 as int;
     let table_at = elf_wire_rows::file_range(t.rows@[index].0@)->Some_0.0;
     elf_wire_rows::name_origin(image, header.e_shoff, i, table_at, t.names@);
 }

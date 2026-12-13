@@ -229,8 +229,14 @@ finite tree and can leave a partial tree on failure.
   make admission impossible and fails this proof. [Indexing](../proof/slice.rs)
   keeps the original input or [cache](../proof/once/index.rs) allocation.
   [Kani](../proof/object_elf.rs) checks equal bytes at distinct offsets.
-  The [plan](../src/artifact/elf.rs) isolates selected ranges before
-  [callbacks](../proof/elf_callbacks.rs) see original bytes in table order.
+
+- **ELF edits.** A [plan](../src/artifact/elf.rs) exists exactly when the
+  declarations are valid, storage suffices and selected regions are isolated.
+  From the first flag check, [progress](../proof/elf_wire_admission.rs)
+  follows from [native replies](io-model.md#artifact-source-offsets). Rejected
+  plans leave the image intact. Every [selected occurrence](../src/artifact/sections.rs)
+  reaches its callback in order with [original bytes](../proof/elf_callbacks.rs).
+  Skipping an empty match or swallowing a write error breaks the proof.
 
 - **Byte search.** The [pinned loops](../nix/memchr-search.nix) return
   the first matching index or no match. The [proof](../proof/archive_search.rs)

@@ -149,40 +149,86 @@ verus! {
         forall|i:int| 0 <= i < regions.len() ==> !(#[trigger] regions[i]).edit
     }
 
-    spec fn record<S: Source>(source: &S, regions: Seq<Region>, range: Extent, edit: bool)
-        -> Result<Seq<Region>,S::Error>
-    {
+    type Declaration = Result<Option<Region>,Fault>;
+
+    spec fn region(size:nat, range:Extent, edit:bool) -> Declaration {
         let (start,len) = range;
-        if start as int + len > source.image().len() { Err(S::diagnostic(Fault::Malformed)) }
-        else if len == 0 && !edit { Ok(regions) }
-        else if regions.len() >= source.budget::<Region>() || edit && selection(regions).len() >= source.budget::<Extent>() {
-            Err(S::allocation_error())
-        } else { Ok(regions.push(Region { start, end: (start + len) as u64, edit })) }
+        if start + len > size { Err(Fault::Malformed) }
+        else if len == 0 && !edit { Ok(None) }
+        else { Ok(Some(Region {start,end:(start + len) as u64,edit})) }
     }
 
-    spec fn start<S: Source>(source: &S, h: Headers) -> Result<Seq<Region>,S::Error> {
-        if h.size != source.image().len() { Err(S::diagnostic(Fault::Malformed)) } else {
-            let head = record(source,Seq::empty(),(0u64,h.header_size),false);
-            let sections = then(head,|rs| record(source,rs,h.section_headers,false));
-            then(sections,|rs| record(source,rs,h.program_headers,false))
+    // The two budgets describe successful reservations in the two vectors.
+    spec fn retain<S:Source>(source:&S, regions:Seq<Region>, next:Declaration) -> Result<Seq<Region>,S::Error> {
+        match next {
+            Err(e) => Err(S::diagnostic(e)),
+            Ok(None) => Ok(regions),
+            Ok(Some(r)) => if regions.len() >= source.budget::<Region>()
+                || r.edit && selection(regions).len() >= source.budget::<Extent>() {
+                Err(S::allocation_error())
+            } else { Ok(regions.push(r)) },
         }
+    }
+
+    spec fn prefix<S:Source>(source:&S, declarations:Seq<Declaration>, n:nat)
+        -> Result<Seq<Region>,S::Error>
+        decreases n,
+    {
+        if n == 0 { Ok(Seq::empty()) }
+        else { then(prefix(source,declarations,(n-1) as nat), |rs| retain(source,rs,declarations[n-1])) }
+    }
+
+    spec fn layout(ds:Seq<Declaration>) -> Seq<Region> { ds.filter_map(|d:Declaration| d.unwrap_or(None)) }
+
+    spec fn fits_storage<S:Source>(source:&S, ds:Seq<Declaration>) -> bool {
+        &&& forall|i:int| 0 <= i < ds.len() ==> (#[trigger] ds[i]) is Ok
+        &&& layout(ds).len() <= source.budget::<Region>()
+        &&& selection(layout(ds)).len() <= source.budget::<Extent>()
+    }
+
+    // Short-circuiting at the first failed declaration preserves exactly the
+    // layouts that fit, in declaration order.
+    proof fn prefix_law<S:Source>(source:&S, ds:Seq<Declaration>, n:nat)
+        requires n <= ds.len(),
+        ensures prefix(source,ds,n).is_ok() == fits_storage(source,ds.take(n as int)),
+            prefix(source,ds,n) matches Ok(rs) ==> rs == layout(ds.take(n as int)),
+        decreases n,
+    {
+        if n == 0 { return; }
+        let i = n-1;
+        prefix_law(source,ds,i as nat);
+        ds.lemma_filter_map_take_succ(|d:Declaration| d.unwrap_or(None),i);
+        let before = layout(ds.take(i));
+        let after = layout(ds.take(n as int));
+        if ds[i].unwrap_or(None) is Some {
+            after.lemma_filter_map_take_succ(|r| take_region(r),before.len() as int);
+            assert(after.take(before.len() as int) =~= before);
+            assert(after.take(after.len() as int) =~= after);
+        }
+        assert((forall|j:int| 0 <= j < n ==> (#[trigger] ds.take(n as int)[j]) is Ok)
+            == ((forall|j:int| 0 <= j < i ==> (#[trigger] ds.take(i)[j]) is Ok) && ds[i] is Ok));
     }
 
     impl<R: ObjectRow> Tables<'_, R> {
-        spec fn collect<S: Source>(&self, source: &S, target: Seq<u8>, n: nat) -> Result<Seq<Region>,S::Error>
-            decreases n,
-        {
-            if n == 0 { start(source,self.headers) }
-            else { then(self.collect(source,target,(n-1) as nat),|rs|
-                match self.rows@[n-1].observation(self.names@) {
-                    Err(()) => Err(S::diagnostic(Fault::Malformed)),
+        spec fn declarations(&self, target:Seq<u8>) -> Seq<Declaration> {
+            let h = self.headers;
+            let size = h.size as nat;
+            seq![region(size,(0u64,h.header_size),false),region(size,h.section_headers,false),
+                region(size,h.program_headers,false)] + self.rows@.map_values(|row:R|
+                match row.observation(self.names@) {
+                    Err(()) => Err(Fault::Malformed),
                     Ok(Some((name,Some(range),compressed))) =>
-                        if name == target && compressed { Err(S::diagnostic(Fault::Compressed)) }
-                        else { record(source,rs,range,name == target) },
-                    _ => Ok(rs),
+                        if name == target && compressed { Err(Fault::Compressed) }
+                        else { region(size,range,name == target) },
+                    _ => Ok(None),
                 })
-            }
         }
+
+        spec fn collect<S: Source>(&self, source:&S, target:Seq<u8>, n:nat) -> Result<Seq<Region>,S::Error> {
+            if self.headers.size != source.image().len() { Err(S::diagnostic(Fault::Malformed)) }
+            else { prefix(source,self.declarations(target),n+3) }
+        }
+
         proof fn first_error<S: Source>(&self, source: &S, target: Seq<u8>, first: nat, last: nat)
             requires first <= last <= self.rows.len(),
             ensures self.collect(source,target,first) matches Err(e) ==> self.collect(source,target,last) == Err(e),
@@ -194,6 +240,21 @@ verus! {
         pub(super) closed spec fn plan<S: Source>(&self, source: &S, target: Seq<u8>) -> Result<Seq<Extent>, S::Error> {
             then(self.collect(source,target,self.rows.len() as nat), |regions: Seq<Region>|
                 if isolated(regions) { Ok(selection(regions)) } else { Err(S::diagnostic(Fault::Malformed)) })
+        }
+
+        pub(super) closed spec fn eligible<S:Source>(&self, source:&S, target:Seq<u8>) -> Option<Seq<Extent>> {
+            let ds = self.declarations(target);
+            if self.headers.size == source.image().len() && fits_storage(source,ds) && isolated(layout(ds)) {
+                Some(selection(layout(ds)))
+            } else { None }
+        }
+
+        proof fn plan_law<S:Source>(&self, source:&S, target:Seq<u8>)
+            ensures self.eligible(source,target) == self.plan(source,target).ok(),
+        {
+            let ds = self.declarations(target);
+            prefix_law(source,ds,ds.len());
+            assert(ds.take(ds.len() as int) =~= ds);
         }
     }
 
@@ -239,7 +300,7 @@ verus! {
     requires source.ready(), old(targets)@ == selection(old(regions)@), fits(old(targets)@,source.image().len()),
         old(targets).len() == 0 ==> unselected(old(regions)@),
         forall|i:int| 0 <= i < old(regions).len() ==> (#[trigger] old(regions)@[i]).start <= old(regions)@[i].end,
-    ensures match record(source,old(regions)@,(offset,size),edit) {
+    ensures match retain(source,old(regions)@,region(source.image().len(),(offset,size),edit)) {
         Err(e) => r == Err(e),
         Ok(planned) => r is Ok && planned == final(regions)@ && final(targets)@ == selection(planned) &&
             fits(final(targets)@,source.image().len()) &&
@@ -281,6 +342,7 @@ fn append<S: Source>(
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires source.ready(),
     ensures meaning(r) == plan(source,target@,admitted),
+        admitted matches Ok(t) ==> t.eligible(source,target@) == meaning(r).ok(),
         r matches Ok(p) ==> fits(p@,source.image().len()) && disjoint(p@),
 ))]
 pub(super) fn prepare<S: Source, R: ObjectRow>(
@@ -288,6 +350,7 @@ pub(super) fn prepare<S: Source, R: ObjectRow>(
     target: &[u8],
     admitted: Result<Tables<'_, R>, S::Error>,
 ) -> Result<Plan, S::Error> {
+    proof! { if let Ok(t) = &admitted { t.plan_law(source,target@); } }
     project(source, target, admitted?)
 }
 
@@ -304,7 +367,10 @@ pub(super) fn project<S: Source, R: ObjectRow>(
     let h = table.headers;
     let mut regions = Vec::new();
     let mut targets = Vec::new();
-    proof! { table.first_error(source,target@,0,table.rows.len() as nat); }
+    proof! {
+        table.first_error(source,target@,0,table.rows.len() as nat);
+        reveal_with_fuel(prefix,4);
+    }
     if h.size != source.size() {
         return Err(source.error(Fault::Malformed));
     }
