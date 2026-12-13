@@ -243,12 +243,8 @@ On success it syncs the file, rechecks its name against the opened identity,
 then opens the destination parent. The final destination lookup, rename into
 that basename and directory sync all use that parent descriptor.
 
-| Last observation | What this invocation established |
-| --- | --- |
-| Failure before rename | `NotPublished` records the refusal or the operation and cause. |
-| Rename failed, even with `EEXIST` | `PublicationUnknown` allows installation or no installation. |
-| Rename succeeded, directory sync failed | `PublishedDurabilityUnknown` confirms installation. |
-| Both succeeded | `PublishedDurably` or `Ok(())` under the storage contract. |
+The [publication result](design.md#deriving-staged-publication) records
+whether rename was attempted, acknowledged and made durable.
 
 [Descriptor retirement](../proof/native_publication_io.rs)
 releases the parent and then the staged file, if acquired.
@@ -485,9 +481,4 @@ paths require any necessary allocations, lock acquisitions, callbacks and
 destructors to finish. Unbounded retries need an eventual reply other than the
 retried error.
 
-Kani checks [bounded cases](../nix/kani-cases.json) with the
-selected models. The [lifecycle](../nix/tests/process_lifecycle.py),
-[descriptor](../nix/tests/descriptor_effects.py) and
-[publication](../nix/tests/producer_effects.py) fixtures test actual Linux
-behavior on the machine running them. These checks leave kernel, filesystem
-and vendor assumptions external.
+See [verification methods and checks](verification.md#choice-of-verifier).

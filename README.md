@@ -10,15 +10,11 @@ wrap any tool that fits the adjacent-executable layout.
 Run `nix build` to build the generic `tool-wrapper` shim as a static musl
 executable on aarch64 or x86-64 Linux.
 
-Use `nix develop` for the Rust toolchain and Git hooks, `nix fmt` for Nix
-and Rust formatting, and `nix flake check` for Nix lints, wrapper tests,
-Clippy across all feature configurations, rustdoc with warnings denied,
-Verus proofs, and Kani model checking of Linux wait-status decoding,
-signal setup, receipt and restoration, wrapper exit behavior, command and response-file ownership,
-file coordinates, and selected operations in the pinned `object` and `rustix` crates.
-The [domain laws](./docs/design.md#domain-laws) define the observations a caller can rely on. The [verification inventory](./docs/verification.md#work-status-and-next-steps) links those laws to production code, proof obligations and native evidence.
-The Rust check requires public API docs, including error and panic contracts,
-and checks for unused dependencies on the library target.
+Use `nix develop` for the Rust toolchain and Git hooks, `nix fmt` for
+formatting and `nix flake check` for the [checks](docs/verification.md#choice-of-verifier).
+The [domain laws](docs/design.md#domain-laws) describe what callers can
+observe. The [verification inventory](docs/verification.md#work-status-and-next-steps)
+links each law to the code and records outstanding obligations.
 
 ## Wrap an executable
 

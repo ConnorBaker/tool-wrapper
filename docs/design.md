@@ -364,8 +364,8 @@ staged cleanup. It skips direct unlink and staged rename.
 [GeneratedFile](../src/files/direct.rs) records absence or a singly linked
 regular file before production. For `edit_output`, relative names use the
 command's working directory. Require a new or changed version and an opened
-file matching it. Successful editing also requires a successful close. A
-close failure leaves the path in place.
+file matching it. After a successful edit, an interrupted close counts as
+release. Other close errors leave the path in place and return `CloseFailed`.
 
 On editor error, keep the descriptor open through cleanup. Unlink only after
 a fresh lookup identifies the same singly linked regular file. This needs a
@@ -383,17 +383,19 @@ parent stable. Sync the edited file and recheck its identity. Check the
 destination relative to the same open directory used for rename and the
 final sync.
 
-| Last observation | What the caller knows |
-| --- | --- |
-| Failure before rename | `NotPublished` with the reason |
-| Rename reported an error | `PublicationUnknown`. Installation is possible |
-| Rename succeeded and directory sync failed | `PublishedDurabilityUnknown` |
-| Both syncs and rename succeeded | The file was installed durably |
+Read `PublishReport.outcome` first. `PendingOutput::publish` skips the
+producer step and returns `Ok(())` on durable installation.
 
-A later publisher may supersede the installation. The report preserves the
-failed operation and cause. Staging cleanup has a separate result. Before
-reservation succeeds there is no owner. Otherwise report the removal attempt
-even if the producer or publication failed.
+| Outcome | What the caller knows |
+| --- | --- |
+| `Ok(ProducerReturned(report))` | Publication skipped. Inspect the command and signal restoration results. |
+| `Err(NotPublished(cause))` | This invocation stopped before rename. |
+| `Err(PublicationUnknown(error))` | Rename reported failure. Installation is possible, even on `EEXIST`. |
+| `Err(PublishedDurabilityUnknown(error))` | Rename succeeded and directory sync failed. |
+| `Ok(PublishedDurably)` | File and directory sync succeeded. A later writer can still replace the file. |
+
+Check `cleanup` separately. Once reservation succeeds, report the staging
+removal attempt even if production or publication failed.
 
 ## Adjacent installation
 

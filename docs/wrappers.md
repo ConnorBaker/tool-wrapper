@@ -47,7 +47,7 @@ Choose the launch and editing APIs according to the tool's policy.
 | Supply rewritten inputs | Stage bytes with `InputFiles::stage`, attach the descriptors to the argument list with `PreparedArgs`, then launch. See the [staged input example](../examples/stage-input.rs). |
 | Rewrite a regular input or fresh output | `InputFiles::stage_rewrite` and `GeneratedFile::rewrite_text` accept editors that return `Ok(None)` to keep the bytes, `Ok(Some(bytes))` to replace them, or an error. [`GeneratedFile::edit`](../src/files.rs) documents cleanup after a failed output edit. |
 | Fill an input after inspecting the arguments | Call `InputFiles::reserve` for a path and a file handle. Fill the file through the handle before launch. |
-| Capture seekable output | Pass a clone of `files::anonymous_file` to `Command::stdout` and read the original handle after the child exits. |
+| Capture seekable output | Pass a clone of the file from `files::anonymous_file` to `Command::stdout`. After the child exits, rewind the original before reading. |
 | Normalize a generated file | Call `Tool::edit_output` with the command, expected output, and a callback. See the [archive example](../examples/normalize-ar.rs). |
 | Publish a fresh artifact atomically | Enable the `publish` feature and call `Tool::publish_output`. See the [atomic copy example](../examples/publish-output.rs). |
 | Normalize bytes returned by a compiler or linker API | Wrap the returned buffer in `Artifact::Bytes` and pass it to a format-specific helper. See the [artifact API](../src/artifact.rs). |
@@ -188,16 +188,10 @@ An existing regular destination allows replacement in rename order.
 The wrapper edits and syncs the file, renames it, then syncs the parent
 through the same directory descriptor used for rename.
 
-| Outcome | What the caller knows |
-| --- | --- |
-| `ProducerReturned(report)` | Publication was skipped. Inspect the command and restoration results. |
-| `NotPublished(cause)` | This invocation did not install the file. |
-| `PublicationUnknown(error)` | Rename failed. Check the destination before retrying. |
-| `PublishedDurabilityUnknown(error)` | Rename succeeded and directory sync failed. |
-| `PublishedDurably` | File and parent sync succeeded under the storage contract. |
-
-Check `cleanup` separately. Staging removal can fail after successful
-publication. Recovery by pathname assumes a durably linked parent.
+Read [the outcome](design.md#deriving-staged-publication) before retrying.
+Even `EEXIST` from rename leaves installation uncertain. Check the
+destination and inspect `cleanup` separately. Recovery by pathname
+assumes a durably linked parent.
 [Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html) · [Linux fsync](https://man7.org/linux/man-pages/man2/fsync.2.html)
 
 The [copy example](../examples/publish-output.rs) can publish a normalized GNU

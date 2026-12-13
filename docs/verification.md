@@ -100,20 +100,12 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
   withholds the callback. Output APIs return launch failures without issuing
   the CLI launch diagnostic.
 
-### Lifecycle proof boundary
-
-Supervision needs a single-threaded caller that owns reaping and blocked
-`SIGCHLD` consumption. Other children can lose notifications and still
-need reaping. Group delivery acts on current membership. Descendants may
-outlive the direct child. Unblocking a pending signal during restoration
-can prevent the wrapper from returning.
-
-The [wake proof](../src/process/wake.rs) covers coalesced notifications.
-It assumes eventual waitability and notification, fair service, returning
-effects and resumption after stops. [Wait](../proof/native_wait.rs) and
-[receive](../proof/native_delivery.rs) retries need an eventual reply other
-than `EINTR` on each retry stream. A hard error can end the wait without a
-status. No deadline follows.
+- **Progress.** Under the [caller requirements](wrappers.md#before-supervising)
+  and [progress conditions](io-model.md#wait-and-delivery-effects), the
+  [wake proof](../src/process/wake.rs) covers coalesced notifications.
+  [Wait](../proof/native_wait.rs) and [receive](../proof/native_delivery.rs)
+  retries need an eventual reply other than `EINTR`. A hard error can end
+  supervision without a status.
 
 ### Strong owner lifetime
 
@@ -184,10 +176,9 @@ hooks must preserve any binding the application relies on.
   create-only or replacement. [Publication](../proof/public_publication.rs)
   checks the editor reply, file sync, rename and directory sync against
   [native calls](../proof/native_publication_io.rs). The
-  [outcome law](../src/output/publication.rs) distinguishes no installation,
-  an uncertain rename, visible installation with uncertain durability,
-  and durable installation. Cleanup has its own result. A rename error
-  cannot establish that the old entry remains.
+  [outcome law](../src/output/publication.rs) preserves what each
+  [result](design.md#deriving-staged-publication) establishes. A rename
+  error cannot establish that the old entry remains.
 
 - **Scratch.** [Acquisition](../proof/scratch_acquire.rs) ties the directory,
   lock, owner and marker to one candidate. Unmarked contents prevent
