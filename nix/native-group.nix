@@ -7,27 +7,45 @@
 runCommand "linux-launch-group" { } ''
   mkdir -p "$out"
   app=${../src/process.rs}
-  sed -n '/^    fn supervise_command(/,/^    }/p' "$app" > "$TMPDIR/entry"
-  grep -Fxq '        launch::run(' "$TMPDIR/entry"
-  grep -Fxq '            &mut LinuxLaunch { saved: None },' "$TMPDIR/entry"
+  sed -n '/^impl launch::Parent for LinuxLaunch/,/^}/p' "$app" > "$TMPDIR/parent"
   sed -n '/^impl group::Terminal for LinuxLaunch/,/^}/p' "$app" > "$TMPDIR/probes"
-  group_body() {
-    {
-      echo '{'
-      sed -n "/^    fn $1(/,/^    }/p" "$TMPDIR/probes" | sed '1d;$d' | sed \
-        -e 's/OpenOptions::new()/Options::new(\&self.0)/' \
-        -e 's/libc::O_NOCTTY/O_NOCTTY/' \
-        -e 's/unsafe { libc::getpgrp() }/getpgrp(\&self.0)/' \
-        -e 's/tcgetpgrp(tty).ok().map(Pid::as_raw_pid)/tcgetpgrp(\&self.0, Probe::Opened(tty)).ok()/' \
-        -e 's/tcgetpgrp(io::\(stdin\|stdout\|stderr\)())/tcgetpgrp(\&self.0, Probe::Standard(\1()))/'
-      echo '}'
-    } > "$out/$1.rs"
+
+  # The observation proof substitutes these calls, so bind every omitted body.
+  check_adapter() {
+    sed -n "/^    fn $2(/,/^    }$/p" "$TMPDIR/$1" |
+      sed '/^ *\/\//d' > "$TMPDIR/adapter"
+    cmp -s "$TMPDIR/adapter" - || { echo "unexpected group adapter: $2" >&2; exit 1; }
   }
-  for method in open_tty process_group foreground_group terminal_stream; do group_body "$method"; done
-  grep -Fxq '            .read(true)' "$out/open_tty.rs"
-  grep -Fxq '            .custom_flags(O_NOCTTY)' "$out/open_tty.rs"
-  grep -Fxq '            .open("/dev/tty")' "$out/open_tty.rs"
-  sed 's/\&self.0/io/g' "$out/terminal_stream.rs" > "$out/observe-stream.rs"
+  check_adapter parent select_group <<'RS'
+      fn select_group(&mut self) -> group::Group {
+          group::choose(self)
+      }
+  RS
+  check_adapter probes open_tty <<'RS'
+      fn open_tty(&self) -> Option<File> {
+          OpenOptions::new()
+              .read(true)
+              .custom_flags(libc::O_NOCTTY)
+              .open("/dev/tty")
+              .ok()
+      }
+  RS
+  check_adapter probes process_group <<'RS'
+      fn process_group(&self) -> i32 {
+          unsafe { libc::getpgrp() }
+      }
+  RS
+  check_adapter probes foreground_group <<'RS'
+      fn foreground_group(&self, tty: File) -> Option<i32> {
+          tcgetpgrp(tty).ok().map(Pid::as_raw_pid)
+      }
+  RS
+  {
+    echo '{'
+    sed -n '/^    fn terminal_stream(/,/^    }$/p' "$TMPDIR/probes" | sed '1d;$d' | sed \
+      's/tcgetpgrp(io::\(stdin\|stdout\|stderr\)())/tcgetpgrp(io, Probe::Standard(\1()))/'
+    echo '}'
+  } > "$out/observe-stream.rs"
   {
     echo '{'
     sed -n '/^pub(super) fn choose</,/^}/p' ${../src/process/group.rs} | sed '1d;$d' | sed \
@@ -51,12 +69,10 @@ runCommand "linux-launch-group" { } ''
 
   {
     echo '{'
-    sed -n '/^impl launch::Parent for LinuxLaunch/,/^}/p' "$app" | \
-      sed -n '/^    fn configure(/,/^    }/p' | sed '1d;$d' | \
+    sed -n '/^    fn configure(/,/^    }/p' "$TMPDIR/parent" | sed '1d;$d' | \
       sed 's/command.process_group(/process_group(command, /'
     echo '}'
   } > "$out/configure.rs"
-  grep -Fxq '        group::choose(self)' "$app"
 
   cd ${rustLibSrc}/std/src
   test "$(sed -n '263p' os/unix/process.rs)" = '        self.as_inner_mut().pgroup(pgroup);'
@@ -127,13 +143,22 @@ runCommand "linux-launch-group" { } ''
   d0ce6571f20a29597adc663d65ed563a329d4d705c02251ff249dcd818510482  src/x86_64/ioctl.rs
   HASHES
   abi=src/${stdenv.hostPlatform.parsed.cpu.name}
+  # The wrapper passes libc's flag into std, while the model reads linux-raw-sys.
+  libc=${vendor}/libc-0.2.191/src/unix/linux_like/linux
+  for cpu in aarch64 x86_64; do
+    noctty=$(sed -n 's/^pub const O_NOCTTY: u32 = \([0-9]*\);$/\1/p' "src/$cpu/general.rs")
+    test -n "$noctty"
+    for variant in gnu musl; do
+      grep -Fxq "pub const O_NOCTTY: c_int = $noctty;" "$libc/$variant/b64/$cpu/mod.rs"
+    done
+  done
   sed -n 's/^pub const \(O_ACCMODE\|O_CLOEXEC\|O_NOCTTY\|O_RDONLY\|TIOCGPGRP\): u32 = \(.*\);/const \1: i32 = \2;/p' \
     "$abi/general.rs" "$abi/ioctl.rs" > "$out/constants.rs"
   sed -n 's/^pub const EOPNOTSUPP: u32 = \(.*\);/const OPNOTSUPP: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"
   sed -n 's/^pub const EINVAL: u32 = \(.*\);/pub(super) const EINVAL: i32 = \1;/p' "$abi/errno.rs" >> "$out/constants.rs"
   sed -n 's/^pub const __NR_ioctl: u32 = \(.*\);/const IOCTL_ARM: u32 = \1;/p' src/aarch64/general.rs >> "$out/constants.rs"
   sed -n 's/^pub const __NR_ioctl: u32 = \(.*\);/const IOCTL_X86: u32 = \1;/p' src/x86_64/general.rs >> "$out/constants.rs"
-  for file in open_tty process_group foreground_group terminal_stream configure set-group child streams open raw-ioctl ioctl constants observe-choice observe-open observe-stream; do
+  for file in configure set-group child streams open raw-ioctl ioctl constants observe-choice observe-open observe-stream; do
     test -s "$out/$file.rs"
   done
 ''

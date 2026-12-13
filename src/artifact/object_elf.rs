@@ -18,7 +18,6 @@ mod kani_proofs;
 // These object APIs request at most the file header, section zero, the complete
 // section header table and the section-name table. Returning a slice
 // already stored in a cell lets object borrow it through later reads.
-#[derive(Default)]
 pub(super) struct Cache {
     blocks: [OnceCell<(u64, Vec<u8>)>; metadata_cache::SLOTS],
     read_error: Cell<Option<io::Error>>,
@@ -31,6 +30,13 @@ struct Metadata<'a, 'file> {
 }
 
 impl Cache {
+    pub(super) const fn new() -> Self {
+        Self {
+            blocks: [const { OnceCell::new() }; metadata_cache::SLOTS],
+            read_error: Cell::new(None),
+        }
+    }
+
     fn result<T>(&self, parsed: object::read::Result<T>) -> io::Result<T> {
         self.finish(parsed, malformed_elf)
     }

@@ -484,6 +484,27 @@ with later text. An unblocked default `SIGPIPE` on a broken pipe can
 [end execution](../proof/diagnostic_exit.rs) before a write returns, so
 subsequent cleanup and reporting need not happen.
 
+## Installer effects
+
+The [installation law](design.md#adjacent-installation) assumes a stable
+working directory and no outside changes to the program, source shim or
+private names. Bash evaluates the checked expansions, patterns and status
+tests with the [modeled utilities](production-connections.md#adjacent-installer).
+Other installers may compete to claim the hidden name. Claim is exclusive,
+and a failed claim supplies no authority to unlink a competing entry.
+
+| Operation | Effect used by the shell model |
+| --- | --- |
+| Allocate and capture | Any created file is private and has the generated name. A partial output or failed reply can leave the file behind. Only a complete name passes the guard. |
+| Copy, compare and file sync | The copy targets the private file. Even a successful copy may have wrong bytes. A successful comparison establishes equality to the stable shim. A successful file sync persists the verified contents and mode. |
+| Claim and unlink | A successful hard link retains the staged inode under the hidden name without replacement. Unlink affects only its named entry. Cleanup can fail or lose its reply. |
+| Directory sync and exchange | A successful sync persists the reached bindings. Exchange atomically swaps the public and hidden entries. An unsuccessful or lost reply may follow a completed exchange. |
+
+The [shell model](../nix/tests/installer-proof.py) checks the possible
+prefixes under these effects. The [utility checks](../nix/proof.nix) cover
+selected source branches. The remaining [installer obligation](verification.md#open-connections)
+is to establish these contracts for the other admitted Bash and utility paths.
+
 ## Connecting the model to Linux
 
 Verus checks the specified Rust paths and pinned source projections for all

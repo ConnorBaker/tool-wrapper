@@ -102,12 +102,25 @@ runCommand "tool-wrapper-native-invocation" { } ''
   fragment '/^pub fn caller_state()/,/^}$/p' |
     sed 's/INVOCATION\.load(Ordering::Relaxed)/word.load(permission)/' > "$out/load.rs"
 
-  # Keep the source operand and lower LP64 pointers and longs to their bits.
-  grep -Fxq '    unsafe { libc::fcntl(fd, command, argument) }' "$reader"
-  fragment '/^fn descriptor_control(/,/^}$/p' | sed -n \
-    's/let argument = \(.*\) as usize as \*mut libc::c_void;/\1 as u64/p' > "$out/gnu-fcntl-arg.rs"
-  fragment '/^fn descriptor_control(/,/^}$/p' | sed -n \
-    's/let argument = \(.*\) as libc::c_ulong;/\1 as u64/p' > "$out/musl-fcntl-arg.rs"
+  # The request proof lowers the operand to bits and replaces the call. The
+  # whole body must select that operand and return the result of one call.
+  sed -n '/^fn descriptor_control(/,/^}$/p' "$reader" |
+    sed '/^ *\/\//d' > "$TMPDIR/descriptor-control"
+  sed -e 's/ = .* as usize as \*mut libc::c_void;$/ = GNU_WORD;/' \
+      -e 's/ = .* as libc::c_ulong;$/ = MUSL_WORD;/' "$TMPDIR/descriptor-control" > "$TMPDIR/fcntl-shape"
+  cmp -s "$TMPDIR/fcntl-shape" - <<'RS' || { echo 'unexpected descriptor_control adapter' >&2; exit 1; }
+  fn descriptor_control(fd: i32, command: i32, value: i32) -> i32 {
+      #[cfg(target_env = "gnu")]
+      let argument = GNU_WORD;
+      #[cfg(not(target_env = "gnu"))]
+      let argument = MUSL_WORD;
+      unsafe { libc::fcntl(fd, command, argument) }
+  }
+  RS
+  sed -n \
+    's/let argument = \(.*\) as usize as \*mut libc::c_void;/\1 as u64/p' "$TMPDIR/descriptor-control" > "$out/gnu-fcntl-arg.rs"
+  sed -n \
+    's/let argument = \(.*\) as libc::c_ulong;/\1 as u64/p' "$TMPDIR/descriptor-control" > "$out/musl-fcntl-arg.rs"
   fragment '/^pub(super) fn descriptor_flags(/,/^}$/p' | sed \
     's/descriptor_control(/fcntl(kernel, /' > "$out/get.rs"
 

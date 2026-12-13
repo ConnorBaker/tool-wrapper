@@ -45,7 +45,7 @@ fn positioned_elf_metadata_checks_bounds_before_reading() {
         file: &handle,
         size,
     });
-    let cache = super::Cache::default();
+    let cache = super::Cache::new();
     let data = super::Metadata {
         file: &file,
         cache: &cache,
@@ -210,7 +210,7 @@ fn object_elf64_section_fields_match_wire_bytes() {
 #[kani::proof]
 #[kani::unwind(7)]
 fn native_metadata_cache_returns_and_clears_errno() {
-    let cache = super::Cache::default();
+    let cache = super::Cache::new();
     let start: u64 = kani::any();
     kani::assume(start <= u64::MAX - 8);
     let errno: i32 = kani::any();
@@ -363,7 +363,7 @@ fn object_elf64_resolves_extended_numbering() {
     let super::Artifact::Bytes(image) = &file else {
         unreachable!()
     };
-    let cache = super::Cache::default();
+    let cache = super::Cache::new();
     let data = super::Metadata {
         file: &file,
         cache: &cache,
@@ -453,7 +453,7 @@ fn object_elf64_table_extents_and_row_origins() {
     let super::Artifact::Bytes(image) = &file else {
         unreachable!()
     };
-    let cache = super::Cache::default();
+    let cache = super::Cache::new();
     let data = super::Metadata {
         file: &file,
         cache: &cache,
@@ -536,7 +536,7 @@ fn native_tables_and_rows_preserve_name_origin() {
 
     let origin = image.as_ptr();
     let file = super::Artifact::Bytes(&mut image);
-    let cache = super::Cache::default();
+    let cache = super::Cache::new();
     let native = super::tables(&file, &cache, |_| false);
     assert_eq!(native.is_ok(), terminated);
     if let Ok(table) = native {
@@ -564,7 +564,7 @@ fn object_elf64_header_identification_and_fields() {
     let original = bytes;
     let origin = bytes.as_ptr();
     let file = Artifact::Bytes(&mut bytes);
-    let cache = Cache::default();
+    let cache = Cache::new();
     let data = Metadata {
         file: &file,
         cache: &cache,
@@ -841,7 +841,7 @@ fn native_cache_step_retains_the_first_allocation() {
 #[kani::proof]
 #[kani::unwind(7)]
 fn native_cache_maps_absolute_file_coordinates() {
-    let cache = super::Cache::default();
+    let cache = super::Cache::new();
     let bytes = kani::arbitrary::any_vec_unbounded::<u8>();
     kani::assume(bytes.len() < (1usize << 47));
     let start: u64 = kani::any();
@@ -880,7 +880,7 @@ fn object_elf64_payload_reads_match_wire_extent() {
     let super::Artifact::Bytes(image) = &file else {
         unreachable!()
     };
-    let cache = super::Cache::default();
+    let cache = super::Cache::new();
     let data = super::Metadata {
         file: &file,
         cache: &cache,
@@ -955,7 +955,7 @@ fn native_tables_from_symbolic_sized_image() {
     }
     let origin = image.as_ptr();
     let size = image.len() as u64;
-    let cache = super::Cache::default();
+    let cache = super::Cache::new();
     let table = super::tables(&file, &cache, |header| header.version == 2).unwrap();
     assert_eq!(table.headers.size, size);
     assert_eq!(table.headers.header_size, 64);
@@ -1151,7 +1151,7 @@ fn file_backed_typed_elf_reads_share_a_positioned_cache() {
         file: &handle,
         size: u64::MAX,
     });
-    let cache = super::Cache::default();
+    let cache = super::Cache::new();
     let data = super::Metadata {
         file: &file,
         cache: &cache,

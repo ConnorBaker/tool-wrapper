@@ -19,6 +19,10 @@ runCommand "native-elf-editor" { } ''
     ' "$1"
   }
   wrap() { { echo '{'; cat; echo '}'; } > "$out/$1.rs"; }
+  expect_body() {
+    body "$1" "$2" "$3" > "$TMPDIR/adapter"
+    cmp -s "$TMPDIR/adapter" - || { echo "unexpected ELF adapter: $2" >&2; exit 1; }
+  }
   # Both Vec borrows expose the same storage and length. Vec indexing
   # forwards through Deref to the range implementation below.
   vec=${rustLibSrc}/alloc/src/vec/mod.rs
@@ -32,8 +36,32 @@ runCommand "native-elf-editor" { } ''
   body "$vec" '    pub const fn as_mut_slice(&mut self)' '    ' |
     grep -Fxq '            &mut *core::intrinsics::aggregate_raw_ptr::<*mut [T], _, _>(self.as_mut_ptr(), self.len)'
   cache=${../src/artifact/metadata_cache.rs}
-  body "$cache" "    fn empty<'a>()" '    ' | sed '1d;s/Slice::native(/C::observe(/' | wrap cache_empty
-  body "$cache" '    fn slice(block:' '    ' |
+  # The verified cache begins with fresh slots and no pending I/O error.
+  sed -n '/^impl Cache {$/,/^}$/p' "$reader" > "$TMPDIR/cache"
+  expect_body "$TMPDIR/cache" '    pub(super) const fn new() -> Self {' '    ' <<'RS'
+      pub(super) const fn new() -> Self {
+          Self {
+              blocks: [const { OnceCell::new() }; metadata_cache::SLOTS],
+              read_error: Cell::new(None),
+          }
+  RS
+  sed -n '/^impl Slot for std::cell::OnceCell</,/^}$/p' "$cache" > "$TMPDIR/slot"
+  # OnceCell permissions model these exact calls on the selected slot.
+  expect_body "$TMPDIR/slot" '    fn block(' '    ' <<'RS'
+      fn block(&self) -> Option<&(u64, Vec<u8>)> {
+          self.get()
+  RS
+  expect_body "$TMPDIR/slot" '    fn store(' '    ' <<'RS'
+      fn store(&self, block: (u64, Vec<u8>)) -> &(u64, Vec<u8>) {
+          self.get_or_init(|| block)
+  RS
+  # Observing a borrowed slice in the proof preserves the native borrow.
+  expect_body "$cache" '        pub(super) fn native(' '        ' <<'RS'
+          pub(super) fn native(bytes: &'a [u8]) -> Self {
+              Self { bytes }
+  RS
+  body "$TMPDIR/slot" "    fn empty<'a>()" '    ' | sed '1d;s/Slice::native(/C::observe(/' | wrap cache_empty
+  body "$TMPDIR/slot" '    fn slice(block:' '    ' |
     sed '1d;s/Slice::native(\&block.1\[range\])/slice_index::<C>(C::shared_vec(\&block.1),range).unwrap()/' | wrap cache_slice
 
   slice_index=${rustLibSrc}/core/src/slice/index.rs
@@ -150,7 +178,7 @@ runCommand "native-elf-editor" { } ''
     sed 's/elf::prepare(\&editor/editor::prepare(\&*io/' | wrap prepare
   sed -n '/) -> io::Result<bool> {$/,$p' "$TMPDIR/public" | sed '1d
     s/let mut editor = SectionEditor { output, update };/let editor = output;/
-    s/let cache = object_elf::Cache::default();/let (slots, cache) = cache::once::empty::<A::Placement>(verus_exec_expr!(Ghost(editor.image())));/
+    s/let cache = object_elf::Cache::new();/let (slots, cache) = cache::once::empty::<A::Placement>(verus_exec_expr!(Ghost(editor.image())));/
     s/let tables = object_elf::tables(editor.output, \&cache, accept_additional_version);/prepare_artifact::<cache::once::Indexed<A::Placement>,V,K,A,F,B,P>(editor, name, accept_additional_version, \&slots, cache)/
     /elf::prepare/d
     s/sections::edit(\&mut editor/sections::edit(editor/

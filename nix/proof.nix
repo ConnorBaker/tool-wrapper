@@ -405,7 +405,6 @@ let
   # The model changes only UnsafeCell access and passes tracked permissions.
   onceCell = pkgs.runCommand "rust-once-cell-branches" { } ''
     once=${rustLibSrc}/core/src/cell/once.rs
-    array=${rustLibSrc}/core/src/array/mod.rs
     mkdir -p "$out"
     block() { echo '{'; sed -n "$1" "$once"; echo '}'; }
     block '47p' | sed 's/OnceCell { inner: UnsafeCell::new(None) }/PCell::new(None)/' > "$out/fresh.inc"
@@ -418,8 +417,7 @@ let
     block '267,270p' | sed -e 's/self.get()/self.get(st)/' \
       -e 's/self.try_init(f)/self.try_init(f,want,st)/' > "$out/get_or_try_init.inc"
     block '320,325p' | sed 's/self.try_insert(val)/self.try_insert(val,st)/' > "$out/try_init.inc"
-    # Expand the pinned array Default to independently interpreted calls.
-    grep -Fq '[$t::default(), $($ts::default()),*]' "$array"
+    # The checked Cache constructor repeats the const initializer per slot.
     slots=$(sed -nE 's/^pub\(crate\) const SLOTS: usize = ([0-9]+);$/\1/p' ${../src/artifact/metadata_cache.rs})
     {
       echo '['

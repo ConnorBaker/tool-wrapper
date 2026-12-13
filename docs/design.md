@@ -412,8 +412,14 @@ private alias and syncs the directory. Exchange makes the shim public and
 moves the original entry to the hidden name. Success requires a final
 directory sync.
 
+A returning failure propagates the status of `mktemp` or the final directory
+sync when one of those commands fails. The other refusal and failure paths
+return 1. The preflight checks report their own diagnostic. Utility failures
+can leave diagnostics from the utilities themselves.
+
 A helper can lose its reply after performing the operation. Once exchange
 has been attempted the hidden name may hold the only original, so cleanup
 must leave it alone. Failure can leave temporary names or an installed pair
-with uncertain durability. This assumes stable bindings and contents, atomic
-claim and exchange, and storage that honors successful syncs.
+with uncertain durability. The law assumes the [installer effects](io-model.md#installer-effects),
+including stable bindings and contents, atomic claim and exchange, and
+storage that honors successful syncs.

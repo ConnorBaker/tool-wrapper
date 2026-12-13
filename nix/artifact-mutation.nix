@@ -38,14 +38,33 @@ runCommand "native-artifact-mutation" { } ''
     grep -Fq 'c::S_IFREG => Self::RegularFile,' "$rustix/backend/libc/fs/types.rs"
 
     fragment() {
-      awk -v start="$1" -v indent="$([[ $1 == '    '* ]] && echo 1 || echo 0)" 'index($0,start)==1 { found=1 } found { print } found && (indent ? /^    }/ : /^}/) { exit }' "$source"
+      awk -v start="$1" -v indent="$([[ $1 == '    '* ]] && echo 1 || echo 0)" 'index($0,start)==1 { found=1 } found { print } found && (indent ? /^    }/ : /^}/) { closed=1; exit } END { if (!closed) exit 1 }' "''${2:-$source}"
     }
     emit() {
-      { echo '{'; fragment "$1" | sed '1d;$d' | sed "$2"; echo '}'; } > "$out/$3.rs"
+      { echo '{'; fragment "$1" "''${4:-$source}" | sed '1d;$d' | sed "$2"; echo '}'; } > "$out/$3.rs"
     }
+    # Admission and publication substitute these dispatch calls with the
+    # modeled flag read and callback. Keep the original operands and return.
+    check_adapter() {
+      fragment "    fn $2(" "$TMPDIR/$1" | sed '/^ *\/\//d' > "$TMPDIR/adapter"
+      cmp -s "$TMPDIR/adapter" - || { echo "unexpected artifact adapter: $2" >&2; exit 1; }
+    }
+    fragment 'impl admission::Inspection<File, io::Error> for FileInspection {' > "$TMPDIR/inspection"
+    check_adapter inspection appends <<'RS'
+      fn appends(&mut self, file: &File) -> io::Result<bool> {
+          appends(file)
+      }
+  RS
+    fragment 'impl<C: FnOnce(&File, u64) -> R, R> admission::Editing<File, io::Error, C, R> for FileInspection {' > "$TMPDIR/editing"
+    check_adapter editing invoke <<'RS'
+      fn invoke(&mut self, file: &File, size: u64, editor: C) -> R {
+          editor(file, size)
+      }
+  RS
+
     emit '    pub fn file(file:' 's/admission::admit(\&mut FileInspection/inspect(inspection/;s/FileArtifact { file, size }/FileArtifact { file: Backing { kernel: inspection.native, allocator: allocator.take().unwrap(), operations: Ghost(Seq::empty()) }, size }/' file
     sed -i '1s/{/verus_exec_expr!({/; $s/}/})/' "$out/file.rs"
-    emit '    fn metadata(&mut self, file:' 's/fstat(file)?/stat?/;s/metadata.st_size as u64/#[verifier::truncate] (metadata.st_size as u64)/' metadata
+    emit '    fn metadata(&mut self, file:' 's/fstat(file)?/stat?/;s/metadata.st_size as u64/#[verifier::truncate] (metadata.st_size as u64)/' metadata "$TMPDIR/inspection"
     emit 'fn appends(file:' 's/fcntl_getfl(file)/kernel.fcntl_getfl(fd, F_GETFL)/;s/flags.contains/OFlags(flags).contains/;s/error.into()/error/' appends
     emit 'fn positioned(file:' 's/Ok(file)/Ok(())/' positioned
     emit '    fn check_edit_mode(' 's/positioned(open.file)/positioned(\&mut open.file.kernel)/' check_edit_mode
@@ -62,12 +81,9 @@ runCommand "native-artifact-mutation" { } ''
     } > "$out/rewrite.rs"
     sed -i '1s/{/verus_exec_expr!({/; $s/}/})/' "$out/rewrite.rs"
     awk '/^impl rewrite::Backing for &File \{/,/^}/' "$source" > "$TMPDIR/backing"
-    body() {
-      { echo '{'; sed -n "$1" "$TMPDIR/backing" | sed "$2"; echo '}'; } > "$out/$3.rs"
-    }
-    body '5p' 's/read_file(self, 0, size)/self.read_file(0, size)/' backup_read
-    body '9p' 's/positioned(self)?.set_len(\(.*\))/{ positioned(\&mut self.kernel)?; self.set_len(\1) }/' backup_resize
-    body '13p' 's/positioned(self)?.write_all_at(bytes, \(.*\))/self.write_positioned(\1, bytes)/' backup_write
+    emit '    fn snapshot(' 's/read_file(self, 0, size)/self.read_file(0, size)/' backup_read "$TMPDIR/backing"
+    emit '    fn resize(' 's/positioned(self)?.set_len(\(.*\))/{ positioned(\&mut self.kernel)?; self.set_len(\1) }/' backup_resize "$TMPDIR/backing"
+    emit '    fn write(' 's/positioned(self)?.write_all_at(bytes, \(.*\))/self.write_positioned(\1, bytes)/' backup_write "$TMPDIR/backing"
 
     # Keep the libc off64_t conversion before the EINTR loop. The leaf
     # function models the ftruncate return and its errno at this descriptor.

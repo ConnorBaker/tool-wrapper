@@ -342,7 +342,7 @@ pub fn edit_elf_sections_with_versions(
     output.check_edit_mode()?;
     let mut editor = SectionEditor { output, update };
     let plan = {
-        let cache = object_elf::Cache::default();
+        let cache = object_elf::Cache::new();
         let tables = object_elf::tables(editor.output, &cache, accept_additional_version);
         elf::prepare(&editor, name, tables)
     };

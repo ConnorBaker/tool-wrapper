@@ -251,7 +251,8 @@ runCommand "rust-linux-scratch-lease" { } ''
     echo '}'
   } > "$out/name_pair.rs"
   sed -n '1s/self.entries.next().transpose()?.map(|entry| {/transpose(stream_next(\&mut self.entries,\&mut self.ended,\&self.directory))?.map(name_pair))/p' "$TMPDIR/next_body" > "$out/next.rs"
-  test "$(sed -n '4p' "$TMPDIR/next_body")" = '        }))'
+  # The projection ends with the closure. There may be no adapter code after it.
+  test "$(tail -n +4 "$TMPDIR/next_body")" = '        }))' || { echo 'unexpected scratch directory iterator tail' >&2; exit 1; }
   {
     echo '{'
     sed -n '802,804p' sys/fs/unix.rs | sed 's/self.end_of_stream/*ended/'
@@ -422,7 +423,7 @@ runCommand "rust-linux-scratch-lease" { } ''
   body '^    fn retire[(]' '^    }$' | sed 's/drop(file);/close_owned(\&mut self.kernel,self.target,file)/' > "$out/retire.rs"
   body '^    fn anchor[(]' '^    }$' > "$TMPDIR/anchor"
   sed -n '1,2p' "$TMPDIR/anchor" | sed 's/let entry = //;s/self.0.as_os_str().as_bytes()/self.0.as_slice()/;s/?;$//' > "$out/public_entry.rs"
-  sed -n '3,4p' "$TMPDIR/anchor" | sed '1i{' | sed '$a}' | sed 's/absolute(OsStr::from_bytes(entry))/coordinates::absolute_entry(io,entry,coordinate)/' > "$out/public_anchor.rs"
+  tail -n +3 "$TMPDIR/anchor" | sed '1i{' | sed '$a}' | sed 's/absolute(OsStr::from_bytes(entry))/coordinates::absolute_entry(io,entry,coordinate)/' > "$out/public_anchor.rs"
   # Public constructors and ownership entry points use the same checked drivers.
   # Only standard-library representation changes and ghost receipts are projected.
   body '^    pub fn acquire_with_marker[(]' '^    }$' > "$TMPDIR/public"

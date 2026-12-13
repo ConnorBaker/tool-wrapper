@@ -8,6 +8,7 @@ a zero wait word **and** successful signal restoration before an edit.
 The kernel determines whether restoration succeeds.
 
 [Proof inventory](#work-status-and-next-steps) ·
+[Production connections](production-connections.md) ·
 [Remaining obligations](#remaining-proof-obligations) ·
 [Run the checks](#choice-of-verifier)
 
@@ -18,9 +19,11 @@ the [design](design.md) for its meaning or the [Linux model](io-model.md)
 for its assumptions. The [wrapper guide](wrappers.md) describes caller
 responsibilities.
 
-Each entry links a production refinement or a check that distinguishes
-an incorrect result. References to rejected changes describe what a proof
-rules out. The [assumptions](#obligations-by-owner) apply across entries.
+Each entry names a law and its evidence. Follow the [production connections](production-connections.md)
+for the source projections, build gates and native fixtures. References to
+rejected changes describe what a check rules out. The [assumptions](#obligations-by-owner)
+apply across entries. The [open list](#open-connections) tracks work needed
+for an end-to-end claim.
 
 ### Entry and execution
 
@@ -89,6 +92,15 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
   a skipped suspension or forwarding a shared-group continue without a fresh poll.
   [Terminal tests](../nix/tests/supervision.py) exercise actual shell jobs.
 
+- **Process-group selection.** [Terminal observations](../proof/native_group.rs)
+  select the inherited group when the controlling terminal opens, the
+  caller's group is positive, and either that group is foreground or
+  `tcgetpgrp` reports a positive group for a standard stream. Otherwise
+  the child leads its group.
+  The [policy](../src/process/group.rs) stops when it has enough observations.
+  [Complete adapter checks](../nix/native-group.nix) bind the calls the
+  observation proof substitutes and check the terminal flag on both ABIs.
+
 - **Wait and recovery.** The [caller proof](../proof/primary.rs) orders
   polls, retries and cleanup on the spawned child. Once a wait samples a
   waitable child, no further signal service is allowed. At most one wait
@@ -110,6 +122,12 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
   [Kani harness](../proof/completion_kani.rs) checks that failed restoration
   withholds the callback. Output APIs return launch failures without issuing
   the CLI launch diagnostic.
+
+- **Composition.** The [top-level lemmas](../proof/lib.rs) connect returning
+  supervision to the CLI report and tie direct edit and publication effects
+  to the observed child status and restoration. They use the drivers'
+  postconditions. The [static-entry proof](../proof/exec_runtime.rs) connects
+  startup, capture and forwarding under the packaged process contracts.
 
 - **Progress.** Under the [caller requirements](wrappers.md#before-supervising)
   and [progress conditions](io-model.md#wait-and-delivery-effects), the
@@ -233,6 +251,8 @@ finite tree and can leave a partial tree on failure.
   keeps its position even on rejected inputs. Repeating row zero would
   make admission impossible and fails this proof. [Indexing](../proof/slice.rs)
   keeps the original input or [cache](../proof/once/index.rs) allocation.
+  [Cache adapters](../nix/elf-editor.nix) bind the empty initializer, retained
+  slot lookup and insertion, and conversion to the native borrowed slice.
   [Kani](../proof/object_elf.rs) checks equal bytes at distinct offsets.
 
 - **ELF edits.** The original bytes, name, version policy and storage
@@ -288,12 +308,44 @@ exercises failed copy, sync and exchange.
 
 ## Remaining proof obligations
 
+### Checked adapter bodies
+
+At `506cc67`, the AArch64 Verus gate accepted conditional early returns in
+the group and descriptor adapters, an ELF cache constructor with an already
+pending error, skipped file rewrite operations or admission checks, and
+discarded scratch path and directory observations. The table records the
+production connections that now reject those changes. It also records checks
+of the packaged build's inputs.
+
+| Production obligation | Rejected change |
+| --- | --- |
+| [Group selection](../src/process.rs) uses the observed policy before spawn. | Returning child-led before running the policy. [Source check](../nix/native-group.nix) |
+| [Terminal open](../src/process.rs) opens `/dev/tty` read-only with `O_NOCTTY` and reports the result. | Returning `None` before the open. [Source check](../nix/native-group.nix) |
+| [Current group](../src/process.rs) supplies the observed group, including zero. | Returning zero without calling `getpgrp`. [Source check](../nix/native-group.nix) |
+| [Foreground group](../src/process.rs) probes the opened terminal and maps its reply. | Returning `None` without the probe. [Source check](../nix/native-group.nix) |
+| [Descriptor flags](../src/process/invocation.rs) performs the requested `F_GETFD` or `F_SETFD` and returns its reply. | Reporting success before calling `fcntl`. [Source check](../nix/native-invocation.nix) |
+| [ELF cache initialization](../src/artifact/object_elf.rs) starts with vacant slots and no pending error. | Preloading an error or a slot. [Source check](../nix/elf-editor.nix) |
+| [ELF cache slot adapters](../src/artifact/metadata_cache.rs) retain the observed record and expose its borrowed bytes. | Hiding a hit, changing the stored offset, or substituting an empty borrow. [Source check](../nix/elf-editor.nix) |
+| [File rewrite](../src/artifact.rs) snapshots, resizes and writes through the opened file. | Returning before snapshot, resize or write violates the proof's effect law. [Complete projected bodies](../nix/artifact-mutation.nix) |
+| [Artifact admission](../src/artifact.rs) checks append mode and hands the inspected file and length to its editor. | Skipping the flag read or shortening the editor's reported length. [Source check](../nix/artifact-mutation.nix) |
+| [Scratch acquisition](../src/scratch.rs) keeps the resolved path and the iterator's observed entry. | Changing the resolved path after success or discarding a returned entry. [Source projection and check](../nix/scratch-lease.nix) |
+| [Path diagnostics](../src/files.rs) use the original path's quoted byte spelling. | Panicking on an empty path before constructing its display value. [Source check](../nix/native-diagnostic.nix) |
+| The packaged shim and Rust gates use the Rustix backend checked by the descriptor and process proofs. | Enabling Rustix's `use-libc` Cargo feature. [Build check](../flake.nix) |
+| The installer gate takes its shell function from the packaged hook and checks the programs invoked by name. | A shadow function that returns success without installing the shim. [Process gate](../flake.nix) |
+
 ### Open connections
 
-- Connect the remaining source projections and build configuration to the
-  production entry points. The linked-image check covers selected
-  instructions. The compiled Rust body relies on compiler correctness.
-- Run the maintained gates for the current revision on `x86_64-linux`.
+| Open work | What closes it |
+| --- | --- |
+| **Library and static executable composition.** The [production map](production-connections.md) lists the maintained paths and evidence. | Audit each listed route against its law, including dispatch, error paths, cleanup and build selection. Account for each source substitution with a refinement or a named contract. Then establish the entry-point claims from those connected parts. |
+| **Adjacent installation, tracked alongside the library and shim.** The byte comparison has a proof. The installed shell flow is finite-model checked and selected utility branches are bounded. The [process gate](../flake.nix) checks that the package and proof select the same shell source and utilities. | A whole-program claim for the installer also needs the shell interpretation and each utility's full effect connected to the [installation law](design.md#adjacent-installation) for all admitted histories. |
+| **Two-target gates.** The [gate command](#choice-of-verifier) is shared by AArch64 and x86-64. | Record all six gate results on the final revision for each target. The current x86-64 run is outstanding. |
+
+The [build checks](production-connections.md#build-selection) bind the
+Rustix Linux backend assumed by the process and descriptor proofs. The
+[startup contract](io-model.md#startup) is assumed. The linked-image
+check attests to selected instructions and bindings. Other compiled Rust
+bodies rely on compiler correctness.
 
 ### Obligations by owner
 
@@ -303,8 +355,9 @@ These contracts apply on `aarch64-linux` and `x86_64-linux`.
   replies, errno, fork isolation, process identity, signal delivery,
   descriptor allocation and exec effects as given. The ordinary spawn proof
   requires an intact private channel. A failed close-on-exec update can
-  delay EOF. Hard channel errors can panic. The unstable pidfd option needs
-  a separate proof.
+  delay EOF. Hard channel errors can panic. The unstable pidfd option is
+  outside the ordinary spawn proof. Supporting it within the verified
+  scope requires a separate launch-channel proof.
 
 - **Runtime and CPU.** The [startup contract](io-model.md#startup) covers
   the loader, entry storage, stack, TLS and capture order. The proof assumes
@@ -323,24 +376,28 @@ These contracts apply on `aarch64-linux` and `x86_64-linux`.
 - **Application.** Callbacks, custom formatters and destructors supply
   their own effects and may diverge or panic. Hooks may change process state
   before exec. Static transfer assumes ordinary nonprivileged images and no
-  independent changes to the inherited state. Returning callback proofs do
-  not cover arbitrary panic or abort.
+  independent changes to the inherited state. The [editor and directory
+  unwind checks](#editor-panic-and-descriptor-scope) cover selected Rust panic
+  paths. The returning callback laws assume the callback returns. Native
+  delivery and retry progress depend on the [scheduler and reply conditions](io-model.md#wait-and-delivery-effects).
 
 - **Dependencies.** Rust supplies live pointers. A [typed borrow](../proof/elf_typed_reads.rs)
   needs the pinned POD layout and contiguous initialized bytes.
   [Deduplication](../proof/archive_hash_provider.rs) needs equal hashes for
   equal seeded inputs. Review changed source,
   configuration and ABI when [pins](../nix/rust-sources.sha256) move.
-  Installation assumes shell expansion, utility behavior outside the
-  model, stable bindings and atomic exchange.
+  The [installer contract](io-model.md#installer-effects) assumes shell
+  interpretation, utility effects, stable bindings and atomic exchange.
 
 ### Consumers
 
 Recheck each consumer's pin with its own tools. A compiler or linker can
 interpret quotes, backslashes, list separators or response paths differently
-from the configured grammar. A consumer accepting a nonstandard ELF version
-must establish layout compatibility. A native comparison covers the tested
-inputs and versions.
+from the configured grammar. Cargo feature unification in a consumer can
+select Rustix's libc backend. The descriptor and process proofs require
+`linux_raw`, as checked in the repository's own builds. A consumer accepting
+a nonstandard ELF version must establish layout compatibility. A native
+comparison covers the tested inputs and versions.
 
 ## Choice of verifier
 

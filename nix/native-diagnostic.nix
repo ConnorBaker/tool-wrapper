@@ -148,8 +148,11 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
   # each forwarding call through Path, OsStr and the Unix byte slice.
   sed -n '/^impl<F> fmt::Display for FromFn<F>/,/^}/p' core/src/fmt/builders.rs |
     grep -Fxq '        (self.0)(f)'
-  sed -n '/^pub(crate) fn quoted_path[(]/,/^}$/p' ${src}/src/files.rs | sed -n \
-    's/fmt::from_fn(move |f| fmt::Debug::fmt(path, f))/path_debug(io, codec, path)/p' > "$out/quoted-path.rs"
+  quoted_path=$(sed -n '/^pub(crate) fn quoted_path[(]/,/^}$/p' ${src}/src/files.rs |
+    sed '1d;$d;/^ *\/\//d' | xargs)
+  test "$quoted_path" = 'fmt::from_fn(move |f| fmt::Debug::fmt(path, f))' ||
+    { echo 'unexpected quoted_path adapter body' >&2; exit 1; }
+  echo 'path_debug(io, codec, path)' > "$out/quoted-path.rs"
   for pair in 'path.rs:Path:path-to-os:os_debug' 'ffi/os_str.rs:OsStr:os-to-slice:slice_debug'; do
     IFS=: read -r source type target next <<< "$pair"
     sed -n "/^impl fmt::Debug for $type {/,/^}/p" "std/src/$source" | sed -n \

@@ -67,6 +67,16 @@
             cargoLock.lockFile = ./Cargo.lock;
             buildFeatures = [ "wrapper" ];
           };
+          checkRustixBackend = ''
+            mapfile -t rustixBuilds < <(find "''${CARGO_TARGET_DIR:-target}" -type f -path '*/build/rustix-*/output')
+            test "''${#rustixBuilds[@]}" -gt 0
+            for receipt in "''${rustixBuilds[@]}"; do
+              if ! grep -Fxq 'cargo:rustc-cfg=linux_raw' "$receipt" || grep -Fxq 'cargo:rustc-cfg=libc' "$receipt"; then
+                echo "Expected the modeled rustix Linux backend in $receipt" >&2
+                exit 1
+              fi
+            done
+          '';
 
         in
         {
@@ -81,6 +91,7 @@
               // {
                 pname = "tool-wrapper";
                 doCheck = false;
+                postBuild = checkRustixBackend;
                 allowedReferences = [ ];
                 # Keep the input to strip from this very link for the startup check.
                 outputs = [
@@ -135,6 +146,7 @@
                     cargo rustc --locked --offline --all-features --lib -- \
                       --emit=mir="$TMPDIR/editor-$strategy.mir" -C panic="$strategy"
                   done
+                  ${checkRustixBackend}
                   python3 -E ${./nix/tests/editor-unwind.py} \
                     "$TMPDIR/editor-unwind.mir" "$TMPDIR/editor-abort.mir" \
                     ${pkgs.rustPlatform.rustLibSrc} ${pkgs.pkgsStatic.rustPlatform.rustLibSrc}
@@ -172,6 +184,7 @@
                         cp ${./nix/tests/descriptor_hooks.rs} examples/contracts/descriptor_hooks.rs
                       '';
                       doCheck = false;
+                      postBuild = checkRustixBackend;
                       installPhase = ''
                         mkdir -p "$out/bin"
                         for example in ${lib.escapeShellArgs selected}; do
@@ -187,6 +200,7 @@
                 {
                   nativeBuildInputs = [
                     pkgs.binutils
+                    pkgs.coreutils
                     pkgs.gnumake
                     pkgs.ninja
                     pkgs.python3
@@ -203,8 +217,16 @@
                     exit 1
                   fi
                   ${supervisor}/bin/linked-startup "$wrapper" ${config.packages.tool-wrapper.symbols}/tool-wrapper
-                  python3 ${./nix/tests/installer-proof.py} ${./nix/install-adjacent-wrapper.sh}
+                  for utility in mktemp install sync ln unlink rm mv; do
+                    test "$(type -t "$utility")" = file
+                    test "$(type -P "$utility")" = "${pkgs.coreutils}/bin/$utility"
+                  done
+                  test "$(type -t cmp)" = file
                   test "$(type -P cmp)" = "${pkgs.diffutils}/bin/cmp"
+                  installedHook=${config.packages.install-adjacent-wrapper-hook}/nix-support/setup-hook
+                  cmp -- "$installedHook" ${./nix/install-adjacent-wrapper.sh}
+                  test "$(declare -f installAdjacentWrapper)" = "$(source "$installedHook"; declare -f installAdjacentWrapper)"
+                  python3 ${./nix/tests/installer-proof.py} "$installedHook"
                   source ${./nix/tests/install-adjacent-wrapper.sh} "$wrapper" ${pkgs.runtimeShell}
                   python3 ${./nix/tests/supervision.py} ${supervisor}/bin/supervise ${pkgs.runtimeShell} "$wrapper" ${supervisor}/bin/contracts
                   python3 ${./nix/tests/process_lifecycle.py} ${supervisor}/bin/contracts ${musl}/bin/contracts
