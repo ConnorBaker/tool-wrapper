@@ -32,9 +32,13 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
   [diagnostic](../proof/native_diagnostic.rs) on the current stderr and returns 1.
 
 - **Static shim.** The [image check](../nix/tests/linked-startup.rs)
-  uses a [verified predicate](../proof/initializer_table.rs) for every
-  constructor slot. [Relocation](../proof/musl_startup.rs) preserves the
-  unique capture. The [entry proof](../proof/exec_runtime.rs) follows
+  reads the shipped executable using symbols from the same link.
+  On AArch64 it also checks the call to `forward_main` and the loads and
+  stores of `argc`, `argv` and the saved byte. A one-byte shift fails.
+  The [table proof](../proof/initializer_table.rs) rejects a displaced
+  capture or wrong extent. [Relocation](../proof/musl_startup.rs) writes
+  every slot once and leaves the input records intact.
+  The [entry proof](../proof/exec_runtime.rs) follows
   [`forward_main`](../src/process/invocation.rs) through exec or
   [shutdown](../proof/static_exit.rs). The shim uses the library's
   [command builder](../proof/command_materialization.rs) with empty inputs.

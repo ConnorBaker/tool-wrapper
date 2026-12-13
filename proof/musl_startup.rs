@@ -8,6 +8,7 @@ use vstd::prelude::*;
 pub(super) mod initializer_table;
 
 use initializer_table::binding;
+pub(super) use initializer_table::{WORD, table};
 
 #[verus_verify]
 #[path = "musl_libc_setup.rs"]
@@ -18,7 +19,6 @@ pub(super) mod libc_setup;
 pub(crate) mod rust_startup;
 
 verus! {
-    pub(super) const WORD: usize = 8;
     const WIDTH: usize = 24;
 
     #[derive(Clone, Copy)]
@@ -40,10 +40,6 @@ verus! {
 
     pub(super) open spec fn ordinary_entry(aux: Aux) -> bool {
         aux.uid == aux.euid && aux.gid == aux.egid && aux.secure == 0
-    }
-
-    pub(super) open spec fn table(first: usize, end: usize, len: nat) -> bool {
-        first % WORD == 0 && end == first as int + len * WORD
     }
 
     spec fn calls(log: Seq<Event>, image: Seq<usize>, first: usize, base: int, count: int) -> bool {
@@ -334,79 +330,89 @@ verus! {
         pub(super) table_size: usize,
         pub(super) records: &'a [(usize,usize)],
         pub(super) init_offset: usize,
-        pub(super) slots: &'a [usize],
+        pub(super) targets: &'a [usize],
         pub(super) capture_offset: usize,
     }
 
-    impl<'a> Pie<'a> {
-        pub(super) open spec fn addend(&self, slot:int) -> usize {
-            self.records@[self.slots@[slot] as int].1
+    // The linked records and the CRT writes describe the same layout in
+    // different coordinates. Nothing may rewrite a word or the input table.
+    pub(super) open spec fn installs(rows:Seq<(usize,usize)>, table:int, size:usize,
+        first:int, words:Seq<usize>) -> bool {
+        &&& 0<=first && first + words.len()*WORD <= usize::MAX
+        &&& forall|i:int| 0<=i<rows.len() ==> {
+            let address = (#[trigger] rows[i]).0;
+            address + WORD <= table || table + size <= address
         }
+        &&& forall|i:int,j:int| 0<=i<j<rows.len() ==> {
+            let a = (#[trigger] rows[i]).0;
+            let b = (#[trigger] rows[j]).0;
+            a + WORD <= b || b + WORD <= a
+        }
+        &&& forall|i:int| 0<=i<words.len() ==>
+            rows.contains(((first + i*WORD) as usize, #[trigger] words[i]))
+    }
 
+    impl<'a> Pie<'a> {
         pub(super) closed spec fn linked(&self, capture:int) -> bool {
             &&& self.dynamic == self.bias + self.dynamic_offset
             &&& self.bias % WORD == 0 && self.init_offset % WORD == 0
             &&& self.table_size == self.records@.len() * WIDTH
             &&& self.bias + self.table_offset + self.table_size <= usize::MAX
-            &&& self.bias + self.init_offset + self.slots@.len() * WORD <= usize::MAX
+            &&& self.bias + self.init_offset + self.targets@.len() * WORD <= usize::MAX
             &&& forall|i:int| 0 <= i < self.records@.len() ==> {
                 let (offset,addend) = #[trigger] self.records@[i];
-                self.bias + offset <= usize::MAX && self.bias + addend <= usize::MAX
+                &&& self.bias + offset + WORD <= usize::MAX && self.bias + addend <= usize::MAX
+                &&& offset % WORD == 0
+                &&& offset + WORD <= self.table_offset || self.table_offset + self.table_size <= offset
             }
-            &&& forall|i:int| 0 <= i < self.slots@.len() ==> {
-                let record = #[trigger] self.slots@[i];
-                &&& record < self.records@.len()
-                &&& self.records@[record as int].0 == self.init_offset + i * WORD
-            }
-            &&& binding(Seq::new(self.slots@.len(),|i:int| self.addend(i)),capture,self.capture_offset)
+            &&& forall|i:int,j:int| 0<=i<j<self.records@.len() ==>
+                (#[trigger] self.records@[i]).0 != (#[trigger] self.records@[j]).0
+            &&& forall|i:int| 0<=i<self.targets@.len() ==> self.records@.contains(
+                ((self.init_offset + i*WORD) as usize, #[trigger] self.targets@[i]))
+            &&& binding(self.targets@,capture,self.capture_offset)
         }
     }
 
     // Project the CRT's actual writes at the constructor slots identified
     // by the linked-image check.
+    #[verifier::loop_isolation(false)]
     pub(super) fn relocated_initializers(pie:&Pie, Ghost(capture):Ghost<int>)
-        -> (loaded:(Vec<usize>,usize,usize,usize))
+        -> (loaded:(Vec<usize>,usize,usize,usize,Ghost<Seq<(usize,usize)>>))
         requires pie.linked(capture),
         ensures
-            loaded.0@.len() == pie.slots@.len(),
+            loaded.0@.len() == pie.targets@.len(),
+            installs(loaded.4@,pie.bias + pie.table_offset,pie.table_size,loaded.1 as int,loaded.0@),
             table(loaded.1,loaded.2,loaded.0@.len()),
             loaded.1 == pie.bias + pie.init_offset,
             loaded.3 == pie.bias + pie.capture_offset,
             binding(loaded.0@,capture,loaded.3),
-            forall|i:int| 0 <= i < loaded.0@.len() ==> #[trigger] loaded.0@[i] == pie.bias + pie.addend(i),
+            forall|i:int| 0 <= i < loaded.0@.len() ==> #[trigger] loaded.0@[i] == pie.bias + pie.targets@[i],
     {
         let base = load_base(pie.dynamic,pie.dynamic_offset,pie.bias);
         let writes = relocate(base,pie.table_offset,pie.table_size,pie.records);
         let first = base + pie.init_offset;
         let mut words = Vec::new();
-        for i in 0..pie.slots.len()
+        for i in 0..pie.targets.len()
             invariant
-                words@.len() == i, pie.linked(capture), base == pie.bias, first == base + pie.init_offset,
-                writes@.len() == pie.records@.len(),
-                forall|j:int| 0 <= j < writes@.len() ==> {
-                    let record = pie.records@[j];
-                    let write = #[trigger] writes@[j];
-                    write.0 == base + record.0 && write.1 == base + record.1
-                },
-                forall|j:int| 0 <= j < i ==> #[trigger] words@[j] == base + pie.addend(j),
+                words@.len() == i,
+                forall|j:int| 0 <= j < i ==> #[trigger] words@[j] == base + pie.targets@[j],
         {
-            let (address,word) = writes[pie.slots[i]];
-            assert(address == first + i * WORD);
-            words.push(word);
+            words.push(base + pie.targets[i]);
         }
         proof {
             lemma_fundamental_div_mod(base as int,WORD as int);
             lemma_mod_multiples_vanish((base / WORD) as int, pie.init_offset as int, WORD as int);
             assert(first % WORD == 0);
-            let offsets=Seq::new(pie.slots@.len(),|i:int| pie.addend(i));
-            assert(offsets[capture] == pie.capture_offset);
-            assert forall|i:int| 0<=i<words.len() && i!=capture implies #[trigger] words@[i]!=base+pie.capture_offset by {
-                assert(offsets[i]!=pie.capture_offset);
+            assert forall|i:int| 0<=i<words.len() implies
+                writes@.contains(((first + i*WORD) as usize, #[trigger] words@[i])) by {
+                let row = ((pie.init_offset + i*WORD) as usize,pie.targets@[i]);
+                let k = choose|k:int| 0<=k<pie.records@.len() && pie.records@[k]==row;
+                assert(writes@[k]==((first + i*WORD) as usize,words@[i]));
             }
         }
         let save = base + pie.capture_offset;
         let end = first + words.len() * WORD;
-        (words,first,end,save)
+        (words,first,end,save,Ghost(writes@))
     }
 
     // The retained Rust pointer can occur anywhere in the linked table. The

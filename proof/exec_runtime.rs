@@ -1291,7 +1291,7 @@ verus! {
         ensures loaded(kernel,static_exit::Arch::X86_64,sp,loader,outcome), caller_result(kernel,sp,outcome),
             (K::fcntl_target() == native_task::linked(true)) <==> static_exit::Arch::X86_64 == linked_arch(),
     {
-        let (functions,first,end,save) = crt::relocated_initializers(pie,Ghost(slot));
+        let (functions,first,end,save,_) = crt::relocated_initializers(pie,Ghost(slot));
         run_loaded(kernel,static_exit::Arch::X86_64,sp,loader,aux,&functions,first,end,save,
             Ghost(slot))
     }

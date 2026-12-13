@@ -82,6 +82,14 @@
                 pname = "tool-wrapper";
                 doCheck = false;
                 allowedReferences = [ ];
+                # Keep the input to strip from this very link for the startup check.
+                outputs = [
+                  "out"
+                  "symbols"
+                ];
+                preFixup = ''
+                  install -Dm444 "$out/bin/tool-wrapper" "$symbols/tool-wrapper"
+                '';
                 stripDebugFlags = [
                   "--strip-all"
                   "-p"
@@ -136,9 +144,6 @@
 
             process =
               let
-                symbolBearingWrapper = config.packages.tool-wrapper.overrideAttrs (_: {
-                  dontStrip = true;
-                });
                 examples = [
                   "supervise"
                   "contracts"
@@ -197,7 +202,7 @@
                     echo "Expected a static executable: $wrapper" >&2
                     exit 1
                   fi
-                  ${supervisor}/bin/linked-startup "$wrapper" ${lib.getExe symbolBearingWrapper}
+                  ${supervisor}/bin/linked-startup "$wrapper" ${config.packages.tool-wrapper.symbols}/tool-wrapper
                   python3 ${./nix/tests/installer-proof.py} ${./nix/install-adjacent-wrapper.sh}
                   test "$(type -P cmp)" = "${pkgs.diffutils}/bin/cmp"
                   source ${./nix/tests/install-adjacent-wrapper.sh} "$wrapper" ${pkgs.runtimeShell}

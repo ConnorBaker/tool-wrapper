@@ -2,44 +2,37 @@
 
 use object::elf::{self, FileHeader64, Rela64};
 use object::pod::{bytes_of, bytes_of_slice, slice_from_all_bytes};
-use object::read::elf::{Dyn, ElfFile64, FileHeader, ProgramHeader, Rela};
+use object::read::elf::{Dyn, ElfFile64, ElfSymbol64, FileHeader, ProgramHeader, Rela};
 use object::{LittleEndian, Object, ObjectSection, ObjectSymbol, SymbolKind};
 use std::collections::BTreeMap;
-use std::mem::{offset_of, size_of};
+use std::mem::size_of;
 
 #[path = "../proof/initializer_table.rs"]
 mod initializer_table;
+use initializer_table::WORD;
 
 const LE: LittleEndian = LittleEndian;
 type Elf<'a> = ElfFile64<'a, LittleEndian>;
 type Header = FileHeader64<LittleEndian>;
-const SECTION_OFFSET: std::ops::Range<usize> =
-    offset_of!(Header, e_shoff)..offset_of!(Header, e_flags);
-const SECTION_COUNTS: std::ops::Range<usize> = offset_of!(Header, e_shentsize)..size_of::<Header>();
 
-fn loader_data(bytes: &[u8], offset: u64) -> Vec<u8> {
-    let mut data = bytes.to_vec();
-    for range in [SECTION_OFFSET, SECTION_COUNTS] {
-        for i in range {
-            if let Some(at) = (i as u64).checked_sub(offset)
-                && let Some(byte) = data.get_mut(at as usize)
-            {
-                *byte = 0;
-            }
-        }
-    }
-    data
-}
-
-fn same_initial_image(actual: &Elf<'_>, release: &[u8], twin: &Elf<'_>, debug: &[u8]) {
+// Strip may move or shorten the section table. Use the pre-strip file
+// for symbol lookup only. Fetch the instructions and data from the release.
+fn same_initial_image(actual: &Elf<'_>, names: &Elf<'_>) {
+    let header = actual.elf_header();
+    let expected = Header {
+        e_shoff: header.e_shoff,
+        e_shnum: header.e_shnum,
+        e_shstrndx: header.e_shstrndx,
+        ..*names.elf_header()
+    };
     assert_eq!(
-        loader_data(bytes_of(actual.elf_header()), 0),
-        loader_data(bytes_of(twin.elf_header()), 0),
-        "ELF loader header differs from the symbol-bearing twin"
+        bytes_of(header),
+        bytes_of(&expected),
+        "ELF loader header changed"
     );
     assert_eq!(
         bytes_of_slice(actual.elf_program_headers()),
-        bytes_of_slice(twin.elf_program_headers())
+        bytes_of_slice(names.elf_program_headers())
     );
     let mut ranges = Vec::new();
     for program in actual.elf_program_headers() {
@@ -50,10 +43,12 @@ fn same_initial_image(actual: &Elf<'_>, release: &[u8], twin: &Elf<'_>, debug: &
             let size = program.p_memsz(LE);
             assert!(program.p_filesz(LE) <= size);
             ranges.push((address, address.checked_add(size).unwrap()));
-            let original = program.data(LE, release).unwrap();
-            let reference = program.data(LE, debug).unwrap();
+            let original = program.data(LE, actual.data()).unwrap();
+            let reference = program.data(LE, names.data()).unwrap();
+            // The header has already been compared field by field.
+            let skip = size_of::<Header>().saturating_sub(offset.try_into().unwrap());
             assert!(
-                loader_data(original, offset) == loader_data(reference, offset),
+                original[skip..] == reference[skip..],
                 "mapped bytes differ at file offset {offset:#x}"
             );
         }
@@ -62,18 +57,12 @@ fn same_initial_image(actual: &Elf<'_>, release: &[u8], twin: &Elf<'_>, debug: &
     assert!(ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0));
 }
 
-fn mapped<'a>(
-    file: &Elf<'a>,
-    data: &'a [u8],
-    address: u64,
-    size: u64,
-    flags: elf::ProgramFlags,
-) -> &'a [u8] {
+fn mapped<'a>(file: &Elf<'a>, address: u64, size: u64, flags: elf::ProgramFlags) -> &'a [u8] {
     let mut found = file.elf_program_headers().iter().filter_map(|segment| {
         if segment.p_type(LE) != elf::PT_LOAD || !segment.p_flags(LE).contains(flags) {
             return None;
         }
-        segment.data_range(LE, data, address, size).unwrap()
+        segment.data_range(LE, file.data(), address, size).unwrap()
     });
     let bytes = found
         .next()
@@ -85,7 +74,7 @@ fn mapped<'a>(
     bytes
 }
 
-fn relative_addresses(file: &Elf<'_>, bytes: &[u8]) -> BTreeMap<u64, u64> {
+fn relative_addresses(file: &Elf<'_>) -> BTreeMap<u64, u64> {
     let mut dynamic = file
         .elf_program_headers()
         .iter()
@@ -96,10 +85,10 @@ fn relative_addresses(file: &Elf<'_>, bytes: &[u8]) -> BTreeMap<u64, u64> {
     let size = program.p_filesz(LE);
     assert_eq!(program.p_memsz(LE), size);
     assert_eq!(
-        mapped(file, bytes, start, size, elf::PF_R),
-        program.data(LE, bytes).unwrap()
+        mapped(file, start, size, elf::PF_R),
+        program.data(LE, file.data()).unwrap()
     );
-    let entries = program.dynamic(LE, bytes).unwrap().unwrap();
+    let entries = program.dynamic(LE, file.data()).unwrap().unwrap();
     let mut tags = BTreeMap::new();
     for entry in entries {
         let tag = entry.d_tag(LE);
@@ -119,7 +108,7 @@ fn relative_addresses(file: &Elf<'_>, bytes: &[u8]) -> BTreeMap<u64, u64> {
     assert!(size > 0 && size % width == 0);
     let first = tags[&elf::DT_RELA];
     let end = first.checked_add(size).unwrap();
-    let table = mapped(file, bytes, first, size, elf::PF_R);
+    let table = mapped(file, first, size, elf::PF_R);
     let image_end = file
         .elf_program_headers()
         .iter()
@@ -140,10 +129,10 @@ fn relative_addresses(file: &Elf<'_>, bytes: &[u8]) -> BTreeMap<u64, u64> {
         let offset = entry.r_offset(LE);
         let addend = u64::try_from(entry.r_addend(LE)).unwrap();
         assert!(addend <= image_end);
-        assert_eq!(offset % 8, 0);
-        mapped(file, bytes, offset, 8, elf::PF_W);
+        assert_eq!(offset % WORD as u64, 0);
+        mapped(file, offset, WORD as u64, elf::PF_W);
         assert!(
-            offset + 8 <= first || end <= offset,
+            offset.checked_add(WORD as u64).unwrap() <= first || end <= offset,
             "relocation writes its input table"
         );
         assert!(
@@ -154,12 +143,6 @@ fn relative_addresses(file: &Elf<'_>, bytes: &[u8]) -> BTreeMap<u64, u64> {
     addresses
 }
 
-fn symbol(file: &Elf<'_>, name: &str) -> u64 {
-    file.symbol_by_name(name)
-        .unwrap_or_else(|| panic!("missing linked symbol {name}"))
-        .address()
-}
-
 fn word(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().unwrap())
 }
@@ -167,13 +150,48 @@ fn word(bytes: &[u8]) -> u64 {
 // Decode only the address operands of the checked CRT instructions. The
 // complete loop instruction words also fix the unsigned comparison and stride.
 struct Code<'a, 'b> {
-    file: &'a Elf<'b>,
-    bytes: &'b [u8],
+    image: &'a Elf<'b>,
+    names: &'a Elf<'b>,
 }
 
-impl Code<'_, '_> {
+impl<'b> Code<'_, 'b> {
+    fn symbol(&self, name: &str) -> u64 {
+        self.names
+            .symbol_by_name(name)
+            .unwrap_or_else(|| panic!("missing linked symbol {name}"))
+            .address()
+    }
+
+    fn role(
+        &self,
+        kind: SymbolKind,
+        matches: impl Fn(&str) -> bool,
+    ) -> ElfSymbol64<'b, '_, LittleEndian> {
+        let mut found = self
+            .names
+            .symbols()
+            .filter(|s| s.name().is_ok_and(&matches));
+        let role = found.next().expect("missing Rust symbol");
+        assert!(found.next().is_none(), "ambiguous Rust symbol");
+        assert_eq!(role.kind(), kind);
+        role
+    }
+
+    fn capture(&self) -> ElfSymbol64<'b, '_, LittleEndian> {
+        self.role(SymbolKind::Text, |s| {
+            s.ends_with("_12tool_wrapper7process10invocation15save_invocation")
+        })
+    }
+
+    fn backtrace(&self) -> u64 {
+        self.role(SymbolKind::Text, |name| {
+            name.contains("__rust_begin_short_backtrace") && name.contains("ExitCode")
+        })
+        .address()
+    }
+
     fn at(&self, ip: u64, len: usize) -> &[u8] {
-        mapped(self.file, self.bytes, ip, len as u64, elf::PF_X)
+        mapped(self.image, ip, len as u64, elf::PF_X)
     }
 
     fn a64(&self, ip: u64) -> u32 {
@@ -205,18 +223,20 @@ impl Code<'_, '_> {
         (ip & !0xfff).checked_add_signed(delta).unwrap()
     }
 
+    fn a64_imm12(&self, ip: u64, opcode: u32) -> u64 {
+        let instruction = self.a64(ip);
+        assert_eq!(instruction & 0xffc003ff, opcode);
+        u64::from((instruction >> 10) & 0xfff)
+    }
+
     fn a64_got(&self, ip: u64, register: u32) -> u64 {
-        let page = self.a64_page(ip, register);
-        let load = self.a64(ip + 4);
-        assert_eq!(load & 0xffc003ff, 0xf9400000 | register << 5 | register);
-        let address = page + 8 * u64::from((load >> 10) & 0xfff);
-        word(mapped(self.file, self.bytes, address, 8, elf::PF_R))
+        let offset = self.a64_imm12(ip + 4, 0xf9400000 | register << 5 | register);
+        let address = self.a64_page(ip, register).checked_add(8 * offset).unwrap();
+        word(mapped(self.image, address, 8, elf::PF_R))
     }
 
     fn a64_address(&self, ip: u64, register: u32) -> u64 {
-        let add = self.a64(ip + 4);
-        assert_eq!(add & 0xffc003ff, 0x91000000 | register << 5 | register);
-        self.a64_page(ip, register) + u64::from((add >> 10) & 0xfff)
+        self.a64_page(ip, register) + self.a64_imm12(ip + 4, 0x91000000 | register << 5 | register)
     }
 
     fn rip_operand(&self, ip: u64, opcode: &[u8], suffix: &[u8]) -> u64 {
@@ -237,13 +257,13 @@ impl Code<'_, '_> {
     }
 
     fn private_state(&self, address: u64, size: u64, name: &str, array: std::ops::Range<u64>) {
-        let flag = self.file.symbol_by_name(name).unwrap();
+        let flag = self.names.symbol_by_name(name).unwrap();
         assert_eq!(flag.kind(), SymbolKind::Data);
         assert_eq!(flag.address(), address);
         assert_eq!(flag.size(), size);
         let end = address.checked_add(size).unwrap();
         assert!(end <= array.start || address >= array.end);
-        assert!(self.file.elf_program_headers().iter().any(|p| {
+        assert!(self.image.elf_program_headers().iter().any(|p| {
             p.p_type(LE) == elf::PT_LOAD
                 && p.p_flags(LE).contains(elf::PF_W)
                 && !p.p_flags(LE).contains(elf::PF_X)
@@ -257,11 +277,9 @@ impl Code<'_, '_> {
     // The only non-stack write is to this thread's errno on a missing key.
     fn a64_auxv(&self, aux: u64) {
         self.a64_words(aux, &[0xf1005c1f, 0x54000120]);
-        let libc = symbol(self.file, "__libc");
+        let libc = self.symbol("__libc");
         let page = self.a64_page(aux + 8, 1);
-        let load = self.a64(aux + 12);
-        assert_eq!(load & 0xffc003ff, 0xf9400022);
-        assert_eq!(page + 8 * u64::from((load >> 10) & 0xfff), libc + 8);
+        assert_eq!(page + 8 * self.a64_imm12(aux + 12, 0xf9400022), libc + 8);
         self.a64_words(
             aux + 16,
             &[
@@ -269,9 +287,7 @@ impl Code<'_, '_> {
             ],
         );
         let page = self.a64_page(aux + 40, 0);
-        let load = self.a64(aux + 44);
-        assert_eq!(load & 0xffc003ff, 0x39400001);
-        assert_eq!(page + u64::from((load >> 10) & 0xfff), libc + 2);
+        assert_eq!(page + self.a64_imm12(aux + 44, 0x39400001), libc + 2);
         self.a64_words(
             aux + 48,
             &[
@@ -279,7 +295,7 @@ impl Code<'_, '_> {
                 0xd65f03c0, 0xa9be7bfd, 0x910003fd, 0xf9000fe1,
             ],
         );
-        let errno = symbol(self.file, "__errno_location");
+        let errno = self.symbol("__errno_location");
         self.a64_branch(aux + 92, 0x94000000, errno);
         self.a64_words(
             aux + 96,
@@ -296,23 +312,70 @@ impl Code<'_, '_> {
         );
     }
 
+    fn saved_byte(&self) -> u64 {
+        let cell = self.role(SymbolKind::Data, |s| {
+            s.ends_with("_12tool_wrapper7process10invocation10INVOCATION.0")
+        });
+        self.zero_filled(cell, 1, 1)
+    }
+
+    fn a64_arguments(&self, main: u64, status: u64, forward: u64) {
+        let arg = |suffix: &str| {
+            self.zero_filled(self.role(SymbolKind::Data, |s| s.ends_with(suffix)), 8, 8)
+        };
+        let argc = arg("_3std3sys4args4unix3imp4ARGC.0");
+        let argv = arg("_3std3sys4args4unix3imp4ARGV.0");
+        assert_eq!(argv, argc + 8);
+        let pair = argc..argv + 8;
+        assert!(!pair.contains(&self.saved_byte()) && !pair.contains(&self.symbol("__environ")));
+        // x19 holds argv and x22 holds sign-extended argc at the two stores.
+        assert_eq!(self.a64(main + 0x20), 0xaa0103f3);
+        assert_eq!(self.a64(main + 0x7c), 0x93407c16);
+        assert_eq!(self.a64_address(status - 28, 8), argc);
+        self.a64_words(status - 20, &[0xf9000116, 0xf9000513]);
+        // args_os loads argv first, then argc only if the pointer is non-null.
+        assert_eq!(
+            self.a64_page(forward + 12, 8) + 8 * self.a64_imm12(forward + 16, 0xf940011a),
+            argv
+        );
+        self.a64_words(forward + 20, &[0xb40001da]);
+        assert_eq!(self.a64(forward + 28), 0xb200f3e9);
+        assert_eq!(
+            self.a64_page(forward + 24, 8) + 8 * self.a64_imm12(forward + 32, 0xf9400119),
+            argc
+        );
+    }
+
+    fn a64_saved_byte(&self, forward: ElfSymbol64<'_, '_, LittleEndian>) {
+        let capture = self.capture();
+        let cell = self.saved_byte();
+        // ADRP followed by STRB w8,[x9,...] in capture and LDRB w22,[x8,...] in forward_main.
+        for (function, offset, register, opcode) in [
+            (capture, 0xd8, 9, 0x39000128),
+            (forward, 0x4a0, 8, 0x39400116),
+        ] {
+            assert!(offset + 8 <= function.size());
+            let ip = function.address() + offset;
+            let page = self.a64_page(ip, register);
+            assert_eq!(page + self.a64_imm12(ip + 4, opcode), cell);
+        }
+    }
+
     fn a64_initializers(&self, first: u64, end: u64, unwind: u64, lse: u64, cpu: u64) {
         self.a64_words(
-            symbol(self.file, "_init"),
+            self.symbol("_init"),
             &[0xa9bf7bfd, 0x910003fd, 0xa8c17bfd, 0xd65f03c0],
         );
 
         self.a64_words(lse, &[0xf81f0ffe, 0xd2800200]); // __getauxval(AT_HWCAP)
-        let aux = symbol(self.file, "__getauxval");
+        let aux = self.symbol("__getauxval");
         self.a64_branch(lse + 8, 0x94000000, aux);
         self.a64_auxv(aux);
         self.a64_words(lse + 12, &[0xd3482000]); // extract HWCAP_ATOMICS
         let page = self.a64_page(lse + 16, 1);
         assert_eq!(self.a64(lse + 20), 0xf84107fe); // restore LR
-        let store = self.a64(lse + 24);
-        assert_eq!(store & 0xffc003ff, 0x39000020);
         self.private_state(
-            page + u64::from((store >> 10) & 0xfff),
+            page + self.a64_imm12(lse + 24, 0x39000020),
             1,
             "__aarch64_have_lse_atomics",
             first..end,
@@ -322,8 +385,7 @@ impl Code<'_, '_> {
         assert_eq!(self.a64(unwind), 0xa9bf7bfd);
         let page = self.a64_page(unwind + 4, 1);
         assert_eq!(self.a64(unwind + 8), 0x910003fd);
-        let read = self.a64(unwind + 12);
-        assert_eq!(read & 0xffc003ff, 0x39400020);
+        let offset = self.a64_imm12(unwind + 12, 0x39400020);
         assert_eq!(self.a64(unwind + 16), 0x37000180); // already initialized, return
         assert_eq!(
             self.a64_got(unwind + 20, 0),
@@ -331,15 +393,8 @@ impl Code<'_, '_> {
             "unexpected unwind registration target"
         );
         assert_eq!(self.a64(unwind + 28), 0x52800022);
-        let store = self.a64(unwind + 32);
-        assert_eq!(store & 0xffc003ff, 0x39000022);
-        assert_eq!((read >> 10) & 0xfff, (store >> 10) & 0xfff);
-        self.private_state(
-            page + u64::from((store >> 10) & 0xfff),
-            1,
-            "__initialized.2",
-            first..end,
-        );
+        assert_eq!(offset, self.a64_imm12(unwind + 32, 0x39000022));
+        self.private_state(page + offset, 1, "__initialized.2", first..end);
         assert_eq!(self.a64(unwind + 36), 0xb40000e0); // null target, return
         self.a64_words(unwind + 64, &[0xa8c17bfd, 0xd65f03c0]);
 
@@ -347,16 +402,7 @@ impl Code<'_, '_> {
         // Its helper must preserve the saved invocation and process state.
         let features = self.a64_address(cpu, 0);
         self.private_state(features, 8, "__aarch64_cpu_features", first..end);
-        let saved = self
-            .file
-            .symbols()
-            .find(|s| {
-                s.name()
-                    .is_ok_and(|n| n.ends_with("_12tool_wrapper7process10invocation10INVOCATION.0"))
-            })
-            .unwrap();
-        assert_eq!(saved.size(), 1);
-        assert!(!(features..features + 8).contains(&saved.address()));
+        assert!(!(features..features + 8).contains(&self.saved_byte()));
         self.a64_words(
             cpu + 8,
             &[0xf9400000, 0xb4000040, 0xd65f03c0, 0xa9bd4ffe, 0xd2800200],
@@ -373,20 +419,20 @@ impl Code<'_, '_> {
         self.a64_branch(
             cpu + 68,
             0x94000000,
-            symbol(self.file, "__init_cpu_features_constructor"),
+            self.symbol("__init_cpu_features_constructor"),
         );
         self.a64_words(cpu + 72, &[0xa8c34ffe, 0xd65f03c0]);
     }
 
     fn x86_initializers(&self, first: u64, end: u64, unwind: u64, relative: &BTreeMap<u64, u64>) {
-        assert_eq!(self.at(symbol(self.file, "_init"), 3), [0x50, 0x58, 0xc3]);
+        assert_eq!(self.at(self.symbol("_init"), 3), [0x50, 0x58, 0xc3]);
         let flag = self.rip_operand(unwind, &[0x80, 0x3d], &[0]);
         assert_eq!(self.at(unwind + 7, 2), [0x75, 0x27]); // already initialized, return
         let weak = self.rip_operand(unwind + 9, &[0x48, 0x83, 0x3d], &[0]);
         assert_eq!(weak % 8, 0);
         assert!(!relative.contains_key(&weak));
         assert_eq!(
-            word(mapped(self.file, self.bytes, weak, 8, elf::PF_R)),
+            word(mapped(self.image, weak, 8, elf::PF_R)),
             0,
             "unexpected unwind registration target"
         );
@@ -397,10 +443,34 @@ impl Code<'_, '_> {
         assert_eq!(self.at(unwind + 48, 1), [0xc3]);
     }
 
+    fn zero_filled(
+        &self,
+        sym: ElfSymbol64<'_, '_, LittleEndian>,
+        size: u64,
+        alignment: u64,
+    ) -> u64 {
+        let address = sym.address();
+        assert_eq!(sym.kind(), SymbolKind::Data);
+        assert_eq!(sym.size(), size);
+        assert_eq!(address % alignment, 0);
+        assert!(self.image.elf_program_headers().iter().any(|p| {
+            p.p_type(LE) == elf::PT_LOAD
+                && p.p_flags(LE).contains(elf::PF_W)
+                && !p.p_flags(LE).contains(elf::PF_X)
+                && address.checked_sub(p.p_vaddr(LE)).is_some_and(|offset| {
+                    offset >= p.p_filesz(LE)
+                        && offset
+                            .checked_add(size)
+                            .is_some_and(|end| end <= p.p_memsz(LE))
+                })
+        }));
+        address
+    }
+
     fn tls_storage(&self) -> (u64, u64) {
         // The linked static template is empty. In both ABIs the TLS
         // coordinate selected by the loader is 8-byte aligned.
-        let mut headers = self.file.elf_program_headers().iter();
+        let mut headers = self.image.elf_program_headers().iter();
         assert!(!headers.clone().any(|p| p.p_type(LE) == elf::PT_PHDR));
         let tls = headers.find(|p| p.p_type(LE) == elf::PT_TLS).unwrap();
         assert!(!headers.any(|p| p.p_type(LE) == elf::PT_TLS));
@@ -409,42 +479,26 @@ impl Code<'_, '_> {
             (0, 24, 8)
         );
         assert_eq!(tls.p_vaddr(LE) % 8, 0);
-        fn zero_filled(file: &Elf<'_>, name: &str, size: u64, alignment: u64) -> u64 {
-            let sym = file.symbol_by_name(name).unwrap();
-            let address = sym.address();
-            assert_eq!(sym.kind(), SymbolKind::Data);
-            assert_eq!(sym.size(), size);
-            assert_eq!(address % alignment, 0);
-            assert!(file.elf_program_headers().iter().any(|p| {
-                p.p_type(LE) == elf::PT_LOAD
-                    && p.p_flags(LE).contains(elf::PF_W)
-                    && !p.p_flags(LE).contains(elf::PF_X)
-                    && address.checked_sub(p.p_vaddr(LE)).is_some_and(|offset| {
-                        offset >= p.p_filesz(LE)
-                            && offset
-                                .checked_add(size)
-                                .is_some_and(|end| end <= p.p_memsz(LE))
-                    })
-            }));
-            address
-        }
-        let builtin = zero_filled(self.file, "builtin_tls", 336, 8);
-        let lock = zero_filled(self.file, "__thread_list_lock", 4, 4);
+        let zero_filled = |name: &str, size: u64, alignment: u64| {
+            self.zero_filled(self.names.symbol_by_name(name).unwrap(), size, alignment)
+        };
+        let builtin = zero_filled("builtin_tls", 336, 8);
+        let lock = zero_filled("__thread_list_lock", 4, 4);
         assert!(builtin + 336 <= lock || lock + 4 <= builtin);
         (builtin, lock)
     }
 
     fn direct_exec(&self, execvpe: u64, execve: u64, fixed: bool) {
-        let strchr = symbol(self.file, "strchr");
-        let getenv = symbol(self.file, "getenv");
-        let errno = symbol(self.file, "__errno_location");
-        let syscall_ret = symbol(self.file, "__syscall_ret");
+        let strchr = self.symbol("strchr");
+        let getenv = self.symbol("getenv");
+        let errno = self.symbol("__errno_location");
+        let syscall_ret = self.symbol("__syscall_ret");
         if fixed {
             // Save the three incoming pointers in callee-saved registers.
             self.a64_words(execvpe, &[0xa9ba7bfd, 0x910003fd, 0xa9025bf5, 0xaa0003f5]);
             assert_eq!(
                 self.a64_got(execvpe + 0x10, 0),
-                symbol(self.file, "__stack_chk_guard"),
+                self.symbol("__stack_chk_guard"),
             );
             self.a64_words(
                 execvpe + 0x18,
@@ -454,7 +508,7 @@ impl Code<'_, '_> {
                 ],
             );
             let path = self.a64_address(execvpe + 0x40, 0);
-            assert_eq!(mapped(self.file, self.bytes, path, 5, elf::PF_R), b"PATH\0");
+            assert_eq!(mapped(self.image, path, 5, elf::PF_R), b"PATH\0");
             self.a64_branch(execvpe + 0x48, 0x94000000, getenv);
             self.a64_words(execvpe + 0x4c, &[0xaa0003f6]);
             self.a64_branch(execvpe + 0x50, 0x94000000, errno);
@@ -484,7 +538,7 @@ impl Code<'_, '_> {
                 ]
             );
             let path = self.rip_operand(execvpe + 0x29, &[0x48, 0x8d, 0x3d], &[]);
-            assert_eq!(mapped(self.file, self.bytes, path, 5, elf::PF_R), b"PATH\0");
+            assert_eq!(mapped(self.image, path, 5, elf::PF_R), b"PATH\0");
             self.rip(execvpe + 0x30, &[0xe8], getenv);
             assert_eq!(self.at(execvpe + 0x35, 3), [0x48, 0x89, 0xc3]);
             self.rip(execvpe + 0x38, &[0xe8], errno);
@@ -516,18 +570,18 @@ impl Code<'_, '_> {
     }
 
     fn environment_and_sigpipe(&self, relative: &BTreeMap<u64, u64>) {
-        let environ = symbol(self.file, "__environ");
-        let libc = symbol(self.file, "__init_libc");
-        let execvp = symbol(self.file, "execvp");
-        let execvpe = symbol(self.file, "__execvpe");
-        let execve = symbol(self.file, "execve");
-        let main = self.file.symbol_by_name("main").unwrap();
-        let signal = symbol(self.file, "signal");
-        assert_eq!(symbol(self.file, "environ"), environ);
+        let environ = self.symbol("__environ");
+        let libc = self.symbol("__init_libc");
+        let execvp = self.symbol("execvp");
+        let execvpe = self.symbol("__execvpe");
+        let execve = self.symbol("execve");
+        let main = self.names.symbol_by_name("main").unwrap();
+        let signal = self.symbol("signal");
+        assert_eq!(self.symbol("environ"), environ);
         assert_eq!(environ % 8, 0);
         assert!(!relative.contains_key(&environ));
         self.direct_exec(execvpe, execve, relative.is_empty());
-        assert!(self.file.elf_program_headers().iter().any(|segment| {
+        assert!(self.image.elf_program_headers().iter().any(|segment| {
             segment.p_type(LE) == elf::PT_LOAD
                 && segment.p_flags(LE).contains(elf::PF_W)
                 && segment.p_vaddr(LE) <= environ
@@ -581,15 +635,15 @@ impl Code<'_, '_> {
 
     fn a64_libc_setup(&self) {
         let (builtin, lock) = self.tls_storage();
-        let libc = symbol(self.file, "__init_libc");
-        let tls = symbol(self.file, "__init_tls");
-        let setup = symbol(self.file, "__init_tp");
-        let tp = symbol(self.file, "__set_thread_area");
-        self.a64_branch(libc + 0x24, 0x94000000, symbol(self.file, "memset"));
+        let libc = self.symbol("__init_libc");
+        let tls = self.symbol("__init_tls");
+        let setup = self.symbol("__init_tp");
+        let tp = self.symbol("__set_thread_area");
+        self.a64_branch(libc + 0x24, 0x94000000, self.symbol("memset"));
         self.a64_words(libc + 0xfc, &[0x910183e0]); // the copied aux slots
         self.a64_branch(libc + 0x100, 0x94000000, tls);
         self.a64_words(libc + 0x104, &[0xf94097e0]); // AT_RANDOM
-        self.a64_branch(libc + 0x108, 0x94000000, symbol(self.file, "__init_ssp"));
+        self.a64_branch(libc + 0x108, 0x94000000, self.symbol("__init_ssp"));
         self.a64_words(libc + 0x10c, &[0xa94b83e1, 0xeb00003f, 0x54000280]); // equal UIDs
         self.a64_words(
             libc + 0x164,
@@ -600,7 +654,7 @@ impl Code<'_, '_> {
         self.a64_words(tls + 0x140, &[0xf105403f, 0x54000449]); // size <= builtin_tls
         assert_eq!(self.a64_address(tls + 0x1cc, 0), builtin);
         self.a64_branch(tls + 0x1d4, 0x14000000, tls + 0x164);
-        self.a64_branch(tls + 0x164, 0x94000000, symbol(self.file, "__copy_tls"));
+        self.a64_branch(tls + 0x164, 0x94000000, self.symbol("__copy_tls"));
         self.a64_branch(tls + 0x168, 0x94000000, setup);
         self.a64_words(setup + 0x14, &[0x91032000]); // td + 200
         self.a64_branch(setup + 0x18, 0x94000000, tp);
@@ -612,17 +666,17 @@ impl Code<'_, '_> {
 
     fn x86_libc_setup(&self) {
         let (builtin, lock) = self.tls_storage();
-        let libc = symbol(self.file, "__init_libc");
-        let tls = symbol(self.file, "__init_tls");
-        let tp = symbol(self.file, "__set_thread_area");
-        self.rip(libc + 0x22, &[0xe8], symbol(self.file, "memset"));
+        let libc = self.symbol("__init_libc");
+        let tls = self.symbol("__init_tls");
+        let tp = self.symbol("__set_thread_area");
+        self.rip(libc + 0x22, &[0xe8], self.symbol("memset"));
         assert_eq!(
             self.at(libc + 0xf6, 7),
             [0x48, 0x8d, 0xbd, 0xc0, 0xfe, 0xff, 0xff]
         );
         self.rip(libc + 0xfd, &[0xe8], tls);
         assert_eq!(self.at(libc + 0x102, 4), [0x48, 0x8b, 0x7d, 0x88]); // AT_RANDOM
-        self.rip(libc + 0x106, &[0xe8], symbol(self.file, "__init_ssp"));
+        self.rip(libc + 0x106, &[0xe8], self.symbol("__init_ssp"));
         assert_eq!(
             self.at(libc + 0x10b, 16),
             [
@@ -642,7 +696,7 @@ impl Code<'_, '_> {
             self.at(tls + 0x12f, 9),
             [0x48, 0x81, 0xfe, 0x50, 0x01, 0x00, 0x00, 0x76, 0x21]
         );
-        self.rip(tls + 0x159, &[0xe8], symbol(self.file, "__copy_tls"));
+        self.rip(tls + 0x159, &[0xe8], self.symbol("__copy_tls"));
         assert_eq!(
             self.at(tls + 0x15e, 9),
             [0x48, 0x89, 0x00, 0x48, 0x89, 0xc7, 0x48, 0x89, 0xc3]
@@ -661,31 +715,26 @@ impl Code<'_, '_> {
     }
 
     fn aarch64(&self, first: u64, end: u64) {
-        let start = symbol(self.file, "_start");
-        let crt = symbol(self.file, "_start_c");
-        let libc = symbol(self.file, "__libc_start_main");
-        let stage2 = symbol(self.file, "libc_start_main_stage2");
-        let init = symbol(self.file, "__libc_start_init");
+        let start = self.symbol("_start");
+        let crt = self.symbol("_start_c");
+        let libc = self.symbol("__libc_start_main");
+        let stage2 = self.symbol("libc_start_main_stage2");
+        let init = self.symbol("__libc_start_init");
         assert_eq!(self.a64(start + 8), 0x910003e0); // x0 = initial SP
         assert_eq!(self.a64(start + 20), 0x927cec1f); // align SP
         self.a64_branch(start + 24, 0x14000000, crt);
         assert_eq!(self.a64(crt + 4), 0xaa0003e2); // move initial SP to x2
         assert_eq!(self.a64(crt + 20), 0xf8408441); // argc load, advance to argv
-        assert_eq!(self.a64_got(crt + 40, 0), symbol(self.file, "main"));
+        assert_eq!(self.a64_got(crt + 40, 0), self.symbol("main"));
         self.a64_branch(crt + 48, 0x14000000, libc);
-        self.a64_branch(libc + 36, 0x94000000, symbol(self.file, "__init_libc"));
-        let add = self.a64(libc + 52);
-        assert_eq!(add & 0xffc003ff, 0x91000063);
-        assert_eq!(
-            self.a64_page(libc + 48, 3) + u64::from((add >> 10) & 0xfff),
-            stage2
-        );
+        self.a64_branch(libc + 36, 0x94000000, self.symbol("__init_libc"));
+        assert_eq!(self.a64_address(libc + 48, 3), stage2);
         assert_eq!(self.a64(libc + 60), 0xaa0303f0); // stage2 target into x16
         assert_eq!(self.a64(libc + 72), 0xd61f0200); // jump to x16
         assert_eq!(self.a64(stage2 + 28), 0xaa0003f6); // save main in x22
         self.a64_branch(stage2 + 32, 0x94000000, init);
         assert_eq!(self.a64(stage2 + 48), 0xd63f02c0); // call saved main
-        self.a64_branch(init + 12, 0x94000000, symbol(self.file, "_init"));
+        self.a64_branch(init + 12, 0x94000000, self.symbol("_init"));
         assert_eq!(self.a64_got(init + 16, 19), first);
         assert_eq!(self.a64_got(init + 24, 20), end);
         self.a64_words(
@@ -695,8 +744,8 @@ impl Code<'_, '_> {
     }
 
     fn a64_exit(&self) {
-        let stage2 = symbol(self.file, "libc_start_main_stage2");
-        let exit = symbol(self.file, "exit");
+        let stage2 = self.symbol("libc_start_main_stage2");
+        let exit = self.symbol("exit");
         self.a64_branch(stage2 + 52, 0x94000000, exit); // pass main's unchanged w0
 
         // Keep the C status in callee-saved w19 across the three cleanup calls.
@@ -707,72 +756,70 @@ impl Code<'_, '_> {
             (64, "__stdio_exit"),
             (72, "_Exit"),
         ] {
-            self.a64_branch(exit + delta, 0x94000000, symbol(self.file, target));
+            self.a64_branch(exit + delta, 0x94000000, self.symbol(target));
         }
         assert_eq!(self.a64(exit + 68), 0x2a1303e0);
         self.a64_words(
-            symbol(self.file, "__funcs_on_exit"),
+            self.symbol("__funcs_on_exit"),
             &[0xa9bf7bfd, 0x910003fd, 0xa8c17bfd, 0xd65f03c0],
         );
-        let fini = symbol(self.file, "__libc_exit_fini");
-        assert_eq!(
-            self.a64_got(fini + 12, 19),
-            symbol(self.file, "__fini_array_end")
-        );
+        let fini = self.symbol("__libc_exit_fini");
+        assert_eq!(self.a64_got(fini + 12, 19), self.symbol("__fini_array_end"));
         assert_eq!(
             self.a64_got(fini + 20, 20),
-            symbol(self.file, "__fini_array_start")
+            self.symbol("__fini_array_start")
         );
         self.a64_words(
             fini + 28,
             &[0x14000003, 0xf85f8e60, 0xd63f0000, 0xeb13029f, 0x54ffffa3],
         );
-        self.a64_branch(fini + 56, 0x14000000, symbol(self.file, "_fini"));
+        self.a64_branch(fini + 56, 0x14000000, self.symbol("_fini"));
 
         // Pass the signed C int in x0 and select exit_group in x8. The raw
         // exit syscall loop is the fallback only if the first svc returns.
         self.a64_words(
-            symbol(self.file, "_Exit") + 4,
+            self.symbol("_Exit") + 4,
             &[
                 0x93407c01, 0xd2800bc8, 0x910003fd, 0xaa0103e0, 0xd4000001, 0xaa0103e0, 0xd2800ba8,
                 0xd4000001, 0x17fffffd,
             ],
         );
 
-        let main = self.file.symbol_by_name("main").unwrap();
+        let main = self.names.symbol_by_name("main").unwrap();
         let bytes = self.at(main.address(), main.size() as usize);
         let status = main.address()
             + 4 * bytes
                 .chunks_exact(4)
                 .position(|word| word == 0x12001c13u32.to_le_bytes())
                 .unwrap() as u64;
-        let backtrace = self
-            .file
-            .symbols()
-            .find(|s| {
-                s.name().is_ok_and(|name| {
-                    name.contains("__rust_begin_short_backtrace") && name.contains("ExitCode")
-                })
-            })
-            .unwrap();
-        self.a64_branch(status - 4, 0x94000000, backtrace.address());
-        self.a64_branch(
-            status + 20,
-            0x94000000,
-            symbol(self.file, "__errno_location"),
+        // main passes the shim in x0. The helper calls x0 once and returns
+        // the byte from forward_main, which the shim enters by tail call.
+        let shim = self
+            .role(SymbolKind::Text, |s| s.ends_with("_12tool_wrapper4main"))
+            .address();
+        let forward = self.role(SymbolKind::Text, |s| {
+            s.ends_with("_12tool_wrapper7process10invocation12forward_main")
+        });
+        assert_eq!(self.a64_address(status - 12, 0), shim);
+        let helper = self.backtrace();
+        self.a64_branch(status - 4, 0x94000000, helper);
+        self.a64_words(
+            helper,
+            &[0xa9bf7bfd, 0x910003fd, 0xd63f0000, 0xa8c17bfd, 0xd65f03c0],
         );
-        self.a64_branch(
-            status + 44,
-            0x94000000,
-            symbol(self.file, "__aarch64_cas8_acq"),
-        );
+        self.a64_words(shim, &[0xa9bf7bfd, 0x910003fd, 0xa8c17bfd]);
+        self.a64_branch(shim + 12, 0x14000000, forward.address());
+        self.a64_saved_byte(forward);
+        self.a64_arguments(main.address(), status, forward.address());
+        self.a64_branch(status + 20, 0x94000000, self.symbol("__errno_location"));
+        self.a64_branch(status + 44, 0x94000000, self.symbol("__aarch64_cas8_acq"));
         assert_eq!(self.a64(status + 56), 0x2a1303e0); // return widened byte from w19
         assert_eq!(self.a64(status + 84), 0xd65f03c0);
     }
 
     fn x86_exit(&self, relative: &BTreeMap<u64, u64>) {
-        let stage2 = symbol(self.file, "libc_start_main_stage2");
-        let exit = symbol(self.file, "exit");
+        let stage2 = self.symbol("libc_start_main_stage2");
+        let exit = self.symbol("exit");
         assert_eq!(self.at(stage2 + 44, 2), [0x89, 0xc7]); // eax to edi
         self.rip(stage2 + 46, &[0xe8], exit);
         assert_eq!(self.at(exit + 45, 2), [0x89, 0xfb]); // retain status in ebx
@@ -782,20 +829,20 @@ impl Code<'_, '_> {
             (63, "__stdio_exit"),
             (70, "_Exit"),
         ] {
-            self.rip(exit + delta, &[0xe8], symbol(self.file, target));
+            self.rip(exit + delta, &[0xe8], self.symbol(target));
         }
         assert_eq!(self.at(exit + 68, 2), [0x89, 0xdf]);
-        assert_eq!(self.at(symbol(self.file, "__funcs_on_exit"), 1), [0xc3]);
-        let fini = symbol(self.file, "__libc_exit_fini");
+        assert_eq!(self.at(self.symbol("__funcs_on_exit"), 1), [0xc3]);
+        let fini = self.symbol("__libc_exit_fini");
         self.rip(
             fini + 6,
             &[0x4c, 0x8d, 0x25],
-            symbol(self.file, "__fini_array_start"),
+            self.symbol("__fini_array_start"),
         );
         self.rip(
             fini + 14,
             &[0x48, 0x8d, 0x1d],
-            symbol(self.file, "__fini_array_end"),
+            self.symbol("__fini_array_end"),
         );
         assert_eq!(
             self.at(fini + 21, 15),
@@ -804,50 +851,41 @@ impl Code<'_, '_> {
                 0xf3,
             ]
         );
-        self.rip(fini + 42, &[0xe9], symbol(self.file, "_fini"));
+        self.rip(fini + 42, &[0xe9], self.symbol("_fini"));
         assert_eq!(
-            self.at(symbol(self.file, "_Exit"), 19),
+            self.at(self.symbol("_Exit"), 19),
             [
                 0x48, 0x63, 0xff, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05,
                 0xeb, 0xf7,
             ]
         );
 
-        let main = self.file.symbol_by_name("main").unwrap();
+        let main = self.names.symbol_by_name("main").unwrap();
         let bytes = self.at(main.address(), main.size() as usize);
         let status = main.address()
             + bytes
                 .windows(5)
                 .position(|word| word == [0x0f, 0xb6, 0xd8, 0x8b, 0x05])
                 .unwrap() as u64;
-        let backtrace = self
-            .file
-            .symbols()
-            .find(|s| {
-                s.name().is_ok_and(|name| {
-                    name.contains("__rust_begin_short_backtrace") && name.contains("ExitCode")
-                })
-            })
-            .unwrap();
-        self.rip(status - 5, &[0xe8], backtrace.address());
+        self.rip(status - 5, &[0xe8], self.backtrace());
         let errno = self.rip_operand(status + 17, &[0xff, 0x15], &[]);
-        assert_eq!(relative[&errno], symbol(self.file, "__errno_location"));
+        assert_eq!(relative[&errno], self.symbol("__errno_location"));
         assert_eq!(self.at(status + 28, 5), [0xf0, 0x48, 0x0f, 0xb1, 0x0d]);
         assert_eq!(self.at(status + 39, 2), [0x89, 0xd8]); // return widened byte from ebx
         assert_eq!(self.at(status + 58, 1), [0xc3]);
     }
 
     fn x86_64(&self, first: u64, end: u64) {
-        let start = symbol(self.file, "_start");
-        let crt = self.file.symbol_by_name("_start_c").unwrap();
-        let relocated = symbol(self.file, "__dls2");
-        let libc = symbol(self.file, "__libc_start_main");
-        let stage2 = symbol(self.file, "libc_start_main_stage2");
-        let init = symbol(self.file, "__libc_start_init");
+        let start = self.symbol("_start");
+        let crt = self.names.symbol_by_name("_start_c").unwrap();
+        let relocated = self.symbol("__dls2");
+        let libc = self.symbol("__libc_start_main");
+        let stage2 = self.symbol("libc_start_main_stage2");
+        let init = self.symbol("__libc_start_init");
         assert_eq!(self.at(start, 6), [0x48, 0x31, 0xed, 0x48, 0x89, 0xe7]);
-        let dynamic = symbol(self.file, "_DYNAMIC");
+        let dynamic = self.symbol("_DYNAMIC");
         let dynamic_segment = self
-            .file
+            .image
             .elf_program_headers()
             .iter()
             .find(|segment| segment.p_type(LE) == elf::PT_DYNAMIC)
@@ -880,19 +918,15 @@ impl Code<'_, '_> {
         );
         assert_eq!(self.at(relocated, 4), [0x48, 0x8d, 0x56, 0x08]); // argv = initial SP + 8
         assert_eq!(self.at(relocated + 11, 2), [0x8b, 0x36]); // load argc from initial SP
-        self.rip(
-            relocated + 23,
-            &[0x48, 0x8d, 0x3d],
-            symbol(self.file, "main"),
-        );
+        self.rip(relocated + 23, &[0x48, 0x8d, 0x3d], self.symbol("main"));
         self.rip(relocated + 30, &[0xe9], libc);
-        self.rip(libc + 32, &[0xe8], symbol(self.file, "__init_libc"));
+        self.rip(libc + 32, &[0xe8], self.symbol("__init_libc"));
         self.rip(libc + 37, &[0x48, 0x8d, 0x05], stage2);
         assert_eq!(self.at(libc + 61, 2), [0xff, 0xe0]); // jump to stage2
         assert_eq!(self.at(stage2 + 16, 3), [0x49, 0x89, 0xfd]); // save main in r13
         self.rip(stage2 + 28, &[0xe8], init);
         assert_eq!(self.at(stage2 + 41, 3), [0x41, 0xff, 0xd5]); // call saved main
-        self.rip(init + 7, &[0xe8], symbol(self.file, "_init"));
+        self.rip(init + 7, &[0xe8], self.symbol("_init"));
         self.rip(init + 12, &[0x48, 0x8d, 0x1d], first);
         self.rip(init + 19, &[0x4c, 0x8d, 0x25], end);
         assert_eq!(
@@ -910,37 +944,36 @@ fn main() {
     let release = std::fs::read(&args[0]).unwrap();
     let debug = std::fs::read(&args[1]).unwrap();
     let actual = Elf::parse(release.as_slice()).unwrap();
-    let twin = Elf::parse(debug.as_slice()).unwrap();
-    same_initial_image(&actual, &release, &twin, &debug);
-
-    let header = twin.elf_header();
+    let names = Elf::parse(debug.as_slice()).unwrap();
+    same_initial_image(&actual, &names);
+    let code = Code {
+        image: &actual,
+        names: &names,
+    };
+    let header = actual.elf_header();
     let relative = match (header.e_machine(LE), header.e_type(LE)) {
         (elf::EM_AARCH64, elf::ET_EXEC) => {
             assert!(
-                twin.elf_program_headers()
+                actual
+                    .elf_program_headers()
                     .iter()
                     .all(|p| p.p_type(LE) != elf::PT_DYNAMIC)
             );
             BTreeMap::new()
         }
-        (elf::EM_X86_64, elf::ET_DYN) => relative_addresses(&twin, &debug),
+        (elf::EM_X86_64, elf::ET_DYN) => relative_addresses(&actual),
         architecture => panic!("unrecognized packaged CRT: {architecture:?}"),
     };
-    assert_eq!(symbol(&twin, "_start"), actual.entry());
+    assert_eq!(code.symbol("_start"), actual.entry());
     assert_eq!(
-        symbol(&twin, "__libc_start_init"),
-        symbol(&twin, "libc_start_init")
+        code.symbol("__libc_start_init"),
+        code.symbol("libc_start_init")
     );
-    let array = twin.section_by_name(".init_array").unwrap();
-    let first = symbol(&twin, "__init_array_start");
-    let end = symbol(&twin, "__init_array_end");
+    let array = actual.section_by_name(".init_array").unwrap();
+    let first = code.symbol("__init_array_start");
+    let end = code.symbol("__init_array_end");
     assert_eq!(array.address(), first);
     assert_eq!(array.size(), end.checked_sub(first).unwrap());
-    assert_eq!(first % 8, 0);
-    let code = Code {
-        file: &twin,
-        bytes: &debug,
-    };
     match header.e_machine(LE) {
         elf::EM_AARCH64 => {
             code.aarch64(first, end);
@@ -955,44 +988,28 @@ fn main() {
         _ => unreachable!(),
     }
     code.environment_and_sigpipe(&relative);
-    let words = mapped(&twin, &debug, first, array.size(), elf::PF_R);
+    let words = mapped(&actual, first, array.size(), elf::PF_R);
     assert_eq!(words, array.data().unwrap());
-    let mut retained = twin.symbols().filter(|s| {
-        s.name()
-            .is_ok_and(|name| name.ends_with("_12tool_wrapper4main15SAVE_INVOCATION"))
+    let slot = code.role(SymbolKind::Data, |s| {
+        s.ends_with("_12tool_wrapper4main15SAVE_INVOCATION")
     });
-    let slot = retained.next().unwrap();
-    assert!(retained.next().is_none());
-    assert_eq!(slot.kind(), SymbolKind::Data);
-    assert_eq!(slot.size(), 8);
-    assert_eq!(slot.address() % 8, 0);
-    assert!(first <= slot.address() && slot.address() < end);
-    let mut captures = twin.symbols().filter(|s| {
-        s.name().is_ok_and(|name| {
-            name.ends_with("_12tool_wrapper7process10invocation15save_invocation")
-        })
-    });
-    let capture = captures.next().unwrap();
-    assert!(captures.next().is_none());
-    assert_eq!(capture.kind(), SymbolKind::Text);
-
-    assert_eq!(words.len() % 8, 0);
+    assert_eq!(slot.size(), WORD as u64);
+    let words: &[object::U64<LittleEndian>] = slice_from_all_bytes(words).unwrap();
     let mut targets = Vec::new();
-    for (i, bytes) in words.chunks_exact(8).enumerate() {
-        let address = first + 8 * i as u64;
+    for (address, slot) in (first..end).step_by(WORD).zip(words) {
         let target = if relative.is_empty() {
-            word(bytes)
+            slot.get(LE)
         } else {
             relative[&address]
         };
-        mapped(&twin, &debug, target, 1, elf::PF_X);
+        mapped(&actual, target, 1, elf::PF_X);
         targets.push(usize::try_from(target).unwrap());
     }
-    let unwind = symbol(&twin, "__do_init");
+    let unwind = code.symbol("__do_init");
     let cpu = match header.e_machine(LE) {
         elf::EM_AARCH64 => {
-            let atomics = symbol(&twin, "init_have_lse_atomics");
-            let features = symbol(&twin, "__init_cpu_features");
+            let atomics = code.symbol("init_have_lse_atomics");
+            let features = code.symbol("__init_cpu_features");
             code.a64_initializers(first, end, unwind, atomics, features);
             Some((atomics.try_into().unwrap(), features.try_into().unwrap()))
         }
@@ -1002,17 +1019,16 @@ fn main() {
         }
         _ => unreachable!(),
     };
-    let retained = usize::try_from((slot.address() - first) / 8).unwrap();
-    assert!(
-        initializer_table::constructor_order(
-            &targets,
-            retained,
-            capture.address().try_into().unwrap(),
-            unwind.try_into().unwrap(),
-            cpu
-        ),
-        "unexpected linked constructor table"
-    );
+    let retained = initializer_table::constructor_slot(
+        &targets,
+        first.try_into().unwrap(),
+        end.try_into().unwrap(),
+        slot.address().try_into().unwrap(),
+        code.capture().address().try_into().unwrap(),
+        unwind.try_into().unwrap(),
+        cpu,
+    )
+    .expect("unexpected linked constructor table");
     println!(
         "linked startup: initializer slot {} of {} targets save_invocation",
         retained,
