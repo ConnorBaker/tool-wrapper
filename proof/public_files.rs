@@ -261,19 +261,11 @@ fn ascii_string<U:Utf8>(vec:Vec<u8>) -> (r:Result<Vec<u8>,()>)
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/ascii_string.rs"))
 }
 
-fn wrapping_abs(raw:i32) -> (r:i32)
+// File::as_raw_fd returns the same live, nonnegative descriptor.
+pub(crate) fn raw_slot(raw:i32) -> (r:u32)
     requires raw >= 0,
     ensures r == raw,
-{
-    include!(concat!(env!("RUST_RESPONSE_STAGE"), "/wrapping_abs.rs"))
-}
-
-fn unsigned_abs(raw:i32) -> (r:u32)
-    requires raw >= 0,
-    ensures r == raw,
-{
-    include!(concat!(env!("RUST_RESPONSE_STAGE"), "/unsigned_abs.rs"))
-}
+{ include!(concat!(env!("RUST_RESPONSE_STAGE"), "/raw_slot.rs")) }
 
 pub(super) fn descriptor_path<U:Utf8>(raw:i32) -> (path:Vec<u8>)
     requires raw >= 0,

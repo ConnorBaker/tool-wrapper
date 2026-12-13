@@ -53,7 +53,7 @@ pub(crate) fn quoted_path(path: &Path) -> impl fmt::Display + '_ {
 /// descriptor remains open in the process that resolves the path.
 #[must_use]
 pub fn descriptor_path(file: &File) -> String {
-    String::from_utf8(staged::slot_path(file.as_raw_fd().unsigned_abs()))
+    String::from_utf8(staged::slot_path(staged::OpenFile::raw_slot(file)))
         .unwrap_or_else(|_| unreachable!("the procfs prefix and decimal digits are ASCII"))
 }
 
@@ -156,7 +156,7 @@ impl InputFiles {
 
 impl staged::OpenFile for File {
     fn raw_slot(&self) -> u32 {
-        self.as_raw_fd().unsigned_abs()
+        self.as_raw_fd() as u32
     }
 }
 

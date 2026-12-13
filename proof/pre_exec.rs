@@ -88,7 +88,7 @@ fn callback<D: ParentDeath, S: SignalIo<Error = D::Error>>(
     signals: &mut S,
     setup: &ChildSetup<S::Mask, S::Child>,
 ) -> Result<ChildStep, D::Error> {
-    include!(concat!(env!("RUST_PRE_EXEC"), "/hook.rs"))
+    include!(concat!(env!("NATIVE_PARENT"), "/hook.rs"))
 }
 
 verus! {

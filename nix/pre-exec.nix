@@ -10,17 +10,6 @@ runCommand "rust-linux-pre-exec" { nativeBuildInputs = [ xz ]; } ''
   cd ${rustLibSrc}/std/src
   mkdir -p "$out"
 
-  # Model the owned closure by its captured setup. Keep the body, including
-  # the non-returning exit, as a separate checked transition.
-  awk '/^            command.pre_exec\(move \|\| \{/,/^            \}\);/' ${../src/process.rs} > "$TMPDIR/hook"
-  {
-    echo '{'
-    sed '1d;$d' "$TMPDIR/hook" | sed \
-      -e 's/\&mut LinuxParentDeath, \&mut LinuxSignalIo, \&setup/death, signals, setup/' \
-      -e 's/Ok(())/Ok(launch::ChildStep::Exec)/; s/libc::_exit(code)/Ok(launch::ChildStep::Exit(code))/'
-    echo '}'
-  } > "$out/hook.rs"
-  test "$(head -n 1 "$TMPDIR/hook")" = '            command.pre_exec(move || {'
   test "$(sed -n '244p' os/unix/process.rs)" = '        self.as_inner_mut().pre_exec(Box::new(f));'
   sed -n '323s/self.closures.push(f);/command.push(hook)/p' sys/process/unix/common.rs > "$out/register.rs"
 
@@ -62,7 +51,11 @@ runCommand "rust-linux-pre-exec" { nativeBuildInputs = [ xz ]; } ''
       -e 's/Signal::KILL/SIGKILL/'
     echo '}'
   } > "$out/arm.rs"
-  sed -n 's/rustix::process::getppid().map(Pid::as_raw_pid)/ppid(\&mut self.0)/p' "$source" > "$out/parent.rs"
+  {
+    echo '{'
+    awk '/^    fn parent\(/,/^    }/' "$source" | sed '1d;$d;s/rustix::process::getppid().map(Pid::as_raw_pid)/ppid(\&mut self.0)/'
+    echo '}'
+  } > "$out/parent.rs"
   cd ${vendor}/rustix-1.1.6
   sha256sum --check --strict <<'HASHES'
   493da650e869e098c34390c2e9b9be8dfd7cfdfdf0139bbdae1f86639c5d9e92  src/process/prctl.rs
@@ -87,7 +80,7 @@ runCommand "rust-linux-pre-exec" { nativeBuildInputs = [ xz ]; } ''
       -e 's/match NonZeroI32::new(raw)/match raw/; s/^ *None => None,/0 => None,/; s/Some(non_zero) => Some(Self(non_zero)),/pid if pid != 0 => Some(pid),/; s/0 => None,/_ => None,/'
     echo '}'
   } > "$out/pid.rs"
-  for name in hook register fork footer encode decode arm parent pdeath-constant prctl pid; do
+  for name in register fork footer encode decode arm parent pdeath-constant prctl pid; do
     test -s "$out/$name.rs"
   done
 ''

@@ -27,7 +27,6 @@ runCommand "native-response-stage-branches" { } ''
   39f5682619ab8ea0f97ae0c45e4b9a001d931bacef605e2db7d3c57a031ce283  reserve
   c5274979667b674f836a051b7deeef6611bde377824a3e8b3891ab7f76843521  stage_rewrite
   57f2bce615f1ff3c660f20a9dc75766918262afe0eebaa61518e72ede7c28ba2  stage
-  3b25af303656f09b6dcc4cacde1e2aa5f01fb83fc5e58ba3d9ad73df3023efb7  descriptor_path
   68e426558007aff11d3cbfd180d0a2ce3c9e0756978e2c98465ccc577f5634ab  rewrite_error
   9285323afda0b0fd87b5771e8550c4110dfd079b52830d2fa7e65a97e279558d  store_error
   7d625680f3bd77a17f35af14d067b919297ac46066c3e4d4c15f2f43512c4a97  read_error
@@ -83,10 +82,18 @@ runCommand "native-response-stage-branches" { } ''
     echo '})'
   } > "$out/public_rewrite.rs"
   sed -n 's/\&mut LinuxDescriptors, \&mut self.0/storage, \&mut files.0/p' stage > "$out/public_stage.rs"
-  sed -n '2p' descriptor_path |
+  # The path helper and retained owner use the same actual File method.
+  {
+    echo '{'
+    sed -n '/^impl staged::OpenFile for File {$/,/^}$/p' "$local" |
+      sed -n '/^    fn raw_slot(/,/^    }$/p' |
+      sed '1d;$d;s/self\.as_raw_fd()/raw/'
+    echo '}'
+  } > "$out/raw_slot.rs"
+  test "$(tail -2 descriptor_path | head -1)" = '        .unwrap_or_else(|_| unreachable!("the procfs prefix and decimal digits are ASCII"))'
+  sed '1d;$d' descriptor_path | sed '$d' |
     sed -e 's/String::from_utf8(/ascii_string::<U>(/' -e 's/staged::slot_path(/ascii_slot_path(/' \
-      -e 's/file.as_raw_fd().unsigned_abs()/unsigned_abs(raw)/' > "$out/public_descriptor.rs"
-  grep -Fxq '        .unwrap_or_else(|_| unreachable!("the procfs prefix and decimal digits are ASCII"))' descriptor_path
+      -e 's/staged::OpenFile::raw_slot(file)/raw_slot(raw)/' > "$out/public_descriptor.rs"
   grep -Fxq 'pub type InputFiles = staged::Owners<Arc<File>>;' "$local"
   for part in anonymous reserve rewrite descriptor stage; do
     test -s "$out/public_$part.rs"
@@ -178,8 +185,6 @@ runCommand "native-response-stage-branches" { } ''
     -e 's/str::from_utf8(\&vec)/U::validate(\&vec)/' \
     -e 's/Ok(..) => Ok(String { vec })/Ok(()) => Ok(vec)/' \
     -e 's/Err(e) => Err(FromUtf8Error { bytes: vec, error: e })/Err(e) => Err(e)/' > "$out/ascii_string.rs"
-  sed -n '2486,2490p' core/src/num/int_macros.rs | sed -e 's/self.is_negative()/raw < 0/' -e 's/self.wrapping_neg()/unreachable!()/' -e 's/self/raw/g' > "$out/wrapping_abs.rs"
-  sed -n '2510s/self.wrapping_abs() as \$UnsignedT/wrapping_abs(raw) as u32/p' core/src/num/int_macros.rs > "$out/unsigned_abs.rs"
   cd std/src
   test "$(sed -n '372p' os/unix/fs.rs)" = '        self.as_inner().write_at(buf, offset)'
   test "$(sed -n '1512p' sys/fs/unix.rs)" = '        self.0.write_at(buf, offset)'

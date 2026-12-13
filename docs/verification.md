@@ -59,11 +59,11 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
 
 - **Launch.** [Parent setup](../proof/native_parent.rs) saves the signal
   state, selects the process group and registers the supervisor after the
-  existing hooks and optional lease. The [stdio guard](../proof/native_stdio_guard.rs)
-  reserves missing standard slots. [Launch](../proof/launch_channel.rs)
-  ties the private error packet or the supervised child to one fork.
-  Substituting a PID or errno breaks this proof. EOF admits supervision
-  even if the child died before exec.
+  existing hooks and optional lease. [Registration](../nix/native-parent.nix)
+  rejects an extra environment change. The [stdio guard](../proof/native_stdio_guard.rs)
+  reserves missing slots. [Launch](../proof/launch_channel.rs) ties the
+  error packet or child to one fork. Filtering out [parent PID 1](../proof/pre_exec.rs)
+  breaks the proof. EOF permits supervision even if the child died before exec.
 
 - **Signal state.** [Setup and restoration](../src/process/signals.rs)
   preserve the original error and each attempted recovery. The
@@ -133,11 +133,11 @@ hooks must preserve any binding the application relies on.
   A larger one cannot reach rewind. Decoding failure keeps the charge.
 
 - **Staging.** [Anonymous inputs](../proof/response_stage.rs) write the
-  requested bytes and bind the procfs path to its retained slot.
+  requested bytes. The [slot conversion](../proof/public_files.rs) used
+  for relocation and procfs paths must preserve even descriptors below 3.
   Reserve keeps a distinct writer. Losing an existing directory binding
-  or [leaking a candidate](../proof/response_storage.rs) on failure breaks
-  the proof. [Rewrite](../proof/public_files.rs) resumes with the state
-  left by the editor or its destructor.
+  or [leaking a candidate](../proof/response_storage.rs) fails verification.
+  Rewrite resumes after the editor or its destructor.
 
 - **Traversal.** [Visit and rewrite](../proof/response_walker.rs) check
   the reached callbacks in order, including repeated words, relative
@@ -226,7 +226,8 @@ finite tree and can leave a partial tree on failure.
   [rejection](../proof/elf_wire_admission.rs) returns the first error with
   no edits. Success visits [all matches](../src/artifact/sections.rs) in order
   with [original bytes](../proof/elf_callbacks.rs). Skipping an empty match
-  or swallowing a write error breaks the proof.
+  or swallowing a write error breaks the proof. The [adapters](../nix/elf-editor.nix)
+  must preserve the caller’s name and version policy.
 
 - **Byte search.** The [pinned loops](../nix/memchr-search.nix) return
   the first matching index or no match. The [proof](../proof/archive_search.rs)

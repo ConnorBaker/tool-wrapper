@@ -58,7 +58,7 @@ impl<K: Kernel> OpenFile for Scoped<K> {
     closed spec fn bytes(&self) -> Seq<u8> { self.0.bytes() }
     closed spec fn offset(&self) -> int { self.0.offset() }
     closed spec fn close_on_exec(&self) -> bool { self.0.close_on_exec() }
-    fn raw_slot(&self) -> u32 { self.0.raw_slot() }
+    fn raw_slot(&self) -> u32 { crate::public_files::raw_slot(self.0.descriptor()) }
 }
 
 impl<K:Kernel> History for Scoped<K> {

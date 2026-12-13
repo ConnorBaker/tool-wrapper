@@ -77,12 +77,12 @@ runCommand "native-elf-editor" { } ''
   test "$(sed -n '2p' "$TMPDIR/file-read")" = '        self.cache.with_pending(|error| {'
   test "$(tail -2 "$TMPDIR/file-read")" = "$(printf '%s\n%s' \
     '            .map(metadata_cache::Slice::bytes)' '        })')"
-  sed -n '/metadata_cache::bytes_at(/,/\.map(metadata_cache::Slice::bytes)/p' "$TMPDIR/file-read" |
+  sed '1,2d;$d' "$TMPDIR/file-read" |
     sed '$d; s/metadata_cache::bytes_at/cache::bytes_at/; s/self.file.size()/self.length()/;
       s/\boffset\b/at/g; s/\bcount\b/n/g;
       s/\&self.cache.blocks/self.slots/; s/^                error,/                \&mut pending,/;
       s/\&mut self.file/\&mut state.io/; s/|file, at, len| file.read(at, len),/load, \&mut state.cache,/' | wrap cache_load
-  body "$ranges" 'pub(crate) fn within(' "" | sed -n '/    let range =/,/    Some(bytes)/p' |
+  body "$ranges" 'pub(crate) fn within(' "" | sed '1d' |
     sed '/    proof_decl!/d; /    proof! {/,/^    }/d;
       s/let bytes = \&region\[range\];/let bytes = slice_index::<V>(region,range)?;/' | wrap memory_window
   body "$reader" '    fn read_bytes_at(' '    ' | sed '1d' > "$TMPDIR/bytes"
@@ -138,10 +138,12 @@ runCommand "native-elf-editor" { } ''
   body "$reader" '    fn malformed(' '    ' | sed '1d' | wrap malformed
   body "$reader" '    fn compressed_names(' '    ' | sed '1d' | unsupported CompressedNames | wrap compressed_names
   body "$reader" '    fn allows(' '    ' | sed '1d; s/(self.policy)(/self.policy.call(/' | wrap version_call
-  body "$reader" 'pub(super) fn tables<' "" | sed -n '/    table_driver::admit(/,$p' |
-    sed '/data: Metadata { file, cache }/c\        data,
-         /policy: accept_additional_version,/d
-         s/})/},state,visit)/' | wrap admit
+  # The model carries policy inside data. Only fold this exact constructor,
+  # including the bindings of the inputs and the absence of other effects.
+  body "$reader" 'pub(super) fn tables<' "" | sed '1,/^) -> io::Result</d' |
+    sed -zn 's/^    table_driver::admit(Initial {\n        data: Metadata { file, cache },\n        policy: accept_additional_version,\n    })\n$/    table_driver::admit(Initial { data },state,visit)\n/p' > "$TMPDIR/admit"
+  test -s "$TMPDIR/admit"
+  wrap admit < "$TMPDIR/admit"
 
   body "$artifact" 'pub fn edit_elf_sections_with_versions(' "" > "$TMPDIR/public"
   sed -n '/let plan = {/,/    };/p' "$TMPDIR/public" | sed -n '/elf::prepare/p' |
@@ -154,7 +156,7 @@ runCommand "native-elf-editor" { } ''
     s/sections::edit(\&mut editor/sections::edit(editor/
   ' | wrap public
 
-  body "$artifact" 'pub fn edit_elf_sections(' "" | sed -n '/    edit_elf_sections_with_versions(/p' > "$TMPDIR/default"
+  body "$artifact" 'pub fn edit_elf_sections(' "" | sed '1,/) -> io::Result<bool> {$/d' > "$TMPDIR/default"
   sed -n 's/.*|_[^|]*| \(.*\), update).*/\1/p' "$TMPDIR/default" | wrap default_policy
   sed 's/edit_elf_sections_with_versions(/edit_elf_sections_with_versions::<V,K,A,F,B,RejectVersions>(/;
        s/|_[^|]*| .*, update/RejectVersions/' "$TMPDIR/default" | wrap default_entry
