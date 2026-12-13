@@ -8,7 +8,7 @@ use crate::native_commit::{
     musl_return, open_nonblocking, opening, retain, retains, rustix_unit, unchanged_slots,
     unit_reply, unit_word, x86,
 };
-use crate::native_metadata::Stat;
+use crate::native_metadata::{Stat, describes, sampled};
 use crate::native_pipes::gnu_return;
 use crate::{native_dirstream::EINTR, native_fcntl::Target};
 use vstd::prelude::*;
@@ -63,6 +63,7 @@ pub(super) trait PathIo: Linux {
     fn fstat(&mut self, opcode:u32, fd:i32, out:&mut Option<Stat>) -> (raw:i64)
         requires (*old(out)) is None,
         ensures -4095 <= raw <= 0, raw == 0 ==> (*final(out)) is Some,
+            sampled::<Self>(current_slots(old(self)),final(self).history().last()),
             final(self).history() == old(self).history().push(
                 (Call::StatFd(opcode,fd),reported_stat(raw,*final(out)))),
             unchanged_slots(old(self),final(self));
@@ -99,6 +100,7 @@ pub(super) fn statat<I:PathIo>(io:&mut I, abi:Abi, dir:i32, path:&[u8], flags:u3
 
 fn linux_fstat<I:PathIo>(io:&mut I, abi:Abi, fd:i32) -> (r:Result<Stat,i32>)
     ensures final(io).history() == old(io).history().push((stat_fd(abi,fd),stat_reply(r))),
+        sampled::<I>(current_slots(old(io)),final(io).history().last()),
         unchanged_slots(old(io),final(io)),
 {
     let opcode = if matches!(abi, Abi::Arm) { arm::__NR_FSTAT } else { x86::__NR_FSTAT };
@@ -107,6 +109,7 @@ fn linux_fstat<I:PathIo>(io:&mut I, abi:Abi, fd:i32) -> (r:Result<Stat,i32>)
 
 pub(super) fn fstat<I:PathIo>(io:&mut I, abi:Abi, file:&File) -> (r:Result<Stat,i32>)
     ensures final(io).history() == old(io).history().push((stat_fd(abi,file.descriptor),stat_reply(r))),
+        sampled::<I>(current_slots(old(io)),final(io).history().last()),
         unchanged_slots(old(io),final(io)),
 {
     pinned!("rustix-fstat.rs")
@@ -208,6 +211,7 @@ pub(super) fn entry_from_file<I:PathIo>(io:&mut I, abi:Abi, file:&File) -> (r:Re
     ensures ({
         let h = final(io).history();
         h == old(io).history().push((stat_fd(abi,file.descriptor),h.last().1)) && entry_reply(r,h.last().1)
+            && sampled::<I>(current_slots(old(io)),h.last())
     }),
         unchanged_slots(old(io),final(io)),
 {
@@ -294,7 +298,8 @@ pub(super) open spec fn opened<I:PathIo>(
         Ok((file,e)) => trace.len() > start.len() + 1
             && finished(request,start,trace.drop_last(),Reply::Opened(file.descriptor))
             && trace.last().0 == stat_fd(abi,file.descriptor)
-            && entry_reply(Ok(e),trace.last().1),
+            && entry_reply(Ok(e),trace.last().1)
+            && describes::<I>(current_slots(after),file.descriptor,e.version.identity),
         Err(e) => finished(request,start,trace,Reply::Error(e)) ||
             exists|fd:i32| {
                 &&& trace.len() > start.len() + 2

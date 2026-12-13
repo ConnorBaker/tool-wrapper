@@ -338,7 +338,7 @@ impl<I:PathIo> Directories for NativeFollow<I> {
     }
 
     closed spec fn identity_of(status: Self::Status) -> Option<FileIdentity> {
-        match status.0 { Ok(s) => Some(s.version.sampled_identity()), Err(_) => None }
+        match status.0 { Ok(s) => Some(s.version.identity), Err(_) => None }
     }
 
     fn identity(&mut self, path: &[u8]) -> (id: Option<FileIdentity>) {

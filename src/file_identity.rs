@@ -16,8 +16,8 @@ pub struct Version {
 
 verus! {
     impl Version {
-        pub closed spec fn sampled_identity(&self) -> (u64, u64) { self.identity }
-        pub closed spec fn sampled_length(&self) -> u64 { self.size }
+        pub open(crate) spec fn sampled_identity(&self) -> (u64, u64) { self.identity }
+        pub open(crate) spec fn sampled_length(&self) -> u64 { self.size }
     }
 }
 

@@ -96,6 +96,14 @@ fn stage_encoded<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
     include!(concat!(env!("RUST_RESPONSE_STAGE"), "/entry.rs"))
 }
 
+// A decode or preparation failure can follow a successful, charged read.
+spec fn parser_input<N:Namespace>(files:RegularInput<N>,log:Seq<load::Event<Os<N>>>,before:usize,after:usize) -> bool {
+    let i:int=if log.len()>0 && log.first() is Absolute {1} else {0};
+    i<log.len() ==> (log[i] matches load::Event::Decode(bytes,_) &&
+        bytes==files.events()[3]->Closed_1->Observed_1 && before==after+bytes.len() &&
+        forall|image:Seq<u8>| #[trigger] files.stable(image) ==> bytes==image)
+}
+
 // Only failed resolution can stop a load before it attempts a read.
 // A later decode or preparation error still releases the opened file.
 proof fn finish_read<N:Namespace>(files:RegularInput<N>,path:Seq<u8>,
@@ -104,10 +112,17 @@ proof fn finish_read<N:Namespace>(files:RegularInput<N>,path:Seq<u8>,
     requires load::parsed::<RegularInput<N>>(path,files.events(),t,before,after),
         files.events().len()>0 ==> files.recorded(),
     ensures files.restored(), files.stream_bound(), files.events().len()>0,
+        parser_input(files,t.events,before,after),
 {
     if t.events.len()==0 {
         if let Err((_,load::LoadError::Read(e))) = t.result { files.finish(path,before,after,Err(e)); }
-    } else { files.finish(path,before,after,Ok(event(t)->Decode_0)); }
+    } else {
+        let bytes=event(t)->Decode_0;
+        files.finish(path,before,after,Ok(bytes));
+        assert forall|image:Seq<u8>| #[trigger] files.stable(image) implies bytes==image by {
+            files.stable_result(path,before,after,Ok(bytes),image);
+        }
+    }
 }
 
 fn observe_load<N:Namespace,G:Grammar<Error=Os<N>>>(
@@ -119,6 +134,7 @@ fn observe_load<N:Namespace,G:Grammar<Error=Os<N>>>(
         if relative && final(files).events().len()==0 { *final(files)==*old(files) } else { final(files).recorded() },
         final(files).restored(),
         relative && final(files).events().len()==0 || final(files).stream_bound(),
+        parser_input(*final(files),final(grammar).events(),*old(remaining),*final(remaining)),
         load::loaded::<RegularInput<N>>(relative,spelling@,final(files).events(),final(grammar).events(),
             *old(remaining),*final(remaining),load::projected(r)),
         *final(remaining) <= *old(remaining),
@@ -998,6 +1014,7 @@ spec fn received<N:Environment,S:Decoder<N>>(
 ) -> bool {
     let log = receipt.events;
     &&& receipt.captured()
+    &&& parser_input(files,log,before,after)
     &&& directory_frame::<N>(&receipt.before,&files.origin().1)
     &&& directory_frame::<N>(&receipt.after,&files.origin().1)
     &&& if S::relative() && files.events().len()==0 { files.origin().1==files.actor() } else { files.recorded() }

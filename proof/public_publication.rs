@@ -181,7 +181,8 @@ pub(super) open spec fn edited<P:NativePath,C:Editor>(
 )->bool {
     &&& answer matches Some(value) ==> log.len()>2 &&
         (log[2] matches publication::Event::Edit(file,size,c,Ok(r)) && c==editor && r==value &&
-            crate::native_publication_io::invocation(archive,c,file,size,r))
+            (log[1] matches publication::Event::Stat(f,Ok(entry)) && f==file && entry.version.size==size &&
+                crate::native_publication_io::invocation(archive,c,file,entry.version,r)))
     &&& forall|i:int| 0<=i<log.len() ==>
         (#[trigger] log[i] matches publication::Event::Edit(_,_,c,Ok(r)) ==> i==2 && c==editor && answer==Some(r))
 }

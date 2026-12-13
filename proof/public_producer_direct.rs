@@ -16,6 +16,7 @@ use crate::native_delivery::{self as delivery, ProcessId};
 use crate::native_direct_output::{self as files, direct_lookup};
 use crate::native_directory::has_slot;
 use crate::native_fcntl::Target;
+use crate::native_metadata::describes;
 use crate::native_pipes::Command as NativeCommand;
 use crate::native_pipes::native_parent::{self, ParentRelease, StderrActor};
 use crate::native_publication_io::{
@@ -139,6 +140,11 @@ spec fn stable_view<I:NativeIo,K:native_artifact::Kernel,A:crate::elf_exact_read
 
 spec fn view<K:ByteIo>(io:&K,file:File,size:u64,b:&Buffer<K>) -> bool {
     &&& stable_view(io,file,size,io.image(file.descriptor),b)
+    &&& io.history().len()>=2
+    &&& io.history()[io.history().len()-2].1 matches Reply::Metadata(s)
+        && s.size==size && crate::native_metadata::regular(&s)
+        && (has_slot(current_slots(io),file.descriptor) ==>
+            (s.dev,s.ino)==K::inode(b.descriptor()->Some_0.1))
     &&& io.history().last().1 == Reply::Flags(b.kernel.flags())
     &&& b.kernel.flags() & native_artifact::APPEND == 0
 }
@@ -231,9 +237,9 @@ impl<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>> DiscardEditor fo
 
 // Both staged and direct reports retain the admitted argument. Scope ends
 // at the callback boundary because the caller may replace the Artifact.
-spec fn borrowed_input<K:EditIo>(end:&K,claim:Claim<K>,file:File,size:u64,reply:Result<(),FileError>) -> bool {
-    exists|at:K| #[trigger] delivered::<K>(&at,claim,file,size,reply)
-        && retains(&at,end) && has_slot(current_slots(&at),file.descriptor)
+spec fn borrowed_input<K:EditIo>(end:&K,claim:Claim<K>,file:File,version:Version,reply:Result<(),FileError>) -> bool {
+    exists|at:K| #[trigger] delivered::<K>(&at,claim,file,version.size,reply)
+        && retains(&at,end) && describes::<K>(current_slots(&at),file.descriptor,version.identity)
 }
 
 proof fn staged_editor<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>,P:native_publication_io::NativePath>(
@@ -242,7 +248,8 @@ proof fn staged_editor<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>
     requires crate::public_publication::edited(end,log,editor,reply),
     ensures reply matches Some(r) ==> log.len()>2 &&
         (log[2] matches crate::publication::Event::Edit(file,size,c,Ok(actual)) && c==editor && actual==r &&
-            borrowed_input(end,editor.1@,file,size,r)),
+            (log[1] matches crate::publication::Event::Stat(f,Ok(entry)) && f==file && entry.version.size==size &&
+                borrowed_input(end,editor.1@,file,entry.version,r))),
 {}
 
 type Decision = rewrite::Decision<FileError>;
@@ -821,9 +828,10 @@ fn generated_edit<K:NativeIo,C:DirectEditor<K>>(
 proof fn editor_reply<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
     scope:(K,Target,nat),cut:&K,end:&K,log:Seq<Observation<User<K,F>>>,i:int,
 )
-    requires recorded(scope,cut,log), scope.2<=i<log.len(), retains(cut,end),
-    ensures log[i] matches Event::Edit(file,size,user,Ok(reply)) ==> owner(log.take(i))==Ok(Some(file.descriptor)) ==>
-        borrowed_input(end,user.1@,file,size,reply),
+    requires recorded(scope,cut,log), scope.2<i<log.len(), retains(cut,end),
+    ensures log[i] matches Event::Edit(file,size,user,Ok(reply)) ==>
+        log[i-1] matches Event::Open(_,Ok((f,entry))) ==> f==file && entry.version.size==size ==>
+            borrowed_input(end,user.1@,file,entry.version,reply),
     decreases log.len(),
 {
     let prior=choose|prior:K| #[trigger] observed_step(scope.1,&prior,cut,log.last())
@@ -831,12 +839,13 @@ proof fn editor_reply<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>
     if i+1<log.len() {
         retain(&prior,cut,end);
         editor_reply(scope,&prior,end,log.drop_last(),i);
-        assert(log.take(i) =~= log.drop_last().take(i));
+        assert(log[i-1] == log.drop_last()[i-1]);
     } else if let Event::Edit(file,size,user,Ok(reply))=log[i] {
         let at=choose|at:K| #[trigger] edit_observed(scope.1.abi(),prior.history(),cut.history(),file,size,user,Some(at),Ok(reply))
             && current_slots(&at)==current_slots(&prior) && retains(&at,cut);
         retain(&at,cut,end);
-        assert(log.take(i)==log.drop_last());
+        assert(log[i-1]==log.drop_last().last());
+        reveal_with_fuel(recorded,2);
     }
 }
 
@@ -870,7 +879,8 @@ spec fn promised<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
 ) -> bool {
     &&& reply matches Some(value) ==> events.len()>2 &&
         (events[2] matches Event::Edit(file,size,user,Ok(r)) && user==editor && r==value &&
-            borrowed_input(end,editor.1@,file,size,r))
+            (events[1] matches Event::Open(_,Ok((f,entry))) && f==file && entry.version.size==size &&
+                borrowed_input(end,editor.1@,file,entry.version,r)))
     &&& forall|i:int| 0<=i<events.len() ==> (#[trigger] events[i] matches Event::Edit(_,_,c,Ok(r))
         ==> i==2 && c==editor && reply==Some(r))
 }
@@ -985,7 +995,7 @@ proof fn producer_edit<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>
                 if body.len()>2 {
                     editor_reply(scope,cut,end,log,3);
                     reveal_with_fuel(owner,4);
-                    assert(body[2]==log[3]);
+                    assert(body[1]==log[2] && body[2]==log[3]);
                 }
             }
         }

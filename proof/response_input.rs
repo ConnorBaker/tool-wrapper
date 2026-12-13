@@ -287,6 +287,31 @@ impl<K: Kernel> File<K> {
         }
     }
 
+    pub(crate) open spec fn stable(&self,image:Seq<u8>) -> bool {
+        crate::response_take::stable(self.initial().read_calls(),self.endpoint().read_calls(),image)
+    }
+
+    pub(crate) open spec fn accepted(&self) -> Seq<u8> {
+        collected(self.endpoint().read_calls()).skip(collected(self.initial().read_calls()).len() as int)
+    }
+
+    pub(crate) proof fn contents(&self,image:Seq<u8>)
+        requires self.on_owner(self.handle()),self.stable(image),
+        ensures self.accepted().is_prefix_of(image),
+            self.state() matches ReadState::Observed(n,data) ==> data==self.accepted() &&
+                data.len()==if n<image.len() { n+1 } else { image.len() as int },
+    {
+        let prior=self.initial().read_calls();
+        let calls=self.endpoint().read_calls();
+        reveal(receipts);
+        crate::response_take::prefix(prior,calls,image,calls.len() as int);
+        assert(calls.take(calls.len() as int) =~= calls);
+        assert(self.accepted() =~= image.take(self.accepted().len() as int));
+        if let ReadState::Observed(_,data)=self.state() {
+            assert(data =~= self.accepted());
+        }
+    }
+
     pub(crate) proof fn bind(&self)
         requires self.witnessed(),
         ensures self.on_owner(self.handle()),

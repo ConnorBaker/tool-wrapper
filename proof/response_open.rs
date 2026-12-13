@@ -97,6 +97,7 @@ spec fn checked<N:Namespace>(before:&N,after:&N,abi:Abi,event:Event<N>) -> bool 
         },
         FileEvent::Stat(fd,result) => unchanged_slots(before,after) && 0<=fd<=i32::MAX &&
             seen==start.push((stat_fd(abi,fd as i32),reply)) &&
+            crate::native_metadata::sampled::<N>(current_slots(before),seen.last()) &&
             exists|raw:Result<Entry,i32>| #[trigger] entry_reply(raw,reply) &&
                 status::<N,_>(raw,result,|info:Entry|(info.version,info.regular)),
         FileEvent::Closed(fd,_) => 0<=fd<=i32::MAX && seen==start.push((close_call(abi,fd as i32),reply))
@@ -160,10 +161,46 @@ impl<N: Namespace> RegularInput<N> {
             &&& end.history()[n-2].0==stat_fd(self.origin().0,fd as i32)
             &&& end.history()[n-1].0==close_call(self.origin().0,fd as i32)
             &&& end.slots_at(n-2).contains_key(slot) && end.slots_at(n-2)==end.slots_at(n-1)
+            &&& self.events()[2] matches FileEvent::Stat(_,Ok((info,_))) ==>
+                crate::native_metadata::describes::<N>(end.slots_at(n-2),fd as i32,info.sampled_identity())
             &&& !current_slots(&end).contains_key(slot)
             &&& self.retired() matches Some(file) && file.on_owner(fd) &&
                 self.events()[3]==FileEvent::Closed(fd,file.state())
         } else { self.events().len()<=2 && self.retired() is None }
+    }
+
+    // A stable stream constrains syscall replies, not the returned buffer.
+    pub(crate) open spec fn stable(&self,image:Seq<u8>) -> bool {
+        self.retired() matches Some(file) ==> file.stable(image)
+    }
+
+    pub(crate) open spec fn identifies(&self,id:crate::file_identity::FileIdentity) -> bool {
+        let end=self.actor();
+        self.retired() matches Some(file) && crate::native_metadata::describes::<N>(
+            end.slots_at(end.history().len()-2),file.handle() as i32,id)
+    }
+
+    pub(crate) proof fn stable_result(&self,path:Seq<u8>,before:usize,after:usize,
+        result:Result<Seq<u8>,ReadError<Os<N>>>,image:Seq<u8>)
+        requires self.stream_bound(),read_budget::read_result::<Self>(self.events(),path,before,after,result),
+            self.stable(image),
+        ensures self.retired() matches Some(file) ==> file.accepted().is_prefix_of(image),
+        match result {
+            Ok(data) => data==image && before==after+image.len() &&
+                (self.events()[2] matches FileEvent::Stat(_,Ok((sample,true))) &&
+                    self.identifies(sample.sampled_identity())),
+            Err(ReadError::LengthMismatch{measured,collected}) =>
+                measured!=image.len() && before==after &&
+                collected==if measured<image.len() {measured+1} else {image.len() as int},
+            Err(_) => before==after,
+        },
+    {
+        if let Some(file)=self.retired() {
+            file.contents(image);
+            if let Ok(data)=result {
+                assert(data =~= image);
+            }
+        }
     }
 
     // An admission errno belongs to its original call. In particular, a
@@ -205,6 +242,8 @@ impl<N: Namespace> RegularInput<N> {
         &&& end.history()[n-1].0==stat_fd(abi,fd as i32)
         &&& end.history()[n-1].1 matches Reply::Metadata(s)
             && entry_value(s).regular && info==entry_value(s).version
+            && info.sampled_length()==s.size
+        &&& crate::native_metadata::describes::<N>(current_slots(&end),fd as i32,info.sampled_identity())
         &&& forall|i:int| start.history().len()<=i<n-1 ==>
             #[trigger] end.slots_at(i)==current_slots(&start)
         &&& end.slots_at(n-1)==current_slots(&end)

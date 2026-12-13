@@ -5,12 +5,12 @@ use crate::{
     bounds::IncludeField,
     chronology::{self as order, ArgEnd, ListEnd},
     exec_runtime::{install_effects, installed_descriptor},
-    file_identity::{FileIdentity, Version},
+    file_identity::FileIdentity,
     inheritance::{self, DescriptorTable},
     native_invocation::InstalledImage,
     observations::{self as obs, History, Reply, Shape, Site},
     quoting::{gnu_represents, tujob_gnu as lexer},
-    read_budget::{self as read, FileEvent, ReadState, RegularFiles},
+    read_budget::{self as read, FileEvent, RegularFiles},
     render,
     replay::{self, prefix},
     response_input::response_open::{self, Namespace, Os, RegularInput},
@@ -471,60 +471,32 @@ proof fn installed_stage<F:OpenFile>(stage:Image,owner:Arc<F>,ready:DescriptorTa
     installed_descriptor(installed,(ready,installed.4),installed.5,stage.slot);
 }
 
-// A successful procfs open uses a fresh open file description of the file
-// named by the inherited slot. The newly opened slot is used for stat and read.
-proof fn reopened_stage<I:RegularFiles<Metadata=Version>>(stage:Image,installed:InstalledImage,
-    events:Seq<FileEvent<Version,I::Error>>,before:usize,after:usize,returned:Bytes,
-    object:spec_fn(int)->FileIdentity, contents:spec_fn(FileIdentity)->Bytes)
-    requires installed.3.contains_key(stage.slot), installed.3[stage.slot] == stage.description,
-        read::read_result::<I>(events,stage.path,before,after,Ok(returned)),
-        // Successful Linux procfs resolution in the child, with the retained
-        // slot left live and the staged file contents stable.
-        events[2] matches FileEvent::Stat(_,Ok((sample,true))) &&
-            sample.sampled_identity() == object(installed.3[stage.slot]) &&
-            returned == contents(sample.sampled_identity()),
-        contents(object(stage.description)) == stage.bytes,
-    ensures returned == stage.bytes,
-        events[1] matches FileEvent::Open(path,Ok(fd)) && path == stage.path &&
-            (events[3] matches FileEvent::Closed(target,ReadState::Observed(_,bytes))
-                && target == fd && bytes == stage.bytes),
-{
-    let t = crate::trace::start(events,Ok::<_,I::Error>(returned));
-    let open = crate::trace::tail(t);
-    let stat = crate::trace::tail(open);
-    let closed = crate::trace::tail(stat);
-    assert(crate::trace::event(open) == events[1]);
-    assert(crate::trace::event(stat) == events[2]);
-    assert(crate::trace::event(closed) == events[3]);
-}
-
-// The live regular response loader provides the successful same-slot
-// open/stat/read/close trace used by the procfs object join.
+// A fresh procfs description must name the inherited file. Follow the
+// actual Rust reader's individual replies to derive the returned bytes.
 fn read_staged<N:Namespace>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut usize,
     Ghost(stage):Ghost<Image>,Ghost(installed):Ghost<InstalledImage>,
-    Ghost(object):Ghost<spec_fn(int)->FileIdentity>,Ghost(contents):Ghost<spec_fn(FileIdentity)->Bytes>)
+    Ghost(contents):Ghost<spec_fn(FileIdentity)->Bytes>)
     -> (r:Result<Vec<u8>,read::ReadError<Os<N>>>)
-    requires old(input).events().len() == 0, path@ == stage.path,
-        installed.3.contains_key(stage.slot), installed.3[stage.slot] == stage.description,
-        contents(object(stage.description)) == stage.bytes,
+    requires old(input).events().len()==0, path@==stage.path,
+        installed.3.contains_key(stage.slot), installed.3[stage.slot]==stage.description,
+        contents(N::inode(stage.description))==stage.bytes,
     ensures read::read_result::<RegularInput<N>>(final(input).events(),stage.path,*old(remaining),*final(remaining),
             match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),
-        match (r,final(input).events()[2]) {
-            (Ok(bytes),FileEvent::Stat(_,Ok((stat,true)))) =>
-                stat.sampled_identity() == object(installed.3[stage.slot]) &&
-                    bytes@ == contents(stat.sampled_identity()) ==> bytes@ == stage.bytes,
-            _ => true,
-        },
-{
-    let ghost budget = *remaining;
-    let r = response_open::read_regular(input,path,remaining);
-    proof {
-        if let Ok(bytes) = &r {
-            let events = input.events();
-            if events[2] matches FileEvent::Stat(_,Ok((stat,true))) &&
-                stat.sampled_identity() == object(installed.3[stage.slot]) && bytes@ == contents(stat.sampled_identity()) {
-                reopened_stage::<RegularInput<N>>(stage,installed,events,budget,*remaining,bytes@,object,contents);
+        ({
+            let id=N::inode(installed.3[stage.slot]);
+            final(input).identifies(id) && final(input).stable(contents(id)) ==> match r {
+                Ok(bytes) => bytes@==stage.bytes && *old(remaining)==*final(remaining)+stage.bytes.len()
+                    && (final(input).events()[2] matches FileEvent::Stat(_,Ok((sample,true))) &&
+                        sample.sampled_identity()==id),
+                Err(_) => *old(remaining)==*final(remaining),
             }
+        }),
+{
+    let ghost budget=*remaining;
+    let r=response_open::read_regular(input,path,remaining);
+    proof {
+        if input.stable(stage.bytes) {
+            input.stable_result(path@,budget,*remaining,match &r {Ok(b)=>Ok(b@),Err(e)=>Err(*e)},stage.bytes);
         }
     }
     r

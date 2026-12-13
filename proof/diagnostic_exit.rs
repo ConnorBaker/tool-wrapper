@@ -1,4 +1,4 @@
-//! Join returned overlay or startup failure to the native diagnostic receipt.
+//! Join a returning overlay to the native diagnostic receipt.
 
 use crate::entry::LAUNCH_FAILED;
 use crate::native_diagnostic::{self as diag, Error, Formatter, Linux};
@@ -64,17 +64,6 @@ pub(super) fn exec_failure<K: Linux + Formatter>(io: &mut K, name: &[u8], progra
     let ghost before = *io;
     let code = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/overlay_exit.rs"));
     (code,report)
-}
-
-pub(super) fn startup_failure<K: Linux + Formatter>(io: &mut K, error: Option<i32>)
-    -> (r: (u8, WriteResult))
-    requires diag::ready(old(io)),
-    ensures r.0 == 1, diag::stderr_after(old(io),final(io)), final(io).pipe_calls() == old(io).pipe_calls(),
-        diag::printed(old(io),final(io),diag::message(K::spelling(),(b"tool")@,None,error),r.1),
-{
-    let name: &[u8] = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/startup_name.rs"));
-    let receipt = diag::report_startup(io,name,error);
-    (include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/startup_exit.rs")),receipt)
 }
 
 } // verus!

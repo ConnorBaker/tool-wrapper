@@ -191,9 +191,22 @@ pub fn wrapper_main(
 pub fn forward_main() -> ExitCode {
     let words = command_words::capture(original_arguments());
     let path = executable();
-    let plan = command_words::prepare_standalone(words, path);
-    let mut io = LinuxExec(Cow::Borrowed(OsStr::new("tool")));
-    ExitCode::from(command_words::standalone(&mut io, plan))
+    let plan = match command_words::prepare_standalone(words, path) {
+        Ok(plan) => plan,
+        Err(error) => {
+            report_startup(OsStr::new("tool"), &error.unwrap_or_else(invalid_name));
+            return ExitCode::from(1);
+        }
+    };
+    let image = command_words::command_slice(
+        &plan.vendor,
+        &plan.argv0,
+        caller_state(),
+        &InputFiles::default(),
+        &plan.arguments,
+    );
+    let mut io = LinuxExec(Cow::Owned(OsString::from_vec(plan.name)));
+    ExitCode::from(super::entry::overlay(&mut io, image) as u8)
 }
 
 fn executable() -> io::Result<PathBuf> {
@@ -225,26 +238,6 @@ impl<P: AsRef<Path>> command_words::Location for P {
 
     fn basename(&self) -> Option<&[u8]> {
         self.as_ref().file_name().map(OsStrExt::as_bytes)
-    }
-}
-
-impl command_words::Standalone for LinuxExec<'_> {
-    type Inputs = InputFiles;
-
-    fn caller_state(&self) -> CallerState {
-        caller_state()
-    }
-
-    fn unprepared(&self) -> InputFiles {
-        InputFiles::default()
-    }
-
-    fn label(&mut self, name: Vec<u8>) {
-        self.0 = Cow::Owned(OsString::from_vec(name));
-    }
-
-    fn startup_failed(&mut self, error: Option<io::Error>) {
-        report_startup(&self.0, &error.unwrap_or_else(invalid_name));
     }
 }
 

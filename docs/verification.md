@@ -34,11 +34,11 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
 - **Static shim.** The [image check](../nix/tests/linked-startup.rs)
   uses a [verified predicate](../proof/initializer_table.rs) for every
   constructor slot. [Relocation](../proof/musl_startup.rs) preserves the
-  unique capture. The [entry proof](../proof/exec_runtime.rs) follows the
-  [production selection](../src/process/command_words.rs) through exec or
-  [shutdown](../proof/static_exit.rs). Dropping argument zero or substituting
-  an errno for an invalid name breaks the proof. The [source check](../nix/native-diagnostic.nix)
-  rejects a second executable lookup.
+  unique capture. The [entry proof](../proof/exec_runtime.rs) follows
+  [`forward_main`](../src/process/invocation.rs) through exec or
+  [shutdown](../proof/static_exit.rs). Using a fresh [caller-state cell](../proof/native_invocation.rs)
+  or dropping argument zero breaks the proof. The [source check](../nix/native-diagnostic.nix)
+  rejects a second lookup or a startup diagnostic on the success path.
 
 - **Direct exec.** [Forwarding](../proof/public_exec.rs) and
   [command admission](../proof/supervised_command.rs) preserve the selected
@@ -127,9 +127,12 @@ hooks must preserve any binding the application relies on.
   The device and inode of an absolute candidate must match `.`. Two
   native lookups cannot count as one observation.
 
-- **Reads.** [Regular input](../proof/response_input.rs) uses one slot
-  for measurement, rewind and read, then releases it. A failed read keeps
-  the accepted byte prefix in the model and leaves the budget unchanged.
+- **Reads.** [Open](../proof/response_open.rs) returns the version from
+  the new descriptor. Swapping device and inode breaks the proof.
+  For [stable reads](../proof/response_take.rs), [collection](../proof/response_input.rs)
+  proves the exact file on success and the accepted prefix on failure.
+  Early EOF breaks the proof. Only successful reads spend bytes, even if
+  [decoding](../proof/response_walker.rs) later fails.
 
 - **Staging.** [Anonymous inputs](../proof/response_stage.rs) write the
   requested bytes and bind the procfs path to its retained slot.
@@ -146,9 +149,9 @@ hooks must preserve any binding the application relies on.
 
 - **Replay.** [GNU expansion](../proof/gnu_expansion.rs) gives the reached
   prefix on failure or stop and the full word sequence on completion for
-  matching C-locale expansions. In the installed child, changed includes
-  must read their retained images and unchanged includes must reopen the
-  same bytes. [GNU](../nix/tests/response.py) and [Clang](../nix/tests/clang_config.py)
+  matching C-locale expansions. The Rust reader derives staged bytes
+  from procfs identity and stable reads. An external child must reopen the
+  intended files with the same contents. [GNU](../nix/tests/response.py) and [Clang](../nix/tests/clang_config.py)
   fixtures cover concrete invocations.
 
 - **Failure reports.** [Input errors](../src/files/read_error.rs) and
@@ -159,9 +162,9 @@ hooks must preserve any binding the application relies on.
 ### Outputs and scratch space
 
 - **Editor input.** [Admission](../proof/native_publication_io.rs)
-  links the regular file, size and flags to the [callback](../proof/public_producer_direct.rs).
-  Substituting a different open description with the same number and size
-  fails even if cleanup has already closed the slot.
+  ties the [callback](../proof/public_producer_direct.rs) to the approved
+  device, inode, size, open description and flags. Substituting an equally
+  long file in the same slot breaks the proof even after cleanup.
 
 - **Direct edits.** [Generated files and producers](../proof/public_producer_direct.rs)
   require a new or changed, singly linked regular entry matching the open file.

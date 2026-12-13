@@ -61,8 +61,6 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
   sed -n '4s/^        "{}\(.*\){error}",$/b"\1"/p' "$TMPDIR/startup.rs" > "$out/startup_text.rs"
   sed -n '/^fn invalid_name()/,/^}$/p' "$reader" |
     sed '1d;$d;s/^    io::Error::other("\(.*\)")$/b"\1"/' > "$out/invalid_name.rs"
-  sed -n '/^    fn startup_failed(/,/^    }$/p' "$reader" |
-    sed '1d;$d;s/^        report_startup(\&self.0, \&\(.*\));$/\1/' > "$out/startup_error.rs"
 
   process=${src}/src/process.rs
   sed -n '/^fn launch_failed(/,/^}$/p' "$process" > "$TMPDIR/diagnostic.rs"
@@ -84,26 +82,38 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
   sed -n '/^    fn protect_diagnostic(/,/^    }$/p' "$reader" | sed '1d;$d' |
     sed 's/invocation::ignore_sigpipe()/ignore_sigpipe(io)/' > "$out/protect.rs"
   reader=${src}/src/process/invocation.rs
-  # Project the complete observation sequence from the binary adapter.
-  # Each acquisition consumes its input. The overlay gets the plan alone.
+  # Keep the whole decision, including the early return, in the proof.
+  # Only the adapter calls change their carrier. On success the pinned
+  # command takes the captured caller and no inherited inputs.
   sed -n '/^pub fn forward_main()/,/^}$/p' "$reader" > "$TMPDIR/forward.rs"
-  test "$(sed '4,5d' "$TMPDIR/forward.rs")" = 'pub fn forward_main() -> ExitCode {
+  reader="$TMPDIR/forward.rs"
+  test "$(sed '4,13d;16,17d' "$reader")" = 'pub fn forward_main() -> ExitCode {
       let words = command_words::capture(original_arguments());
       let path = executable();
-      ExitCode::from(command_words::standalone(&mut io, plan))
+          caller_state(),
+          &InputFiles::default(),
+      let mut io = LinuxExec(Cow::Owned(OsString::from_vec(plan.name)));
+      ExitCode::from(super::entry::overlay(&mut io, image) as u8)
   }' || { echo 'unexpected static shim observation sequence' >&2; exit 1; }
+  sed -n '7s/^ *report_startup(OsStr::new(".*"), \&\(.*\));$/\1/p' "$reader" > "$out/startup_error.rs"
   {
     echo 'verus_exec_expr!({'
-    sed -n '2,4p' "$TMPDIR/forward.rs" | sed \
+    sed -n '2,3p' "$reader" | sed \
       -e 's/original_arguments()/original.into_iter()/' \
       -e 's/executable()/startup_path::installed_executable(\&mut lookup)/'
-    echo '(plan, Ghost((words,path))) })'
+    echo 'let source = Ghost((words,path));
+        proof! { seen.lookup = lookup.log(); }
+        let mut kernel = lookup.kernel;
+        proof! { seen.before = kernel; }'
+    sed -n '4,10p' "$reader" | sed \
+      -e 's/^ *report_startup(OsStr::new(\(".*"\)), \&.*);$/let receipt = diag::report_startup(\&mut kernel,b\1,error);/' \
+      -e 's/^ *return ExitCode::from(\(.*\));$/return (kernel,RunOutcome::StartupFailed(\1,error,receipt),Ghost(seen));/'
+    sed -n '14s/^ *caller_state(),$/let caller = capture.read();/p' "$reader"
+    echo '(kernel,plan,caller,source) })'
   } > "$out/forward.rs"
-  sed -n '5s/^    let mut io = LinuxExec(Cow::Borrowed(OsStr::new("\(.*\)")));$/b"\1"/p' \
-    "$TMPDIR/forward.rs" > "$out/startup_name.rs"
-  reader=${src}/src/process/command_words.rs
-  sed -n '/^pub(super) fn standalone</,/^}$/p' "$reader" |
-    sed -n '/^ *io.startup_failed(error);$/{n;s/^ *//p;}' > "$out/startup_exit.rs"
+  sed -n '11,17p' "$reader" | sed \
+    -e '1s/^ *let image = command_words::command_slice($/execute_packaged(\&mut session,/' \
+    -e '4,5c\state,' -e '7s/^ *);$/envp,environment)/' > "$out/packaged.rs"
   reader=${src}/src/process/entry.rs
   {
     echo 'verus_exec_expr!({'

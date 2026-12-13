@@ -292,42 +292,9 @@ pub(super) fn tool_names<'a, L: Location>(
     })
 }
 
-proof_trait! {
-    trait Standalone: entry::Exec {
-        spec {
-            spec fn caller(&self) -> CallerState;
-            spec fn empty_inputs(&self) -> Self::Inputs;
-            spec fn startup_error(&self) -> Option<Option<Self::Error>>;
-        }
-        type Inputs;
-        fn caller_state(&self) -> (r: CallerState) {
-            ensures r == self.caller(),
-        }
-        fn unprepared(&self) -> (r: Self::Inputs) {
-            ensures r == self.empty_inputs(),
-        }
-        fn label(&mut self, name: Vec<u8>) -> (r: ()) {
-            ensures old(self).valid() ==> final(self).valid(), final(self).events() == old(self).events(), final(self).diagnostic_name() == name@,
-                final(self).empty_inputs() == old(self).empty_inputs(),
-        }
-        fn startup_failed(&mut self, error: Option<Self::Error>) -> (r: ()) {
-            ensures old(self).valid() ==> final(self).valid(), final(self).events() == old(self).events(), final(self).startup_error() == Some(error),
-                final(self).empty_inputs() == old(self).empty_inputs(),
-        }
-    }
-}
-
 verus! {
     pub(super) open spec fn vendor_path(directory: Seq<u8>, name: Seq<u8>) -> Seq<u8> {
         prefix(directory).push(b'.') + name + WRAPPED@
-    }
-
-    // Interpreted before exec, including on runs where exec never returns.
-    pub(super) open spec fn standalone_image<S: Standalone>(io: &S, plan: StandalonePlan, image: S::Command) -> bool
-        where S::Command: Image<Inputs = S::Inputs>
-    {
-        &&& image.program() == plan.vendor@
-        &&& image.settings() == settings(plan.argv0@,io.caller(),io.empty_inputs(),plan.arguments@.map_values(|w:Vec<u8>| w@))
     }
 }
 
@@ -371,40 +338,4 @@ pub(super) fn prepare_standalone<L: Location, E>(
         argv0: names.argv0,
         arguments: captured.1,
     })
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(status =>
-    requires old(io).valid(), old(io).events().len() == 0,
-    ensures final(io).valid(), match selection {
-        Err(error) => status == 1 && final(io).events().len() == 0 && final(io).startup_error() == Some(error),
-        Ok(plan) => status == entry::LAUNCH_FAILED as u8 &&
-            (final(io).events()[0] matches entry::ExecEvent::Failed(_, tried, _) &&
-                standalone_image(old(io), plan, tried) && entry::overlay_failure(final(io).events(), tried, plan.name@)),
-    },
-))]
-pub(super) fn standalone<S: Standalone>(
-    io: &mut S,
-    selection: Result<StandalonePlan, Option<S::Error>>,
-) -> u8
-where
-    S::Command: Image<Inputs = S::Inputs>,
-{
-    match selection {
-        Ok(plan) => {
-            let state = io.caller_state();
-            io.label(plan.name);
-            let image = command_slice(
-                &plan.vendor,
-                &plan.argv0,
-                state,
-                &io.unprepared(),
-                &plan.arguments,
-            );
-            entry::overlay(io, image) as u8
-        }
-        Err(error) => {
-            io.startup_failed(error);
-            1
-        }
-    }
 }

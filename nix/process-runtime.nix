@@ -105,9 +105,6 @@ runCommand "rust-linux-exec-tail" { } ''
       Original(env::args_os())
   }'
   single_call 'next(' 'self.0.next().map(OsString::into_vec)'
-  single_call 'caller_state(' 'caller_state()'
-  single_call 'unprepared(' 'InputFiles::default()'
-  single_call 'label(' 'self.0 = Cow::Owned(OsString::from_vec(name));'
   single_call 'restore_hook(' 'caller::needs_restore(self).then_some(move || caller::restore(&mut Restore, self))'
   grep -Fxq '    ArgsOs { inner: sys::args::args() }' env.rs
   grep -Fxq '    let (argc, argv) = imp::argc_argv();' sys/args/unix.rs

@@ -327,34 +327,54 @@ pub(super) proof fn answer_sources(image:Image, log:Observations)
     }
 }
 
-pub(super) open spec fn recorded<K:Linux>(initial:&K, after:&K, receipt:CaptureRecord, state:CallerState) -> bool {
+pub(super) open spec fn recorded<K:Linux>(initial:&K, after:&K, receipt:CaptureRecord) -> bool {
     let (log,bits) = receipt;
     &&& after.queries() == initial.queries() + log
     &&& exec_frame(after) == exec_frame(initial) && after.pipe_calls()==initial.pipe_calls()
-    &&& caller::captured(log,libc::SIG_IGN,bits) && caller::decodes(bits,state)
+    &&& caller::captured(log,libc::SIG_IGN,bits)
     &&& forall|i:int| 0 <= i < log.len() ==> describes(initial.image(), #[trigger] log[i])
 }
 
-pub(super) fn startup<K:Linux>(kernel:K) -> (r:(K, CallerState, Ghost<CaptureRecord>))
+// Keep the constructor's atomic and its permission until command creation.
+pub(super) struct Saved {
+    word:AtomicU8,
+    permission:Tracked<PermissionU8>,
+    log:Ghost<Observations>,
+}
+
+impl Saved {
+    #[verifier::type_invariant]
+    spec fn owns(&self) -> bool { self.permission@.id()==self.word.id() }
+
+    pub(super) closed spec fn record(&self) -> CaptureRecord {
+        (self.log@,self.permission@.value())
+    }
+
+    pub(super) fn read(self) -> (state:CallerState)
+        ensures caller::decodes(self.record().1,state),
+    {
+        proof { use_type_invariant(&self); }
+        load(&self.word,Tracked(self.permission.borrow()))
+    }
+}
+
+pub(super) fn startup<K:Linux>(kernel:K) -> (r:(K, Saved))
     requires !(kernel.errno_state() is Pending),
     ensures r.0.image() == kernel.image(), !(r.0.errno_state() is Pending), r.0.installed() == kernel.installed(),
         r.0.frame() == kernel.frame(),
-        recorded(&kernel,&r.0,r.2@,r.1),
+        recorded(&kernel,&r.0,r.1.record()),
 {
     let (word,permission) = include!(concat!(env!("NATIVE_INVOCATION"), "/word.rs"));
     let prior = Ghost(kernel.queries());
     proof { assert(kernel.queries() + Seq::<(Probe,Reading)>::empty() =~= kernel.queries()); }
     let mut io = StartupQueries { kernel, word, permission, prior, log:Ghost(Seq::empty()), saved:Ghost(false) };
     include!(concat!(env!("NATIVE_INVOCATION"), "/capture.rs"));
-    proof { use_type_invariant(&io); }
-    let state = load(&io.word,Tracked(io.permission.borrow()));
-    let ghost bits = io.permission@.value();
     proof {
         use_type_invariant(&io);
         assert(io.reads() == io.log@);
         assert(io.kernel.queries() =~= kernel.queries() + io.log@);
     }
-    (io.kernel,state,Ghost((io.log@,bits)))
+    (io.kernel,Saved {word:io.word,permission:io.permission,log:io.log})
 }
 
 pub(super) fn last_error<K:Linux>(kernel:&mut K) -> (r:i32)

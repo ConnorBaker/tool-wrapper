@@ -153,12 +153,14 @@ a second normalization needs no writes.
 ### Regular inputs
 
 [open_regular](../src/files.rs) requires both the followed path and the
-opened file to report a regular file. The descriptor supplies the returned
-version. `read_regular` measures that file, checks the budget, rewinds and
-reads up to one byte beyond the measurement. Only an exact length match
-succeeds and spends bytes. A later parse failure leaves those bytes spent.
-Errors identify the failed operation and preserve its cause or the
-measurements that led to rejection.
+opened file to report a regular file. `FileVersion` gets its device, inode
+and length from the descriptor sample. Empty means that length is zero.
+`read_regular` measures that file, checks the budget, rewinds and
+reads up to one byte beyond the measurement. Success spends exactly the
+returned length. For a stable stream, success returns the whole file.
+A short file stops at EOF. A long file stops one byte beyond the measurement.
+Either mismatch leaves the budget intact. A later parse failure keeps the
+charge. Errors preserve the failed operation and cause or the mismatched counts.
 
 `same_file` compares device and inode. `special_file` requires a successful
 followed lookup of a nonregular entry. A mapped working directory requires
@@ -260,11 +262,11 @@ suppresses that diagnostic.
 The [static shim](../src/bin/tool-wrapper.rs) captures argv before one
 `/proc/self/exe` lookup. The absolute target supplies the parent and
 filename. Failed lookup and missing name each call for one diagnostic,
-no exec and status 1. With a name and successful setup the shim must
-attempt the adjacent vendor with the original argv, environment, cwd and
-signal mask. A returning setup or exec error yields 127. Normal shutdown
-exposes the chosen byte to the reaper. Abort, interrupted shutdown and
-successful transfer leave different histories.
+no exec and status 1. With a name, skip the startup diagnostic. After
+successful setup, attempt the adjacent vendor with the original argv,
+environment, cwd and signal mask. A returning setup or exec error yields
+127. Normal shutdown exposes the chosen byte to the reaper. Abort,
+interrupted shutdown and successful transfer leave different histories.
 
 ### Deriving command descriptor inheritance
 

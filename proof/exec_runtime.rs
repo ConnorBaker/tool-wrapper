@@ -515,6 +515,7 @@ verus! {
     }
 
     struct OverlayTrace {
+        caller:CallerState,
         attempts: Seq<Attempt<i32>>,
         words: Seq<Vec<u8>>,
     }
@@ -537,7 +538,7 @@ verus! {
             frame(outcome.2@.attempts,caller,kernel.image(),outcome.0.image()),
             attempted_transfer(kernel.native_calls(),&outcome.0,outcome.2@.attempts),
             setup_calls(K::fcntl_target(),outcome.2@.attempts,caller,kernel.image(),outcome.0.image(),controls(&kernel),controls(&outcome.0)),
-            overlay_reply(outcome.2@.attempts) == outcome.1,
+            outcome.2@.caller == caller, overlay_reply(outcome.2@.attempts) == outcome.1,
             exec_prefix(outcome.2@.attempts,caller_hooks(caller),
                 plan.vendor@,outcome.2@.words,environment@,outcome.1),
             byte_words(outcome.2@.words) == plan_words(*plan),
@@ -549,7 +550,7 @@ verus! {
         let ghost initial_frame = native_invocation::exec_frame(&kernel);
         let mut session = NativeExec { prior:Ghost(controls(&kernel)),kernel:Some(kernel), initial:Ghost(initial),
             frame:Ghost(initial_frame), state, trace:Ghost(Seq::empty()) };
-        let (reply,Ghost(argv)) = execute_packaged(&mut session,&plan.vendor,&plan.argv0,state,&plan.arguments,envp,environment);
+        let (reply,Ghost(argv)) = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/packaged.rs"));
         let ghost log = session.trace@;
         let ghost expected = session.kernel->Some_0;
         let kernel = session.kernel.unwrap();
@@ -572,7 +573,7 @@ verus! {
                 assert(overlay_reply(log) == reply);
             }
         }
-        (kernel,reply,Ghost(OverlayTrace { attempts:log,words:argv }))
+        (kernel,reply,Ghost(OverlayTrace { caller,attempts:log,words:argv }))
     }
 
     pub(super) trait ReadLink: Linux {
@@ -702,7 +703,6 @@ verus! {
     // The lookup and overlay histories come from the same sessions that
     // make the calls. 'before' is the process just before any diagnostic.
     struct Observations<K> {
-        caller: CallerState,
         capture: (K,native_invocation::CaptureRecord),
         runtime: K,
         lookup: Seq<Lookup<i32>>,
@@ -724,11 +724,12 @@ verus! {
             && name_bytes(path@) is Some
         &&& seen.overlay matches Some(trace) && {
             let reply = overlay_reply(trace.attempts);
-            &&& frame(trace.attempts,seen.caller,seen.runtime.image(),seen.before.image())
+            &&& caller::decodes(seen.capture.1.1,trace.caller)
+            &&& frame(trace.attempts,trace.caller,seen.runtime.image(),seen.before.image())
             &&& attempted_transfer(entry.native_calls(),&seen.before,trace.attempts)
-            &&& setup_calls(K::fcntl_target(),trace.attempts,seen.caller,seen.runtime.image(),seen.before.image(),
+            &&& setup_calls(K::fcntl_target(),trace.attempts,trace.caller,seen.runtime.image(),seen.before.image(),
                 controls(&seen.runtime),controls(&seen.before))
-            &&& exec_prefix(trace.attempts,caller_hooks(seen.caller),program,trace.words,
+            &&& exec_prefix(trace.attempts,caller_hooks(trace.caller),program,trace.words,
                 original_environment::<K>(entry.frame()).1,reply)
             &&& error == match reply { Err(e) => Some(e), Ok(_) => None }
             &&& entry_words(entry,argc,argv,byte_words(trace.words))
@@ -758,7 +759,7 @@ verus! {
                 before == seen.runtime && after == before,
             RunOutcome::Transferred => after == before && attempted(entry,seen,argc,argv,None)
                 && (after.installed() matches Some(image)
-                    && transferred(entry,image,argc,argv,(seen.caller,seen.runtime.image()))),
+                    && transferred(entry,image,argc,argv,(seen.overlay->Some_0.caller,seen.runtime.image()))),
             RunOutcome::StartupFailed(code,error,receipt) => {
                 &&& code == 1 && seen.overlay is None && before.image() == seen.runtime.image()
                 &&& match seen.lookup.last().2 {
@@ -786,14 +787,15 @@ verus! {
         image:native_invocation::InstalledImage, argc:usize, argv:usize)
         requires
             setup.image()==initial.image(), initial.image().1==libc::SIG_DFL || initial.image().1==libc::SIG_IGN,
-            native_invocation::recorded(&setup,&seen.capture.0,seen.capture.1,seen.caller),
-            transferred(initial,image,argc,argv,(seen.caller,seen.runtime.image())),
+            native_invocation::recorded(&setup,&seen.capture.0,seen.capture.1),
+            seen.overlay is Some, caller::decodes(seen.capture.1.1,seen.overlay->Some_0.caller),
+            transferred(initial,image,argc,argv,(seen.overlay->Some_0.caller,seen.runtime.image())),
         ensures streams(initial.image(),seen.capture.1,image),
     {
         let entry = initial.image();
         let log = seen.capture.1.0;
         let a = caller::answers(log);
-        let state = seen.caller;
+        let state = seen.overlay->Some_0.caller;
         let runtime = seen.runtime.image().0;
         let ready = restore_after((runtime,libc::SIG_DFL),state);
         native_invocation::answer_sources(entry,log);
@@ -814,19 +816,19 @@ verus! {
     }
 
     fn run_packaged<K:KernelExec + ReadLink + diag::Linux + Formatter>(
-        mut kernel:K, caller:CallerState, Ghost(record):Ghost<native_invocation::CaptureRecord>,
+        mut kernel:K, capture:native_invocation::Saved,
         argc:usize, argv_address:usize,
         envp:usize,
     ) -> (outcome:(K,RunOutcome,Ghost<Observations<K>>))
         requires entry_ready(kernel,argc,argv_address,envp),
         ensures packaged_result(kernel,outcome.0,outcome.1,outcome.2@,argc,argv_address),
-            outcome.2@.caller == caller, outcome.2@.capture == (kernel,record),
+            outcome.2@.capture == (kernel,capture.record()),
     {
         let ghost initial = kernel;
         let ghost entry = kernel.image();
         assert(libc::SIG_ERR != libc::SIG_DFL && libc::SIG_ERR != libc::SIG_IGN) by (bit_vector);
         let initialization = rust_startup::initialize(&mut kernel,argc as isize,argv_address,0);
-        let ghost mut seen = Observations { caller,capture:(initial,record),runtime:kernel,
+        let ghost mut seen = Observations { capture:(initial,capture.record()),runtime:kernel,
             lookup:Seq::empty(),overlay:None,before:kernel };
         if let Err(reason) = initialization {
             return (kernel,RunOutcome::RuntimeFailed(reason),Ghost(seen));
@@ -838,18 +840,8 @@ verus! {
         let original = raw::copy(saved,kernel.memory());
         let ghost words = original@;
         let mut lookup = begin_lookup(kernel);
-        let (result,source) = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/forward.rs"));
+        let (kernel,plan,caller,source) = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/forward.rs"));
         let ghost ((first,arguments),executable) = source@;
-        proof { seen.lookup = lookup.log(); }
-        let mut kernel = lookup.kernel;
-        proof { seen.before = kernel; }
-        let plan = match result {
-            Ok(plan) => plan,
-            Err(error) => {
-                let (code,receipt) = diagnostic_exit::startup_failure(&mut kernel,error);
-                return (kernel,RunOutcome::StartupFailed(code,error,receipt),Ghost(seen));
-            },
-        };
         proof {
             startup_path::resolved(executable.unwrap());
             assert(words.len() == argc) by {
@@ -951,7 +943,7 @@ verus! {
         initial:Ghost<K>,
         functions:&'a [usize],
         save:usize,
-        caller:Option<(CallerState,Ghost<native_invocation::CaptureRecord>)>,
+        caller:Option<native_invocation::Saved>,
         arguments:Option<(u32,usize,usize)>,
         environ:Option<usize>,
         events:Ghost<Seq<Event>>,
@@ -1004,10 +996,8 @@ verus! {
                 && native_invocation::same_activity(&kernel,&initial) && kernel.pipe_calls() == initial.pipe_calls()
                 && !(kernel.errno_state() is Pending)
             &&& self.caller is Some <==> did_capture(self.events@,self.save)
-            &&& self.caller matches Some((state,record)) ==> {
-                &&& !repeated(self.events@,self.save) ==> native_invocation::recorded(
-                    &self.setup@->Some_0.kernel,&self.kernel->Some_0,record@,state)
-            }
+            &&& self.caller matches Some(saved) ==> !repeated(self.events@,self.save) ==>
+                native_invocation::recorded(&self.setup@->Some_0.kernel,&self.kernel->Some_0,saved.record())
             &&& self.arguments == if self.events@.len() == 0 { None } else {
                 match self.events@.last() {
                     Event::RustMain(count,argv,envp) => Some((count,argv,envp)),
@@ -1044,9 +1034,9 @@ verus! {
             let slot = (address - first) / WORD;
             let target = self.functions[slot];
             if target == self.save {
-                let (kernel,state,record) = native_invocation::startup(self.kernel.take().unwrap());
+                let (kernel,saved) = native_invocation::startup(self.kernel.take().unwrap());
                 self.kernel = Some(kernel);
-                self.caller = Some((state,record));
+                self.caller = Some(saved);
             }
             self.arguments = None;
             self.note(Ghost(Event::Constructor(address,target)));
@@ -1124,7 +1114,7 @@ verus! {
             None => arch is X86_64 && setup.tid_reply is None,
             Some(outcome) => setup.tid_reply is Some &&
                 native_invocation::recorded(&setup.kernel,&outcome.2@.1.capture.0,
-                    outcome.2@.1.capture.1,outcome.2@.1.caller) &&
+                    outcome.2@.1.capture.1) &&
                 packaged_result(initial,outcome.2@.0,outcome.1,outcome.2@.1,stack_count(initial,sp),(sp + WORD) as usize) &&
                 finish_after(initial,arch,(outcome.2@.0,outcome.1),outcome.0,outcome.3,initial.frame().0.0) &&
                 (outcome.2@.0.installed() matches Some(image) ==> streams(initial.image(),outcome.2@.1.capture.1,image)),
@@ -1190,7 +1180,8 @@ verus! {
                 &&& request.origin is Command && request.path == vendor_at(K::installed_path(initial.frame()))
                 &&& entry_words(initial,stack_count(initial,sp),(sp+WORD) as usize,request.args)
                 &&& request.context.process == initial.frame().0
-                &&& request.context.ready == restore_after((seen.runtime.image().0,libc::SIG_DFL),seen.caller)
+                &&& seen.overlay is Some && caller::decodes(seen.capture.1.1,seen.overlay->Some_0.caller)
+                &&& request.context.ready == restore_after((seen.runtime.image().0,libc::SIG_DFL),seen.overlay->Some_0.caller)
                 &&& request.image_agrees()
                 &&& (request.context.envp,request.context.environment) == original_environment::<K>(initial.frame())
                 &&& match request.result {
@@ -1268,8 +1259,7 @@ verus! {
         let (argc,address,main_envp) = boot.arguments.unwrap();
         let envp = boot.environ.unwrap();
         proof { assert(main_envp == envp); }
-        let (caller,record) = boot.caller.unwrap();
-        let (mut kernel,app,seen) = run_packaged(boot.kernel.unwrap(),caller,record,argc as usize,address,envp);
+        let (mut kernel,app,seen) = run_packaged(boot.kernel.unwrap(),boot.caller.unwrap(),argc as usize,address,envp);
         proof {
             if let Some(image)=kernel.installed() {
                 captured_transfer(initial,setup@.kernel,seen@,image,argc as usize,address);

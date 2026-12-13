@@ -1,7 +1,7 @@
 //! Relate each staged publication operation to its native Linux observations.
 
 use crate::artifact_admission::{self as admission, Inspection};
-use crate::file_identity::Entry;
+use crate::file_identity::{Entry, Version};
 use crate::native_artifact::{APPEND, Error, F_GETFL, admission_error, rejected};
 use crate::native_commit::{
     Abi, Call, File, Observations, Reply, allocated, architecture, arm, borrowed, carries_slots,
@@ -14,6 +14,7 @@ use crate::native_direct_output::{
 };
 use crate::native_directory::{Physical, Slots, has_slot};
 use crate::native_fcntl::{self, Target};
+use crate::native_metadata::{describes, sampled};
 use crate::native_reservation::TempDir;
 use crate::path_coordinates::{coordinates, same_name, split_output};
 use crate::publication::{self, Event, Lookup, Publication, PublicationPath, RenameMode};
@@ -126,6 +127,7 @@ fn staged_stat<I:PathIo>(io:&mut I,abi:Abi,file:&File) -> (r:Result<Entry,i32>)
     ensures final(io).history() == old(io).history().push(
         (stat_fd(abi,file.descriptor),final(io).history().last().1)),
         entry_reply(r,final(io).history().last().1),
+        sampled::<I>(current_slots(old(io)),final(io).history().last()),
         unchanged_slots(old(io),final(io)),
 {
     pinned!("publication-staged-stat.rs")
@@ -246,6 +248,7 @@ pub(super) proof fn retained_after_preparation<I:Observations>(before:&I, during
 pub(super) open spec fn admitted<K:NativeIo>(before:&K,after:&K,abi:Abi,file:File,size:u64,r:Result<u64,admission::Rejection<Error>>) -> bool {
     &&& crate::native_commit::retains(before,after) && unchanged_slots(before,after)
     &&& admission::admitted(preparation(abi,before.history(),after.history()),file,Some(size),r)
+    &&& sampled::<K>(current_slots(after),after.history()[before.history().len() as int])
 }
 
 pub(super) trait Editor: Sized {
@@ -262,11 +265,12 @@ pub(super) trait Editor: Sized {
 
 // Keep the actor at callback entry. Its actual history and every earlier
 // slot table survive the retirement of the descriptor and directory.
-pub(super) open spec fn invocation<C:Editor>(archive:&C::Io,editor:C,file:File,size:u64,r:Result<(),Error>)->bool {
+pub(super) open spec fn invocation<C:Editor>(archive:&C::Io,editor:C,file:File,version:Version,r:Result<(),Error>)->bool {
     exists|abi:Abi,start:History,end:History,at:C::Io|
-        #[trigger] edit_observed(abi,start,end,file,size,editor,Some(at),Ok(r))
+        #[trigger] edit_observed(abi,start,end,file,version.size,editor,Some(at),Ok(r))
         && start.is_prefix_of(end) && end.is_prefix_of(archive.history())
-        && crate::native_commit::retains(&at,archive) && has_slot(current_slots(&at),file.descriptor)
+        && crate::native_commit::retains(&at,archive)
+        && describes::<C::Io>(current_slots(&at),file.descriptor,version.identity)
 }
 
 pub(super) open spec fn flags_word(raw:i64) -> Reply {
@@ -349,6 +353,8 @@ pub(super) proof fn regular_input<I:NativeIo>(abi:Abi,before:&I,after:&I,file:Fi
         &&& raw.len()==i+2
         &&& raw[i].0==stat_fd(abi,file.descriptor)
         &&& raw[i].1 matches Reply::Metadata(s) && s.size==size && s.mode & 0xf000==0x8000
+            && (has_slot(current_slots(after),file.descriptor) ==>
+                describes::<I>(current_slots(after),file.descriptor,(s.dev,s.ino)))
         &&& raw.last().0==flag_call(abi,file)
         &&& raw.last().1 matches Reply::Flags(bits) && bits & APPEND==0
     }),
@@ -410,8 +416,9 @@ impl<I:NativeIo> admission::Inspection<File,Error> for Inspect<I> {
         let cut = bounded_cut(self.begin@,self.kernel.history().len());
         (self.abi,cut,self.kernel.history().take(cut),
             Seq::new((cut+1) as nat, |i:int| self.kernel.slots_at(i)),
-            forall|i:int| cut <= i <= self.kernel.history().len() ==>
-                #[trigger] self.kernel.slots_at(i) == self.kernel.slots_at(cut))
+            (cut < self.kernel.history().len() ==> sampled::<I>(current_slots(&self.kernel),self.kernel.history()[cut]))
+                && forall|i:int| cut <= i <= self.kernel.history().len() ==>
+                    #[trigger] self.kernel.slots_at(i) == self.kernel.slots_at(cut))
     }
     closed spec fn events(&self) -> Seq<admission::Observation<File,Error>> {
         inspection_history(self.abi,self.kernel.history())
@@ -449,8 +456,8 @@ pub(super) fn admit_native<I:NativeIo>(io:&mut Inspect<I>, abi:Abi, file:&File, 
     -> (r:Result<u64,admission::Rejection<Error>>)
     requires old(io).abi == abi,
     ensures final(io).abi == abi, old(io).kernel.history().is_prefix_of(final(io).kernel.history()),
-        admission::admitted(preparation(abi,old(io).kernel.history(),final(io).kernel.history()),*file,Some(expected),r),
-        r is Ok ==> r == Ok(expected), unchanged_slots(&old(io).kernel,&final(io).kernel),
+        admitted(&old(io).kernel,&final(io).kernel,abi,*file,expected,r),
+        r is Ok ==> r == Ok(expected),
 {
     let ghost baseline = io.kernel;
     let ghost start = io.kernel.history();
@@ -750,7 +757,8 @@ proof fn successful_open<P:NativePath,C:Editor>(
 #[verifier::opaque]
 spec fn slot_step<I:Observations,P,C:Editor>(io:&I, from:int, to:int, mark:Lift<P,C>) -> bool {
     let first = io.slots_at(from);
-    match mark {
+    &&& mark is Stat ==> from < to && sampled::<I>(first,io.history()[to-1])
+    &&& match mark {
         Lift::Open(_) | Lift::Parent => {
             let (call,reply) = io.history()[to-1];
             &&& from < to
@@ -793,8 +801,9 @@ proof fn carried_step<I:Observations,P,C:Editor>(old:&I,new:&I,from:int,to:int,m
     ensures slot_step(new,from,to,mark),
 {
     reveal(slot_step);
-    assert(old.history()[to-1] == new.history()[to-1] || !(mark is Open || mark is Parent))
-        by { if mark is Open || mark is Parent { assert(to > 0); } }
+    if mark is Open || mark is Parent || mark is Stat {
+        assert(old.history()[to-1] == new.history()[to-1]);
+    }
 }
 
 proof fn keeps_original<I:Observations,P,C:Editor>(
@@ -1039,13 +1048,18 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         requires self.native_receipts(), self.publication_descriptors(), crate::native_commit::retains(&self.actor(),archive),
             publication::owner_operands(self.events()), self.events().len()>2,
         ensures self.events()[2] matches Event::Edit(file,size,editor,Ok(r)) ==>
-            invocation(archive,editor,file,size,r),
+            self.events()[1] matches Event::Stat(f,Ok(entry)) ==> f==file && entry.version.size==size ==>
+                invocation(archive,editor,file,entry.version,r),
     {
+        self.lifted_at(1);
         self.lifted_at(2);
         if let Event::Edit(file,size,editor,Ok(r))=self.events()[2] {
             let cut = self.cuts@[2];
             let from = cursor(self.start@,self.cuts@,2);
             assert(cut.1 is Edit);
+            let prior = cursor(self.start@,self.cuts@,1);
+            assert(slot_step(&self.io.kernel,prior,from,self.cuts@[1].1));
+            assert(self.io.kernel.history()[from-1]==self.last(1));
             let at=cut.1->Edit_3->Some_0;
             assert(edit_observed(self.io.abi,self.prefix(2),self.prefix(3),file,size,editor,Some(at),Ok(r)));
             assert(slot_step(&self.io.kernel,from,cut.0,cut.1));

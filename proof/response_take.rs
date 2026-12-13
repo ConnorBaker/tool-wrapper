@@ -105,6 +105,44 @@ pub(super) closed spec fn collected<E>(history: Seq<Transfer<E>>) -> Seq<u8>
     else { collected(history.drop_last()) + history.last().bytes() }
 }
 
+// A stable file constrains each successful Linux reply from the rewind
+// onwards. Earlier transfers need not be from this file. Errors add no bytes.
+pub(super) open spec fn stable<E>(prior:Seq<Transfer<E>>,calls:Seq<Transfer<E>>,image:Seq<u8>) -> bool {
+    forall|i:int| prior.len()<=i<calls.len() ==> {
+        let row=#[trigger] calls[i];
+        let at=collected(calls.take(i)).len()-collected(prior).len();
+        row.reply matches Ok(bytes) ==> {
+            &&& at+bytes.len()<=image.len() && bytes==image.subrange(at,at+bytes.len())
+            &&& row.count>0 && bytes.len()==0 ==> at==image.len()
+        }
+    }
+}
+
+pub(super) proof fn prefix<E>(prior:Seq<Transfer<E>>,calls:Seq<Transfer<E>>,image:Seq<u8>,end:int)
+    requires prior.is_prefix_of(calls),stable(prior,calls,image),prior.len()<=end<=calls.len(),
+    ensures ({
+        let total=collected(calls.take(end));
+        let len=total.len()-collected(prior).len();
+        &&& 0<=len<=image.len() && total==collected(prior)+image.take(len)
+        &&& prior.len()<end && calls[end-1].count>0 && calls[end-1].reply==Ok(Seq::empty())
+            ==> len==image.len()
+    }),
+    decreases end,
+{
+    if end==prior.len() {
+        assert(calls.take(end) =~= prior);
+    } else {
+        let prev=calls.take(end-1);
+        let row=calls[end-1];
+        prefix(prior,calls,image,end-1);
+        let at=collected(prev).len()-collected(prior).len();
+        assert(calls.take(end) =~= prev.push(row));
+        collected_push(prev,row);
+        assert(image.take(at)+row.bytes() =~= image.take(at+row.bytes().len()));
+        assert(collected(calls.take(end)) =~= collected(prior)+image.take(at+row.bytes().len()));
+    }
+}
+
 broadcast proof fn collected_push<E>(history: Seq<Transfer<E>>, call: Transfer<E>)
     ensures #[trigger] collected(history.push(call)) == collected(history) + call.bytes(),
 {

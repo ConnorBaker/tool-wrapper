@@ -23,9 +23,10 @@ including through aliases. Rechecking flags before resize or write cannot
 exclude a concurrent change. The [native adapter](../proof/native_artifact.rs)
 keeps the open description, seek position and close-on-exec bit intact.
 
-An output editor borrows the same open description and flags observed
-during admission. Its [callback contract](../proof/public_producer_direct.rs) can relate the
-input, the final file backing if any and the exact reply. The editor must
+The editor borrows the approved file. Admission checks its length again
+and samples the flags of that open description. The
+[callback contract](../proof/public_producer_direct.rs) relates the input,
+the final file backing if any and the exact reply. The editor must
 accept any admitted file argument. It can replace the artifact with a byte
 slice. It must respect the original descriptor borrow. Its own effects can
 survive an error.
@@ -45,8 +46,12 @@ survive an error.
 3. Accept only the measured count and debit exactly that amount. A failed
    read can consume bytes but returns no partial buffer and spends no budget.
    The read helper releases its slot on return. A late close failure cannot
-   replace a read error. Matching counts alone say nothing about concurrent
-   changes to the contents.
+   replace a read error.
+
+For a [stable stream](../proof/response_take.rs), each successful read
+continues at the first unread byte. Only EOF can return zero for a positive
+request. A successful load then returns the whole file. Concurrent changes
+can preserve the byte count and invalidate that conclusion.
 
 [`ReadError`](../src/files/read_error.rs) distinguishes the two type checks,
 excessive size, length mismatch and the I/O operation that failed. Rewind and
@@ -90,8 +95,13 @@ the guarded read. If decoding fails, stopping there skips both cwd and lookup.
 
 A descriptor number names a slot in one process at one time. The slot holds
 an open file description and its own `FD_CLOEXEC` bit. Duplicates share the
-description's offset and status flags. Linux releases a live slot on close
-even if it reports a late error. Retrying can close a new owner's descriptor.
+description's offset and status flags. We assume a live description reports
+a stable device and inode through [`fstat`](../proof/native_metadata.rs).
+The scratch marker also requires exclusive access to keep its other checked
+fields stable.
+
+Linux releases a live slot on close even if it reports a late error.
+Retrying can close a new owner's descriptor.
 A path such as `/proc/self/fd/4` resolves in the opening process and keeps
 nothing alive.
 
@@ -284,6 +294,8 @@ marks that slot closed. A failed signal query leaves the ignored bit clear.
 Exact preservation requires accurate probes. The [linked table](../proof/initializer_table.rs)
 also binds the AArch64 CPU initializer after capture. Its feature probe must
 return without changing the saved invocation or inherited state.
+The shim reads the saved byte when it builds the command, after resolving
+the executable. A startup rejection skips that read.
 
 The exec hook marks each captured closed slot close-on-exec, tolerates an
 absent slot and stops on other errors. Earlier changes remain. It restores
