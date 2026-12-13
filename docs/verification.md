@@ -36,7 +36,9 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
   return from initialization fails the check.
 
 - **Static shim.** The [image check](../nix/tests/linked-startup.rs)
-  reads the shipped executable using symbols from the same link.
+  reads the shipped executable using symbols from the same link. The
+  [startup contract](io-model.md#startup) gives the wrapper proof its
+  initial state and includes CPU feature initialization.
   On AArch64 it also checks the call to `forward_main` and the loads and
   stores of `argc`, `argv` and the saved byte. A one-byte shift fails.
   The [table proof](../proof/initializer_table.rs) rejects a displaced
@@ -289,27 +291,29 @@ exercises failed copy, sync and exchange.
 ### Open connections
 
 - Connect the remaining source projections and build configuration to the
-  shipped instructions. The image check covers startup and selected runtime
-  calls. It does not prove the compiled Rust body or CPU helper semantics.
+  production entry points. The linked-image check covers selected
+  instructions. The compiled Rust body relies on compiler correctness.
+- Run the maintained gates for the current revision on `x86_64-linux`.
 
 ### Obligations by owner
 
-Run the checks separately on `aarch64-linux` and `x86_64-linux`.
-These assumptions limit what either run establishes.
+These contracts apply on `aarch64-linux` and `x86_64-linux`.
 
-- **Linux.** The model takes syscall replies, errno, fork isolation,
-  process identity, signal delivery, descriptor allocation and exec
-  effects as given. The ordinary spawn proof requires an intact private
-  channel. A failed close-on-exec update can delay EOF. Hard channel
-  errors can panic. The unstable pidfd option needs a separate proof.
+- **Linux.** The [process model](io-model.md#process-effects) takes syscall
+  replies, errno, fork isolation, process identity, signal delivery,
+  descriptor allocation and exec effects as given. The ordinary spawn proof
+  requires an intact private channel. A failed close-on-exec update can
+  delay EOF. Hard channel errors can panic. The unstable pidfd option needs
+  a separate proof.
 
-- **Runtime and CPU.** The loader, compiler, stack and TLS layout, live
-  buffers, pointer provenance, allocation, atomics and instruction effects
-  remain trusted. Byte search needs accurate feature detection, same-cell
-  loads and function-pointer round trips. CPU initialization must preserve
-  the saved invocation and inherited process state and return.
+- **Runtime and CPU.** The [startup contract](io-model.md#startup) covers
+  the loader, entry storage, stack, TLS and capture order. The proof assumes
+  faithful Rust compilation, valid pointer provenance, and the specified
+  allocation, atomics and instruction effects. Byte search needs accurate
+  feature detection, same-cell loads and function-pointer round trips.
 
-- **Filesystem.** Keep file bytes, lengths and flags stable outside the
+- **Filesystem.** Under the [file contracts](io-model.md#artifact-descriptors),
+  keep file bytes, lengths and flags stable outside the
   specified edits. A checked name can change before unlink or rename.
   Keep bindings stable over that interval. Procfs must reopen the intended
   file. Publication assumes the parent already has a durable name, the

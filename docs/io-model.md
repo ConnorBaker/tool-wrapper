@@ -290,18 +290,27 @@ returning destructors. Abort can leave the stage in place.
 
 ### Startup
 
-For the [static shim](../proof/musl_startup.rs), ordinary startup assumes
-equal real and effective IDs, `AT_SECURE=0`, a valid kernel entry stack
-and the [checked linked image](../nix/tests/linked-startup.rs). Before
-Rust can fill missing standard descriptors or ignore `SIGPIPE`, the
-[capture hook](../proof/native_invocation.rs) probes slots 0, 1 and 2 and
-the disposition. It retries interruptions. Any other descriptor probe failure
-marks that slot closed. A failed signal query leaves the ignored bit clear.
-Exact preservation requires accurate probes. The [linked table](../proof/initializer_table.rs)
-also binds the AArch64 CPU initializer after capture. Its feature probe must
-return without changing the saved invocation or inherited state.
-The shim reads the saved byte when it builds the command, after resolving
-the executable. A startup rejection skips that read.
+Ordinary startup of the [static shim](../proof/musl_startup.rs) assumes a
+nonprivileged image, equal real and effective user and group IDs, and
+`AT_SECURE=0`. The loader and runtime supply a valid entry stack, TLS and
+live argument and environment storage. They preserve the original argument
+bytes and ordered environment, including duplicates, as well as the
+working directory and signal mask.
+
+The runtime calls the [capture hook](../proof/native_invocation.rs) once
+before filling missing standard descriptors or ignoring `SIGPIPE`. The
+hook probes slots 0, 1 and 2 and the signal disposition. It retries
+interruptions. Any other descriptor probe failure records a closed slot. A
+failed signal query leaves the ignored bit clear. Exact preservation requires
+accurate probes.
+
+After capture, runtime initialization, including CPU feature initialization,
+preserves the snapshot and inherited state except for the standard slot
+and `SIGPIPE` changes above. It completes and calls the wrapper entry with
+valid arguments. The shim reads the saved byte when it builds the command
+after resolving the executable. A startup rejection skips that read.
+The [linked-image check](../nix/tests/linked-startup.rs) checks the packaged
+initializer binding and selected entry instructions.
 
 The exec hook marks each captured closed slot close-on-exec, tolerates an
 absent slot and stops on other errors. Earlier changes remain. It restores
