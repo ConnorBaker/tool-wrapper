@@ -5,7 +5,7 @@ use crate::{bytes, memchr, memchr::first2};
 #[path = "archive_leaves.rs"]
 #[verus_verify]
 mod leaves;
-use leaves::{inline_end, inline_name, number, parse_u64_digits};
+use leaves::{inline_end, number, parse_u64_digits};
 use vstd::prelude::*;
 
 verus! {

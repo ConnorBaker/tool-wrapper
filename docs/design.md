@@ -117,8 +117,9 @@ validation. All versions share the [layout rules](../src/artifact/elf.rs).
 Require a section table and an uncompressed section-name table. Names run
 from the declared index up to the first NUL. An empty name table allows
 only index zero for unnamed sections. Use the payload coordinates from
-the same row as the name index. A borrowed range starts at its declared
-offset even when equal bytes occur elsewhere. File-backed ranges must fit.
+the same row as the name index. Each nonempty metadata borrow starts at
+its declared offset, even when equal bytes occur elsewhere. File-backed
+ranges must fit.
 Skip `SHT_NULL` and exclude `SHT_NOBITS` from editing. Reject a matching
 compressed file-backed section. A nonempty selected range must be disjoint
 from the headers and every other nonempty section. Unselected sections can
@@ -139,9 +140,10 @@ later headers unread. `date` trims ASCII padding.
 
 For stable GNU thin archives, validate layout before delivering paths. Visit
 the first occurrence of each distinct external name field in order.
-Different fields may resolve to equal bytes at different offsets. A nested
-reference names the containing archive. The caller resolves it. A bad name
-can end delivery after earlier visits.
+Borrow each name from its retained header or the exact offset in the table
+filled by the reader. An equal spelling at another offset is a different
+borrow. A nested reference names the containing archive. A bad name can
+end delivery after earlier visits.
 
 [Normalization](../src/artifact/metadata.rs) plans all changes before
 writing. Set date, UID and GID to padded zero in physical order. Preserve

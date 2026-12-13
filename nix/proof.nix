@@ -51,15 +51,37 @@ let
     } > "$out/header_member.rs"
     block '739,743p' data
     sed -n '998,1014p' "$reader" > "$out/decimal.rs"
-    # Ordinary inline names have an exhaustive 16-byte Kani proof. Use that
-    # result for this leaf when compiling the common-header routing in Verus.
+    # Specialize Option::or_else at the two original searches. Both
+    # branches still use the checked memchr implementation.
+    slash=$(sed -n '492s/^ *let name_len = //p' "$reader")
+    space=$(sed -n '493s/^ *.or_else(|| \(.*\))$/\1/p' "$reader")
     {
       echo '{'
       sed -n '468,491p' "$reader"
-      echo 'inline_name(header.name)'
-      sed -n '496p' "$reader"
+      sed -n '1650,1653p' ${rustLibSrc}/core/src/option.rs |
+        awk -v s="$slash" -v f="$space" '
+          /match self/ { print "let name_len = match " s " {"; next }
+          /None =>/ { print "None => " f ","; next }
+          { print }'
+      sed -n '494,496p' "$reader"
       echo 'Ok(Decoded {name,header_file_size,file_offset,file_size}) }'
     } > "$out/fields.rs"
+    # Supply Rust's digit conversion and the invariant of the object loop.
+    {
+      echo '{'
+      sed -n '407,427p' ${rustLibSrc}/core/src/char/methods.rs |
+        sed 's/\bself\b/c/g;s/const TO_UPPERCASE_MASK/let upper_mask/;s/TO_UPPERCASE_MASK/upper_mask/g'
+      echo '}'
+    } > "$out/to_digit.rs"
+    {
+      echo '{'
+      sed -n '999,1013p' "$reader" | sed \
+        -e "s/if let \[b' ', \.\.\] = digits/if !digits.is_empty() \&\& digits[0] == b' '/" \
+        -e 's/(c as char).to_digit(radix)/to_digit(c as char,radix)/' \
+        -e '/^    for /i\    #[verus_spec(iter => invariant prefix(digits@,iter.index(),result),)]' \
+        -e '/let x = to_digit/i\    proof! { decimal::prefix_value(digits@,iter.index()+1,bytes::position(digits@,32)); }'
+      echo '}'
+    } > "$out/digits.rs"
     block '1052,1064p' sysv_full
     block '1076,1083p' bsd_name
     sed -n '1051,1065p' "$reader" > "$out/extended_name.rs"
@@ -595,7 +617,6 @@ in
             ../proof/sigwaitinfo.rs
             # Nested modules. The archive and wire oracles also feed Verus.
             ../proof/elf_pod.rs
-            ../proof/archive_leaves.rs
             ../proof/elf_wire_rows.rs
           ]
           ++ map (file: ../proof + "/${file}.rs") binaries

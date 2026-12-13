@@ -18,7 +18,8 @@ pub(crate) mod once;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const SLOTS: usize = 4;
 
-// Carry the address until the native API needs the shared slice itself.
+// Two equal shared slices need not share an allocation. Keep the pointer
+// of this borrow, including provenance, until the native API needs the bytes.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 mod borrowed {
     #[cfg(verus_keep_ghost)]
@@ -29,7 +30,7 @@ mod borrowed {
     pub(crate) struct Slice<'a> {
         bytes: &'a [u8],
         #[cfg(verus_keep_ghost)]
-        start: Ghost<Option<int>>,
+        start: Ghost<*const u8>,
     }
 
     verus! {
@@ -39,11 +40,17 @@ mod borrowed {
         }
 
         impl Slice<'_> {
-            pub(crate) closed spec fn address(&self) -> Option<int> { self.start@ }
+            pub(crate) closed spec fn pointer(&self) -> *const u8 { self.start@ }
         }
     }
 
     impl<'a> Slice<'a> {
+        #[cfg(verus_keep_ghost)]
+        #[verus_spec(r => ensures r == self@.len(),)]
+        pub(crate) fn len(self) -> usize {
+            self.bytes.len()
+        }
+
         #[cfg(not(verus_keep_ghost))]
         pub(super) fn native(bytes: &'a [u8]) -> Self {
             Self { bytes }
@@ -52,14 +59,6 @@ mod borrowed {
         #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@, r.len() == self@.len()))]
         pub(crate) fn bytes(self) -> &'a [u8] {
             self.bytes
-        }
-    }
-    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@.len() == 0, r.address() is None))]
-    pub(super) fn empty<'a>() -> Slice<'a> {
-        Slice {
-            bytes: &[],
-            #[cfg(verus_keep_ghost)]
-            start: verus_exec_expr!(Ghost(None)),
         }
     }
 }
@@ -72,8 +71,12 @@ verus! {
     pub(crate) type Retained = (u64, Vec<u8>);
 
     pub(crate) trait Placement {
-        // The byte address of Vec::as_ptr(), including a reserved empty Vec.
-        spec fn allocation(bytes: &Vec<u8>) -> int;
+        // Vec::as_ptr() on this owner, including a reserved empty Vec.
+        spec fn allocation(bytes: &Vec<u8>) -> *const u8;
+    }
+
+    pub(crate) open spec fn displaced(p:*const u8, base:*const u8, offset:int) -> bool {
+        p@.provenance == base@.provenance && p@.addr == base@.addr + offset
     }
 
     pub(crate) open spec fn interval(block: Retained) -> Interval {
@@ -120,10 +123,13 @@ proof_trait! {
             spec fn address(&self) -> (CellId,int);
             type Placement: Placement;
         }
+        fn empty<'a>() -> (r: Slice<'a>) {
+            ensures r@.len() == 0,
+        }
         fn slice<'a>(block:&'a (u64,Vec<u8>), range:Range<usize>) -> (r: Slice<'a>) {
             requires range.start <= range.end <= block.1.len(),
             ensures r@ == block.1@.subrange(range.start as int, range.end as int),
-                r@.len() > 0 ==> r.address() == Some(Self::Placement::allocation(&block.1) + range.start),
+                r@.len() > 0 ==> displaced(r.pointer(),Self::Placement::allocation(&block.1),range.start as int),
         }
         fn block<'a>(&'a self, #[cfg(verus_keep_ghost)] state:&Tracked<CacheState>)
             -> (r: Option<&'a (u64,Vec<u8>)>) {
@@ -150,6 +156,9 @@ proof_trait! {
 
 #[cfg(not(verus_keep_ghost))]
 impl Slot for std::cell::OnceCell<(u64, Vec<u8>)> {
+    fn empty<'a>() -> Slice<'a> {
+        Slice::native(&[])
+    }
     fn slice(block: &(u64, Vec<u8>), range: Range<usize>) -> Slice<'_> {
         Slice::native(&block.1[range])
     }
@@ -162,10 +171,10 @@ impl Slot for std::cell::OnceCell<(u64, Vec<u8>)> {
 }
 
 verus! {
-    pub(crate) open spec fn retained<C:Slot>(cache:CacheView, at:u64, n:u64, address:Option<int>) -> bool {
+    pub(crate) open spec fn retained<C:Slot>(cache:CacheView, at:u64, n:u64, ptr:*const u8) -> bool {
         exists|i:int| 0 <= i < cache.blocks.len() && misses(cache.keys(),i,at,n) &&
             covers(interval(#[trigger] cache.blocks[i]),at,n) &&
-            (n > 0 ==> address == Some(C::Placement::allocation(&cache.blocks[i].1) + at - cache.blocks[i].0))
+            (n > 0 ==> displaced(ptr,C::Placement::allocation(&cache.blocks[i].1),at - cache.blocks[i].0))
     }
 
     pub(crate) open spec fn bound(address:(CellId,int), owner:Seq<CellId>) -> bool {
@@ -209,7 +218,7 @@ verus! {
         &&& after.owner == before.owner
         &&& after.image == before.image
         &&& (r matches Ok(part) ==> part@.len() == len && located(before.image,at as int,part@)
-                && retained::<C>(after,at,len,part.address()))
+                && retained::<C>(after,at,len,part.pointer()))
         &&& if fetch {
             match r {
                 Ok(part) => {
@@ -264,7 +273,7 @@ pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<V
                     let i = iter.index();
                     assert(covers(state@@.keys()[i],at,len));
                     assert(!misses(before.keys(),before.blocks.len() as int,at,len));
-                    assert(retained::<C>(state@@,at,len,part.address()));
+                    assert(retained::<C>(state@@,at,len,part.pointer()));
                 }
                 return Ok(part);
             }
@@ -294,7 +303,7 @@ pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<V
                         }
                         assert(misses(keys,i,at,len));
                         assert(interval(state@@.blocks[i]) == (at,len));
-                        assert(retained::<C>(state@@,at,len,part.address()));
+                        assert(retained::<C>(state@@,at,len,part.pointer()));
                         assert(loaded(load,*old(io),*io,at,len,Ok(input)));
                         assert(part@ == input@);
                         assert(located(before.image,at as int,part@));
@@ -341,7 +350,7 @@ pub(super) fn bytes_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<
 ) -> Result<Slice<'a>, ()> {
     range_end(at, len, size).ok_or(())?;
     if len == 0 {
-        let empty = borrowed::empty();
+        let empty = C::empty();
         proof! { assert(empty@ =~= state@@.image.subrange(at as int,at as int)); }
         return Ok(empty);
     }

@@ -89,7 +89,7 @@ fn observe<R:FnMut(u64,&mut [u8])->Result<(),E>,E>(
         called((*old(read),*final(read),final(buf)@,r)),
 {
     let actual = &mut *read;
-    let r = layout::fill_buffer(actual,at,buf);
+    let r = layout::fill_buffer(actual,(at,&mut *buf));
     proof {
         let call = (*old(read),*read,buf@,r);
         assert(called(call));
@@ -141,86 +141,3 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,E> Archive<R> {
 #[cfg(pinned_archive)]
 #[path = "archive_thin_api.rs"]
 mod thin_api;
-
-// Follow the resolved borrow to the callback. Relative pointer displacement
-// distinguishes two equally spelled names in one retained GNU table.
-#[cfg(pinned_elf)]
-mod name_borrow {
-    use crate::{
-        bytes::first,
-        elf_wire_admission::{MemoryViews, slice_index},
-        header,
-        index::{self, Indexed},
-        metadata_cache::{Placement, Slice},
-        thin::{self, Members},
-    };
-    use vstd::prelude::*;
-
-    verus! {
-        spec fn borrowed<'a,V:MemoryViews<'a>>(name:Slice<'a>,source:&'a[u8],offset:int) -> bool {
-            &&& V::byte_pointer(name)@.addr == V::data(source)@.addr + offset
-            &&& V::byte_pointer(name)@.provenance == V::data(source)@.provenance
-        }
-
-        fn table_path<'a,V:MemoryViews<'a>>(table:&'a[u8], at:u64) -> (r:Option<Slice<'a>>)
-            ensures index::table_entry(table@,at) == match r {Some(name) => Some(name@),None => None},
-                r matches Some(name) ==> borrowed::<V>(name,table,at as int),
-        { native!("table_path") }
-
-        fn path<'a,V:MemoryViews<'a>>(entry:&'a Indexed,table:&'a[u8],candidate:&[u8])
-            -> (r:Option<Slice<'a>>)
-            ensures r.is_some() == index::named(entry.raw@.take(16),table@,candidate@),
-                r matches Some(name) ==> name@ == candidate@ && if entry.raw@[0] == 47 {
-                    borrowed::<V>(name,table,index::name_offset(entry.raw@.take(16)))
-                } else { borrowed::<V>(name,&entry.raw,0) },
-        { native!("path") }
-
-        spec fn table_offset(entry:&Indexed) -> Option<int> {
-            let field = entry.raw@.take(16);
-            match index::nested_offset(field) {
-                Some(offset) => Some(offset as int),
-                None if field[0] == 47 => Some(index::name_offset(field)),
-                None => None,
-            }
-        }
-
-        spec fn selected<'a,V:MemoryViews<'a>>(entry:&'a Indexed,table:&'a[u8],name:Slice<'a>) -> bool {
-            match table_offset(entry) {
-                Some(at) => borrowed::<V>(name,table,at),
-                None => borrowed::<V>(name,&entry.raw,0),
-            }
-        }
-
-        fn resolve<'a,V:MemoryViews<'a>,O:Members>(obj:&O,entry:&'a Indexed,table:&'a[u8])
-            -> (r:Option<Slice<'a>>)
-            ensures thin::resolution(*entry,table@,obj.candidates()) == match r {Some(name) => Some(name@),None => None},
-                r matches Some(name) ==> selected::<V>(entry,table,name),
-        { native!("resolve") }
-
-        fn visit_path<'a,F:FnOnce(Slice<'a>)>(visitor:F,path:Slice<'a>)
-            requires visitor.requires((path,)),
-            ensures visitor.ensures((path,),()),
-        { native!("visit_path") }
-
-        fn deliver<'a,V:MemoryViews<'a>,O:Members,F:FnMut(Slice<'a>),S:index::TableIo>(
-            obj:&O,header:&'a Indexed,table:&'a[u8],visitor:&mut F,
-            owner:Ghost<&index::Table>, source:Ghost<&S>,
-        ) -> (r:bool)
-            requires index::received(source@.history(),owner@),
-                // Only a table selection needs the live Vec's shared data address.
-                table@ == owner@.bytes@, table.len() > 0 && table_offset(header) is Some ==>
-                    V::data(table)@.addr == S::Placement::allocation(&owner@.bytes),
-                forall|cb:&mut F,name:Slice<'a>| selected::<V>(header,table,name)
-                    && thin::resolution(*header,table@,obj.candidates()) == Some(name@) ==> #[trigger] cb.requires((name,)),
-            ensures r == thin::resolution(*header,table@,obj.candidates()).is_some(),
-                if r {
-                    exists|cb:&mut F,name:Slice<'a>| #[trigger] cb.ensures((name,),()) &&
-                        *cb == *old(visitor) && *final(cb) == *final(visitor) &&
-                        selected::<V>(header,table,name) && thin::resolution(*header,table@,obj.candidates()) == Some(name@) &&
-                        (table_offset(header) matches Some(at) ==>
-                            (source@.history().last() matches index::Read::Table(_,_,Ok(bytes)) &&
-                                V::byte_pointer(name)@.addr == S::Placement::allocation(&bytes) + at))
-                } else { *final(visitor) == *old(visitor) },
-        { native!("deliver") }
-    }
-}

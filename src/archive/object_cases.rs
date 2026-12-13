@@ -100,7 +100,7 @@ pub(super) fn table(x: u8, y: u8, at: usize) {
 
     // The production validator requires a nonempty whole GNU entry. The
     // pointer check distinguishes the two physical entries even when x == y.
-    let path = candidate.and_then(|name| index::path(&entries[1], &table, name));
+    let path = candidate.and_then(|name| index::path(&entries, 1, &table, name));
     assert_eq!(path.is_some(), matches!(at, 0 | 4));
     if let Some(name) = path {
         assert_eq!(name, &table.bytes[at..at + 2]);

@@ -137,17 +137,10 @@ pub(super) open spec fn zero(image: Seq<u8>, offset: u64) -> Zero {
     section_zero!(wire_value, row)
 }
 
-// The live slice pointer also serves byte-only readers, which have no
-// obligation to decode or cast ELF rows.
-pub(super) trait BytePointer<'a> {
-    spec fn byte_pointer(bytes: Slice<'a>) -> *const u8;
-}
-
-pub(super) trait Views<'a>: ImageData + BytePointer<'a> {
+pub(super) trait Views<'a>: ImageData {
     fn byte_base(bytes: Slice<'a>) -> (p: *const u8)
-        ensures p == Self::byte_pointer(bytes), p@.addr != 0, bytes@.len() <= isize::MAX,
-            p@.addr + bytes@.len() <= usize::MAX,
-            bytes.address() matches Some(at) ==> p@.addr == at;
+        ensures p == bytes.pointer(), p@.addr != 0, bytes@.len() <= isize::MAX,
+            p@.addr + bytes@.len() <= usize::MAX;
 
     // The final &* or from_raw_parts reborrows the initialized prefix for
     // the source lifetime. The pinned ELF POD layout admits every byte value.
@@ -157,11 +150,10 @@ pub(super) trait Views<'a>: ImageData + BytePointer<'a> {
         requires ALIGN > 0, ptr@.addr % ALIGN == 0, ptr@.addr != 0,
             count * WIDTH <= bytes@.len(), count * WIDTH <= isize::MAX,
             ptr@.addr + count * WIDTH <= usize::MAX,
-            ptr@.addr == Self::byte_pointer(bytes)@.addr,
-            ptr@.provenance == Self::byte_pointer(bytes)@.provenance,
+            ptr@.addr == bytes.pointer()@.addr,
+            ptr@.provenance == bytes.pointer()@.provenance,
         ensures r.count == count, r.bytes@ == bytes@.take(count * WIDTH),
-            Self::byte_pointer(r.bytes) == Self::byte_pointer(bytes),
-            r.bytes.address() == bytes.address();
+            r.bytes.pointer() == bytes.pointer();
 
     spec fn rows(bytes: Seq<u8>, count: usize) -> Seq<WireRow>;
 
@@ -179,7 +171,7 @@ pub(super) trait Views<'a>: ImageData + BytePointer<'a> {
 pub(super) trait Slices<'a>: Views<'a> {
     type State: Trace;
     spec fn ready(self, state: &Self::State) -> bool;
-    spec fn borrowed(self, state: &Self::State, at:u64, len:u64, address:Option<int>, ptr:*const u8) -> bool;
+    spec fn borrowed(self, state: &Self::State, at:u64, len:u64, ptr:*const u8) -> bool;
 
     fn read_bytes_at(self, at: u64, len: u64, state: &mut Self::State) -> (r: Result<Slice<'a>, Error>)
         requires self.ready(old(state)), old(state).terminal() is None,
@@ -190,8 +182,7 @@ pub(super) trait Slices<'a>: Views<'a> {
             final(state).terminal() is Some ==> len > 0 && available(self,at,len),
             r matches Ok(bytes) ==> self.image().len() <= u64::MAX &&
                 bytes@.len() == len && located(self.image(), at as int, bytes@)
-                && (len > 0 ==> bytes.address() is Some)
-                && self.borrowed(final(state),at,len,bytes.address(),Self::byte_pointer(bytes));
+                && self.borrowed(final(state),at,len,bytes.pointer());
 
 }
 
@@ -255,7 +246,7 @@ trait TypedSlices<'a>: Slices<'a> {
             map_ok(r, |w| count_of(w)), on(count * WIDTH <= usize::MAX, at, (count * WIDTH) as u64), old(state), final(state)),
             r matches Ok(Some(w)) ==> w.count == count && w.bytes@.len() == count * WIDTH &&
                 located(ImageData::image(*self),at as int,w.bytes@) &&
-                self.borrowed(final(state),at,(count * WIDTH) as u64,w.bytes.address(),Self::byte_pointer(w.bytes)),
+                self.borrowed(final(state),at,(count * WIDTH) as u64,w.bytes.pointer()),
     {
         broadcast use append_empty, append_one;
         let reader = Positioned::<Self,WIDTH>(*self);
@@ -394,7 +385,7 @@ impl Header {
         ensures finished(data,self.section_table(*data).0,map_ok(r, |w| count_of(w)),self.section_table(*data).1,old(state),final(state)),
             r matches Ok(Some(w)) ==> w.bytes@.len() == 64 * w.count &&
                 located(ImageData::image(*data),self.e_shoff as int,w.bytes@) &&
-                data.borrowed(final(state),self.e_shoff,(64*w.count) as u64,w.bytes.address(),R::byte_pointer(w.bytes)),
+                data.borrowed(final(state),self.e_shoff,(64*w.count) as u64,w.bytes.pointer()),
     {
         broadcast use append_assoc, append_empty;
         include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_table.rs"))

@@ -221,7 +221,7 @@ verus! {
         reveal(wire);
     }
     #[verifier::rlimit(30)]
-    proof fn two_paths<S:Source>(paths:Seq<Seq<u8>>, ok:bool, second:bool)
+    proof fn two_paths<S:Source>(paths:Seq<Loan>, ok:bool, second:bool)
         requires ({
             let entries = project(sample_log(), sample_image()).entries;
             let names = S::candidates(sample_image(),128, entries, 0, Seq::empty());
@@ -230,8 +230,8 @@ verus! {
             &&& names(68) == (if second { Some(sample_raw(b'b')@.take(16)) } else { None })
         }),
         ensures dispatch_result::<S>(sample_image(),8,128) == Some(second),
-            finished::<S>(sample_image(),8,128,paths,ok, true) ==>
-                ok == second && paths == seq![sample_raw(b'a')@.take(16),sample_raw(b'b')@.take(16)].take(if second { 2 } else { 1 }),
+            finished::<S>(Seq::empty(),sample_image(),8,128,paths,ok, true) ==>
+                ok == second && paths.map_values(|p:Loan| p.0) == seq![sample_raw(b'a')@.take(16),sample_raw(b'b')@.take(16)].take(if second { 2 } else { 1 }),
     {
         let log = sample_log();
         let image = sample_image();
@@ -246,16 +246,16 @@ verus! {
         assert(image.subrange(0,0) =~= Seq::empty());
         assert(resolution(entries[1],Seq::empty(),names) == names(68));
         assert(dispatch_result::<S>(image,8,128) == Some(second));
-        if finished::<S>(image,8,128,paths,ok, true) {
-            let t = choose|t:Table| #[trigger] index::from_range(image,None,&t) && delivery(entries,&t,S::candidates(image,128,entries,t.start,t.bytes@),paths,ok);
+        if finished::<S>(Seq::empty(),image,8,128,paths,ok, true) {
+            let (held,t) = choose|held:index::Headers,t:Table| held@ == entries && index::from_range(image,None,&t) && #[trigger] delivery::<S::Placement>(&held,&t,S::candidates(image,128,entries,t.start,t.bytes@),paths,ok);
             assert(t.bytes@ =~= Seq::empty());
             assert(t.start == 0 && ok == second);
-            assert(delivered(entries,if second { 2 } else { 1 },&t,names,paths));
-            let names_at = selected_name(t.bytes@,names);
+            assert(delivered::<S::Placement>(&held,if second { 2 } else { 1 },&t,names,paths));
+            let names_at = selected_name::<S::Placement>(&held,&t,names);
             entries.lemma_filter_map_take_succ(names_at,0);
             entries.lemma_filter_map_take_succ(names_at,1);
             assert(entries.take(2) =~= entries);
-            assert(paths =~= seq![sample_raw(b'a')@.take(16),sample_raw(b'b')@.take(16)].take(if second { 2 } else { 1 }));
+            assert(paths.map_values(|p:Loan| p.0) =~= seq![sample_raw(b'a')@.take(16),sample_raw(b'b')@.take(16)].take(if second { 2 } else { 1 }));
         }
     }
 }

@@ -234,18 +234,14 @@ verus! {
     }
 }
 
-// Each invocation consumes one reborrow of the caller’s stateful closure.
+// Pass the exact request through to the callback. Recreating a slice from
+// its initial and final bytes would lose which allocation was filled.
 #[cfg_attr(verus_keep_ghost, verus_spec(reply =>
-    requires forall|buf:&mut [u8]| buf@ == old(buffer)@ ==> #[trigger] read.requires((at,buf)),
-    ensures exists|buf:&mut [u8]| #[trigger] read.ensures((at,buf),reply)
-        && buf@ == old(buffer)@ && final(buf)@ == final(buffer)@,
+    requires read.requires(request),
+    ensures read.ensures(request,reply),
 ))]
-pub(super) fn fill_buffer<E, R: FnOnce(u64, &mut [u8]) -> Result<(), E>>(
-    read: R,
-    at: u64,
-    buffer: &mut [u8],
-) -> Result<(), E> {
-    read(at, buffer)
+pub(super) fn fill_buffer<B, T>(read: impl FnOnce(u64, B) -> T, request: (u64, B)) -> T {
+    read(request.0, request.1)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(reply =>
@@ -273,7 +269,7 @@ pub(super) fn read_header<E, R: FnMut(u64, &mut [u8]) -> Result<(), E>>(
     proof_decl! { let ghost before = *read; }
     proof! { assert(buffer@ =~= Seq::<u8>::new(header::LENGTH as nat,|_| 0u8)); }
     let actual = &mut *read;
-    let reply = fill_buffer(actual, offset, buffer);
+    let reply = fill_buffer(actual, (offset, &mut *buffer));
     proof_decl! { let ghost destination=buffer@; }
     let r = match reply {
         Ok(()) => Ok(raw),

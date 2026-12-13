@@ -9,7 +9,7 @@ runCommand "tool-wrapper-archive-api-source" { } ''
     sed -n '/^pub struct Archive</,/^}/p; /^const MAGIC_SIZE:/p' "$src" > "$out/layout.rs"
     awk '/^    pub fn open\(/ { print "{"; active = 1; next }
       active { print; if ($0 == "    }") exit }' "$src" |
-      sed 's/layout::fill_buffer(\&mut read, \(.*\), \(.*\))?/observe(\&mut read, \1, \2, observed)?/;s/Self {/Archive {/g;/let mut magic =/a        proof! { assert_seqs_equal!(magic@ == Seq::new(8, |_| 0u8)); }' > "$out/open.rs"
+      sed 's/layout::fill_buffer(\&mut read, (0, magic.as_mut_slice()))?/observe(\&mut read, 0, \&mut magic, observed)?/;s/Self {/Archive {/g;/let mut magic =/a        proof! { assert_seqs_equal!(magic@ == Seq::new(8, |_| 0u8)); }' > "$out/open.rs"
     awk '/^    pub fn visit_headers\(/ { active = 1; next }
       active && /^    ) -> io::Result<ControlFlow/ { print "{"; body = 1; next }
       body { print; if ($0 == "    }") exit }' "$src" |
@@ -25,7 +25,7 @@ runCommand "tool-wrapper-archive-api-source" { } ''
       sed 's/self.size/self.archive.size/g;s/malformed()/Error::Malformed/g;s/map_err(|_| Error::Malformed)/map_err(size_error)/;
           s/bytes.try_reserve_exact(\(.*\)).map_err(io::Error::other)/self.vector(\&mut bytes, \1, true).map_err(reserve_error)/;
           s/bytes.resize(\(.*\), \(.*\))/self.alloc.resize(\&mut bytes, \1, \2)/;
-          s/layout::fill_buffer(\&mut self.read, \(.*\), \&mut bytes)/self.table_bytes(\1, \&mut bytes).map_err(read_error)/;
+          s/layout::fill_buffer(\&mut self.read, (\(.*\), bytes.as_mut_slice()))/self.table_bytes(\1, \&mut bytes).map_err(read_error)/;
           /Ok(bytes)/i\        proof! { if size == 0 { assert(self.image().subrange(start as int,start as int) =~= bytes@); } }' > "$out/table.rs"
     body '^    fn new_seen[(]' |
       sed 's/HashSet::new()/keys::new_set(\&self.alloc)/' > "$out/new_seen.rs"
@@ -41,24 +41,21 @@ runCommand "tool-wrapper-archive-api-source" { } ''
     body '^    fn read_bytes_at[(]self' |
       sed 's/(self.table.start, \&self.table.bytes)/self.table/;s/\&THIN_MAGIC/self.magic/' > "$out/snapshot_read.rs"
 
-    # Keep addresses on the two returned ranges through the selected callback.
-    # The table input is the retained Vec's borrowed byte slice.
-    body '^pub[(]super[)] fn table_path[(]' ${../src/archive/index.rs} |
-      sed '/^    proof! {$/,/^    }$/d;s/table\.bytes/table/g;
-        s/let name = \&table\[\(.*\)\];/let name = slice_index::<V>(table,\1)?;/;
-        s/name.contains(/name.bytes().contains(/' > "$out/table_path.rs"
-    body '^pub[(]super[)] fn path<' ${../src/archive/index.rs} |
-      sed 's/table_path(/table_path::<V>(/;s/^        \&entry\.raw\[\(.*\)\]$/        slice_index::<V>(\&entry.raw,\1)?/;
-        s/equal(name,/equal(name.bytes(),/' > "$out/path.rs"
-    body '^fn resolve<' ${../src/archive/thin.rs} |
-      sed 's/index::table_path(/table_path::<V>(/;s/index::path(/path::<V>(/' > "$out/resolve.rs"
-    body '^fn visit_path<' ${../src/archive/thin.rs} > "$out/visit_path.rs"
-    body '^fn dispatch<' ${../src/archive/thin.rs} |
-      sed -n '/^        if header.visit {$/,/^        }$/p' |
-      sed '1c{
-        /^            proof_decl!/d;/^            proof! {$/,/^            }$/d;
-        s/resolve(/resolve::<V,O>(/;
-        $c true\n}' > "$out/deliver.rs"
+    # Native Name erases the proof's pointer observation. Check the
+    # substitutions, including the exact data source and range passed to Index.
+    awk '/#\[cfg\(not\(verus_keep_ghost\)\)\]/ {
+      getline
+      if ($1 == "{") { getline; sub(/^ +/, ""); print; getline; if ($0 !~ /^ *}$/) exit 1 }
+      else { sub(/^ +/, ""); print }
+    }' ${../src/archive/index.rs} > names
+    diff -u names - <<'EOF'
+  pub(super) type Name<'a> = &'a [u8];
+  pub(super) type Headers = [Indexed];
+  use std::convert::identity as spelling;
+  &$bytes[$range]
+  let bytes = table.bytes.as_slice();
+  let bytes = &entry.raw;
+  EOF
 
     body '^    pub const fn date[(]' |
       sed 's/header::date(self.fields).trim_ascii()/trim_ascii(header::date(self.fields))/' > "$out/date.rs"

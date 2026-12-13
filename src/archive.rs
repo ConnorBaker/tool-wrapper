@@ -59,7 +59,7 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
             return Ok(None);
         }
         let mut magic = [0; MAGIC_SIZE as usize];
-        layout::fill_buffer(&mut read, 0, &mut magic)?;
+        layout::fill_buffer(&mut read, (0, magic.as_mut_slice()))?;
         let thin = if crate::bytes::equal(&magic, &MAGIC) {
             false
         } else if crate::bytes::equal(&magic, &THIN_MAGIC) {
@@ -124,7 +124,7 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> index::TableIo for Archive<R> {
         bytes.try_reserve_exact(len).map_err(io::Error::other)?;
         bytes.resize(len, 0);
         if len > 0 {
-            layout::fill_buffer(&mut self.read, start, &mut bytes)?;
+            layout::fill_buffer(&mut self.read, (start, bytes.as_mut_slice()))?;
         }
         Ok(bytes)
     }

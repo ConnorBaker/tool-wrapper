@@ -51,6 +51,7 @@ proof fn empty_state(image: Seq<u8>) -> (tracked state: CacheState)
 impl<C:Slot> Slot for Indexed<C> {
     closed spec fn address(&self) -> (CellId,int) { (self.cell.inner.id(), self.index@) }
     type Placement = C::Placement;
+    fn empty<'a>() -> Slice<'a> { C::empty() }
     fn slice<'a>(block: &'a Block, range: Range<usize>) -> Slice<'a> {
         C::slice(block,range)
     }
@@ -133,7 +134,7 @@ fn from_fresh<C:Slot>(image:&[u8], at:u64, input:Vec<u8>, next:u64, later:Vec<u8
     { Ok(input) };
     let first = bytes_at(image.len() as u64,at,len,&slots,&mut pending,&mut io,load,&mut state).unwrap();
     assert(state@@.blocks =~= seq![(at,original)]);
-    assert(first.address() == Some(expected_base));
+    assert(crate::metadata_cache::displaced(first.pointer(),expected_base,0));
 
     let ghost second_input = later;
     let next_len = later.len() as u64;
@@ -142,7 +143,7 @@ fn from_fresh<C:Slot>(image:&[u8], at:u64, input:Vec<u8>, next:u64, later:Vec<u8
         ensures r == Ok(second_input),
     { Ok(later) };
     let second = bytes_at(image.len() as u64,next,next_len,&slots,&mut pending,&mut io,load_next,&mut state).unwrap();
-    assert(second.address() == Some(C::Placement::allocation(&second_input)));
+    assert(crate::metadata_cache::displaced(second.pointer(),C::Placement::allocation(&second_input),0));
     assert(state@@.blocks =~= seq![(at,original),(next,second_input)]);
     assert(state@@.keys() =~= seq![(at,len),(next,next_len)]);
     assert(covers(state@@.keys()[0],(at+relative) as u64,n));
@@ -152,8 +153,8 @@ fn from_fresh<C:Slot>(image:&[u8], at:u64, input:Vec<u8>, next:u64, later:Vec<u8
     { unreachable!() };
     let hit = bytes_at(image.len() as u64,at+relative,n,&slots,&mut pending,&mut io,forbidden,&mut state).unwrap();
     assert(state@@.blocks =~= seq![(at,original),(next,second_input)]);
-    assert(hit.address() == Some(expected_base + relative));
-    assert(first.address() == Some(expected_base));
+    assert(crate::metadata_cache::displaced(hit.pointer(),expected_base,relative as int));
+    assert(crate::metadata_cache::displaced(first.pointer(),expected_base,0));
 }
 
 proof fn foreign_cell(tracked fresh:&mut CacheState, tracked live:&CacheState, i:int,j:int)

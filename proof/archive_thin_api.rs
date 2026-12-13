@@ -30,7 +30,7 @@ fn key_reserve_error<E,F,L>(error:keys::Failure<L>) -> (r:Error<E,F,L>)
 { Error::KeyReserve(error) }
 
 // Vector allocation preserves initialized values and admits the following resize or push.
-trait Allocation: Buckets + crate::metadata_cache::Placement {
+trait Allocation: Buckets + index::NameStorage {
     type Failure;
     spec fn vector_room<T>(&self, data:&Vec<T>) -> nat;
     spec fn vector_limit<T>(&self) -> nat;
@@ -42,11 +42,12 @@ trait Allocation: Buckets + crate::metadata_cache::Placement {
         requires old(data).len() == 0, count <= self.vector_room(old(data)),
         ensures final(data)@ == Seq::new(count as nat, |_| byte);
 
-    // The second component observes the returned slice's data address.
-    // DerefMut lends the initialized elements and leaves the Vec in place.
-    fn destination(data:&mut Vec<u8>) -> (loan:(&mut [u8],Ghost<int>))
-        ensures loan.0@ == old(data)@, final(loan.0)@ == final(data)@,
-            loan.1@ == Self::allocation(old(data)), loan.1@ == Self::allocation(final(data));
+    // A Vec's mutable slice keeps the allocation across one reader call.
+    spec fn destination(loan:&mut [u8]) -> *const u8;
+    fn request(at:u64, data:&mut Vec<u8>) -> (r:(u64,&mut [u8]))
+        ensures r.0 == at, r.1@ == old(data)@, final(r.1)@ == final(data)@,
+            Self::destination(r.1) == Self::allocation(old(data)),
+            Self::allocation(old(data)) == Self::allocation(final(data));
 }
 
 #[verifier::prophetic]
@@ -65,26 +66,27 @@ spec fn stable<R:FnMut(u64,&mut [u8])->Result<(),E>,E>(
 // Every history event accounts for the caller's reader state, including
 // its last, possibly failing call. An unissued request leaves it intact.
 #[verifier::prophetic]
-spec fn call<R:FnMut(u64,&mut [u8])->Result<(),E>,E,F,L>(
-    before:R, after:R, image:Seq<u8>, at:u64, len:nat, reply:Result<(),Error<E,F,L>>,
+spec fn call<R:FnMut(u64,&mut [u8])->Result<(),E>,E,A:Allocation>(
+    before:R, after:R, image:Seq<u8>, at:u64, len:nat, reply:Result<(),Error<E,A::Failure,A::Layout>>, table:Option<Vec<u8>>,
 ) -> bool {
     exists|cb:&mut R,buf:&mut[u8],raw:Result<(),E>| #[trigger] cb.ensures((at,buf),raw) &&
         *cb == before && *final(cb) == after && buf@ == Seq::new(len,|_| 0u8) &&
         match (raw,reply) {
-            (Ok(()),Ok(())) => final(buf)@.len() == len && index::located(image,at as int,final(buf)@),
+            (Ok(()),Ok(())) => final(buf)@.len() == len && index::located(image,at as int,final(buf)@) &&
+                (table matches Some(bytes) ==> final(buf)@ == bytes@ &&
+                    A::destination(buf) == A::allocation(&bytes)),
             (Err(e),Err(Error::Read(returned))) => returned == e,
             _ => false,
         }
 }
 
 #[verifier::prophetic]
-spec fn step<R:FnMut(u64,&mut [u8])->Result<(),E>,E,F,L>(
-    before:R, after:R, image:Seq<u8>, event:index::Read<Error<E,F,L>>,
+spec fn step<R:FnMut(u64,&mut [u8])->Result<(),E>,E,A:Allocation>(
+    before:R, after:R, image:Seq<u8>, event:index::Read<Error<E,A::Failure,A::Layout>>,
 ) -> bool {
     match event {
-        index::Read::Header(at,r) => call(before,after,image,at,header::LENGTH as nat,r),
-        index::Read::Table(at,len,r) => call(before,after,image,at,len as nat,index::report(r)) &&
-            (r matches Ok(bytes) ==> bytes.len() == len && index::located(image,at as int,bytes@)),
+        index::Read::Header(at,r) => call::<R,E,A>(before,after,image,at,header::LENGTH as nat,r,None),
+        index::Read::Table(at,len,r) => call::<R,E,A>(before,after,image,at,len as nat,index::report(r),r.ok()),
         index::Read::Unissued(site,error) => before == after && match (site,error) {
             (Request::Key,Error::KeyReserve(_)) | (Request::Header | Request::Table,Error::Reserve(_)) => true,
             (Request::Bounds(at,len),Error::Malformed) => len > usize::MAX || at as int + len > image.len(),
@@ -94,14 +96,14 @@ spec fn step<R:FnMut(u64,&mut [u8])->Result<(),E>,E,F,L>(
 }
 
 #[verifier::prophetic]
-spec fn reader_calls<R:FnMut(u64,&mut [u8])->Result<(),E>,E,F,L>(
-    initial:R, last:R, image:Seq<u8>, prior:Seq<index::Read<Error<E,F,L>>>, events:Seq<index::Read<Error<E,F,L>>>,
+spec fn reader_calls<R:FnMut(u64,&mut [u8])->Result<(),E>,E,A:Allocation>(
+    initial:R, last:R, image:Seq<u8>, prior:Seq<index::Read<Error<E,A::Failure,A::Layout>>>, events:Seq<index::Read<Error<E,A::Failure,A::Layout>>>,
 ) -> bool
     decreases events.len(),
 {
     if events.len() <= prior.len() { prior == events && initial == last }
-    else { exists|before:R| #[trigger] step(before,last,image,events.last())
-        && reader_calls(initial,before,image,prior,events.drop_last()) }
+    else { exists|before:R| #[trigger] step::<R,E,A>(before,last,image,events.last())
+        && reader_calls::<R,E,A>(initial,before,image,prior,events.drop_last()) }
 }
 
 #[verifier::reject_recursive_types(R)]
@@ -118,17 +120,17 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
     proof fn extend(&self, before:&Self, event:index::Read<Error<E,A::Failure,A::Layout>>)
         requires self.ready(), self.image()==before.image(),
             self.history() == before.history().push(event),
-            step(before.archive.read,self.archive.read,self.image(),event),
+            step::<R,E,A>(before.archive.read,self.archive.read,self.image(),event),
         ensures index::retained(before,self),
     {
         assert(self.history().drop_last() =~= before.history());
         assert forall|p:&Self| #[trigger] before.follows(p) implies self.follows(p) by {
             reveal_with_fuel(reader_calls,2);
             assert(p.history().len() <= before.history().len());
-            assert(reader_calls(p.archive.read,before.archive.read,self.image(),p.history(),self.history().drop_last()));
-            assert(step(before.archive.read,self.archive.read,self.image(),self.history().last()));
-            assert(exists|previous:R| #[trigger] step(previous,self.archive.read,self.image(),self.history().last())
-                && reader_calls(p.archive.read,previous,self.image(),p.history(),self.history().drop_last()));
+            assert(reader_calls::<R,E,A>(p.archive.read,before.archive.read,self.image(),p.history(),self.history().drop_last()));
+            assert(step::<R,E,A>(before.archive.read,self.archive.read,self.image(),self.history().last()));
+            assert(exists|previous:R| #[trigger] step::<R,E,A>(previous,self.archive.read,self.image(),self.history().last())
+                && reader_calls::<R,E,A>(p.archive.read,previous,self.image(),p.history(),self.history().drop_last()));
         }
     }
 
@@ -191,22 +193,20 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
     {
         let ghost before = self.archive.read;
         let actual = &mut self.archive.read;
-        let (destination,base) = A::destination(buf);
-        let result = layout::fill_buffer(actual,at,destination);
+        let result = layout::fill_buffer(actual,A::request(at,buf));
         proof {
             let (cb,slot) = choose|cb:&mut R,slot:&mut[u8]| #[trigger] cb.ensures((at,slot),result)
                 && *cb == before && *final(cb) == self.archive.read
-                && slot@ == old(buf)@ && final(slot)@ == buf@;
+                && slot@ == old(buf)@ && final(slot)@ == buf@ && A::destination(slot) == A::allocation(buf);
             assert(stable(self.states@,self.image(),self.reliable@));
             assert(self.states@.contains(*cb));
             assert(at as int + slot@.len() <= self.image().len());
             assert(self.states@.contains(*final(cb)));
-            assert(base@ == A::allocation(buf));
             let reply = match &result { Ok(()) => Ok(*buf), Err(e) => Err(Error::Read(*e)) };
             let event = index::Read::Table(at,old(buf).len() as u64,reply);
             self.observed = Ghost(self.observed@.push(event));
-            assert(call(before,self.archive.read,self.image(),at,old(buf).len() as nat,index::report(reply)));
-            assert(step(before,self.archive.read,self.image(),event));
+            assert(call::<R,E,A>(before,self.archive.read,self.image(),at,old(buf).len() as nat,index::report(reply),reply.ok()));
+            assert(step::<R,E,A>(before,self.archive.read,self.image(),event));
             self.extend(old(self),event);
         }
         result
@@ -228,7 +228,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
             old(self).resources_available() && size <= usize::MAX && start as int + size <= old(self).image().len() ==> r is Ok,
     { native!("table") }
 
-    fn visit<V:FnMut(&[u8])>(&mut self, visit:&mut V) -> (r:Result<(),Error<E,A::Failure,A::Layout>>)
+    fn visit<V:FnMut(index::Name<'_>)>(&mut self, visit:&mut V) -> (r:Result<(),Error<E,A::Failure,A::Layout>>)
         requires old(self).archive.size >= 8,
             old(self).archive.thin ==> old(self).ready() && old(self).image().take(8) == THIN_MAGIC@,
             old(self).archive.thin ==> thin::accepts_paths::<V>(),
@@ -243,7 +243,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> index::Reader for Thin
 
     #[verifier::prophetic]
     closed spec fn follows(&self, prior:&Self) -> bool {
-        reader_calls(prior.archive.read,self.archive.read,self.image(),prior.history(),self.history())
+        reader_calls::<R,E,A>(prior.archive.read,self.archive.read,self.image(),prior.history(),self.history())
     }
     closed spec fn image(&self) -> Seq<u8> { self.snapshot@ }
     #[verifier::prophetic]
@@ -332,8 +332,8 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> thin::Source for Thin<
             let event = index::Read::Header(offset,reply);
             index::observed(self.observed@,event);
             self.observed = Ghost(self.observed@.push(event));
-            assert(call(initial,self.archive.read,self.image(),offset,header::LENGTH as nat,reply));
-            assert(step(initial,self.archive.read,self.image(),event));
+            assert(call::<R,E,A>(initial,self.archive.read,self.image(),offset,header::LENGTH as nat,reply,None));
+            assert(step::<R,E,A>(initial,self.archive.read,self.image(),event));
             self.extend(old(self),event);
         }
         result.map_err(read_error)

@@ -174,9 +174,10 @@ truncate failure leaves the old length in place.
   later failure.
 - For [thin archives](../src/archive.rs), the opener captures magic and size.
   The caller must provide consistent physical reads from byte eight onward.
-  The visitor checks layout before delivering paths. A later name error can
-  follow earlier callbacks. A nested reference names the containing archive
-  and does not read it.
+  [Borrowing](../src/archive/index.rs) relies on Rust exposing each header
+  field in place and preserving the table allocation across mutable and
+  shared borrows. A nested offset gets a syntax check only. The visitor
+  never reads the nested archive.
 - [Archive normalization](../proof/archive_metadata.rs) completes its scan
   and reservations before writing fields. A write error stops the sequence and
   preserves completed fields.

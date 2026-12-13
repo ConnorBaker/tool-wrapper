@@ -10,7 +10,7 @@ explains what an OS reply, callback or successful sync lets a caller infer.
 | API | What to check |
 | --- | --- |
 | `Archive::open`, `visit_headers`, `MemberHeader::date` | [Magic read, physical header offsets and first error](../proof/archive_api.rs) |
-| `Archive::visit_thin_paths` | [GNU names, external paths and callback order](../proof/archive_thin_api.rs) |
+| `Archive::visit_thin_paths` | [Reader buffer](../proof/archive_thin_api.rs) and [ordered name borrows](../src/archive/thin.rs) |
 | `Artifact::file`, `FileArtifact`, `size` | [Descriptor admission and sampled length](../proof/native_artifact.rs) |
 | `Artifact::{read,write,rewrite}` | [Range, snapshot, editor and surviving bytes](../proof/native_artifact.rs) |
 | `is_elf` | [Four-byte prefix and short inputs](../proof/artifact_read.rs) |

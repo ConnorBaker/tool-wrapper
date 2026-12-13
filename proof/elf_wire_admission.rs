@@ -6,8 +6,8 @@ use crate::{
     elf_typed_reads::Positioned,
     elf_wire_rows::{LittleEndian, WireRow, layout, native_value, read_value, wire_value},
     elf_wire_tables::{
-        self as wire, BytePointer, Error, Header, ImageData, ReadError, Slices, Views, WireTables,
-        diagnostic, malformed_elf,
+        self as wire, Error, Header, ImageData, ReadError, Slices, Views, WireTables, diagnostic,
+        malformed_elf,
     },
     file_bytes::{located, window},
     metadata_cache::{
@@ -371,8 +371,8 @@ impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Pla
         &&& state.terminal() is Some ==> history::may_fail(self.image().len(),state.calls@)
         &&& loaded(self.origin@,state.io,cache.blocks,state.terminal())
     }
-    closed spec fn borrowed(self, state: &Self::State, at:u64, n:u64, address:Option<int>, ptr:*const u8) -> bool {
-        n == 0 || cache::retained::<C>(state.cache@@,at,n,address)
+    closed spec fn borrowed(self, state: &Self::State, at:u64, n:u64, ptr:*const u8) -> bool {
+        n == 0 || cache::retained::<C>(state.cache@@,at,n,ptr)
     }
     fn read_bytes_at(self, at: u64, n: u64, state: &mut Self::State)
         -> (r: Result<Slice<'a>, Error>)
@@ -433,9 +433,6 @@ impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Pla
     }
 }
 
-impl<'a,C,V:BytePointer<'a>,D:exact::Reader,A,P:Copy> BytePointer<'a> for FileImage<'a,C,V,D,A,P> {
-    open spec fn byte_pointer(bytes: Slice<'a>) -> *const u8 { V::byte_pointer(bytes) }
-}
 impl<'a,C,V:Views<'a>,D:exact::Reader,A,P:Copy> wire::Views<'a> for FileImage<'a,C,V,D,A,P> {
     open spec fn rows(bytes: Seq<u8>, count: usize) -> Seq<WireRow> { V::rows(bytes,count) }
     proof fn rows_at(bytes: Seq<u8>, count: usize) { V::rows_at(bytes,count); }
@@ -457,64 +454,62 @@ impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement=C::Place
     }
 }
 
-pub(super) trait MemoryViews<'a>: BytePointer<'a> {
-    spec fn data(bytes: &'a [u8]) -> *const u8;
+pub(super) trait MemoryViews<'a> {
+    // Capture the live borrow once. In Verus equality of &[u8] is extensional.
+    fn observe(bytes: &'a [u8]) -> (r: Slice<'a>)
+        ensures r@ == bytes@;
 
     // The shared slice-to-pointer cast loses length but retains the live data pointer.
-    fn thin(bytes: &'a [u8]) -> (p: *const u8)
-        ensures p == Self::data(bytes), p@.addr != 0,
+    fn thin(bytes: Slice<'a>) -> (p: *const u8)
+        ensures p == bytes.pointer(), p@.addr != 0,
             bytes@.len() <= isize::MAX, p@.addr + bytes@.len() <= usize::MAX;
 
     // Rust's offset intrinsic for u8, with an in-allocation displacement
     // that may point one past the last byte.
-    fn advance(bytes: &'a [u8], p: *const u8, offset: usize) -> (r: *const u8)
-        requires p == Self::data(bytes), offset <= bytes@.len(),
+    fn advance(bytes: Slice<'a>, p: *const u8, offset: usize) -> (r: *const u8)
+        requires p == bytes.pointer(), offset <= bytes@.len(),
             offset <= isize::MAX, p@.addr + offset <= usize::MAX,
         ensures r@.addr == p@.addr + offset, r@.provenance == p@.provenance;
 
     // A raw slice pointer pairs its data pointer and size. Reborrowing
     // uses initialized bytes and the lifetime of the original allocation.
-    fn shared(bytes: &'a [u8], p: *const u8, len: usize) -> (r: Slice<'a>)
-        requires p@.provenance == Self::data(bytes)@.provenance,
-            0 < Self::data(bytes)@.addr <= p@.addr,
-            p@.addr + len <= Self::data(bytes)@.addr + bytes@.len(),
+    fn shared(bytes: Slice<'a>, p: *const u8, len: usize) -> (r: Slice<'a>)
+        requires p@.provenance == bytes.pointer()@.provenance,
+            0 < bytes.pointer()@.addr <= p@.addr,
+            p@.addr + len <= bytes.pointer()@.addr + bytes@.len(),
             len <= isize::MAX, p@.addr + len <= usize::MAX,
         ensures r@ == bytes@.subrange(
-                p@.addr - Self::data(bytes)@.addr,
-                p@.addr - Self::data(bytes)@.addr + len),
-            Self::byte_pointer(r) == p, r.address() == Some(p@.addr as int);
+                p@.addr - bytes.pointer()@.addr,
+                p@.addr - bytes.pointer()@.addr + len),
+            r.pointer() == p;
 }
 
-fn offset_len<'a,V:MemoryViews<'a>>(slice: &'a [u8], offset: usize, len: usize)
+fn offset_len<'a,V:MemoryViews<'a>>(slice: Slice<'a>, offset: usize, len: usize)
     -> (r: (*const u8, usize))
     requires offset + len <= slice@.len(),
-    ensures r.0@.addr == V::data(slice)@.addr + offset,
-        r.0@.provenance == V::data(slice)@.provenance, r.1 == len,
-        V::data(slice)@.addr > 0, slice@.len() <= isize::MAX,
-        V::data(slice)@.addr + slice@.len() <= usize::MAX,
+    ensures r.0@.addr == slice.pointer()@.addr + offset,
+        r.0@.provenance == slice.pointer()@.provenance, r.1 == len,
+        slice.pointer()@.addr > 0, slice@.len() <= isize::MAX,
+        slice.pointer()@.addr + slice@.len() <= usize::MAX,
 { native!("rust_offset_len") }
 
 fn slice_index_fail<'a>(_start: usize, _end: usize, _len: usize) -> Option<Slice<'a>>
     requires false,
 { None }
 
-pub(super) fn slice_index<'a,V:MemoryViews<'a>>(slice: &'a [u8], range: Range<usize>)
+pub(super) fn slice_index<'a,V:MemoryViews<'a>>(slice: Slice<'a>, range: Range<usize>)
     -> (r: Option<Slice<'a>>)
     requires range.start <= range.end <= slice@.len(),
     ensures r matches Some(bytes) ==> bytes@ == slice@.subrange(range.start as int,range.end as int)
-            && V::byte_pointer(bytes)@.addr == V::data(slice)@.addr + range.start
-            && V::byte_pointer(bytes)@.provenance == V::data(slice)@.provenance
-            && bytes.address() == Some(V::data(slice)@.addr + range.start),
+            && cache::displaced(bytes.pointer(),slice.pointer(),range.start as int),
         r is Some,
 { native!("rust_slice_index") }
 
-fn memory_window<'a,V:MemoryViews<'a>>(region:&'a [u8], start:u64, offset:u64, len:u64)
+fn memory_window<'a,V:MemoryViews<'a>>(region:Slice<'a>, start:u64, offset:u64, len:u64)
     -> (r:Option<Slice<'a>>)
-    ensures r.is_some() == (start <= offset && offset + len <= start + region.len()),
+    ensures r.is_some() == (start <= offset && offset + len <= start + region@.len()),
         r matches Some(bytes) ==> bytes@ == region@.subrange(offset-start,offset-start+len)
-            && V::byte_pointer(bytes)@.addr == V::data(region)@.addr + offset-start
-            && V::byte_pointer(bytes)@.provenance == V::data(region)@.provenance
-            && bytes.address() == Some(V::data(region)@.addr + offset-start),
+            && cache::displaced(bytes.pointer(),region.pointer(),offset-start),
 { native!("memory_window") }
 
 struct MemoryTrace(Ghost<Seq<Request>>);
@@ -523,7 +518,7 @@ impl Trace for MemoryTrace {
     open spec fn terminal(&self) -> Terminal { None }
 }
 
-struct MemoryImage<'a,V,P> { bytes:&'a [u8], policy:P, views:PhantomData<V> }
+struct MemoryImage<'a,V,P> { bytes:Slice<'a>, policy:P, views:PhantomData<V> }
 impl<V,P:Copy> Copy for MemoryImage<'_,V,P> {}
 impl<V,P:Copy> Clone for MemoryImage<'_,V,P> {
     fn clone(&self) -> Self { *self }
@@ -531,9 +526,6 @@ impl<V,P:Copy> Clone for MemoryImage<'_,V,P> {
 impl<V,P:Copy> ImageData for MemoryImage<'_,V,P> {
     closed spec fn image(self) -> Seq<u8> { self.bytes@ }
     closed spec fn size(self) -> u64 { self.bytes@.len() as u64 }
-}
-impl<'a,V:BytePointer<'a>,P:Copy> BytePointer<'a> for MemoryImage<'a,V,P> {
-    open spec fn byte_pointer(bytes: Slice<'a>) -> *const u8 { V::byte_pointer(bytes) }
 }
 impl<'a,V:MemoryViews<'a>+Views<'a>,P:Copy> Views<'a> for MemoryImage<'a,V,P> {
     open spec fn rows(bytes: Seq<u8>, count: usize) -> Seq<WireRow> { V::rows(bytes,count) }
@@ -547,9 +539,8 @@ impl<'a,V:MemoryViews<'a>+Views<'a>,P:Copy> Views<'a> for MemoryImage<'a,V,P> {
 impl<'a,V:MemoryViews<'a>+Views<'a>,P:Versions> Slices<'a> for MemoryImage<'a,V,P> {
     type State = MemoryTrace;
     open spec fn ready(self, state:&Self::State) -> bool { self.image().len() <= u64::MAX }
-    closed spec fn borrowed(self,state:&Self::State,at:u64,len:u64,address:Option<int>,ptr:*const u8) -> bool {
-        address == Some(ptr@.addr as int) && ptr@.addr == V::data(self.bytes)@.addr + at
-            && ptr@.provenance == V::data(self.bytes)@.provenance
+    closed spec fn borrowed(self,state:&Self::State,at:u64,len:u64,ptr:*const u8) -> bool {
+        cache::displaced(ptr,self.bytes.pointer(),at as int)
     }
     fn read_bytes_at(self, at:u64, n:u64, state:&mut Self::State) -> (r:Result<Slice<'a>,Error>) {
         let bytes = self.bytes;
@@ -897,7 +888,7 @@ impl<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations> sectio
     closed spec fn payload_io_available(&self) -> bool {
         &&& self.output.unwrap().memory()
         &&& self.buffer_allocator matches Some(a)
-            && forall|log:Seq<(usize,Option<int>)>| #[trigger] a.permitted_reservations().contains(log)
+            && forall|log:Seq<exact::Reservation>| #[trigger] a.permitted_reservations().contains(log)
                 && log.len()>0 ==> log.last().1 is Some
     }
     closed spec fn payload(&self) -> Payload<Error> { self.payload@ }
@@ -1025,7 +1016,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
         plan matches Ok(p) ==> editor::fits(p@,old(io).image().len()) && editor::disjoint(p@),
 {
     if let Artifact::Bytes(bytes) = io.output.as_ref().unwrap() {
-        let data = MemoryImage::<V,P> { bytes:&**bytes, policy:accept_additional_version, views:PhantomData };
+        let data = MemoryImage::<V,P> { bytes:V::observe(&**bytes), policy:accept_additional_version, views:PhantomData };
         let mut state = MemoryTrace(Ghost(Seq::empty()));
         let mut version = Ghost(None);
         proof {

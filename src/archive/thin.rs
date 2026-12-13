@@ -3,7 +3,7 @@
 use super::header::{self, Raw};
 #[cfg(verus_keep_ghost)]
 use super::index::Request;
-use super::index::{self, Indexed, Table, TableRange};
+use super::index::{self, Indexed, Name, Table, TableRange};
 use super::layout;
 use std::collections::HashSet;
 #[cfg(verus_keep_ghost)]
@@ -484,29 +484,31 @@ proof_trait! {
     requires visitor.requires((path,)),
     ensures visitor.ensures((path,),()),
 ))]
-fn visit_path<F: FnOnce(&[u8])>(visitor: F, path: &[u8]) {
+fn visit_path<F: FnOnce(Name<'_>)>(visitor: F, path: Name<'_>) {
     visitor(path);
 }
 
 verus! {
+    pub(super) type Loan = (Seq<u8>,index::Origin);
+
     #[verifier::prophetic]
-    pub(super) open spec fn accepts_paths<V:FnMut(&[u8])>() -> bool {
-        forall|cb:&mut V,arg:&[u8]| arg.len() > 0 && !arg@.contains(0) ==> #[trigger] cb.requires((arg,))
+    pub(super) open spec fn accepts_paths<V:FnMut(Name<'_>)>() -> bool {
+        forall|cb:&mut V,arg:Name<'_>| arg@.len() > 0 && !arg@.contains(0) ==> #[trigger] cb.requires((arg,))
     }
 
     #[verifier::prophetic]
-    pub(super) open spec fn path_call<V:FnMut(&[u8])>(before:V, after:V, path:Seq<u8>) -> bool {
-        exists|cb:&mut V, arg:&[u8]| #[trigger] cb.ensures((arg,),()) &&
-            *cb == before && *final(cb) == after && arg@ == path
+    pub(super) open spec fn path_call<V:FnMut(Name<'_>)>(before:V, after:V, path:Loan) -> bool {
+        exists|cb:&mut V, arg:Name<'_>| #[trigger] cb.ensures((arg,),()) &&
+            *cb == before && *final(cb) == after && arg@ == path.0 && index::borrowed(arg,path.1)
     }
 
     #[verifier::prophetic]
-    pub(super) open spec fn path_calls<V:FnMut(&[u8])>(initial:V, paths:Seq<Seq<u8>>, last:V) -> bool
+    pub(super) open spec fn path_calls<V:FnMut(Name<'_>)>(initial:V, paths:Seq<Loan>, last:V) -> bool
         decreases paths.len(),
     {
         if paths.len() == 0 { initial == last } else {
-            exists|prior:V| #[trigger] path_call(prior,last,paths.last()) &&
-                path_calls(initial,paths.drop_last(),prior)
+            exists|prior:V| #[trigger] path_call::<V>(prior,last,paths.last()) &&
+                path_calls::<V>(initial,paths.drop_last(),prior)
         }
     }
 
@@ -535,88 +537,99 @@ verus! {
 
     // Preserve the selected order. Delivery reaches the first selected
     // entry without a name, or exhausts the retained headers.
-    pub(super) open spec fn selected_name(table:Seq<u8>, candidates:spec_fn(u64)->Option<Seq<u8>>)
-        -> spec_fn(Indexed) -> Option<Seq<u8>> {
-        |entry:Indexed| if entry.visit { resolution(entry,table,candidates) } else { None }
+    pub(super) open spec fn selected_name<P:index::NameStorage>(headers:&index::Headers,table:&Table, candidates:spec_fn(u64)->Option<Seq<u8>>)
+        -> spec_fn(Indexed) -> Option<Loan> {
+        |entry:Indexed| if entry.visit {
+            match resolution(entry,table.bytes@,candidates) {
+                Some(name) => Some((name,index::origin::<P>(headers,&entry,table))),
+                None => None,
+            }
+        } else { None }
     }
 
-    pub(super) open spec fn delivered(entries:Seq<Indexed>, n:int, table:&Table,
-        candidates:spec_fn(u64)->Option<Seq<u8>>, paths:Seq<Seq<u8>>) -> bool {
-        &&& paths == entries.take(n).filter_map(selected_name(table.bytes@,candidates))
+    pub(super) open spec fn delivered<P:index::NameStorage>(headers:&index::Headers, n:int, table:&Table,
+        candidates:spec_fn(u64)->Option<Seq<u8>>, paths:Seq<Loan>) -> bool {
+        let entries = headers@;
+        &&& paths == entries.take(n).filter_map(selected_name::<P>(headers,table,candidates))
         &&& forall|i:int| 0 <= i < n && (#[trigger] entries[i]).visit ==>
             (resolution(entries[i],table.bytes@,candidates) matches Some(name) && grounded(entries[i],table,name))
     }
 
-    pub(super) open spec fn delivery(entries:Seq<Indexed>, table:&Table,
-        candidates:spec_fn(u64)->Option<Seq<u8>>, paths:Seq<Seq<u8>>, ok:bool) -> bool {
-        if ok { delivered(entries,entries.len() as int,table,candidates,paths) }
+    pub(super) open spec fn delivery<P:index::NameStorage>(headers:&index::Headers, table:&Table,
+        candidates:spec_fn(u64)->Option<Seq<u8>>, paths:Seq<Loan>, ok:bool) -> bool {
+        let entries = headers@;
+        if ok { delivered::<P>(headers,entries.len() as int,table,candidates,paths) }
         else {
             exists|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit
                 && (resolution(entries[i],table.bytes@,candidates) is None)
-                && delivered(entries,i,table,candidates,paths)
+                && delivered::<P>(headers,i,table,candidates,paths)
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures resolution(*entry,table.bytes@,obj.candidates()) == match r {Some(name)=>Some(name@),None=>None},
-        r matches Some(name) ==> grounded(*entry,table,name@),
-))]
-fn resolve<'a, O: Members>(obj: &O, entry: &'a Indexed, table: &'a Table) -> Option<&'a [u8]> {
-    if let Some(at) = index::nested(header::name(&entry.raw)) {
-        index::table_path(table, at)
-    } else {
-        index::path(entry, table, obj.candidate(entry.offset)?)
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires accepts_paths::<V>(), index::received(source@.history(),table),
-    ensures exists|paths:Seq<Seq<u8>>| #[trigger] path_calls(*old(visitor),paths,*final(visitor)) &&
-            delivery(headers@,table,obj.candidates(),paths,r),
+    requires accepts_paths::<V>(), index::ordered(headers@),
+    ensures exists|paths:Seq<Loan>| #[trigger] path_calls::<V>(*old(visitor),paths,*final(visitor)) &&
+            delivery::<S::Placement>(headers,table,obj.candidates(),paths,r),
         r == paths_valid(headers@,table.bytes@,obj.candidates()),
 ))]
-fn dispatch<O: Members, V: FnMut(&[u8]), #[cfg(verus_keep_ghost)] S: index::TableIo>(
+fn dispatch<O: Members, V: FnMut(Name<'_>), #[cfg(verus_keep_ghost)] S: index::TableIo>(
     obj: &O,
-    headers: &[Indexed],
+    headers: &index::Headers,
     table: &Table,
     visitor: &mut V,
     #[cfg(verus_keep_ghost)] source: Ghost<&S>,
 ) -> bool {
     let mut i = 0;
-    proof_decl! { let ghost mut paths = Seq::<Seq<u8>>::empty(); }
+    proof_decl! { let ghost mut paths = Seq::<Loan>::empty(); }
     proof! {
         reveal(Seq::filter_map);
-        assert(paths =~= headers@.take(0).filter_map(selected_name(table.bytes@,obj.candidates())));
+        assert(paths =~= headers@.take(0).filter_map(selected_name::<S::Placement>(headers,table,obj.candidates())));
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= headers.len(), delivered(headers@,i as int,table,obj.candidates(),paths),
-            path_calls(*old(visitor),paths,*visitor),
-            accepts_paths::<V>(), index::received(source@.history(),table),
+        invariant i <= headers.len(), index::ordered(headers@), delivered::<S::Placement>(headers,i as int,table,obj.candidates(),paths),
+            path_calls::<V>(*old(visitor),paths,*visitor),
+            accepts_paths::<V>(),
         decreases headers.len()-i,
     ))]
     while i < headers.len() {
         let header = &headers[i];
-        proof! { headers@.lemma_filter_map_take_succ(selected_name(table.bytes@,obj.candidates()),i as int); }
+        proof! { headers@.lemma_filter_map_take_succ(selected_name::<S::Placement>(headers,table,obj.candidates()),i as int); }
         if header.visit {
-            proof! {
-                assert(index::received(source@.history(),table));
-            }
-            let Some(name) = resolve(obj, header, table) else {
-                return false;
+            let resolved = if let Some(at) = index::nested(header::name(&header.raw)) {
+                index::table_path(
+                    table,
+                    at,
+                    #[cfg(verus_keep_ghost)]
+                    source,
+                )
+            } else {
+                let Some(candidate) = obj.candidate(header.offset) else {
+                    return false;
+                };
+                index::path(
+                    headers,
+                    i,
+                    table,
+                    candidate,
+                    #[cfg(verus_keep_ghost)]
+                    source,
+                )
             };
+            let Some(name) = resolved else { return false };
             proof_decl! { let ghost previous = *visitor; }
             let active = &mut *visitor;
             visit_path(active, name);
             proof! {
-                assert(path_call(previous,*visitor,name@));
-                assert(paths.push(name@) =~= paths + seq![name@]);
-                assert(paths.push(name@).drop_last() =~= paths);
-                assert(paths.push(name@).last() == name@);
-                assert(path_calls(*old(visitor),paths,previous));
+                let loan = (name@,index::origin::<S::Placement>(headers,header,table));
+                assert(path_call::<V>(previous,*visitor,loan));
+                assert(paths.push(loan) =~= paths + seq![loan]);
+                assert(paths.push(loan).drop_last() =~= paths);
+                assert(paths.push(loan).last() == loan);
+                assert(path_calls::<V>(*old(visitor),paths,previous));
                 reveal_with_fuel(path_calls,2);
-                assert(path_calls(*old(visitor),paths.push(name@),*visitor));
-                paths = paths.push(name@);
+                assert(path_calls::<V>(*old(visitor),paths.push(loan),*visitor));
+                paths = paths.push(loan);
             }
         }
         proof! {
@@ -642,27 +655,28 @@ verus! {
             Some(paths_valid(plan.entries,bytes,S::candidates(image,size,plan.entries,start,bytes)))
         } else { None }
     }
-    pub(super) open spec fn visited<S:Source>(image:Seq<u8>,
-        first:u64, size:u64, entries:Seq<Indexed>, range:Option<TableRange>, paths:Seq<Seq<u8>>, ok:bool) -> bool {
+    pub(super) open spec fn visited<S:Source>(reads:Seq<index::Read<S::Error>>,image:Seq<u8>,
+        first:u64, size:u64, entries:Seq<Indexed>, range:Option<TableRange>, paths:Seq<Loan>, ok:bool) -> bool {
         &&& scanned(image,first,size,entries,range)
         &&& if exists|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit {
-            exists|table:Table| #[trigger] index::from_range(image,range,&table)
-                && delivery(entries,&table,S::candidates(image,size,entries,table.start,table.bytes@),paths,ok)
+            exists|held:index::Headers,table:Table| held@ == entries && index::from_range(image,range,&table)
+                && index::received(reads,&table)
+                && #[trigger] delivery::<S::Placement>(&held,&table,S::candidates(image,size,entries,table.start,table.bytes@),paths,ok)
         } else { ok && paths.len() == 0 }
     }
     // Complete dispatch depends on the outcomes actually observed in this
     // visit, even if the reader or allocator could have failed elsewhere.
-    pub(super) open spec fn finished<S:Source>(image:Seq<u8>,first:u64,size:u64,
-        paths:Seq<Seq<u8>>,ok:bool,inputs_ok:bool) -> bool {
+    pub(super) open spec fn finished<S:Source>(reads:Seq<index::Read<S::Error>>,image:Seq<u8>,first:u64,size:u64,
+        paths:Seq<Loan>,ok:bool,inputs_ok:bool) -> bool {
         let plan = project(modeled(image,first,size),image);
         let expected = dispatch_result::<S>(image,first,size);
         if inputs_ok && expected is Some {
-            expected == Some(ok) && visited::<S>(image,first,size,plan.entries,plan.table,paths,ok)
+            expected == Some(ok) && visited::<S>(reads,image,first,size,plan.entries,plan.table,paths,ok)
         } else { !ok && paths.len() == 0 }
     }
 
     #[verifier::prophetic]
-    pub(super) open spec fn outcome<S:Source,V:FnMut(&[u8])>(
+    pub(super) open spec fn outcome<S:Source,V:FnMut(Name<'_>)>(
         before:&S, after:&S, first:u64, size:u64, thin:bool,
         initial:V, last:V, reply:Result<(),S::Error>,
     ) -> bool {
@@ -679,8 +693,8 @@ verus! {
                     (after.history().last() matches index::Read::Table(at,n,Ok(bytes)) &&
                         at == region.start && n == region.size && bytes.len() == n && index::located(image,at as int,bytes@)))
             &&& index::propagated(before.faults(),after.faults(),reply)
-            &&& exists|paths:Seq<Seq<u8>>| #[trigger] path_calls(initial,paths,last) &&
-                finished::<S>(image,first,size,paths,reply is Ok,complete)
+            &&& exists|paths:Seq<Loan>| #[trigger] path_calls::<V>(initial,paths,last) &&
+                finished::<S>(after.history(),image,first,size,paths,reply is Ok,complete)
         }
     }
 }
@@ -690,14 +704,14 @@ verus! {
         thin ==> old(io).ready() && first == 8 && old(io).image().len() == size && old(io).image().take(8) == S::thin_magic(),
     ensures outcome(old(io),final(io),first,size,thin,*old(visitor),*final(visitor),r),
 ))]
-pub(super) fn visit<S: Source, V: FnMut(&[u8])>(
+pub(super) fn visit<S: Source, V: FnMut(Name<'_>)>(
     io: &mut S,
     first: u64,
     size: u64,
     thin: bool,
     visitor: &mut V,
 ) -> Result<(), S::Error> {
-    proof! { reveal(visit_reads); assert(path_calls(*old(visitor),Seq::empty(),*visitor)); }
+    proof! { reveal(visit_reads); assert(path_calls::<V>(*old(visitor),Seq::empty(),*visitor)); }
     if !thin {
         return Ok(());
     }
@@ -707,7 +721,7 @@ pub(super) fn visit<S: Source, V: FnMut(&[u8])>(
         #[cfg_attr(verus_keep_ghost, verus_spec(r: bool => ensures r == h.visit,))]
         |h: &Indexed| h.visit
     }) {
-        proof! { assert(visited::<S>(io.image(),first,size,headers@,range,Seq::empty(),true)); }
+        proof! { assert(visited::<S>(io.history(),io.image(),first,size,headers@,range,Seq::empty(),true)); }
         return Ok(());
     }
     proof_decl! { let ghost image = io.image(); }
@@ -740,9 +754,9 @@ pub(super) fn visit<S: Source, V: FnMut(&[u8])>(
         verus_exec_expr!(Ghost::<&S>(&*io)),
     );
     proof! {
-        let paths = choose|paths:Seq<Seq<u8>>| #[trigger] path_calls(*old(visitor),paths,*visitor) &&
-            delivery(headers@,&table,archive.candidates(),paths,ok);
-        assert(visited::<S>(image,first,size,headers@,range,paths,ok));
+        let paths = choose|paths:Seq<Loan>| #[trigger] path_calls::<V>(*old(visitor),paths,*visitor) &&
+            delivery::<S::Placement>(&headers,&table,archive.candidates(),paths,ok);
+        assert(visited::<S>(io.history(),image,first,size,headers@,range,paths,ok));
     }
     if ok { Ok(()) } else { Err(io.malformed()) }
 }

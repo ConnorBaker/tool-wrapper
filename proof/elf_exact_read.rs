@@ -128,9 +128,9 @@ pub(super) fn exact<R: Reader>(reader: &mut R, out: &mut [u8], start: u64) -> (r
     include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/finish.rs"))
 }
 
-type Reservation = (usize, Option<int>);
+pub(super) type Reservation = (usize, Option<*const u8>);
 
-// The reservation address is the same observation used by the retained cache.
+// The retained cache observes the same allocation as the reservation.
 pub(super) trait Allocator {
     type Failure;
     type Placement: Placement;
@@ -262,7 +262,7 @@ impl Reader for OneByte {
 
 // This success witness interprets contents only.
 impl Placement for OneByte {
-    closed spec fn allocation(_: &Vec<u8>) -> int { 0 }
+    closed spec fn allocation(_: &Vec<u8>) -> *const u8 { arbitrary() }
 }
 
 impl Allocator for OneByte {
@@ -275,7 +275,7 @@ impl Allocator for OneByte {
 
     fn try_reserve_exact(&mut self, _bytes: &mut Vec<u8>, count:usize) -> Result<(),()> {
         proof { use_type_invariant(&*self); }
-        let ghost next=self.allocations@.push((count,Some(0)));
+        let ghost next=self.allocations@.push((count,Some(Self::allocation(_bytes))));
         proof { assert(clean_allocations(next)); }
         self.allocations=Ghost(next);
         Ok(())

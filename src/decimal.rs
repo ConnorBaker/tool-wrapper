@@ -15,20 +15,17 @@ verus! {
         else { number(bytes.drop_last()) * 10 + bytes.last() - b'0' }
     }
 
-    proof fn prefix_value(bytes: Seq<u8>, n: int)
-        requires digits(bytes), 0 <= n <= bytes.len(),
-        ensures 0 <= number(bytes.take(n)) <= number(bytes),
-        decreases bytes.len(),
+    // If the complete decimal token fits, no prefix can overflow.
+    pub(crate) proof fn prefix_value(s:Seq<u8>, n:int, end:int)
+        requires 0<=n<=end<=s.len(),
+        ensures n>0 ==> s.take(n).drop_last()==s.take(n-1),
+            digits(s.take(end)) ==> 0<=number(s.take(n))<=number(s.take(end)),
+        decreases end,
     {
-        if bytes.len() > 0 {
-            let prev = bytes.drop_last();
-            if n == bytes.len() {
-                prefix_value(prev, n - 1);
-                assert(bytes.take(n) =~= bytes);
-            } else {
-                prefix_value(prev, n);
-                assert(prev.take(n) =~= bytes.take(n));
-            }
+        if n>0 { assert(s.take(n).drop_last() =~= s.take(n-1)); }
+        if end>0 && digits(s.take(end)) {
+            assert(s.take(end).drop_last() =~= s.take(end-1));
+            prefix_value(s,if n==end {n-1} else {n},end-1);
         }
     }
 }
@@ -61,9 +58,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<u64> {
             return None;
         }
         proof! {
-            let i = iter.index();
-            assert(bytes@.take(i+1).drop_last() =~= bytes@.take(i));
-            if digits(bytes@) { prefix_value(bytes@,i+1); }
+            assert(bytes@.take(bytes.len() as int) =~= bytes@);
+            prefix_value(bytes@,iter.index()+1,bytes.len() as int);
         }
         n = n.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
     }

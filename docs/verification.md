@@ -227,13 +227,18 @@ finite tree and can leave a partial tree on failure.
   rejects object version zero and needs approval for nonstandard versions.
   The [plan](../src/artifact/elf.rs) rejects overlaps involving a selected
   section before any edit. [Callbacks](../proof/elf_callbacks.rs) see the
-  original selected bytes in table order. [Kani](../proof/object_elf.rs)
-  checks actual typed windows, including equal byte strings at distinct offsets.
+  original selected bytes in table order. Nonempty metadata borrows keep
+  their allocation and byte offset in the input or [cache](../src/artifact/metadata_cache.rs).
+  [Kani](../proof/object_elf.rs) checks equal bytes at distinct offsets.
 
 - **Archives.** [Physical headers](../proof/archive_api.rs) stop at a break.
-  [Thin visits](../proof/archive_thin_api.rs) validate layout first and
-  visit distinct raw name fields in first occurrence order. Nested offsets
-  get a syntax check only. With successful I/O and allocation,
+  The pinned reader’s [decimal loop](../proof/archive_leaves.rs) rejects
+  overflow. Its [inline names](../proof/archive_names.rs) give slash
+  precedence over space. Kani checks bounded [fields](../proof/archive_fields.rs)
+  and [equal names at different offsets](../proof/kani_object.rs). After
+  [layout validation](../proof/archive_thin_api.rs), each [thin visit](../src/archive/thin.rs)
+  borrows the matching header field or the declared offset in the reader's
+  table buffer. With successful I/O and allocation,
   [normalization](../proof/archive_metadata.rs) must implement the plan or
   report malformed input exactly when no plan exists. A second pass
   [needs no writes](../proof/archive_normal_form.rs).
@@ -268,8 +273,6 @@ exercises failed copy, sync and exchange.
 
 ### Open connections
 
-- Carry [name offsets](../proof/archive_api.rs) from one dispatch through
-  the full [thin visitor](../src/archive/thin.rs), which tracks byte values.
 - Connect the remaining source projections and build configuration to the
   shipped instructions. The image check covers startup and selected runtime
   calls. It does not prove the compiled Rust body or CPU helper semantics.
@@ -305,8 +308,8 @@ These assumptions limit what either run establishes.
   independent changes to the inherited state. Returning callback proofs do
   not cover arbitrary panic or abort.
 
-- **Dependencies.** [ELF views](../proof/elf_wire_tables.rs) require typed
-  borrows to preserve initialized bytes and their origin. [Deduplication](../proof/archive_hash_provider.rs)
+- **Dependencies.** Rust supplies live data pointers. [ELF views](../proof/elf_wire_tables.rs)
+  must preserve initialized bytes and their origin through typed borrows. [Deduplication](../proof/archive_hash_provider.rs)
   needs equal hashes for equal seeded inputs. Review changed source,
   configuration and ABI when [pins](../nix/rust-sources.sha256) move.
   Installation assumes shell expansion, utility behavior outside the

@@ -1,8 +1,6 @@
-//! Finite-field reference functions checked against the locked reader by Kani.
-//! Verus proves their byte semantics and uses them in the common-header decoder.
+//! The pinned archive reader's decimal loop and the two name delimiters.
 
 use crate::{bytes, decimal};
-#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 verus! {
@@ -17,25 +15,23 @@ verus! {
         let slash = bytes::position(field,47);
         if slash == field.len() {bytes::position(field,32)} else {slash}
     }
-}
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => requires radix == 10, ensures r == number(s@),))]
-pub(super) fn parse_u64_digits(s: &[u8], radix: u32) -> Option<u64> {
-    debug_assert_eq!(radix, 10);
-    if s.is_empty() {
-        return Some(0);
+    spec fn prefix(s:Seq<u8>,i:int,value:u64) -> bool {
+        &&& 0<=i<=bytes::position(s,32)<=s.len()
+        &&& decimal::digits(s.take(i)) && decimal::number(s.take(i))==value
     }
-    let n = bytes::first(s, b' ');
-    decimal::parse(&s[..n])
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == field@.take(inline_end(field@)),))]
-pub(super) fn inline_name(field: &[u8]) -> &[u8] {
-    let slash = bytes::first(field, b'/');
-    let n = if slash == field.len() {
-        bytes::first(field, b' ')
-    } else {
-        slash
-    };
-    &field[..n]
+#[verus_spec(x => requires radix==10,
+    ensures x==if 48<=c as int<=57 {Some((c as int-48) as u32)} else {None},
+)]
+fn to_digit(c: char, radix: u32) -> Option<u32> {
+    include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/to_digit.rs"))
+}
+
+#[verifier::loop_isolation(false)]
+#[verus_spec(r => requires radix == 10, ensures r == number(digits@),)]
+pub(super) fn parse_u64_digits(digits: &[u8], radix: u32) -> Option<u64> {
+    proof! { digits@.index_of_first_ensures(32); }
+    include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/digits.rs"))
 }

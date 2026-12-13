@@ -11,6 +11,48 @@ use crate::file_bytes::{range_end, read_until, within};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+// A path borrows either an inline field or the retained name table.
+// The proof observes the address of this same slice until callback entry.
+#[cfg(not(verus_keep_ghost))]
+pub(super) type Name<'a> = &'a [u8];
+#[cfg(verus_keep_ghost)]
+pub(super) use crate::metadata_cache::Slice as Name;
+#[cfg(verus_keep_ghost)]
+use crate::{elf_wire_admission::MemoryViews, metadata_cache::Placement};
+
+// In the proof the vector distinguishes owners with equal header bytes.
+#[cfg(not(verus_keep_ghost))]
+pub(super) type Headers = [Indexed];
+#[cfg(verus_keep_ghost)]
+pub(super) type Headers = Vec<Indexed>;
+
+verus! {
+    pub(super) trait NameStorage: Placement + for<'a> MemoryViews<'a> {
+        fn shared_vec<'a>(v:&'a Vec<u8>) -> (r:Name<'a>)
+            ensures r@ == v@, r.pointer() == Self::allocation(v);
+
+        spec fn header(headers:&Headers, i:int) -> *const u8;
+        fn raw(headers:&Headers,i:usize) -> (r:Name<'_>)
+            requires i < headers.len(),
+            ensures r@ == headers@[i as int].raw@,
+                r.pointer() == Self::header(headers,i as int);
+    }
+
+    pub(super) type Origin = (*const u8,int);
+
+    pub(super) open spec fn borrowed(name:Name<'_>,at:Origin) -> bool {
+        crate::metadata_cache::displaced(name.pointer(),at.0,at.1)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+use std::convert::identity as spelling;
+#[cfg(verus_keep_ghost)]
+#[verus_spec(r => ensures r@ == name@,)]
+fn spelling(name: Name<'_>) -> &[u8] {
+    name.bytes()
+}
+
 pub(super) struct Indexed {
     pub offset: u64,
     pub raw: Raw,
@@ -98,7 +140,7 @@ proof_trait! {
 
 proof_trait! {
     trait TableIo: Reader {
-        spec { type Placement: crate::metadata_cache::Placement; }
+        spec { type Placement: NameStorage; }
         fn read(&mut self, start:u64, len:u64) -> (r:Result<Vec<u8>,Self::Error>) {
             requires old(self).ready(), start >= 8,
             ensures table_history(old(self).history(),final(self).history(),start,len,r),
@@ -139,7 +181,7 @@ verus! {
         },
         retained(old(io),final(io)),
         measured(old(io).faults(),final(io).faults(),r),
-        r matches Ok(table) ==> from_range(old(io).image(), range, &table) && received(final(io).history(),&table),
+        r matches Ok(table) ==> from_range(old(io).image(), range, &table),
         old(io).resources_available() &&
             (range matches Some(region) ==> region.size <= usize::MAX && region.start as int + region.size <= old(io).image().len()) ==> r is Ok,
 ))]
@@ -345,13 +387,48 @@ pub(super) fn nested(field: &[u8]) -> Option<u64> {
     Some(at)
 }
 
+verus! {
+    pub(super) open spec fn table_origin<P:NameStorage>(table:&Table,offset:int) -> Origin {
+        (P::allocation(&table.bytes), offset)
+    }
+
+    pub(super) open spec fn origin<P:NameStorage>(headers:&Headers,entry:&Indexed,table:&Table) -> Origin {
+        let field = entry.raw@.take(16);
+        match nested_offset(field) {
+            Some(at) => table_origin::<P>(table,at as int),
+            None if field[0] == b'/' => table_origin::<P>(table,name_offset(field)),
+            None => (P::header(headers,headers@.index_of_first(*entry).unwrap()),0),
+        }
+    }
+}
+
+// Both native borrows use Range<usize>. The proof uses the pinned Rust
+// implementation of this index operation, including pointer displacement.
+macro_rules! loan {
+    ($bytes:expr,$range:expr) => {{
+        #[cfg(not(verus_keep_ghost))]
+        {
+            &$bytes[$range]
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            crate::elf_wire_admission::slice_index::<S::Placement>($bytes, $range)?
+        }
+    }};
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures table_entry(table.bytes@,at) == match r {Some(name) => Some(name@),None => None},
-        r matches Some(name) ==> name.len() > 0 && !name@.contains(0) &&
+    ensures r matches Some(name) ==> borrowed(name,table_origin::<S::Placement>(table,at as int)),
+        table_entry(table.bytes@,at) == match r {Some(name) => Some(name@),None => None},
+        r matches Some(name) ==> name@.len() > 0 && !name@.contains(0) &&
             forall|image:Seq<u8>| #[trigger] located(image,table.start as int,table.bytes@) ==>
                 located(image,table.start + at,name@),
 ))]
-pub(super) fn table_path(table: &Table, at: u64) -> Option<&[u8]> {
+pub(super) fn table_path<'a, #[cfg(verus_keep_ghost)] S: TableIo>(
+    table: &'a Table,
+    at: u64,
+    #[cfg(verus_keep_ghost)] _source: Ghost<&S>,
+) -> Option<Name<'a>> {
     let start = usize::try_from(at).ok()?;
     if start >= table.bytes.len()
         || (start != 0
@@ -365,13 +442,17 @@ pub(super) fn table_path(table: &Table, at: u64) -> Option<&[u8]> {
         return None;
     }
     // Borrow directly from the retained table at the validated coordinate.
-    let name = &table.bytes[start..start + (end - 1)];
+    #[cfg(verus_keep_ghost)]
+    let bytes = S::Placement::shared_vec(&table.bytes);
+    #[cfg(not(verus_keep_ghost))]
+    let bytes = table.bytes.as_slice();
+    let name = loan!(bytes, start..start + (end - 1));
     proof! { assert(name@ =~= suffix@.take(end-1)); }
-    if name.contains(&0) {
+    if spelling(name).contains(&0) {
         return None;
     }
     proof! {
-        assert(table.bytes@.subrange(at as int,at+name.len()) =~= name@);
+        assert(table.bytes@.subrange(at as int,at+name@.len()) =~= name@);
         assert forall|image:Seq<u8>| #[trigger] located(image,table.start as int,table.bytes@) implies
             located(image,table.start+at,name@) by {subregion(image,table.start as int,table.bytes@,at as int,name@);}
     }
@@ -433,11 +514,20 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r matches Some(name) ==> name@ == candidate@ && accepted(*entry, table, name@),
-        r.is_some() == named(entry.raw@.take(16),table.bytes@,candidate@),
+    requires i < headers.len(), ordered(headers@), nested_offset(headers@[i as int].raw@.take(16)) is None,
+    ensures r matches Some(name) ==> name@ == candidate@ && accepted(headers@[i as int], table, name@) &&
+            borrowed(name,origin::<S::Placement>(headers,&headers@[i as int],table)),
+        r.is_some() == named(headers@[i as int].raw@.take(16),table.bytes@,candidate@),
 ))]
-pub(super) fn path<'a>(entry: &'a Indexed, table: &'a Table, candidate: &[u8]) -> Option<&'a [u8]> {
+pub(super) fn path<'a, #[cfg(verus_keep_ghost)] S: TableIo>(
+    headers: &'a Headers,
+    i: usize,
+    table: &'a Table,
+    candidate: &[u8],
+    #[cfg(verus_keep_ghost)] source: Ghost<&S>,
+) -> Option<Name<'a>> {
     proof! { broadcast use vstd::seq::lemma_seq_subrange_composition; }
+    let entry = &headers[i];
     let field = header::name(&entry.raw);
     let name = if field[0] == b'/' {
         let raw = header::unpad(field);
@@ -448,7 +538,12 @@ pub(super) fn path<'a>(entry: &'a Indexed, table: &'a Table, candidate: &[u8]) -
         proof! {
             assert(digits@ =~= field@.subrange(1,header::trim_end(field@)));
         }
-        table_path(table, crate::decimal::parse(digits)?)?
+        table_path(
+            table,
+            crate::decimal::parse(digits)?,
+            #[cfg(verus_keep_ghost)]
+            source,
+        )?
     } else {
         // Borrow the wire name at its original coordinate, then check object.
         let slash = first(field, b'/');
@@ -461,10 +556,19 @@ pub(super) fn path<'a>(entry: &'a Indexed, table: &'a Table, candidate: &[u8]) -
         if n == 0 || candidate.len() != n || candidate.contains(&0) {
             return None;
         }
-        proof! { assert(field@.take(n as int) =~= entry.raw@.subrange(0,n as int)); }
-        &entry.raw[0..n]
+        proof! {
+            assert(field@.take(n as int) =~= entry.raw@.subrange(0,n as int));
+            // Strictly increasing file offsets identify the exact retained slot.
+            headers@.index_of_first_ensures(*entry);
+            assert(headers@.index_of_first(*entry) == Some(i as int));
+        }
+        #[cfg(verus_keep_ghost)]
+        let bytes = S::Placement::raw(headers, i);
+        #[cfg(not(verus_keep_ghost))]
+        let bytes = &entry.raw;
+        loan!(bytes, 0..n)
     };
-    if crate::bytes::equal(name, candidate) {
+    if crate::bytes::equal(spelling(name), candidate) {
         Some(name)
     } else {
         None

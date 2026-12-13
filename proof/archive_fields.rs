@@ -6,7 +6,6 @@ use object::read::ReadRef;
 #[macro_use]
 #[path = "../src/proof_macros.rs"]
 mod proof_macros;
-mod archive_leaves;
 #[path = "../src/bytes.rs"]
 mod bytes;
 #[path = "../src/decimal.rs"]
@@ -33,7 +32,15 @@ fn pinned_inline_name_borrows_the_first_delimited_prefix() {
     assert_eq!(name.as_ptr(), raw.as_ptr());
     assert!(n <= field.len());
 
-    assert_eq!(n, archive_leaves::inline_name(field).len());
+    let slash = bytes::first(field, b'/');
+    assert_eq!(
+        n,
+        if slash < field.len() {
+            slash
+        } else {
+            bytes::first(field, b' ')
+        }
+    );
     kani::cover!(n == 0, "empty inline name");
     kani::cover!(n == 16, "full sixteen-byte inline name");
     kani::cover!(
@@ -54,7 +61,15 @@ fn pinned_size_and_name_offset_decimal() {
     let field = &bytes[..len];
     let actual = parse_u64_digits(field, 10);
 
-    assert_eq!(actual, archive_leaves::parse_u64_digits(field, 10));
+    let prefix = &field[..bytes::first(field, b' ')];
+    assert_eq!(
+        actual,
+        if field.is_empty() {
+            Some(0)
+        } else {
+            decimal::parse(prefix)
+        }
+    );
     kani::cover!(
         actual.is_some_and(|value| value > 99_999_999_999_999),
         "fifteen-digit offset"
