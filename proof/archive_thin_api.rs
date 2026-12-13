@@ -2,7 +2,7 @@
 use super::{Archive, MAGIC_SIZE, THIN_MAGIC};
 use crate::index::{Indexed, Reader as _, Request, Table};
 use crate::thin::pinned_object as object;
-use crate::{header, index, layout, thin};
+use crate::{header, index, layout, slice::MemoryViews, thin};
 use std::collections::HashSet;
 #[path = "archive_hash.rs"]
 mod keys;
@@ -43,7 +43,6 @@ trait Allocation: Buckets + index::NameStorage {
         ensures final(data)@ == Seq::new(count as nat, |_| byte);
 
     // A Vec's mutable slice keeps the allocation across one reader call.
-    spec fn destination(loan:&mut [u8]) -> *const u8;
     fn request(at:u64, data:&mut Vec<u8>) -> (r:(u64,&mut [u8]))
         ensures r.0 == at, r.1@ == old(data)@, final(r.1)@ == final(data)@,
             Self::destination(r.1) == Self::allocation(old(data)),

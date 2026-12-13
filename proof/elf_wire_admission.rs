@@ -16,6 +16,7 @@ use crate::{
     },
     native_artifact::{self as artifact, Artifact, Backing, FileArtifact, Kernel},
     sections,
+    slice::{MemoryViews, VecViews, slice_index},
     staged::{OpenFile, same_descriptor},
     table_driver::{
         self, Declared, ElfHeaderVersion, Identified, PolicyVisit, Rejection, Request, Source,
@@ -25,7 +26,7 @@ use crate::{
 use editor::Source as _;
 use exact::{Reader as _, pread::Scoped};
 use sections::{Edits as _, Payload, Visit};
-use std::{marker::PhantomData, ops::Range};
+use std::marker::PhantomData;
 
 use vstd::prelude::*;
 
@@ -335,6 +336,9 @@ proof fn loaded_retains<K:Kernel,A:exact::Allocator>(
 )
     requires loaded(origin,current,blocks,failed),
     ensures artifact::retains(&origin.0.0,&current.0.0),
+        origin.1.reservations().len() <= current.1.reservations().len(),
+        artifact::readable(origin.0.0,current.0.0) && artifact::reserved(origin.1,current.1)
+            ==> (failed matches Some((key,Some(e))) ==> key.1 > usize::MAX && e == ReadFailure::AddressRange),
     decreases blocks.len(), if failed matches Some((_,Some(_))) { 1int } else { 0int },
 {
     let (request,result,earlier) = if let Some((request,Some(error))) = failed {
@@ -345,11 +349,15 @@ proof fn loaded_retains<K:Kernel,A:exact::Allocator>(
     let prior = choose|prior:(Scoped<K>,A)| loaded(origin,prior,earlier,None) &&
         #[trigger] exact::exact_effect(prior,current,request,result);
     loaded_retains(origin,prior,earlier,None);
+    if artifact::readable(origin.0.0,current.0.0) && artifact::reserved(origin.1,current.1) {
+        artifact::snapshot_progress(prior,current,request,result);
+    }
     prior.0.0.live();
     current.0.0.live();
 }
 
 impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Placement>,P:Versions> Slices<'a> for FileImage<'a,C,V,D,A,P> {
+    type View = V;
     type State = FileState<D,A>;
 
     closed spec fn ready(self, state: &Self::State) -> bool {
@@ -433,16 +441,6 @@ impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement = C::Pla
     }
 }
 
-impl<'a,C,V:Views<'a>,D:exact::Reader,A,P:Copy> wire::Views<'a> for FileImage<'a,C,V,D,A,P> {
-    open spec fn rows(bytes: Seq<u8>, count: usize) -> Seq<WireRow> { V::rows(bytes,count) }
-    proof fn rows_at(bytes: Seq<u8>, count: usize) { V::rows_at(bytes,count); }
-    fn byte_base(bytes: Slice<'a>) -> *const u8 { V::byte_base(bytes) }
-    fn borrow_prefix<const WIDTH:usize,const ALIGN:usize>(
-        bytes: Slice<'a>,ptr: *const [u8;WIDTH],count:usize,
-    ) -> crate::elf_typed_reads::Borrow<'a,WIDTH> { V::borrow_prefix::<WIDTH,ALIGN>(bytes,ptr,count) }
-    fn cast_rows(table: crate::elf_typed_reads::Borrow<'a,64>) -> &'a [WireRow] { V::cast_rows(table) }
-}
-
 impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement=C::Placement>,P:Versions> Image<'a> for FileImage<'a,C,V,D,A,P> {
     closed spec fn accepts(self, fields: ElfHeaderVersion) -> bool { self.policy.accepts(fields) }
     fn length(self) -> u64 { self.size }
@@ -453,57 +451,6 @@ impl<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<Placement=C::Place
         accepted
     }
 }
-
-pub(super) trait MemoryViews<'a> {
-    // Capture the live borrow once. In Verus equality of &[u8] is extensional.
-    fn observe(bytes: &'a [u8]) -> (r: Slice<'a>)
-        ensures r@ == bytes@;
-
-    // The shared slice-to-pointer cast loses length but retains the live data pointer.
-    fn thin(bytes: Slice<'a>) -> (p: *const u8)
-        ensures p == bytes.pointer(), p@.addr != 0,
-            bytes@.len() <= isize::MAX, p@.addr + bytes@.len() <= usize::MAX;
-
-    // Rust's offset intrinsic for u8, with an in-allocation displacement
-    // that may point one past the last byte.
-    fn advance(bytes: Slice<'a>, p: *const u8, offset: usize) -> (r: *const u8)
-        requires p == bytes.pointer(), offset <= bytes@.len(),
-            offset <= isize::MAX, p@.addr + offset <= usize::MAX,
-        ensures r@.addr == p@.addr + offset, r@.provenance == p@.provenance;
-
-    // A raw slice pointer pairs its data pointer and size. Reborrowing
-    // uses initialized bytes and the lifetime of the original allocation.
-    fn shared(bytes: Slice<'a>, p: *const u8, len: usize) -> (r: Slice<'a>)
-        requires p@.provenance == bytes.pointer()@.provenance,
-            0 < bytes.pointer()@.addr <= p@.addr,
-            p@.addr + len <= bytes.pointer()@.addr + bytes@.len(),
-            len <= isize::MAX, p@.addr + len <= usize::MAX,
-        ensures r@ == bytes@.subrange(
-                p@.addr - bytes.pointer()@.addr,
-                p@.addr - bytes.pointer()@.addr + len),
-            r.pointer() == p;
-}
-
-fn offset_len<'a,V:MemoryViews<'a>>(slice: Slice<'a>, offset: usize, len: usize)
-    -> (r: (*const u8, usize))
-    requires offset + len <= slice@.len(),
-    ensures r.0@.addr == slice.pointer()@.addr + offset,
-        r.0@.provenance == slice.pointer()@.provenance, r.1 == len,
-        slice.pointer()@.addr > 0, slice@.len() <= isize::MAX,
-        slice.pointer()@.addr + slice@.len() <= usize::MAX,
-{ native!("rust_offset_len") }
-
-fn slice_index_fail<'a>(_start: usize, _end: usize, _len: usize) -> Option<Slice<'a>>
-    requires false,
-{ None }
-
-pub(super) fn slice_index<'a,V:MemoryViews<'a>>(slice: Slice<'a>, range: Range<usize>)
-    -> (r: Option<Slice<'a>>)
-    requires range.start <= range.end <= slice@.len(),
-    ensures r matches Some(bytes) ==> bytes@ == slice@.subrange(range.start as int,range.end as int)
-            && cache::displaced(bytes.pointer(),slice.pointer(),range.start as int),
-        r is Some,
-{ native!("rust_slice_index") }
 
 fn memory_window<'a,V:MemoryViews<'a>>(region:Slice<'a>, start:u64, offset:u64, len:u64)
     -> (r:Option<Slice<'a>>)
@@ -527,16 +474,8 @@ impl<V,P:Copy> ImageData for MemoryImage<'_,V,P> {
     closed spec fn image(self) -> Seq<u8> { self.bytes@ }
     closed spec fn size(self) -> u64 { self.bytes@.len() as u64 }
 }
-impl<'a,V:MemoryViews<'a>+Views<'a>,P:Copy> Views<'a> for MemoryImage<'a,V,P> {
-    open spec fn rows(bytes: Seq<u8>, count: usize) -> Seq<WireRow> { V::rows(bytes,count) }
-    proof fn rows_at(bytes: Seq<u8>, count: usize) { V::rows_at(bytes,count); }
-    fn byte_base(bytes: Slice<'a>) -> *const u8 { V::byte_base(bytes) }
-    fn borrow_prefix<const WIDTH:usize,const ALIGN:usize>(
-        bytes: Slice<'a>,ptr: *const [u8;WIDTH],count:usize,
-    ) -> crate::elf_typed_reads::Borrow<'a,WIDTH> { V::borrow_prefix::<WIDTH,ALIGN>(bytes,ptr,count) }
-    fn cast_rows(table: crate::elf_typed_reads::Borrow<'a,64>) -> &'a [WireRow] { V::cast_rows(table) }
-}
-impl<'a,V:MemoryViews<'a>+Views<'a>,P:Versions> Slices<'a> for MemoryImage<'a,V,P> {
+impl<'a,V:Views<'a>,P:Versions> Slices<'a> for MemoryImage<'a,V,P> {
+    type View = V;
     type State = MemoryTrace;
     open spec fn ready(self, state:&Self::State) -> bool { self.image().len() <= u64::MAX }
     closed spec fn borrowed(self,state:&Self::State,at:u64,len:u64,ptr:*const u8) -> bool {
@@ -549,7 +488,7 @@ impl<'a,V:MemoryViews<'a>+Views<'a>,P:Versions> Slices<'a> for MemoryImage<'a,V,
         reply
     }
 }
-impl<'a,V:MemoryViews<'a>+Views<'a>,P:Versions> Image<'a> for MemoryImage<'a,V,P> {
+impl<'a,V:Views<'a>,P:Versions> Image<'a> for MemoryImage<'a,V,P> {
     closed spec fn accepts(self, fields:ElfHeaderVersion) -> bool { self.policy.accepts(fields) }
     fn length(self) -> u64 { self.bytes.len() as u64 }
     fn policy(self, fields:ElfHeaderVersion, before:Ghost<Seq<Request>>,
@@ -584,12 +523,17 @@ proof fn no_exhaustion<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<
     }
 }
 
-spec fn admitted_tables<'a,R:Image<'a>>(data:R, tables:TableValues<WireRow>) -> bool {
+spec fn valid<'a,R:Image<'a>>(data:R) -> bool {
     let h = candidate(data);
     let v = h.version.version;
     &&& data.size() >= 64 && supported(h.ident)
     &&& (v == 1 || v > 1 && data.accepts(h.version))
-    &&& wire::from_image(h.header,data,tables)
+    &&& wire::valid(h.header,data,h.header_size as u64)
+}
+
+spec fn admission_result<'a,R:Image<'a>>(data:R, terminal:Terminal, result:Result<TableValues<WireRow>,Error>) -> bool {
+    &&& result.is_ok() == (terminal is None && valid(data))
+    &&& result matches Ok(t) ==> t.0.header_size == candidate(data).header_size && wire::from_image(candidate(data).header,data,t)
 }
 
 // Interpret the actual admitted tables before the editor starts its payload effects.
@@ -604,7 +548,7 @@ fn admit_image<'a,R:Image<'a>>(data:R, state:&mut R::State, visit:&mut Ghost<Opt
         final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls(),final(state).terminal()),
         data.ready(final(state)),
         wire::trace_law(&candidate(data).project(data).source,final(state).calls(),final(state).terminal()),
-        metadata matches Ok(t) ==> admitted_tables(data,table_driver::table_values(t)),
+        admission_result(data,final(state).terminal(),table_driver::map_ok(metadata,|t| table_driver::table_values(t))),
 {
     let tables = native!("admit");
     proof {
@@ -614,9 +558,7 @@ fn admit_image<'a,R:Image<'a>>(data:R, state:&mut R::State, visit:&mut Ghost<Opt
         wire::request_bound(&h.source);
         if data.size() >= 64 && supported(candidate.ident) && (v == 1 || v > 1 && data.accepts(h.version)) {
             wire::structural_trace(&h.source,h.declared);
-            if let Ok(t) = &tables {
-                wire::prove_from_image(data,h.source.header,h.declared,t);
-            }
+            wire::inspection_law(&h.source,h.declared);
         }
         assert(wire::trace_law(&h.source,state.calls(),state.terminal()));
     }
@@ -948,6 +890,9 @@ spec fn metadata_run<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A:ex
         data.origin@ == run.before && data.size() == run.before.0.image().len() && data.policy == policy
         && #[trigger] observed_tables(data,run)
     &&& !(run.terminal matches Some((_,None)))
+    &&& artifact::readable(run.before.0.0,run.after.0.0) && artifact::reserved(run.before.1,run.after.1)
+        ==> run.terminal is None ||
+            (run.terminal matches Some((key,Some(ReadFailure::AddressRange))) && key.1 > usize::MAX)
     &&& run.terminal matches Some((_,Some(e))) ==> run.planned == Err(Error::Io(e))
     &&& run.observed matches Err(e) ==> run.planned == Err(e)
     &&& history::load_requests(keys,run.terminal).len() <= cache::SLOTS
@@ -959,7 +904,7 @@ spec fn observed_tables<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A
     let expected = table_driver::admission(Initial { data }).0;
     &&& table_driver::refines(expected,run.observed,run.requests,run.terminal,|e| wire::read_failure(e))
     &&& run.version == table_driver::policy_visit(Initial { data },run.requests,run.terminal)
-    &&& run.observed matches Ok(t) ==> admitted_tables(data,t)
+    &&& admission_result(data,run.terminal,run.observed)
 }
 
 // Cache borrows expire before payload I/O. Bind their table values, the
@@ -974,13 +919,19 @@ spec fn selected<K:Kernel,A:exact::Allocator,F,B:Reservations>(
         && #[trigger] editor::plan(&source,name,tables) == planned
 }
 
-spec fn memory_run<'a,V:MemoryViews<'a>+Views<'a>,P:Versions>(image:Seq<u8>,policy:P,run:MemoryRun) -> bool {
-    &&& run.version == version_visit(image,policy,run.request.1,None)
-    &&& exists|data:MemoryImage<'a,V,P>| data.image() == image && data.policy == policy
-        && #[trigger] table_driver::admission(Initial { data }) == (run.request,run.version)
+spec fn memory_run<'a,V:Views<'a>,P:Versions,K:Kernel,A:exact::Allocator>(
+    input:Option<Artifact<'_,K,A>>, policy:P, run:MemoryRun,
+) -> bool {
+    input matches Some(Artifact::Bytes(bytes)) && {
+        &&& run.version == version_visit(bytes@,policy,run.request.1,None)
+        &&& exists|data:MemoryImage<'a,V,P>| data.image() == bytes@ && data.policy == policy
+            && data.bytes.pointer() == V::destination(bytes)
+            && admission_result(data,None,run.request.0)
+            && #[trigger] table_driver::admission(Initial { data }) == (run.request,run.version)
+    }
 }
 
-fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>+for<'a> Views<'a>,K:Kernel,A:exact::Allocator,
+fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,K:Kernel,A:exact::Allocator,
     F:FnMut(&mut [u8])->bool,B:Reservations,P:Versions>(
     io: &mut SectionEditor<'_,K,A,F,B>, name:&[u8], accept_additional_version: P,
     slot_storage: &'cache [C], cache_state: Tracked<CacheState>,
@@ -1008,7 +959,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
             &&& final(io).output == old(io).output
             &&& final(io).entry@.1 matches Some(Metadata::Memory(run,allocator))
             && allocator == old(io).buffer_allocator.unwrap()
-            && memory_run::<V,P>(old(io).image(),accept_additional_version,run)
+            && memory_run::<V,P,K,A>(old(io).output,accept_additional_version,run)
             && selected(old(io),name@,run.request.0,run.planned)
             && (run.request.0 matches Err(e) ==> run.planned == Err(e))
             && editor::meaning(plan) == run.planned
@@ -1016,7 +967,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
         plan matches Ok(p) ==> editor::fits(p@,old(io).image().len()) && editor::disjoint(p@),
 {
     if let Artifact::Bytes(bytes) = io.output.as_ref().unwrap() {
-        let data = MemoryImage::<V,P> { bytes:V::observe(&**bytes), policy:accept_additional_version, views:PhantomData };
+        let data = MemoryImage::<V,P> { bytes:V::input(bytes), policy:accept_additional_version, views:PhantomData };
         let mut state = MemoryTrace(Ghost(Seq::empty()));
         let mut version = Ghost(None);
         proof {
@@ -1082,7 +1033,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<
 }
 
 #[verifier::prophetic]
-spec fn finished<'a,C:Slot<Placement=A::Placement>,V:MemoryViews<'a>+Views<'a>,
+spec fn finished<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
     K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations,P:Versions>(
     before:&SectionEditor<'_,K,A,F,B>, after:&SectionEditor<'_,K,A,F,B>, name:Seq<u8>, policy:P, r:Result<bool,Error>,
 ) -> bool {
@@ -1093,7 +1044,7 @@ spec fn finished<'a,C:Slot<Placement=A::Placement>,V:MemoryViews<'a>+Views<'a>,
         &&& after.entry@.0 == Some(Admission::Memory)
         &&& after.entry@.1 matches Some(Metadata::Memory(run,allocator))
             && allocator == before.buffer_allocator.unwrap()
-            && memory_run::<V,P>(before.image(),policy,run)
+            && memory_run::<V,P,K,A>(before.output,policy,run)
             && selected(before,name,run.request.0,run.planned)
             && (run.request.0 matches Err(e) ==> run.planned == Err(e))
             && sections::edited(before,after,run.planned,r)
@@ -1118,14 +1069,15 @@ spec fn finished<'a,C:Slot<Placement=A::Placement>,V:MemoryViews<'a>+Views<'a>,
     }
 }
 
-fn edit_elf_sections_with_versions<C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>+for<'a> Views<'a>,
+fn edit_elf_sections_with_versions<V:for<'a> Views<'a>,
     K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations,P:Versions>(
     output:&mut SectionEditor<'_,K,A,F,B>, name:&[u8], accept_additional_version:P,
 ) -> (r:Result<bool,Error>)
+    where A::Placement: VecViews,
     requires sections::accepts_visits(old(output).update),
         old(output).admitted(), old(output).entry@ == (None,None),
         old(output).visits().len() == 0, old(output).payload() is Ready,
-    ensures finished::<cache::once::Indexed<C>,V,K,A,F,B,_>(old(output),final(output),name@,accept_additional_version,r),
+    ensures finished::<cache::once::Indexed<A::Placement>,V,K,A,F,B,_>(old(output),final(output),name@,accept_additional_version,r),
 { native!("public") }
 
 
@@ -1137,14 +1089,15 @@ impl Versions for RejectVersions {
     fn call(self, _version:ElfHeaderVersion) -> bool { native!("default_policy") }
 }
 
-fn edit_elf_sections<C:Slot<Placement=A::Placement>,V:for<'a> MemoryViews<'a>+for<'a> Views<'a>,
+fn edit_elf_sections<V:for<'a> Views<'a>,
     K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations>(
     output:&mut SectionEditor<'_,K,A,F,B>, name:&[u8],
 ) -> (r:Result<bool,Error>)
+    where A::Placement: VecViews,
     requires sections::accepts_visits(old(output).update),
         old(output).admitted(), old(output).entry@ == (None,None),
         old(output).visits().len() == 0, old(output).payload() is Ready,
-    ensures finished::<cache::once::Indexed<C>,V,K,A,F,B,_>(old(output),final(output),name@,RejectVersions,r),
+    ensures finished::<cache::once::Indexed<A::Placement>,V,K,A,F,B,_>(old(output),final(output),name@,RejectVersions,r),
 { native!("default_entry") }
 
 }

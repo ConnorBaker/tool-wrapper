@@ -482,15 +482,17 @@ pub(crate) broadcast proof fn write_progress<K:Kernel>(a:K,b:K,at:u64,bytes:Seq<
     }
 }
 
-proof fn snapshot_progress<K:Kernel,A:read::Allocator>(a:&Backing<K,A>,b:&Backing<K,A>,
-    at:u64,n:u64,r:Result<Vec<u8>,read::Error>)
-    requires read::exact_effect((pread::Scoped(a.kernel),a.allocator),(pread::Scoped(b.kernel),b.allocator),(at,n),r),
-        n <= usize::MAX, readable(a.kernel,b.kernel), reserved(a.allocator,b.allocator),
-    ensures r is Ok,
+pub(crate) proof fn snapshot_progress<K:Kernel,A:read::Allocator>(
+    a:(pread::Scoped<K>,A), b:(pread::Scoped<K>,A), request:(u64,u64), r:Result<Vec<u8>,read::Error>,
+)
+    requires read::exact_effect(a,b,request,r), readable(a.0.0,b.0.0), reserved(a.1,b.1),
+    ensures r matches Err(e) ==> request.1 > usize::MAX && e == read::Error::AddressRange,
 {
     if let Err(e) = r {
-        assert(b.allocator.reservations().last() == b.allocator.reservations()[a.allocator.reservations().len() as int]);
-        pread::progress(&pread::Scoped(a.kernel),&pread::Scoped(b.kernel),at as int,at+n,Err(e));
+        if request.1 <= usize::MAX {
+            assert(b.1.reservations().last() == b.1.reservations()[a.1.reservations().len() as int]);
+            pread::progress(&a.0,&b.0,request.0 as int,request.0+request.1,Err(e));
+        }
     }
 }
 
@@ -543,7 +545,8 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         proof {
             assert(projected == read_result(result));
             if count <= usize::MAX && readable(old(self).kernel,self.kernel) && reserved(old(self).allocator,self.allocator) {
-                snapshot_progress(old(self),self,offset,count,result);
+                snapshot_progress((pread::Scoped(old(self).kernel),old(self).allocator),
+                    (pread::Scoped(self.kernel),self.allocator),(offset,count),result);
             }
         }
         projected
@@ -764,7 +767,8 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
                     #[trigger] read::exact_effect((pread::Scoped(prev.kernel),prev.allocator),
                         (pread::Scoped(end.kernel),end.allocator),(0,n),raw) &&
                     r == match read_result(raw) { Ok(_) => Ok(()), Err(e) => Err(e) };
-                snapshot_progress(&prev,end,0,n,raw);
+                snapshot_progress((pread::Scoped(prev.kernel),prev.allocator),
+                    (pread::Scoped(end.kernel),end.allocator),(0,n),raw);
             },
             rewrite::Operation::Resize(n,r) if n <= i64::MAX => {
                 if r is Err && flag_event(prev.kernel,end.kernel,r) {

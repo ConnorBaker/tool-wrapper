@@ -1,7 +1,7 @@
 //! First match in the locked memchr forward byte searches.
 
-use crate::elf_wire_admission::MemoryViews;
 use crate::metadata_cache::{Slice, displaced};
+use crate::slice::MemoryViews;
 use vstd::arithmetic::div_mod::lemma_mod_multiples_vanish;
 use vstd::bytes::{
     lemma_auto_spec_u64_to_from_le_bytes, spec_u64_to_le_bytes as bytes, spec_u64_to_le_bytes_open,

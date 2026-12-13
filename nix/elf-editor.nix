@@ -19,6 +19,23 @@ runCommand "native-elf-editor" { } ''
     ' "$1"
   }
   wrap() { { echo '{'; cat; echo '}'; } > "$out/$1.rs"; }
+  # Both Vec borrows expose the same storage and length. Vec indexing
+  # forwards through Deref to the range implementation below.
+  vec=${rustLibSrc}/alloc/src/vec/mod.rs
+  test "$(body "$vec" '    fn index(&self, index: I)' '    ' | sed '1d')" = '        Index::index(&**self, index)'
+  test "$(body "$vec" '    fn deref(&self)' '    ' | sed '1d')" = '        self.as_slice()'
+  for method in as_ptr as_mut_ptr; do
+    test "$(body "$vec" "    pub const fn $method(" '    ' | tail -1)" = '        self.buf.ptr()'
+  done
+  body "$vec" '    pub const fn as_slice(&self)' '    ' |
+    grep -Fxq '            &*core::intrinsics::aggregate_raw_ptr::<*const [T], _, _>(self.as_ptr(), self.len)'
+  body "$vec" '    pub const fn as_mut_slice(&mut self)' '    ' |
+    grep -Fxq '            &mut *core::intrinsics::aggregate_raw_ptr::<*mut [T], _, _>(self.as_mut_ptr(), self.len)'
+  cache=${../src/artifact/metadata_cache.rs}
+  body "$cache" "    fn empty<'a>()" '    ' | sed '1d;s/Slice::native(/C::observe(/' | wrap cache_empty
+  body "$cache" '    fn slice(block:' '    ' |
+    sed '1d;s/Slice::native(\&block.1\[range\])/slice_index::<C>(C::shared_vec(\&block.1),range).unwrap()/' | wrap cache_slice
+
   slice_index=${rustLibSrc}/core/src/slice/index.rs
   test "$(body "$slice_index" '    fn index(&self, index: I)' '    ' | sed '1d')" = \
     '        index.index(self)'
@@ -131,15 +148,15 @@ runCommand "native-elf-editor" { } ''
     sed 's/elf::prepare(\&editor/editor::prepare(\&*io/' | wrap prepare
   sed -n '/) -> io::Result<bool> {$/,$p' "$TMPDIR/public" | sed '1d
     s/let mut editor = SectionEditor { output, update };/let editor = output;/
-    s/let cache = object_elf::Cache::default();/let (slots, cache) = cache::once::empty::<C>(verus_exec_expr!(Ghost(editor.image())));/
-    s/let tables = object_elf::tables(editor.output, \&cache, accept_additional_version);/prepare_artifact::<cache::once::Indexed<C>,V,K,A,F,B,P>(editor, name, accept_additional_version, \&slots, cache)/
+    s/let cache = object_elf::Cache::default();/let (slots, cache) = cache::once::empty::<A::Placement>(verus_exec_expr!(Ghost(editor.image())));/
+    s/let tables = object_elf::tables(editor.output, \&cache, accept_additional_version);/prepare_artifact::<cache::once::Indexed<A::Placement>,V,K,A,F,B,P>(editor, name, accept_additional_version, \&slots, cache)/
     /elf::prepare/d
     s/sections::edit(\&mut editor/sections::edit(editor/
   ' | wrap public
 
   body "$artifact" 'pub fn edit_elf_sections(' "" | sed -n '/    edit_elf_sections_with_versions(/p' > "$TMPDIR/default"
   sed -n 's/.*|_[^|]*| \(.*\), update).*/\1/p' "$TMPDIR/default" | wrap default_policy
-  sed 's/edit_elf_sections_with_versions(/edit_elf_sections_with_versions::<C,V,K,A,F,B,RejectVersions>(/;
+  sed 's/edit_elf_sections_with_versions(/edit_elf_sections_with_versions::<V,K,A,F,B,RejectVersions>(/;
        s/|_[^|]*| .*, update/RejectVersions/' "$TMPDIR/default" | wrap default_entry
 
   # The native cache delegates directly to the shared first-error

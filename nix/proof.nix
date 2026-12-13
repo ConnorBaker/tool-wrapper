@@ -266,9 +266,9 @@ let
         echo 'let data = source.bytes();'
         sed -n "$1" "$reader" | sed \
           -e 's/mem::size_of::<T>()/WIDTH/g; s/mem::align_of::<T>()/ALIGN/g' \
-          -e 's/let ptr = data.as_ptr();/let ptr = R::byte_base(source);/' \
-          -e 's/unsafe { \&\*ptr.cast() }/R::borrow_prefix::<WIDTH,ALIGN>(source, ptr as *const [u8; WIDTH], 1)/' \
-          -e 's/unsafe { slice::from_raw_parts(ptr.cast(), count) }/R::borrow_prefix::<WIDTH,ALIGN>(source, ptr as *const [u8; WIDTH], count)/'
+          -e 's/let ptr = data.as_ptr();/let ptr = V::thin(source);/' \
+          -e 's/unsafe { \&\*ptr.cast() }/borrow_prefix::<V,WIDTH,ALIGN>(source, ptr as *const [u8; WIDTH], 1)/' \
+          -e 's/unsafe { slice::from_raw_parts(ptr.cast(), count) }/borrow_prefix::<V,WIDTH,ALIGN>(source, ptr as *const [u8; WIDTH], count)/'
         echo '}'
       } > "$out/$2.rs"
     }

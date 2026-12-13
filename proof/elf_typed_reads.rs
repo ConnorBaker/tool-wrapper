@@ -1,8 +1,9 @@
 //! Positioned requests made by the locked ReadRef defaults.
 
 use crate::{
-    elf_wire_tables::{Error, ImageData, Slices, Views, available, read_failure},
+    elf_wire_tables::{Error, ImageData, Slices, available, read_failure},
     metadata_cache::Slice,
+    slice::MemoryViews,
     table_driver::{self, Trace},
 };
 use vstd::prelude::*;
@@ -61,13 +62,29 @@ spec fn guarded<'a, const WIDTH: usize, const ALIGN: usize>(
     }
 }
 
-fn pod_single<'a, R: Views<'a>, const WIDTH: usize, const ALIGN: usize>(source: Slice<'a>)
+// A typed pointer retains the live byte window.
+fn borrow_prefix<'a,V:MemoryViews<'a>,const WIDTH:usize,const ALIGN:usize>(
+    source:Slice<'a>, ptr:*const [u8;WIDTH], count:usize,
+) -> (r:Borrow<'a,WIDTH>)
+    requires ALIGN > 0, ptr@.addr % ALIGN == 0, ptr@.addr != 0,
+        count * WIDTH <= source@.len(), count * WIDTH <= isize::MAX,
+        ptr@.addr + count * WIDTH <= usize::MAX,
+        ptr@.addr == source.pointer()@.addr,
+        ptr@.provenance == source.pointer()@.provenance,
+    ensures r.count == count, r.bytes@ == source@.take(count * WIDTH),
+        r.bytes.pointer() == source.pointer(),
+{
+    let bytes = V::shared(source,ptr as *const u8,count * WIDTH);
+    Borrow { bytes,count }
+}
+
+fn pod_single<'a, V: MemoryViews<'a>, const WIDTH: usize, const ALIGN: usize>(source: Slice<'a>)
     -> (r: Result<(Borrow<'a, WIDTH>, &'a [u8]), ()>)
     requires ALIGN > 0,
     ensures guarded::<WIDTH,ALIGN>(source,source.pointer(),1,r),
 { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/pod_single.rs")) }
 
-fn pod_slice<'a, R: Views<'a>, const WIDTH: usize, const ALIGN: usize>(source: Slice<'a>, count: usize)
+fn pod_slice<'a, V: MemoryViews<'a>, const WIDTH: usize, const ALIGN: usize>(source: Slice<'a>, count: usize)
     -> (r: Result<(Borrow<'a, WIDTH>, &'a [u8]), ()>)
     requires ALIGN > 0,
     ensures guarded::<WIDTH,ALIGN>(source,source.pointer(),count,r),
@@ -93,13 +110,13 @@ impl<'a, R: Slices<'a>, const WIDTH: usize> Positioned<R, WIDTH> {
         requires bytes@.len() == WIDTH,
         ensures r matches Ok((b, _)) && b.count == 1 && b.bytes@ == bytes@ &&
             b.bytes.pointer() == bytes.pointer(),
-    { pod_single::<R,WIDTH,1>(bytes).map_err(|_| Error::Malformed) }
+    { pod_single::<R::View,WIDTH,1>(bytes).map_err(|_| Error::Malformed) }
 
     fn cast_slice(bytes: Slice<'a>, count: usize) -> (r: Result<(Borrow<'a, WIDTH>, &'a [u8]), Error>)
         requires bytes@.len() == count * WIDTH,
         ensures r matches Ok((b, _)) && b.count == count && b.bytes@ == bytes@ &&
             b.bytes.pointer() == bytes.pointer(),
-    { pod_slice::<R,WIDTH,1>(bytes,count).map_err(|_| Error::Malformed) }
+    { pod_slice::<R::View,WIDTH,1>(bytes,count).map_err(|_| Error::Malformed) }
 
     fn read(&self, offset: &mut u64, state: &mut R::State) -> (r: Result<Borrow<'a, WIDTH>, Error>)
         requires self.0.ready(old(state)), old(state).terminal() is None,

@@ -219,6 +219,9 @@ mod response_take;
 #[cfg(pinned_response)]
 #[verus_verify]
 mod response_walker;
+#[cfg(any(pinned_archive, pinned_elf))]
+#[verus_verify]
+mod slice;
 #[cfg(pinned_elf)]
 #[verus_verify]
 mod store_scan;

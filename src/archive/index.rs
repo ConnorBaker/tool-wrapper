@@ -18,7 +18,7 @@ pub(super) type Name<'a> = &'a [u8];
 #[cfg(verus_keep_ghost)]
 pub(super) use crate::metadata_cache::Slice as Name;
 #[cfg(verus_keep_ghost)]
-use crate::{elf_wire_admission::MemoryViews, metadata_cache::Placement};
+use crate::{metadata_cache::Placement, slice::VecViews};
 
 // In the proof the vector distinguishes owners with equal header bytes.
 #[cfg(not(verus_keep_ghost))]
@@ -27,10 +27,7 @@ pub(super) type Headers = [Indexed];
 pub(super) type Headers = Vec<Indexed>;
 
 verus! {
-    pub(super) trait NameStorage: Placement + for<'a> MemoryViews<'a> {
-        fn shared_vec<'a>(v:&'a Vec<u8>) -> (r:Name<'a>)
-            ensures r@ == v@, r.pointer() == Self::allocation(v);
-
+    pub(super) trait NameStorage: VecViews {
         spec fn header(headers:&Headers, i:int) -> *const u8;
         fn raw(headers:&Headers,i:usize) -> (r:Name<'_>)
             requires i < headers.len(),
@@ -412,7 +409,7 @@ macro_rules! loan {
         }
         #[cfg(verus_keep_ghost)]
         {
-            crate::elf_wire_admission::slice_index::<S::Placement>($bytes, $range)?
+            crate::slice::slice_index::<S::Placement>($bytes, $range)?
         }
     }};
 }

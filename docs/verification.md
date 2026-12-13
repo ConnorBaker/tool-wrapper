@@ -222,14 +222,15 @@ finite tree and can leave a partial tree on failure.
   A failed snapshot skips the editor. A later failure can leave a resize or
   a partial write. [Kani](../proof/positioned_io.rs) checks signed offsets.
 
-- **ELF.** The [pinned `object` reader](../proof/elf_wire_admission.rs)
-  supplies little-endian ELF64 rows. [Admission](../src/artifact/table_driver.rs)
-  rejects object version zero and needs approval for nonstandard versions.
-  The [plan](../src/artifact/elf.rs) rejects overlaps involving a selected
-  section before any edit. [Callbacks](../proof/elf_callbacks.rs) see the
-  original selected bytes in table order. Nonempty metadata borrows keep
-  their allocation and byte offset in the input or [cache](../src/artifact/metadata_cache.rs).
+- **ELF.** With [successful reads](io-model.md#artifact-source-offsets),
+  [admission](../proof/elf_wire_admission.rs) succeeds exactly for the
+  [supported metadata](design.md#elf-sections). Each [64-byte row](../proof/elf_wire_tables.rs)
+  keeps its position even on rejected inputs. Repeating row zero would
+  make admission impossible and fails this proof. [Indexing](../proof/slice.rs)
+  keeps the original input or [cache](../proof/once/index.rs) allocation.
   [Kani](../proof/object_elf.rs) checks equal bytes at distinct offsets.
+  The [plan](../src/artifact/elf.rs) isolates selected ranges before
+  [callbacks](../proof/elf_callbacks.rs) see original bytes in table order.
 
 - **Byte search.** The [pinned loops](../nix/memchr-search.nix) return
   the first matching index or no match. The [proof](../proof/archive_search.rs)
@@ -311,8 +312,8 @@ These assumptions limit what either run establishes.
   independent changes to the inherited state. Returning callback proofs do
   not cover arbitrary panic or abort.
 
-- **Dependencies.** Rust supplies live data pointers. [ELF views](../proof/elf_wire_tables.rs)
-  must preserve initialized bytes and their origin through typed borrows.
+- **Dependencies.** Rust supplies live pointers. A [typed borrow](../proof/elf_typed_reads.rs)
+  needs the pinned POD layout and contiguous initialized bytes.
   [Deduplication](../proof/archive_hash_provider.rs) needs equal hashes for
   equal seeded inputs. Review changed source,
   configuration and ABI when [pins](../nix/rust-sources.sha256) move.

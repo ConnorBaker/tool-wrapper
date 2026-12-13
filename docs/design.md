@@ -114,11 +114,17 @@ invalid and `EV_CURRENT` is accepted. Any other version requires a positive
 decision from the caller's version predicate, called once before table
 validation. All versions share the [layout rules](../src/artifact/elf.rs).
 
-Require a section table and an uncompressed section-name table. Names run
-from the declared index up to the first NUL. An empty name table allows
-only index zero for unnamed sections. Use the payload coordinates from
-the same row as the name index. Each nonempty metadata borrow starts at
-its declared offset, even when equal bytes occur elsewhere. File-backed
+[Metadata admission](../proof/elf_wire_tables.rs) requires a header of at
+least 64 bytes and a direct section count below `0xff00`. Resolve extended
+counts and indices through `object`. Require a complete table of 64-byte
+rows starting with a null row. The name table must be a distinct,
+uncompressed string table in bounds, empty or beginning and ending in NUL.
+A nonzero program count requires a nonzero offset and a complete table of
+56-byte rows. A zero count requires offset zero.
+
+Each nonempty metadata borrow starts at its declared offset. Names run from
+the row's index to the first NUL. An empty table permits only index zero
+for unnamed sections. Use that same row's payload coordinates. File-backed
 ranges must fit.
 Skip `SHT_NULL` and exclude `SHT_NOBITS` from editing. Reject a matching
 compressed file-backed section. A nonempty selected range must be disjoint

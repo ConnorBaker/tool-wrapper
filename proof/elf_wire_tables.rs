@@ -6,6 +6,7 @@ use crate::{
     elf_wire_rows::{self, LittleEndian, WireRow, native_value, wire_value},
     file_bytes::located,
     metadata_cache::{Slice, history::ReadFailure},
+    slice::MemoryViews,
     table_driver::{
         self, Declared, Observation, Request, RowKind, Source, TableValues, Terminal, Trace, map_ok,
     },
@@ -30,7 +31,7 @@ macro_rules! section_slice {
                 let empty: &[WireRow] = &[];
                 Ok(empty)
             }
-            Ok(Some(view)) => Ok(<$reader>::cast_rows(view)),
+            Ok(Some(view)) => Ok(section_rows::<<$reader as Slices>::View>(view)),
             Err(error) => Err(error),
         }
     };
@@ -137,38 +138,72 @@ pub(super) open spec fn zero(image: Seq<u8>, offset: u64) -> Zero {
     section_zero!(wire_value, row)
 }
 
-pub(super) trait Views<'a>: ImageData {
-    fn byte_base(bytes: Slice<'a>) -> (p: *const u8)
-        ensures p == bytes.pointer(), p@.addr != 0, bytes@.len() <= isize::MAX,
-            p@.addr + bytes@.len() <= usize::MAX;
-
-    // The final &* or from_raw_parts reborrows the initialized prefix for
-    // the source lifetime. The pinned ELF POD layout admits every byte value.
-    fn borrow_prefix<const WIDTH:usize, const ALIGN:usize>(
-        bytes: Slice<'a>, ptr: *const [u8; WIDTH], count: usize,
-    ) -> (r: Borrow<'a, WIDTH>)
-        requires ALIGN > 0, ptr@.addr % ALIGN == 0, ptr@.addr != 0,
-            count * WIDTH <= bytes@.len(), count * WIDTH <= isize::MAX,
-            ptr@.addr + count * WIDTH <= usize::MAX,
-            ptr@.addr == bytes.pointer()@.addr,
-            ptr@.provenance == bytes.pointer()@.provenance,
-        ensures r.count == count, r.bytes@ == bytes@.take(count * WIDTH),
-            r.bytes.pointer() == bytes.pointer();
-
-    spec fn rows(bytes: Seq<u8>, count: usize) -> Seq<WireRow>;
-
-    proof fn rows_at(bytes: Seq<u8>, count: usize)
-        requires bytes.len() == 64 * count,
-        ensures Self::rows(bytes, count).len() == count,
-            forall|i: int| 0 <= i < count ==>
-                (#[trigger] Self::rows(bytes, count)[i]).0@ == bytes.subrange(64 * i, 64 * (i + 1));
-
-    fn cast_rows(table: Borrow<'a,64>) -> (r: &'a [WireRow])
-        requires table.bytes@.len() == 64 * table.count,
-        ensures r@ == Self::rows(table.bytes@, table.count), r.len() == table.count;
+// Partition the table independently of how it was read.
+closed spec fn rows(bytes:Seq<u8>, count:usize) -> Seq<WireRow> {
+    Seq::new(count as nat, |i:int| WireRow(choose|a:[u8;64]| a@ == elf_wire_rows::row_at(bytes,0,i)))
 }
 
-pub(super) trait Slices<'a>: Views<'a> {
+// Every byte string of the row width has a fixed-size representation.
+proof fn array(bytes:Seq<u8>) -> (a:[u8;64])
+    requires bytes.len() <= 64,
+    ensures a@.take(bytes.len() as int) == bytes,
+    decreases bytes.len(),
+{
+    if bytes.len() == 0 { return arbitrary(); }
+    let prefix = array(bytes.drop_last());
+    let last = bytes.len()-1;
+    let a = vstd::array::spec_array_update(prefix,last,bytes.last());
+    assert forall|i:int| 0 <= i < bytes.len() implies #[trigger] a@[i] == bytes[i] by {
+        if i < last { assert(prefix@.take(last)[i] == bytes.drop_last()[i]); }
+    }
+    assert(a@.take(bytes.len() as int) =~= bytes);
+    a
+}
+
+pub(super) closed spec fn contiguous(bytes:Seq<u8>, count:usize, table:Seq<WireRow>) -> bool {
+    &&& table.len() == count
+    &&& forall|i:int| 0 <= i < count ==>
+        (#[trigger] table[i]).0@ == bytes.subrange(64*i,64*(i+1))
+}
+
+// This holds before admission, even for a table that can never be accepted.
+proof fn partition(bytes:Seq<u8>, count:usize)
+    requires bytes.len() == 64 * count,
+    ensures contiguous(bytes,count,rows(bytes,count)),
+{
+    assert forall|i:int| 0 <= i < count implies
+        (#[trigger] rows(bytes,count)[i]).0@ == bytes.subrange(64*i,64*(i+1)) by {
+        let raw = elf_wire_rows::row_at(bytes,0,i);
+        let word = array(raw);
+        assert(word@ == raw);
+    }
+}
+
+pub(super) trait Views<'a>: MemoryViews<'a> {
+    // The native POD cast preserves the contiguous initialized bytes.
+    fn cast_rows(table: Borrow<'a,64>) -> (r: &'a [WireRow])
+        requires table.bytes@.len() == 64 * table.count,
+        ensures contiguous(table.bytes@,table.count,r@);
+}
+
+fn section_rows<'a,V:Views<'a>>(table:Borrow<'a,64>) -> (r:&'a [WireRow])
+    requires table.bytes@.len() == 64 * table.count,
+    ensures r@ == rows(table.bytes@,table.count),
+{
+    let slice = V::cast_rows(table);
+    proof {
+        let expected = rows(table.bytes@,table.count);
+        partition(table.bytes@,table.count);
+        assert forall|i:int| 0 <= i < table.count implies #[trigger] slice@[i] == expected[i] by {
+            assert(slice@[i].0 =~= expected[i].0);
+        }
+        assert(slice@ =~= expected);
+    }
+    slice
+}
+
+pub(super) trait Slices<'a>: ImageData {
+    type View: Views<'a>;
     type State: Trace;
     spec fn ready(self, state: &Self::State) -> bool;
     spec fn borrowed(self, state: &Self::State, at:u64, len:u64, ptr:*const u8) -> bool;
@@ -465,7 +500,7 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
         let (table,reads) = self.header.section_table(self.data);
         let rows = match table {
             Some(None) => { let no_rows:&[WireRow] = &[]; Ok(no_rows@) },
-            Some(Some(n)) => Ok(R::rows(self.data.image().subrange(self.header.e_shoff as int,self.header.e_shoff + 64 * n), n)),
+            Some(Some(n)) => Ok(rows(self.data.image().subrange(self.header.e_shoff as int,self.header.e_shoff + 64 * n), n)),
             None => structural(None),
         };
         (rows,reads)
@@ -572,24 +607,46 @@ pub(super) proof fn structural_trace<'a,R:Slices<'a>>(s: &WireTables<R>, h: Decl
     assert(permitted(s,programs) && programs.len() <= 1);
 }
 
-pub(super) proof fn prove_from_image<'a, R: Slices<'a>>(data: R, header: Header, shape: Declared, t: &Tables<'a, WireRow>)
-    requires shape.section_offset == header.e_shoff, shape.program_offset == header.e_phoff,
-        shape.file_size == data.size(), shape.program_stride == header.e_phentsize,
-        64 <= data.size(), data.size() == data.image().len(),
-        table_driver::inspection(&WireTables { header, data },shape,seq![(0u64,64u64)]).0 == Ok(table_driver::table_values(*t)),
-    ensures from_image(header, data, table_driver::table_values(*t)),
+// The physical shape accepted by the metadata reader. Counts and indices
+// use object's extended numbering. Payload isolation belongs to the planner.
+pub(super) closed spec fn valid<R:ImageData>(h:Header, data:R, header_size:u64) -> bool {
+    let image = data.image();
+    let n = h.section_count(data)->Some_0;
+    let i = h.name_index(data)->Some_0;
+    let first = elf_wire_rows::row_at(image,h.e_shoff,0);
+    let strings = elf_wire_rows::row_at(image,h.e_shoff,i as int);
+    let (at,len) = elf_wire_rows::file_range(strings)->Some_0;
+    &&& header_size >= 64 && h.e_shnum < 0xff00
+    &&& h.section_count(data) is Some && h.e_shoff != 0 && h.e_shentsize == 64
+    &&& 64 * n <= usize::MAX && h.e_shoff + 64 * n <= image.len()
+    &&& h.name_index(data) is Some && 0 < i < n
+    &&& spec_u32_from_le_bytes(first.subrange(4,8)) == 0
+    &&& spec_u32_from_le_bytes(strings.subrange(4,8)) == 3
+    &&& spec_u64_from_le_bytes(strings.subrange(8,16)) & 0x800 == 0
+    &&& at + len <= image.len() && table_driver::terminated(image.subrange(at as int,at+len))
+    &&& h.program_count(data) matches Some(m) && (m == 0) == (h.e_phoff == 0)
+        && (m == 0 || h.e_phentsize == 56) && h.e_phoff + 56 * m <= image.len()
+}
+
+pub(super) proof fn inspection_law<'a,R:Slices<'a>>(s:&WireTables<R>, shape:Declared)
+    requires shape.file_size == s.data.size() == s.data.image().len(),
+        shape.direct_sections == s.header.e_shnum, shape.section_offset == s.header.e_shoff,
+        shape.program_offset == s.header.e_phoff, shape.program_stride == s.header.e_phentsize,
+    ensures table_driver::inspection(s,shape,seq![(0u64,64u64)]).0.is_ok()
+        == valid(s.header,s.data,shape.header_size),
+        table_driver::inspection(s,shape,seq![(0u64,64u64)]).0 matches Ok(t) ==>
+            t.0.header_size == shape.header_size && from_image(s.header,s.data,t),
 {
-    let count = header.section_table(data).0->Some_0->Some_0;
-    let section = data.image().subrange(header.e_shoff as int,header.e_shoff + 64 * count);
-    R::rows_at(section,count);
-    let programs = header.program_count(data)->Some_0;
-    assert(header.program_count(data) is Some);
-    assert(table_driver::PROGRAM_HEADER_SIZE == 56);
-    assert(t.headers.program_headers == (header.e_phoff, (56 * programs as u64) as u64));
-    assert(header.e_phoff + 56 * programs <= data.size());
-    assert forall|i: int| 0 <= i < t.rows.len() implies
-        (#[trigger] t.rows@[i]).0@ == elf_wire_rows::row_at(data.image(), header.e_shoff, i) by {
-        crate::file_bytes::subregion(data.image(), header.e_shoff as int, section, 64 * i, t.rows@[i].0@);
+    let h = s.header;
+    let image = s.data.image();
+    if let Some(Some(n)) = h.section_table(s.data).0 {
+        let section = image.subrange(h.e_shoff as int,h.e_shoff + 64*n);
+        let rs = rows(section,n);
+        partition(section,n);
+        assert forall|i:int| 0 <= i < n implies
+            (#[trigger] rs[i]).0@ == elf_wire_rows::row_at(image,h.e_shoff,i) by {
+            crate::file_bytes::subregion(image,h.e_shoff as int,section,64*i,rs[i].0@);
+        }
     }
 }
 
@@ -599,6 +656,7 @@ pub(super) closed spec fn from_image<R: ImageData>(header: Header, data: R, t: T
     let index = header.name_index(data)->Some_0 as int;
     let (at, size) = elf_wire_rows::file_range(rows[index].0@)->Some_0;
     let image = data.image();
+    &&& headers.size == image.len() && header.section_count(data) == Some(rows.len() as u32)
     &&& offset == header.e_shoff && len == 64 * rows.len() && offset + len <= image.len()
     &&& header.program_count(data) matches Some(n) &&
         (header.e_phoff == 0) == (n == 0) &&

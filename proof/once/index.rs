@@ -4,7 +4,10 @@ include!("once.rs");
 use super::{
     CacheState, CacheView, Placement, SLOTS, Slice, Slot, bound, bytes_at, covers, needs_load, owns,
 };
-use crate::file_bytes::located;
+use crate::{
+    file_bytes::located,
+    slice::{MemoryViews, VecViews, slice_index},
+};
 use std::{marker::PhantomData, ops::Range};
 use vstd::cell::CellId;
 
@@ -48,12 +51,14 @@ proof fn empty_state(image: Seq<u8>) -> (tracked state: CacheState)
     }
 }
 
-impl<C:Slot> Slot for Indexed<C> {
+impl<C:VecViews> Slot for Indexed<C> {
     closed spec fn address(&self) -> (CellId,int) { (self.cell.inner.id(), self.index@) }
-    type Placement = C::Placement;
-    fn empty<'a>() -> Slice<'a> { C::empty() }
+    type Placement = C;
+    fn empty<'a>() -> Slice<'a> {
+        include!(concat!(env!("NATIVE_ELF_EDITOR"),"/cache_empty.rs"))
+    }
     fn slice<'a>(block: &'a Block, range: Range<usize>) -> Slice<'a> {
-        C::slice(block,range)
+        include!(concat!(env!("NATIVE_ELF_EDITOR"),"/cache_slice.rs"))
     }
     fn block<'a>(&'a self, state: &Tracked<CacheState>) -> (r: Option<&'a Block>) {
         proof { use_type_invariant(state.borrow()); }
@@ -84,7 +89,7 @@ impl<C:Slot> Slot for Indexed<C> {
     }
 }
 
-fn fresh_index<C:Slot>(i: Ghost<int>) -> (r:(Indexed<C>,Tracked<State>))
+fn fresh_index<C:VecViews>(i: Ghost<int>) -> (r:(Indexed<C>,Tracked<State>))
     ensures r.0.address().1 == i@, r.1@ is Some, r.1@.unwrap().token().id() == r.0.address().0,
         value(r.1@) == None, r.1@.unwrap() is Empty,
 {
@@ -93,7 +98,7 @@ fn fresh_index<C:Slot>(i: Ghost<int>) -> (r:(Indexed<C>,Tracked<State>))
 }
 
 
-pub(crate) fn empty<C:Slot>(Ghost(image): Ghost<Seq<u8>>)
+pub(crate) fn empty<C:VecViews>(Ghost(image): Ghost<Seq<u8>>)
     -> (r: ([Indexed<C>; SLOTS],Tracked<CacheState>))
     ensures owns(r.0@,r.1@@), r.1@@.image == image, r.1@@.blocks.len() == 0,
 {
@@ -116,14 +121,14 @@ pub(crate) fn empty<C:Slot>(Ghost(image): Ghost<Seq<u8>>)
     (slots,Tracked(cache))
 }
 
-fn from_fresh<C:Slot>(image:&[u8], at:u64, input:Vec<u8>, next:u64, later:Vec<u8>, relative:u64, n:u64)
+fn from_fresh<C:VecViews>(image:&[u8], at:u64, input:Vec<u8>, next:u64, later:Vec<u8>, relative:u64, n:u64)
     requires input.len() > 0, later.len() > 0, n > 0,
         located(image@,at as int,input@), relative + n <= input.len(),
         at + input.len() <= next, located(image@,next as int,later@),
 {
     let (slots,mut state) = empty::<C>(Ghost(image@));
     let ghost original = input;
-    let ghost expected_base = C::Placement::allocation(&input);
+    let ghost expected_base = C::allocation(&input);
     let len = input.len() as u64;
     let mut pending = None;
     let mut io = ();
@@ -143,7 +148,7 @@ fn from_fresh<C:Slot>(image:&[u8], at:u64, input:Vec<u8>, next:u64, later:Vec<u8
         ensures r == Ok(second_input),
     { Ok(later) };
     let second = bytes_at(image.len() as u64,next,next_len,&slots,&mut pending,&mut io,load_next,&mut state).unwrap();
-    assert(crate::metadata_cache::displaced(second.pointer(),C::Placement::allocation(&second_input),0));
+    assert(crate::metadata_cache::displaced(second.pointer(),C::allocation(&second_input),0));
     assert(state@@.blocks =~= seq![(at,original),(next,second_input)]);
     assert(state@@.keys() =~= seq![(at,len),(next,next_len)]);
     assert(covers(state@@.keys()[0],(at+relative) as u64,n));
