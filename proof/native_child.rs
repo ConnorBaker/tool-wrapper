@@ -48,6 +48,7 @@ impl<K: Kernel> LinuxChild<K> {
     spec fn connected(&self) -> bool {
         &&& self.native is Some
         &&& wait::timed(self.first@,self.chronology(),self.start@,self.schedule())
+        &&& wake::may_drain(self.first@,self.chronology()) || wake::undrained(self.start@,self.schedule())
         &&& self.child.closed_input() && self.child.pid() > 0
         &&& (self.child.identity(),self.child.pid()) == self.native->Some_0.owner()
         &&& wake::guarded(&self.native->Some_0)
@@ -72,7 +73,9 @@ impl<K: Kernel> LinuxChild<K> {
             (r.0.identity(),r.0.pid()) == (self.state().admission.handle,self.state().admission.pid),
             r.1.owner() == (r.0.identity(),r.0.pid()), r.1.chronology() == self.chronology(),
             r.1.blocked().members() == self.calling_mask(), r.1.schedule() == self.schedule(),
-            r.1.disposition(17) == self.state().admission.sigchld,
+            r.1.disposition(17) == self.state().admission.sigchld, wake::guarded(&r.1),
+            wake::may_drain(self.state().admission.first,self.chronology())
+                || wake::undrained(self.state().admission.start,self.schedule()),
             observed_stop(r.0.unrestored_stop) == self.state().unrestored_stop,
     {
         (self.child,self.native.unwrap())

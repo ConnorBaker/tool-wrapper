@@ -270,6 +270,7 @@ pub(crate) fn change_action<K:Kernel>(io:&mut K,target:Target,sig:i32,input:Acti
         &&& final(io).owner() == old(io).owner()
         &&& wake::prefix(old(io).chronology(),log)
         &&& (sig != 17 ==> final(io).disposition(17) == old(io).disposition(17))
+        &&& (sig == 17 && wake::guarded(old(io)) ==> wake::at_action(old(io).schedule(),step))
         &&& (sig != 17 && wake::guarded(old(io)) ==> wake::undisturbed(old(io),final(io)))
         &&& ((target is Musl && input.sa_sigaction > 1 && old(io).first_unmask()) ==> {
             let unmask = raw_signals::mask_call(target,1,Mask { word:0x300000000 },false);
@@ -308,9 +309,13 @@ pub(crate) fn change_action<K:Kernel>(io:&mut K,target:Target,sig:i32,input:Acti
             wake::prefix_push(start.chronology(),prepared.chronology().last());
         }
         wake::prefix_transitive(start.chronology(),prepared.chronology(),io.chronology());
-        if sig != 17 && wake::guarded(&start) {
+        if wake::guarded(&start) {
             assert(wake::undisturbed(&start,&prepared));
             assert(wake::guarded(&prepared));
+            wake::undrained_chain(start.schedule(),prepared.schedule(),
+                wake::at_effect(prepared.schedule(),raw.pending@.at,raw.pending@.signals));
+        }
+        if sig != 17 && wake::guarded(&start) {
             assert(wake::guarded(io));
             let remaining = if raw.word == 0 {
                 purged(sig,arg.handler,raw.pending@.signals)

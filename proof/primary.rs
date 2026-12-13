@@ -440,8 +440,19 @@ pub(super) proof fn caller<S:Linux,K:crate::native_pipes::native_parent::ForkTim
     ensures ({
         let log=release.restored.chronology();
         let start=prior.chronology().len();
+        &&& crate::launch::notifications(&release.restored,release.stage)
+        &&& !(release.stage is Initial) ==> {
+            let calls=release.restored.observations();
+            let pending=calls[calls.len()-3].schedules.1.pending;
+            let sample=log[log.len()-2]->Action_2;
+            match release.stage {
+                Stage::Spawned(a,_,Some(done)) => pending || a.start.notify_at() <= sample.at ==>
+                    sample.signals.contains(17) || wake::may_drain(a.first,done.chronology),
+                _ => pending ==> sample.signals.contains(17),
+            }
+        }
         &&& release.stage matches Stage::Spawned(a,_,Some(done)) ==>
-            wait::timed(a.first,log.take(done.chronology.len() as int),a.start,done.schedule)
+            wake::offered(a.start) && wait::timed(a.first,log.take(done.chronology.len() as int),a.start,done.schedule)
             && (report.outcome==CommandResult::Exited(done.schedule.terminal) <==>
                 a.pipes()==(false,false) && no_fault(a.first,done.chronology))
         &&& reports(report.outcome,word) ==> (release.stage matches Stage::Spawned(a,_,Some(done))
@@ -456,6 +467,7 @@ pub(super) proof fn caller<S:Linux,K:crate::native_pipes::native_parent::ForkTim
             && (terminal(log[j],word) ==> (log[j]->Wait_0.flags==11)==(report.outcome==CommandResult::Exited(word))))
     }),
 {
+    reveal(crate::launch::signal_reported);
     crate::routing::supervised(prior,&release.restored,release.stage,j);
     let log=release.restored.chronology();
     if let Stage::Spawned(a,_,Some(done))=release.stage {

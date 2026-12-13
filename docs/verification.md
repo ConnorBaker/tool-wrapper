@@ -70,9 +70,11 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
 - **Signal state.** [Setup and restoration](../src/process/signals.rs)
   preserve the original error and each attempted recovery. The
   [native adapter](../proof/native_signals.rs) checks the saved action,
-  rollback, pending samples and mask on the same thread. Reusing the original
-  mask after a failed restore can violate this law. Installing the temporary
-  action can clear a pending `SIGCHLD`, even on launch failure.
+  rollback, pending samples and mask on the same thread. The [caller proof](../proof/primary.rs)
+  carries a pending `SIGCHLD` from successful setup to the sample before
+  restoring its disposition, unless a receive could have consumed it.
+  Failed launch does not bypass this law. Restoring an ignored disposition
+  can discard the bit.
 
 - **Forwarding and stops.** [Routing](../proof/routing.rs) and
   [job control](../proof/job.rs) pair sends and suspension attempts with

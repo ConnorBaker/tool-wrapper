@@ -18,7 +18,7 @@ use crate::reap;
 use crate::signals::{self, SignalIo, SignalState};
 use crate::staged::Duplicate;
 use crate::supervision::DirectChild;
-use crate::wake::{self, Schedule, Scheduled, Timeline};
+use crate::wake::{self, Schedule, Scheduled, Timeline, pending_after_spawn};
 #[cfg(pinned_response)]
 use crate::{
     artifact_exact_write, command_drop, launch_channel, native_reservation::TempDir,
@@ -31,16 +31,6 @@ use crate::{fork_mask, native_group, native_signals};
 use supervised_command::{Child, Effect, HookBatch};
 
 verus! {
-
-// The parent observes a common elapsed clock but admits a fresh child epoch
-// only when spawn returns a handle. A failed launch can add a notification.
-#[cfg(pinned_response)]
-pub(crate) open spec fn pending_after_spawn(before:Schedule,after:Schedule,admitted:bool) -> bool {
-    &&& before.now <= after.now
-    &&& before.pending ==> after.pending
-    &&& if admitted { after.notify_at() <= after.now ==> after.pending }
-        else { wake::advances(before,after) }
-}
 
 #[cfg(pinned_response)]
 proof fn pending_cut_cases(terminal: crate::child::WaitStatus)

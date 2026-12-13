@@ -384,6 +384,8 @@ verus! {
     )
         requires job_receipts(state,before), wake::prefix(before,after),
         ensures
+            wake::may_drain(state.admission.first,before) || wake::may_drain(before.len(),after)
+                ==> wake::may_drain(state.admission.first,after),
             (state.phase is Polled || state.phase is Forwarded) ==>
                 exists|at:int| #[trigger] owned_poll(after,at,state.admission),
             current(after,before.len()-1,Slot::Stop) ==>
@@ -392,6 +394,11 @@ verus! {
                 (state.job.requested matches Some(signal) ==> requested(after,state.admission,signal)),
     {
         let owner = state.admission;
+        reveal(wake::may_drain);
+        if wake::may_drain(owner.first,before) {
+            let i = choose|i:int| owner.first <= i < before.len() && wake::possible_dequeue(#[trigger] before[i]);
+            assert(before[i] == after[i]);
+        }
         if state.phase is Polled || state.phase is Forwarded {
             let i = choose|at:int| #[trigger] owned_poll(before,at,owner);
             assert(before[i] == after[i]);

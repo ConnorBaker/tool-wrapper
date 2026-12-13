@@ -106,7 +106,7 @@ verus! {
         else { o.raw <= 64 && watched().contains(o.raw as i32) && o.code is Some }
     }
 
-    // Only dequeuing SIGCHLD can clear this blocked notification.
+    // A non-EINTR failure need not identify a possibly dequeued signal.
     pub(super) closed spec fn sample(before: Schedule, after: Schedule, o: Attempt) -> bool {
         &&& answer(o)
         &&& if o.raw == 17 { wake::consumed(before,after) }
@@ -207,10 +207,13 @@ verus! {
             returned(prior,signal_calls(log),call,target), trailing_errno(log),
             result==notice(signal_calls(log).last()->Receive_0),
         ensures receive_events(prior,log,call,target),
+            result is Err || result == Ok(Notice::ChildChanged) ==> wake::may_drain(prior.len(),log),
             crate::routing::arrival(prior,log,target,match result { Ok(Notice::Signal(d))=>Some(d), _=>None }),
     {
         receive_history(prior,log,call,target);
         assert(log[prior.len() as int]->Receive_0.request==call);
+        reveal(wake::may_drain);
+        assert(log[signal_calls(log).len()-1] == signal_calls(log).last());
     }
 
     spec fn signal_number(raw: i64) -> i32 { if raw < 0 { -1i32 } else { raw as i32 } }

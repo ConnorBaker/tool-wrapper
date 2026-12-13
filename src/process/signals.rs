@@ -165,6 +165,8 @@ macro_rules! one_call {
             &&& after.starting_phase() == before.starting_phase()
             &&& Self::replay(before.starting_phase(),before.observations()) == before.phase()
             &&& Self::mask_cut(event) == (before.child_observation().0,after.child_observation().0)
+            &&& before.signal_schedule() == Some(Self::schedule_cut(event).0)
+            &&& after.signal_schedule() == Some(Self::schedule_cut(event).1)
             &&& Self::recorded(event,before.chronology(),after.chronology())
         })
     };
@@ -189,6 +191,8 @@ proof_trait! {
             spec fn default_disposition() -> KernelAction;
             spec fn mask_effect(event:Self::Event) -> Option<MaskChange>;
             spec fn mask_cut(event:Self::Event) -> (Mask,Mask);
+            spec fn signal_schedule(&self) -> Option<Schedule>;
+            spec fn schedule_cut(event:Self::Event) -> (Schedule,Schedule);
             spec fn child_observation(&self) -> (Mask, KernelAction);
         }
 
@@ -232,6 +236,8 @@ proof_trait! {
         fn restore_child(&mut self, child: &Self::Child) -> (result: Result<(), Self::Error>) {
             requires old(self).phase() matches Phase::Ready(_, saved) && saved == *child,
             ensures one_call!(self),
+                can_wait(old(self).child_observation()) ==> final(self).chronology().len() >= 1
+                    && wake::at_action(old(self).signal_schedule()->Some_0,final(self).chronology().last()),
                 final(self).child_observation().1 == if result is Ok {
                     Self::installed_child(*child)
                 } else { old(self).child_observation().1 },
@@ -244,6 +250,7 @@ proof_trait! {
                 _ => false,
             },
             ensures one_call!(self),
+                final(self).chronology() == old(self).chronology().push(final(self).chronology().last()),
                 Self::mask_effect(final(self).observations().last()) matches Some(change) ==>
                     change.after == Self::members(*mask) && change.after == final(self).child_observation().0.members(),
                 Self::mask_effect(final(self).observations().last()) is Some <==> result is Ok,
@@ -320,6 +327,15 @@ verus! {
         } else { None }
     }
 
+    pub(super) open spec fn restore_schedule<S:SignalIo>(io:&S) -> Schedule {
+        S::schedule_cut(io.observations()[io.observations().len()-2]).0
+    }
+
+    pub(super) open spec fn restoring<S:SignalIo>(io:&S) -> bool {
+        let log = io.chronology();
+        log.len() >= 2 && wake::at_action(restore_schedule(io),log[log.len()-2])
+    }
+
     pub(super) open spec fn restored_from<S:SignalIo>(io:&S, start:ISet<i32>) -> bool {
         let end = io.observations().len() as int;
         let action = S::mask_cut(io.observations()[end-2]);
@@ -394,6 +410,7 @@ type SetupResult<M, A, E> = Result<(M, A), (E, SignalRestoration<E>)>;
             && final(io).child_observation().1.handler == 0
             && final(io).child_observation().1.flags & 3u64 == 0
             && saved_from(final(io),mask,*watched,2)
+            && final(io).signal_schedule() == Some(S::schedule_cut(final(io).observations().last()).1)
             && ready_mask(final(io),final(io).observations().len() as int) == Some(final(io).child_observation().0.members()),
         Err((error, SignalRestoration::Unchanged)) => extended(old(io),final(io),1)
             && final(io).phase() == Phase::BlockFailed(error)
@@ -444,6 +461,8 @@ pub(super) fn block<S: SignalIo>(
     requires old(io).phase() == Phase::Ready(*mask, *child),
     ensures contiguous(old(io),final(io)),
         restored_from(final(io),old(io).child_observation().0.members()),
+        old(io).signal_schedule() == Some(restore_schedule(final(io))),
+        can_wait(old(io).child_observation()) ==> restoring(final(io)),
         restore_action::<S>(old(io).child_observation().1,final(io).child_observation().1,*child,result),
         mask_boundary(final(io), *mask), restoration(final(io).phase(), *mask, *child) == Some(result),
         extended(old(io),final(io),2),

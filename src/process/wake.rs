@@ -152,6 +152,13 @@ verus! {
         Schedule { now:at, pending:pending.contains(17), ..s }
     }
 
+    // The installing action can purge SIGCHLD. The incoming sample
+    // still observes every outstanding notification until that effect.
+    pub(super) open spec fn at_action(start:Schedule, step:Observation) -> bool {
+        step matches Observation::Action(call,_,sample) && call.signal == 17
+            && undrained(start,at_effect(start,sample.at,sample.signals))
+    }
+
     /// A disposition may purge or a mask may make a signal eligible at the
     /// effect. Availability is preserved on each continuously guarded side.
     pub(super) open spec fn pending_effect(
@@ -199,6 +206,15 @@ verus! {
         requires undrained(a,b), undrained(b,c),
         ensures undrained(a,c),
     {}
+
+    // The parent observes a common elapsed clock but admits a fresh child epoch
+    // only when spawn returns a handle. A failed launch can add a notification.
+    pub(super) open spec fn pending_after_spawn(before:Schedule,after:Schedule,admitted:bool) -> bool {
+        &&& before.now <= after.now
+        &&& before.pending ==> after.pending
+        &&& if admitted { after.notify_at() <= after.now ==> after.pending }
+            else { advances(before,after) }
+    }
 
     /// A pending SIGCHLD, or a notification still to come. A drained
     /// notification at this exact position cannot justify sleeping again.
@@ -268,6 +284,17 @@ verus! {
         assert(still_waiting(s,asleep));
         assert(!asleep(s.now).pending);
         assert(weak_fairness(s.wake_at(),asleep,idle));
+    }
+
+    // A failed receive other than EINTR leaves consumption uncertain.
+    // Every other operation must explain any missing bit by a real dequeue.
+    pub(super) open spec fn possible_dequeue(step:Observation) -> bool {
+        step matches Observation::Receive(r) && (r.raw == 17 || r.raw < 0 && r.raw != -4)
+    }
+
+    #[verifier::opaque]
+    pub(super) open spec fn may_drain(first:nat,log:Seq<Observation>) -> bool {
+        exists|i:int| first <= i < log.len() && possible_dequeue(#[trigger] log[i])
     }
 
     /// Only a successful synchronous receipt of SIGCHLD can clear the bit.

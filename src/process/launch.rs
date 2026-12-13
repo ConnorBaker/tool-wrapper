@@ -32,6 +32,8 @@ impl<M, A> ChildSetup<M, A> {
         ensures signals::restoration(final(signals).phase(),self.saved().1,self.saved().2) == Some(r),
             r is Attempted, signals::mask_boundary(final(signals),self.saved().1),
             signals::restored_from(final(signals),old(signals).child_observation().0.members()),
+            old(signals).signal_schedule() == Some(signals::restore_schedule(final(signals))),
+            signals::can_wait(old(signals).child_observation()) ==> signals::restoring(final(signals)),
             signals::restore_action::<S>(old(signals).child_observation().1,final(signals).child_observation().1,self.saved().2,r),
         signals::extended(old(signals),final(signals),2),
         signals::contiguous(old(signals),final(signals)),
@@ -212,6 +214,8 @@ verus! {
             Stage::Spawned(admission, mask, Some(Finished { completed, stop, chronology, schedule, .. })) => {
                 &&& mask == watched && report.restoration is Attempted
                 &&& admission.pid > 0
+                &&& crate::wake::offered(admission.start)
+                &&& crate::wake::may_drain(admission.first,chronology) || crate::wake::undrained(admission.start,schedule)
                 &&& report.outcome == command_result(completed, stop)
                 &&& supervision::accounted(admission,completed,chronology,schedule,stop)
                 &&& match completed {
@@ -264,6 +268,23 @@ verus! {
         }
     }
 
+    // Setup and restoration are two calls each. The fork may replace
+    // the scheduled child, but cannot consume a blocked notification.
+    pub(super) open spec fn notifications<S:SignalIo>(io:&S,stage:Stage<S::Mask,S::Error>) -> bool {
+        let calls = io.observations();
+        stage is Initial || (calls.len() >= 4 && {
+            let ready = S::schedule_cut(calls[calls.len()-3]).1;
+            let restore = signals::restore_schedule(io);
+            signals::restoring(io) && match stage {
+                Stage::Spawned(a,_,Some(done)) => crate::wake::pending_after_spawn(ready,a.start,true)
+                    && restore == done.schedule,
+                Stage::Failed(_) => crate::wake::pending_after_spawn(ready,restore,false),
+                Stage::LeaseFailed(_,_) => restore == ready,
+                _ => false,
+            }
+        })
+    }
+
     #[verifier::opaque]
     pub(super) open spec fn signal_reported<S: SignalIo>(
         stage: Stage<S::Mask,S::Error>, io: &S, r: Report<S::Error>, watched:S::Mask,
@@ -280,6 +301,7 @@ verus! {
                 _ => false,
             }
         } else {
+            &&& notifications(io,stage)
             &&& stage matches Stage::Spawned(_,_,Some(finished)) ==> signals::restored_from(io,finished.blocked)
             &&& exists|mask:S::Mask, action:S::Child| #[trigger] signals::restoration(io.phase(), mask, action) == Some(r.restoration)
                 && signals::mask_boundary(io, mask) && signals::saved_from(io,mask,watched,4)
@@ -408,6 +430,11 @@ proof_trait! {
                 Ok(child) => Stage::Spawned(child.state().admission, *watched, None),
                 Err(e) => Stage::Failed(e),
             }, ..old(self).state() }),
+                old(signals).signal_schedule() matches Some(prior) && match r {
+                    Ok(child) => crate::wake::pending_after_spawn(prior,child.state().admission.start,true),
+                    Err(_) => final(signals).signal_schedule() matches Some(next)
+                        && crate::wake::pending_after_spawn(prior,next,false),
+                },
                 r matches Ok(child) ==> child.state().admission.pid > 0
                     && child.state().admission.group == old(self).state().stage->Armed_0
                     && child.state().admission.sigchld == old(signals).child_observation().1
@@ -428,6 +455,7 @@ proof_trait! {
                     && signals::extended(old(signals),final(signals),0)
                     && signals::phase_at(final(signals),final(signals).observations().len() as int) == old(signals).phase(),
                 r matches Err(error) ==> final(self).table() == old(self).table()
+                    && signals::can_wait(final(signals).child_observation())
                     && final(signals).child_observation().1 == old(signals).child_observation().1
                     && final(signals).chronology() == old(signals).chronology()
                     && crate::native_stdio_guard::setup_error(&old(self).actor(),&final(self).actor(),
@@ -456,6 +484,10 @@ proof_trait! {
                 final(signals).phase() == signals::phase_at(old(signals),old(signals).observations().len() as int),
                 final(signals).child_observation().0.members() == child.calling_mask(),
                 final(signals).chronology() == child.chronology(),
+                final(signals).signal_schedule() == Some(child.schedule()),
+                crate::wake::may_drain(child.state().admission.first,child.chronology())
+                    || crate::wake::undrained(child.state().admission.start,child.schedule()),
+                signals::can_wait(final(signals).child_observation()),
                 final(signals).child_observation().1 == child.state().admission.sigchld,
                 final(self).inherited() == old(self).inherited(),
                 final(self).forked_mask() == old(self).forked_mask(),
@@ -582,6 +614,7 @@ verus! {
             signals::entry_mask(blocked,2) == prior.child_observation().0,
         ensures signal_history(prior,restored,stage), signals::extended(prior,restored,4), signals::saved_from(restored,mask,watched,4),
             signals::entry_mask(restored,4) == prior.child_observation().0,
+            restored.observations()[restored.observations().len()-3] == blocked.observations().last(),
             signals::ready_mask(restored,(restored.observations().len()-2) as int)
                 == signals::ready_mask(blocked,blocked.observations().len() as int),
     {
@@ -762,6 +795,7 @@ pub(super) fn run<P: Parent>(
     proof! {
         crate::native_commit::retain(&selected,&started_actor,&io.actor());
         setup_prefix(old(signals),&blocked,&before_restoring,signals,mask,*watched,io.state().stage);
+        assert(notifications(signals,io.state().stage));
     }
     io.release(signals);
     proof! {

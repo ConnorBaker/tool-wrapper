@@ -303,11 +303,12 @@ disposition can discard a pending notification, even if launch fails. A
 later notification may concern another child. Only a wait establishes what
 happened to the supervised child.
 
-After setup, attempt to restore the saved disposition and then the mask. A
-failed setup can require a mask rollback. Record each result separately.
-Restoring the effective mask can deliver a pending signal before return. See
-[process effects](./io-model.md#process-effects) for libc-specific mask and
-disposition rules.
+With `SIGCHLD` blocked and waitable, a pending notification survives fork,
+including rejection. It must appear in the sample before restoration unless
+a receive could have consumed it. Restore the saved disposition before the
+mask. Failed setup can require mask rollback. Record each result separately.
+Restoration can discard or deliver a pending notification. See the
+[libc-specific rules](./io-model.md#process-effects).
 
 ### Deriving process completion
 

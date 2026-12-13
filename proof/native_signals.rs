@@ -29,6 +29,8 @@ macro_rules! next_call {
         verus_proof_expr!({
             let calls=final($io).calls();
             &&& final($io).available()
+            &&& old($io).signal_schedule() == Some(calls.last().schedules.0)
+            &&& final($io).signal_schedule() == Some(calls.last().schedules.1)
             &&& calls.drop_last() =~= old($io).calls() && calls.len() == old($io).calls().len()+1
             &&& observed(crate::native_task::linked($kernel::musl()),calls.last(),old($io).history(),final($io).history())
         })
@@ -49,6 +51,7 @@ pub(super) struct Call {
     pub request: Request,
     pub result: Result<Effect,i32>,
     pub masks: (Mask,Mask),
+    pub schedules: (Schedule,Schedule),
 }
 
 impl Call {
@@ -123,6 +126,7 @@ pub(super) trait Linux {
     spec fn available(&self) -> bool;
     spec fn calls(&self) -> Seq<Call>;
     spec fn history(&self) -> Seq<Observation>;
+    spec fn signal_schedule(&self) -> Option<Schedule>;
     spec fn unread_errno(&self) -> bool;
     spec fn musl() -> bool;
     spec fn child_observation(&self) -> (Mask, KernelAction);
@@ -133,6 +137,7 @@ pub(super) trait Linux {
             final(self).calls() == old(self).calls(), final(self).unread_errno() == old(self).unread_errno(),
             final(self).child_observation() == old(self).child_observation(),
             final(self).history() == old(self).history(),
+            final(self).signal_schedule() == old(self).signal_schedule(),
         no_unwind;
 
     fn sigprocmask(&mut self, how: i32, set: &Mask, out: &mut Option<Mask>) -> (returned: i32)
@@ -164,6 +169,8 @@ pub(super) trait Linux {
     fn sigaction(&mut self, signal: i32, action: &Action, out: &mut Option<Action>) -> (returned: i32)
         requires old(self).available(), signal == SIGCHLD,
         ensures next_call!(self,Self),
+            signals::can_wait(old(self).child_observation()) ==>
+                crate::wake::at_action(old(self).signal_schedule()->Some_0,final(self).history().last()),
             action.sa_sigaction <= 1 ==> final(self).child_observation().0 == old(self).child_observation().0,
             ({
                 let call = final(self).calls().last();
@@ -190,6 +197,7 @@ pub(super) trait Linux {
             old(self).calls().last().result == Err(errno),
             final(self).child_observation() == old(self).child_observation(),
             final(self).history() == old(self).history(),
+            final(self).signal_schedule() == old(self).signal_schedule(),
         no_unwind;
 }
 
@@ -219,6 +227,9 @@ impl<K: raw_sigaction::Kernel,const MUSL:bool> Bound<K,MUSL> {
 
 impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
     closed spec fn available(&self) -> bool { self.native is Some }
+    closed spec fn signal_schedule(&self) -> Option<Schedule> {
+        match self.native { Some(native) => Some(native.schedule()), None => None }
+    }
     closed spec fn calls(&self) -> Seq<Call> { self.log@ }
     closed spec fn history(&self) -> Seq<Observation> { self.native->Some_0.chronology() }
     closed spec fn unread_errno(&self) -> bool {
@@ -239,6 +250,7 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
         let copy = out.is_some();
         let Some(native) = &mut self.native else { unreachable!() };
         let ghost before = native.blocked();
+        let ghost start = native.schedule();
         let (result,pending) = raw_signals::change_mask(native,target,how,*set,copy);
         proof { raw_signals::mask_members(target,before,how,*set,copy); }
         let ghost after = native.blocked();
@@ -249,7 +261,8 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
             },
             Err(errno) => (-1,Some(errno),Ghost(Err(errno))),
         };
-        self.log = Ghost(self.log@.push(Call { request:Request::Mask(how,*set,copy),result:detail@,masks:(before,after) }));
+        self.log = Ghost(self.log@.push(Call { request:Request::Mask(how,*set,copy),result:detail@,
+            schedules:(start,native.schedule()),masks:(before,after) }));
         self.errno = error;
         value
     }
@@ -259,6 +272,7 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
         let copy = out.is_some();
         let Some(native) = &mut self.native else { unreachable!() };
         let ghost before = native.blocked();
+        let ghost start = native.schedule();
         let (result,pending) = raw_sigaction::change_action(native,target,signal,*action,*out);
         let (value,error,detail) = match result {
             Ok(previous) => {
@@ -267,7 +281,8 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
             },
             Err(errno) => (-1,Some(errno),Ghost(Err(errno))),
         };
-        self.log = Ghost(self.log@.push(Call { request:Request::Child(signal,*action,copy),result:detail@,masks:(before,native.blocked()) }));
+        self.log = Ghost(self.log@.push(Call { request:Request::Child(signal,*action,copy),result:detail@,
+            schedules:(start,native.schedule()),masks:(before,native.blocked()) }));
         self.errno = error;
         value
     }
@@ -314,6 +329,7 @@ fn check_errno<K: Linux>(kernel: &mut K, result: i32) -> (r: Result<(), i32>)
         final(kernel).calls() == old(kernel).calls(), !final(kernel).unread_errno(),
         final(kernel).child_observation() == old(kernel).child_observation(),
         final(kernel).history() == old(kernel).history(),
+        final(kernel).signal_schedule() == old(kernel).signal_schedule(),
     no_unwind
 { include!(concat!(env!("NATIVE_SIGNALS"), "/check_errno.rs")) }
 
@@ -324,6 +340,7 @@ fn check<K: Linux>(kernel: &mut K, result: i32) -> (r: Result<(), io::Error>)
         final(kernel).calls() == old(kernel).calls(), !final(kernel).unread_errno(),
         final(kernel).child_observation() == old(kernel).child_observation(),
         final(kernel).history() == old(kernel).history(),
+        final(kernel).signal_schedule() == old(kernel).signal_schedule(),
 { include!(concat!(env!("NATIVE_SIGNALS"), "/check.rs")) }
 
 spec fn returned_mask(call: Call) -> Result<Mask, Error> {
@@ -371,13 +388,6 @@ pub(super) struct LinuxSignalIo<K: Linux> { kernel: K, watched: Ghost<Mask> }
 
 impl<K:raw_sigaction::Kernel,const MUSL:bool> LinuxSignalIo<Bound<K,MUSL>> {
     pub(super) closed spec fn signal_actor(&self) -> Option<K> { self.kernel.native }
-
-    pub(super) closed spec fn signal_schedule(&self) -> Option<Schedule> {
-        match self.signal_actor() {
-            Some(native) => Some(native.schedule()),
-            None => None,
-        }
-    }
 
     pub(super) fn lend(&mut self) -> (native:K)
         requires !(old(self).phase() is Supervising),
@@ -440,6 +450,8 @@ impl<K: Linux> SignalIo for LinuxSignalIo<K> {
         event.mask_change()
     }
     closed spec fn mask_cut(event:Call) -> (Mask,Mask) { event.masks }
+    closed spec fn signal_schedule(&self) -> Option<Schedule> { self.kernel.signal_schedule() }
+    open spec fn schedule_cut(event:Call) -> (Schedule,Schedule) { event.schedules }
 
     fn block(&mut self, watched: &Mask) -> Result<Mask, io::Error> {
         block(&mut self.kernel, watched)
@@ -505,6 +517,8 @@ fn install<K: Linux>(kernel: &mut K) -> (r: Result<Action, io::Error>)
 fn restore_child<K: Linux>(kernel: &mut K, child: &Action) -> (r: Result<(), io::Error>)
     requires old(kernel).available(),
     ensures next_call!(kernel,K), !final(kernel).unread_errno(),
+        signals::can_wait(old(kernel).child_observation()) ==>
+            crate::wake::at_action(old(kernel).signal_schedule()->Some_0,final(kernel).history().last()),
         final(kernel).child_observation().1 == if r is Ok {
             applied(K::musl(),*child)
         } else { old(kernel).child_observation().1 },
