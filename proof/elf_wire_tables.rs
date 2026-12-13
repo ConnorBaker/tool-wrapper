@@ -1,14 +1,14 @@
 //! Resolve the locked ELF reader's table coordinates over a positioned source.
 
 use crate::{
-    elf::Tables,
+    elf::{Headers, TableValues},
     elf_typed_reads::{self, Borrow, Positioned, byte_reply},
     elf_wire_rows::{self, LittleEndian, WireRow, native_value, wire_value},
     file_bytes::located,
     metadata_cache::{Slice, history::ReadFailure},
     slice::MemoryViews,
     table_driver::{
-        self, Declared, Observation, Request, RowKind, Source, TableValues, Terminal, Trace, map_ok,
+        self, Declared, Observation, Request, RowKind, Source, Terminal, Trace, map_ok,
     },
 };
 use vstd::bytes::{spec_u32_from_le_bytes, spec_u64_from_le_bytes};
@@ -610,82 +610,86 @@ pub(super) proof fn structural_trace<'a,R:Slices<'a>>(s: &WireTables<R>, h: Decl
 
 // The physical shape accepted by the metadata reader. Counts and indices
 // use object's extended numbering. Payload isolation belongs to the planner.
-pub(super) closed spec fn valid(h:Header, data:&Seq<u8>, header_size:u64) -> bool {
+pub(super) closed spec fn layout(h:Header, data:&Seq<u8>, header_size:u64) -> Result<TableValues<WireRow>,Error> {
     let image = data.image();
     let n = h.section_count(data)->Some_0;
     let i = h.name_index(data)->Some_0;
     let first = elf_wire_rows::row_at(image,h.e_shoff,0);
     let strings = elf_wire_rows::row_at(image,h.e_shoff,i as int);
     let (at,len) = elf_wire_rows::file_range(strings)->Some_0;
-    &&& header_size >= 64 && h.e_shnum < 0xff00
-    &&& h.section_count(data) is Some && h.e_shoff != 0 && h.e_shentsize == 64
-    &&& 64 * n <= usize::MAX && h.e_shoff + 64 * n <= image.len()
-    &&& h.name_index(data) is Some && 0 < i < n
-    &&& spec_u32_from_le_bytes(first.subrange(4,8)) == 0
-    &&& spec_u32_from_le_bytes(strings.subrange(4,8)) == 3
-    &&& spec_u64_from_le_bytes(strings.subrange(8,16)) & 0x800 == 0
-    &&& at + len <= image.len() && table_driver::terminated(image.subrange(at as int,at+len))
-    &&& h.program_count(data) matches Some(m) && (m == 0) == (h.e_phoff == 0)
-        && (m == 0 || h.e_phentsize == 56) && h.e_phoff + 56 * m <= image.len()
+    let m = h.program_count(data)->Some_0;
+    let directory = {
+        &&& image.len() <= u64::MAX && header_size >= 64 && h.e_shnum < 0xff00
+        &&& h.section_count(data) is Some && h.e_shoff != 0 && h.e_shentsize == 64
+        &&& 64 * n <= usize::MAX && h.e_shoff + 64 * n <= image.len()
+        &&& h.name_index(data) is Some && 0 < i < n
+        &&& spec_u32_from_le_bytes(first.subrange(4,8)) == 0
+        &&& spec_u32_from_le_bytes(strings.subrange(4,8)) == 3
+    };
+    let compressed = spec_u64_from_le_bytes(strings.subrange(8,16)) & 0x800 != 0;
+    let payload = {
+        &&& at + len <= image.len() && table_driver::terminated(image.subrange(at as int,at+len))
+        &&& h.program_count(data) is Some && (m == 0) == (h.e_phoff == 0)
+            && (m == 0 || h.e_phentsize == 56) && h.e_phoff + 56 * m <= image.len()
+    };
+    if !directory { Err(Error::Malformed) }
+    else if compressed { Err(Error::CompressedNames) }
+    else if !payload { Err(Error::Malformed) }
+    else {
+        Ok(TableValues {
+            headers:Headers { size:image.len() as u64, header_size,
+                section_headers:(h.e_shoff,(64*n) as u64), program_headers:(h.e_phoff,(56*m) as u64) },
+            rows:rows(image.subrange(h.e_shoff as int,h.e_shoff + 64*n),n as usize),
+            names:image.subrange(at as int,at+len),
+        })
+    }
+}
+
+proof fn row_offsets(image:Seq<u8>, at:u64, n:usize)
+    requires at + 64*n <= image.len(),
+    ensures ({
+        let rs = rows(image.subrange(at as int,at + 64*n),n);
+        &&& rs.len() == n
+        &&& forall|i:int| 0 <= i < n ==> (#[trigger] rs[i]).0@ == elf_wire_rows::row_at(image,at,i)
+    }),
+{
+    let section = image.subrange(at as int,at + 64*n);
+    let rs = rows(section,n);
+    partition(section,n);
+    assert forall|i:int| 0 <= i < n implies
+        (#[trigger] rs[i]).0@ == elf_wire_rows::row_at(image,at,i) by {
+        crate::file_bytes::subregion(image,at as int,section,64*i,rs[i].0@);
+    }
 }
 
 pub(super) proof fn inspection_law<'a,R:Slices<'a>>(s:&WireTables<R>, shape:Declared)
     requires shape.file_size == s.data.size() == s.data.image().len(),
         shape.direct_sections == s.header.e_shnum, shape.section_offset == s.header.e_shoff,
         shape.program_offset == s.header.e_phoff, shape.program_stride == s.header.e_phentsize,
-    ensures table_driver::inspection(s,shape,seq![(0u64,64u64)]).0.is_ok()
-        == valid(s.header,&s.data.image(),shape.header_size),
-        table_driver::inspection(s,shape,seq![(0u64,64u64)]).0 matches Ok(t) ==>
-            t.0.header_size == shape.header_size && from_image(s.header,&s.data.image(),t),
+    ensures table_driver::inspection(s,shape,seq![(0u64,64u64)]).0
+        == layout(s.header,&s.data.image(),shape.header_size),
 {
-    let h = s.header;
-    let image = s.data.image();
-    if let Some(Some(n)) = h.section_table(s.data).0 {
-        let section = image.subrange(h.e_shoff as int,h.e_shoff + 64*n);
-        let rs = rows(section,n);
-        partition(section,n);
-        assert forall|i:int| 0 <= i < n implies
-            (#[trigger] rs[i]).0@ == elf_wire_rows::row_at(image,h.e_shoff,i) by {
-            crate::file_bytes::subregion(image,h.e_shoff as int,section,64*i,rs[i].0@);
-        }
+    if let Some(Some(n)) = s.header.section_table(s.data).0 {
+        row_offsets(s.data.image(),s.header.e_shoff,n);
     }
 }
 
-pub(super) closed spec fn from_image(header: Header, data: &Seq<u8>, t: TableValues<WireRow>) -> bool {
-    let (headers, rows, names) = t;
-    let (offset, len) = headers.section_headers;
-    let index = header.name_index(data)->Some_0 as int;
-    let (at, size) = elf_wire_rows::file_range(rows[index].0@)->Some_0;
-    let image = data.image();
-    &&& headers.size == image.len() && header.section_count(data) == Some(rows.len() as u32)
-    &&& offset == header.e_shoff && len == 64 * rows.len() && offset + len <= image.len()
-    &&& header.program_count(data) matches Some(n) &&
-        (header.e_phoff == 0) == (n == 0) &&
-        (n != 0 ==> header.e_phentsize == 56) &&
-        headers.program_headers == (header.e_phoff, (56 * n as u64) as u64) &&
-        header.e_phoff + 56 * n <= image.len()
-    &&& forall|i: int| 0 <= i < rows.len() ==>
-        (#[trigger] rows[i]).0@ == elf_wire_rows::row_at(image, offset, i)
-    &&& header.name_index(data) is Some && 0 < index < rows.len()
-    &&& names.len() == size && located(image, at as int, names)
-}
-
-proof fn admitted_name(image: Seq<u8>, header: Header, t: Tables<'_, WireRow>, i: int)
-    requires from_image(header, &image, table_driver::table_values(t)),
-        0 <= i < t.rows.len(),
+proof fn admitted_name(image: Seq<u8>, header: Header, t: TableValues<WireRow>, i: int)
+    requires layout(header,&image,t.headers.header_size) == Ok(t), 0 <= i < t.rows.len(),
     ensures ({
         let index = header.name_index(&image)->Some_0 as int;
-        let table_at = elf_wire_rows::file_range(t.rows@[index].0@)->Some_0.0;
-        let start = table_at + elf_wire_rows::name_index(t.rows@[i].0@);
-        match elf_wire_rows::observation(t.rows@[i].0@, t.names@) {
+        let table_at = elf_wire_rows::file_range(t.rows[index].0@)->Some_0.0;
+        let start = table_at + elf_wire_rows::name_index(t.rows[i].0@);
+        match elf_wire_rows::observation(t.rows[i].0@, t.names) {
             Ok(Some((name, _, _))) => located(image, start, name),
             _ => true,
         }
     }),
 {
+    row_offsets(image,header.e_shoff,header.section_count(&image)->Some_0 as usize);
     let index = header.name_index(&image)->Some_0 as int;
-    let table_at = elf_wire_rows::file_range(t.rows@[index].0@)->Some_0.0;
-    elf_wire_rows::name_origin(image, header.e_shoff, i, table_at, t.names@);
+    let table_at = elf_wire_rows::file_range(t.rows[index].0@)->Some_0.0;
+    elf_wire_rows::name_origin(image, header.e_shoff, i, table_at, t.names);
 }
 
 }

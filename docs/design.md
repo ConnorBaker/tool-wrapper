@@ -117,8 +117,9 @@ validation. All versions share the [layout rules](../src/artifact/elf.rs).
 [Metadata admission](../proof/elf_wire_tables.rs) requires a header of at
 least 64 bytes and a direct section count below `0xff00`. Resolve extended
 counts and indices through `object`. Require a complete table of 64-byte
-rows starting with a null row. The name table must be a distinct,
-uncompressed string table in bounds, empty or beginning and ending in NUL.
+rows starting with a null row. The name table must be a distinct string
+table. Reject compression before checking its bounds or later tables.
+Its bytes must fit and be empty or begin and end in NUL.
 A nonzero program count requires a nonzero offset and a complete table of
 56-byte rows. A zero count requires offset zero.
 

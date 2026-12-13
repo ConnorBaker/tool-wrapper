@@ -1,7 +1,7 @@
 //! Refine the version and table driver from the pinned ELF64 header read.
 
 use crate::{
-    elf::{self as editor, Fault, Plan, Tables},
+    elf::{self as editor, Fault, Plan, TableValues, Tables},
     elf_exact_read as exact,
     elf_typed_reads::Positioned,
     elf_wire_rows::{LittleEndian, WireRow, layout, native_value, read_value, wire_value},
@@ -20,7 +20,7 @@ use crate::{
     staged::{OpenFile, same_descriptor},
     table_driver::{
         self, Declared, ElfHeaderVersion, Identified, PolicyVisit, Rejection, Request, Source,
-        Start, TableValues, Terminal, Trace,
+        Start, Terminal, Trace,
     },
 };
 use editor::Source as _;
@@ -523,15 +523,20 @@ proof fn no_exhaustion<'a,C:Slot,V:Views<'a>,D:exact::Reader,A:exact::Allocator<
     }
 }
 
+spec fn metadata(image:Seq<u8>, policy:spec_fn(ElfHeaderVersion)->bool) -> Result<TableValues<WireRow>,Error> {
+    let h = wire_header(image.take(64));
+    let v = h.version.version;
+    if image.len() < 64 { Err(Error::Malformed) }
+    else if !supported(h.ident) { Err(Error::Identification) }
+    else if v == 0 { Err(Error::Malformed) }
+    else if v > 1 && !policy(h.version) { Err(Error::UnsupportedVersion) }
+    else { wire::layout(h.header,&image,h.header_size as u64) }
+}
+
 spec fn admission_result(image:Seq<u8>, policy:spec_fn(ElfHeaderVersion)->bool,
     terminal:Terminal, result:Result<TableValues<WireRow>,Error>,
 ) -> bool {
-    let h = wire_header(image.take(64));
-    let v = h.version.version;
-    &&& result.is_ok() == (terminal is None && image.len() >= 64 && supported(h.ident)
-        && (v == 1 || v > 1 && policy(h.version))
-        && wire::valid(h.header,&image,h.header_size as u64))
-    &&& result matches Ok(t) ==> t.0.header_size == h.header_size && wire::from_image(h.header,&image,t)
+    if terminal is None { result == metadata(image,policy) } else { result is Err }
 }
 
 // Interpret the actual admitted tables before the editor starts its payload effects.
@@ -541,13 +546,13 @@ fn admit_image<'a,R:Image<'a>>(data:R, state:&mut R::State, visit:&mut Ghost<Opt
         old(state).terminal() is None, old(visit)@ is None,
     ensures
         table_driver::refines(table_driver::admission(Initial { data }).0,
-            table_driver::map_ok(metadata,|t| table_driver::table_values(t)),
+            editor::values(metadata),
             final(state).calls(), final(state).terminal(), |e| wire::read_failure(e)),
         final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls(),final(state).terminal()),
         data.ready(final(state)),
         wire::trace_law(&candidate(data).project(data).source,final(state).calls(),final(state).terminal()),
         admission_result(data.image(),|f| data.accepts(f),final(state).terminal(),
-            table_driver::map_ok(metadata,|t| table_driver::table_values(t))),
+            editor::values(metadata)),
 {
     let tables = native!("admit");
     proof {
@@ -923,7 +928,6 @@ spec fn metadata_run<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A:ex
         ==> run.terminal is None ||
             (run.terminal matches Some((key,Some(ReadFailure::AddressRange))) && key.1 > usize::MAX)
     &&& run.terminal matches Some((_,Some(e))) ==> run.planned == Err(Error::Io(e))
-    &&& run.observed matches Err(e) ==> run.planned == Err(e)
     &&& history::load_requests(keys,run.terminal).len() <= cache::SLOTS
 }
 
@@ -933,19 +937,6 @@ spec fn observed_tables<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A
     let expected = table_driver::admission(Initial { data }).0;
     &&& table_driver::refines(expected,run.observed,run.requests,run.terminal,|e| wire::read_failure(e))
     &&& run.version == table_driver::policy_visit(Initial { data },run.requests,run.terminal)
-}
-
-// Cache borrows expire before payload I/O. Bind their table values, the
-// caller's target and the original reservation budget to the planner law.
-spec fn selected<K:Kernel,A:exact::Allocator,F,B:Reservations>(
-    before:&SectionEditor<'_,K,A,F,B>, name:Seq<u8>, observed:Result<TableValues<WireRow>,Error>,
-    planned:Result<Seq<(u64,u64)>,Error>,
-) -> bool {
-    exists|source:SectionEditor<'_,K,A,F,B>, tables:Result<Tables<'_,WireRow>,Error>|
-        source.admitted() && source.image() == before.image() && source.allocation == before.allocation
-        && table_driver::map_ok(tables,|t| table_driver::table_values(t)) == observed
-        && #[trigger] editor::plan(&source,name,tables) == planned
-        && (tables matches Ok(t) ==> t.eligible(&source,name) == planned.ok())
 }
 
 spec fn memory_run<'a,V:Views<'a>,P:Versions,K:Kernel,A:exact::Allocator>(
@@ -980,7 +971,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,K:
             &&& artifact::retains(&old(io).current().file.kernel,&final(io).current().file.kernel)
             &&& final(io).entry@.1 matches Some(Metadata::File(run))
             && metadata_run::<C,V,K,A,P>(run,accept_additional_version)
-            && selected(old(io),name@,run.observed,run.planned)
+            && editor::prepared(old(io),name@,run.observed,run.planned)
             && run.before == (Scoped(old(io).current().file.kernel),old(io).current().file.allocator)
             && run.before.0.image() == old(io).image()
             && run.after == (Scoped(final(io).current().file.kernel),final(io).current().file.allocator)
@@ -990,8 +981,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,K:
             &&& final(io).entry@.1 matches Some(Metadata::Memory(run,allocator))
             && allocator == old(io).buffer_allocator.unwrap()
             && memory_run::<V,P,K,A>(old(io).output,accept_additional_version,run)
-            && selected(old(io),name@,run.request.0,run.planned)
-            && (run.request.0 matches Err(e) ==> run.planned == Err(e))
+            && editor::prepared(old(io),name@,run.request.0,run.planned)
             && editor::meaning(plan) == run.planned
         },
         plan matches Ok(p) ==> editor::fits(p@,old(io).image().len()) && editor::disjoint(p@),
@@ -1041,7 +1031,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,K:
     let mut version = Ghost(None);
     let tables = admit_image(data,&mut state,&mut version);
     proof { no_exhaustion(&candidate(data).project(data).source,&state); }
-    let ghost observed = table_driver::map_ok(tables,|t| table_driver::table_values(t));
+    let ghost observed = editor::values(tables);
     let ghost terminal = state.terminal();
     let ghost endpoint = state.io;
     let ghost blocks = state.cache@@.blocks;
@@ -1075,8 +1065,7 @@ spec fn finished<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
         &&& after.entry@.1 matches Some(Metadata::Memory(run,allocator))
             && allocator == before.buffer_allocator.unwrap()
             && memory_run::<V,P,K,A>(before.output,policy,run)
-            && selected(before,name,run.request.0,run.planned)
-            && (run.request.0 matches Err(e) ==> run.planned == Err(e))
+            && editor::prepared(before,name,run.request.0,run.planned)
             && sections::edited(before,after,run.planned,r)
             && (run.planned is Err ==> after.buffer_allocator == before.buffer_allocator)
     } else {
@@ -1090,13 +1079,24 @@ spec fn finished<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
                 && after.current().file.kernel == checked && after.current().file.allocator == before.current().file.allocator,
             Ok(()) => after.entry@.1 matches Some(Metadata::File(run))
                 && metadata_run::<C,V,K,A,P>(run,policy)
-                && selected(before,name,run.observed,run.planned)
+                && editor::prepared(before,name,run.observed,run.planned)
                 && run.before.0.0 == checked && run.before.1 == before.current().file.allocator
                 && run.before.0.image() == before.image()
                 && sections::edited(before,after,run.planned,r)
                 && (run.planned is Err ==> after.current().file.kernel == run.after.0.0 &&
                     after.current().file.allocator == run.after.1),
         }
+    }
+}
+
+// A caller can decide which ranges must be visited using only the original
+// bytes, reservation limits, target name and extra-version predicate.
+spec fn targets<P:Versions>(image:Seq<u8>, cap:editor::Capacity, name:Seq<u8>, policy:P)
+    -> Option<Seq<(u64,u64)>>
+{
+    match metadata(image,|f| policy.accepts(f)) {
+        Ok(t) => t.eligible(cap,name),
+        Err(_) => None,
     }
 }
 
@@ -1111,23 +1111,16 @@ proof fn progress<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
         usize::MAX == u64::MAX, advancing(before.state(),after.state()),
     ensures after.entry@.1 is Some, after.advancing(),
         after.entry@.1 matches Some(Metadata::File(run)) ==> run.terminal is None,
-        ({
-            let (observed,planned) = match after.entry@.1.unwrap() {
-                Metadata::File(run) => (run.observed,run.planned),
-                Metadata::Memory(run,_) => (run.request.0,run.planned),
-            };
-            &&& admission_result(before.image(),|f| policy.accepts(f),None,observed)
-            &&& selected(before,name,observed,planned)
-            &&& match planned {
-                Err(e) => r == Err(e) && after.image() == before.image() && after.visits().len() == 0,
-                Ok(ranges) => {
-                    let vs = after.visits();
-                    &&& r == Ok(sections::any_approved(vs))
-                    &&& vs.len() == ranges.len() && sections::follows(vs,ranges)
-                    &&& sections::edit_image(before.image(),after.image(),vs,vs.len() as int)
-                },
-            }
-        }),
+        match targets(before.image(),editor::capacity(before),name,policy) {
+            None => r matches Err(e) && after.image() == before.image() && after.visits().len() == 0
+                && editor::prepared(before,name,metadata(before.image(),|f| policy.accepts(f)),Err(e)),
+            Some(ranges) => {
+                let vs = after.visits();
+                &&& r == Ok(sections::any_approved(vs))
+                &&& vs.len() == ranges.len() && sections::follows(vs,ranges)
+                &&& sections::edit_image(before.image(),after.image(),vs,vs.len() as int)
+            },
+        },
 {
     if let Admission::File(open,checked,gate) = after.entry@.0.unwrap() {
         if gate is Err {

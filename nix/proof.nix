@@ -118,10 +118,7 @@ let
     mkdir -p "$out"
     block() { { echo '{'; sed -n "$1" "$reader"; echo '}'; } > "$out/$2.rs"; }
     reader=read/read_ref.rs
-    { echo '{'; sed -n '143,152p' "$reader" | sed '
-      s/range\.\(start\|end\)\.try_into().map_err(|_| ())?/coordinate(range.\1)?/;
-      s/self\.get(start\.\.end)/slice_get(data,start,end)/;
-      s/bytes\.get(\.\.len)/slice_get(bytes,0,len)/'; echo '}'; } > "$out/slice_read_until.rs"
+    { echo '{'; sed -n '143,152p' "$reader" | sed 's/self\.get/data.get/'; echo '}'; } > "$out/slice_read_until.rs"
     reader=read/elf/file.rs
     # Replace generic POD dispatch by its exact ELF64 positioned-read contract.
     { echo '{'; sed -n '595,602p' "$reader" | sed 's/\.read_at::<Self>(0)/.read_header_at(0, state)/'; echo '}'; } > "$out/header_parse.rs"
@@ -247,8 +244,7 @@ let
         echo '{'
         sed -n "$1" "$reader" | sed \
           -e 's/mem::size_of::<T>()/WIDTH/g' \
-          -e 's/WIDTH\.try_into().map_err(|_| ())?/WIDTH as u64/' \
-          -e '/\.try_into()/d; s/\.ok_or(())?$/.ok_or(Error::Malformed)? as u64;/; /\.map_err(|_| ())?;/d' \
+          -e 's/\.ok_or(())/.ok_or(Error::Malformed)/;s/map_err(|_| ())/map_err(|_| Error::Malformed)/' \
           -e 's/\.read_bytes(offset, size)/.read_bytes(offset, size, state)/' \
           -e 's/from_bytes(bytes)/Self::cast_one(bytes)/; s/slice_from_bytes(bytes, count)/Self::cast_slice(bytes, count)/'
         echo '}'

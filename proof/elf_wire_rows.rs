@@ -201,19 +201,6 @@ pub(crate) proof fn name_origin(image: Seq<u8>, shoff: u64, i: int, names_at: u6
     }
 }
 
-fn coordinate(n:u64) -> (r:Result<usize,()>)
-    ensures r == if n <= usize::MAX { Ok(n as usize) } else { Err(()) },
-{
-    if n <= usize::MAX as u64 { Ok(n as usize) } else { Err(()) }
-}
-
-fn slice_get(bytes:&[u8],start:usize,end:usize) -> (r:Option<&[u8]>)
-    ensures r.is_some() == (start <= end <= bytes.len()),
-        r matches Some(s) ==> s@ == bytes@.subrange(start as int,end as int),
-{
-    if start <= end && end <= bytes.len() { Some(&bytes[start..end]) } else { None }
-}
-
 fn read_slice_until(data:&[u8], range:core::ops::Range<u64>, delimiter:u8) -> (r:Result<&[u8],()>)
     requires delimiter == 0,
     ensures match r {

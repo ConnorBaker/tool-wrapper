@@ -221,13 +221,12 @@ finite tree and can leave a partial tree on failure.
   keeps the original input or [cache](../proof/once/index.rs) allocation.
   [Kani](../proof/object_elf.rs) checks equal bytes at distinct offsets.
 
-- **ELF edits.** A [plan](../src/artifact/elf.rs) exists exactly when the
-  declarations are valid, storage suffices and selected regions are isolated.
-  From the first flag check, [progress](../proof/elf_wire_admission.rs)
-  follows from [native replies](io-model.md#artifact-source-offsets). Rejected
-  plans leave the image intact. Every [selected occurrence](../src/artifact/sections.rs)
-  reaches its callback in order with [original bytes](../proof/elf_callbacks.rs).
-  Skipping an empty match or swallowing a write error breaks the proof.
+- **ELF edits.** The original bytes, name, version policy and storage
+  limits determine the [plan](../src/artifact/elf.rs). Under the [I/O assumptions](io-model.md#artifact-source-offsets),
+  [rejection](../proof/elf_wire_admission.rs) returns the first error with
+  no edits. Success visits [all matches](../src/artifact/sections.rs) in order
+  with [original bytes](../proof/elf_callbacks.rs). Skipping an empty match
+  or swallowing a write error breaks the proof.
 
 - **Byte search.** The [pinned loops](../nix/memchr-search.nix) return
   the first matching index or no match. The [proof](../proof/archive_search.rs)

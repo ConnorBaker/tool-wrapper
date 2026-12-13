@@ -2,7 +2,10 @@
 
 use super::elf::{Headers, ObjectRow, Tables};
 #[cfg(verus_keep_ghost)]
-use super::metadata_cache::history::ReadFailure;
+use super::{
+    elf::{TableValues, values},
+    metadata_cache::history::ReadFailure,
+};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -114,7 +117,7 @@ pub(super) open spec fn admission<'a, S: Start<'a>>(start: S)
     requires start.ready(old(state)), old(state).calls() == Seq::empty(), old(state).terminal() is None,
         old(visit)@ is None,
     ensures start.ready(final(state)), final(visit)@ == policy_visit(start,final(state).calls(),final(state).terminal()),
-        refines(admission(start).0, map_ok(r, |t| table_values(t)),
+        refines(admission(start).0, values(r),
         final(state).calls(), final(state).terminal(), |e| S::Observed::read_failure(e)),
 ))]
 pub(super) fn admit<'a, S: Start<'a>>(
@@ -259,7 +262,7 @@ macro_rules! table_steps {
     (@spec $calls:ident; $value:ident = $s:ident$(.$method:ident)?($($arg:tt)*) / $declared:expr; $($next:tt)*) => {
         verus_proof_expr!({ let $value = $declared; table_steps!(@spec $calls; $($next)*) })
     };
-    (@spec $calls:ident; result($headers:expr, $rows:expr, $names:expr)) => { verus_proof_expr!((Ok(($headers,$rows,$names)), $calls)) };
+    (@spec $calls:ident; result($headers:expr, $rows:expr, $names:expr)) => { verus_proof_expr!((Ok(TableValues { headers:$headers, rows:$rows, names:$names }), $calls)) };
     (@exec $state:ident; reject($guard:expr, $exec:expr, $err:expr); $($next:tt)*) => {{
         if $guard { return Err($exec); }
         table_steps!(@exec $state; $($next)*)
@@ -285,11 +288,6 @@ verus! {
 pub(super) type Request = (u64, u64);
 pub(super) type Terminal = Option<(Request, Option<ReadFailure>)>;
 pub(super) type Observation<T, E> = (Result<T, E>, Seq<Request>);
-pub(super) type TableValues<R> = (Headers,Seq<R>,Seq<u8>);
-
-pub(super) open spec fn table_values<R>(table: Tables<'_,R>) -> TableValues<R> {
-    (table.headers, table.rows@, table.names@)
-}
 
 pub(super) open spec fn map_ok<T,U,E>(result: Result<T,E>, map: spec_fn(T) -> U) -> Result<U,E> {
     match result { Ok(value) => Ok(map(value)), Err(e) => Err(e) }
@@ -359,7 +357,7 @@ pub(super) open spec fn inspection<'a, S: Source<'a>>(
     old(state).calls() == seq![(0u64,64u64)],
     ensures source.ready(final(state)),
         final(state).terminal() is Some ==> old(state).calls().len() < final(state).calls().len(),
-        refines(inspection(source,header,old(state).calls()),map_ok(r, |t| table_values(t)),final(state).calls(),final(state).terminal(),|e| S::read_failure(e)),
+        refines(inspection(source,header,old(state).calls()),values(r),final(state).calls(),final(state).terminal(),|e| S::read_failure(e)),
 ))]
 pub(super) fn tables<'a, S: Source<'a>>(
     source: &S,
