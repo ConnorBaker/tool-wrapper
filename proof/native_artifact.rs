@@ -7,8 +7,8 @@ use crate::elf_exact_read::{self as read, Reader as _};
 use crate::file_bytes::{positioned_write, range_end, within, write_at};
 use crate::rewrite;
 use crate::staged::{OpenFile, same_descriptor};
-use crate::transfers::History as _;
 use crate::transfers::libc::EINTR;
+use crate::transfers::{History as _, advancing};
 use vstd::prelude::*;
 
 macro_rules! native {
@@ -401,21 +401,24 @@ pub(crate) enum Artifact<'a,K:Kernel,A:read::Allocator> {
 }
 
 
+spec fn read_status(result:Result<(),Error>) -> Result<(),read::Error> {
+    match result {
+        Ok(()) => Ok(()), Err(Error::Os(e)) => Err(read::Error::Os(e)),
+        _ => Err(read::Error::UnexpectedEof),
+    }
+}
+
 // A read into caller storage preserves every acknowledged byte even if
 // a later read fails. The terminal errno or zero count selects the error.
 pub(crate) closed spec fn read_attempt<K:Kernel>(before:K, after:K, offset:u64, bytes:Seq<u8>,
     result:Result<(),Error>) -> bool {
     let prior = pread::Scoped(before).calls();
     let calls = pread::Scoped(after).calls();
-    let raw = match result {
-        Ok(()) => Ok(()), Err(Error::Os(e)) => Err(read::Error::Os(e)),
-        _ => Err(read::Error::UnexpectedEof),
-    };
     &&& pread::Scoped(after).follows(&pread::Scoped(before))
     &&& before.read_frame() == after.read_frame()
     &&& prior.is_prefix_of(calls)
     &&& result matches Err(e) ==> e is Os || e == Error::UnexpectedEof
-    &&& read::ended(offset as int,offset+bytes.len(),prior.len(),calls,raw)
+    &&& read::ended(offset as int,offset+bytes.len(),prior.len(),calls,read_status(result))
     &&& result is Err ==> read::error_prefix(offset as int,offset+bytes.len(),prior.len(),calls,before.bytes(),bytes)
 }
 
@@ -428,6 +431,67 @@ pub(crate) closed spec fn write_attempt<K:Kernel>(before:K, after:K, offset:u64,
             && checked.control() == after.control()
             && checked.flags() == after.flags() && pread::Kernel::calls(&checked) == pread::Kernel::calls(&after)
             && pread::Kernel::errno_reads(&checked) == pread::Kernel::errno_reads(&after) && result == write_result(raw)
+}
+
+// Conditions on individual replies, including when there were no calls.
+// No result, logical operation or number of transfers is assumed.
+pub(crate) open spec fn readable<K:Kernel>(a:K,b:K) -> bool {
+    advancing(pread::Kernel::calls(&a).len(),pread::Kernel::calls(&b))
+}
+
+pub(crate) open spec fn writable<K:Kernel>(a:K,b:K) -> bool {
+    &&& advancing(pwrite::Kernel::calls(&a).len(),pwrite::Kernel::calls(&b))
+    &&& forall|i:int| a.control().len() <= i < b.control().len() ==>
+        match #[trigger] b.control()[i] {
+            Control::Flags(_,_,reply) => reply matches Ok(bits) && bits & APPEND == 0,
+            Control::Resize(_,_,reply) => reply is Ok || reply == Err(Error::Os(EINTR)),
+            _ => true,
+        }
+}
+
+pub(crate) open spec fn reserved<A:read::Allocator>(a:A,b:A) -> bool {
+    forall|i:int| a.reservations().len() <= i < b.reservations().len() ==>
+        (#[trigger] b.reservations()[i]).1 is Some
+}
+
+pub(crate) broadcast proof fn read_progress<K:Kernel>(a:K,b:K,at:u64,bytes:Seq<u8>,r:Result<(),Error>)
+    requires #[trigger] read_attempt(a,b,at,bytes,r), readable(a,b),
+    ensures r is Ok,
+{
+    pread::progress(&pread::Scoped(a),&pread::Scoped(b),at as int,at+bytes.len(),read_status(r));
+}
+
+pub(crate) broadcast proof fn mode_progress<K:Kernel>(a:K,b:K,r:Result<(),Error>)
+    requires #[trigger] flag_event(a,b,r), writable(a,b),
+    ensures r is Ok,
+{
+    assert(b.control().last() == b.control()[a.control().len() as int]);
+}
+
+pub(crate) broadcast proof fn write_progress<K:Kernel>(a:K,b:K,at:u64,bytes:Seq<u8>,r:Result<(),Error>)
+    requires #[trigger] write_attempt(a,b,at,bytes,r), writable(a,b),
+    ensures r is Ok,
+{
+    if r is Err && flag_event(a,b,r) {
+        mode_progress(a,b,r);
+    } else {
+        let (checked,raw) = choose|checked:K,raw:Result<(),write::Error>|
+            #[trigger] pwrite::writing(&pwrite::Scoped(checked),&pwrite::Scoped(b),at,bytes,raw) &&
+            flag_event(a,checked,Ok(())) && r == write_result(raw);
+        pwrite::progress(&pwrite::Scoped(checked),&pwrite::Scoped(b),at,bytes,raw);
+    }
+}
+
+proof fn snapshot_progress<K:Kernel,A:read::Allocator>(a:&Backing<K,A>,b:&Backing<K,A>,
+    at:u64,n:u64,r:Result<Vec<u8>,read::Error>)
+    requires read::exact_effect((pread::Scoped(a.kernel),a.allocator),(pread::Scoped(b.kernel),b.allocator),(at,n),r),
+        n <= usize::MAX, readable(a.kernel,b.kernel), reserved(a.allocator,b.allocator),
+    ensures r is Ok,
+{
+    if let Err(e) = r {
+        assert(b.allocator.reservations().last() == b.allocator.reservations()[a.allocator.reservations().len() as int]);
+        pread::progress(&pread::Scoped(a.kernel),&pread::Scoped(b.kernel),at as int,at+n,Err(e));
+    }
 }
 
 spec fn retries(calls:Seq<Control>, from:int, fd:u32, size:i64) -> bool {
@@ -466,6 +530,8 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
                 #[trigger] read::exact_effect((pread::Scoped(old(self).kernel),old(self).allocator),
                     (pread::Scoped(final(self).kernel),final(self).allocator),(offset,count),exact_result)
                 && r == read_result(exact_result),
+            count <= usize::MAX && readable(old(self).kernel,final(self).kernel) &&
+                reserved(old(self).allocator,final(self).allocator) ==> r is Ok,
             r matches Ok(bytes) ==> bytes@ == old(self).kernel.bytes().subrange(offset as int,offset+count),
     {
         let mut reader = pread::Scoped(self.kernel);
@@ -474,7 +540,12 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         self.kernel = reader.0;
         proof { old(self).kernel.live(); self.kernel.live(); }
         let projected = result.map_err(transfer);
-        proof { assert(projected == read_result(result)); }
+        proof {
+            assert(projected == read_result(result));
+            if count <= usize::MAX && readable(old(self).kernel,self.kernel) && reserved(old(self).allocator,self.allocator) {
+                snapshot_progress(old(self),self,offset,count,result);
+            }
+        }
         projected
     }
 
@@ -489,6 +560,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
             final(into).len() == old(into).len(), final(self).allocator == old(self).allocator,
             old(self).kernel.read_frame() == final(self).kernel.read_frame(),
             read_attempt(old(self).kernel,final(self).kernel,offset,final(into)@,r),
+            readable(old(self).kernel,final(self).kernel) ==> r is Ok,
             r is Ok ==> final(into)@ == old(self).kernel.bytes().subrange(offset as int,offset+old(into).len()),
             r matches Err(e) ==> e is Os || e == Error::UnexpectedEof,
     {
@@ -497,6 +569,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         let result = read::exact(&mut reader, into, offset);
         self.kernel = reader.0;
         proof { old(self).kernel.live(); self.kernel.live(); }
+        broadcast use read_progress;
         result.map_err(transfer)
     }
 
@@ -650,6 +723,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         decreases end.operations@.len(),
     {
         &&& retains(&self.kernel,&end.kernel)
+        &&& self.allocator.reservations().is_prefix_of(end.allocator.reservations())
         &&& exists|prev: Self| #[trigger] prev.observes(end,end.operations@.last()) &&
             end.operations@ == prev.operations@.push(end.operations@.last()) &&
             (prev == *self || self.history(&prev))
@@ -666,6 +740,43 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         assert forall|start:&Self| start == self || rewrite::Backing::witnessed(start,self)
             implies #[trigger] rewrite::Backing::witnessed(start,end) by {
             assert(self.observes(end,end.operations@.last()));
+        }
+    }
+
+    // A refusal at any stage ends the rewrite. Its last operation must
+    // therefore account for any failure independent of the editor.
+    proof fn last_progress(&self,end:&Self)
+        requires self.history(end), readable(self.kernel,end.kernel), writable(self.kernel,end.kernel),
+            reserved(self.allocator,end.allocator),
+        ensures match end.operations@.last() {
+            rewrite::Operation::Read(n,r) => n <= usize::MAX ==> r is Ok,
+            rewrite::Operation::Resize(n,r) => n <= i64::MAX ==> r is Ok,
+            rewrite::Operation::Write(_,_,r) => r is Ok,
+        },
+    {
+        let op = end.operations@.last();
+        let prev = choose|prev:Self| #[trigger] prev.observes(end,op) &&
+            (prev == *self || self.history(&prev));
+        assert(writable(prev.kernel,end.kernel));
+        match op {
+            rewrite::Operation::Read(n,r) if n <= usize::MAX => {
+                let raw = choose|raw:Result<Vec<u8>,read::Error>|
+                    #[trigger] read::exact_effect((pread::Scoped(prev.kernel),prev.allocator),
+                        (pread::Scoped(end.kernel),end.allocator),(0,n),raw) &&
+                    r == match read_result(raw) { Ok(_) => Ok(()), Err(e) => Err(e) };
+                snapshot_progress(&prev,end,0,n,raw);
+            },
+            rewrite::Operation::Resize(n,r) if n <= i64::MAX => {
+                if r is Err && flag_event(prev.kernel,end.kernel,r) {
+                    mode_progress(prev.kernel,end.kernel,r);
+                } else {
+                    let checked = choose|k:K| flag_event(prev.kernel,k,Ok(())) &&
+                        #[trigger] truncate_effect(k,end.kernel,n,r);
+                    assert(end.kernel.control().last() == end.kernel.control()[end.kernel.control().len()-1]);
+                }
+            },
+            rewrite::Operation::Write(at,bytes,r) => write_progress(prev.kernel,end.kernel,at,bytes,r),
+            _ => (),
         }
     }
 
@@ -693,6 +804,38 @@ pub(crate) closed spec fn rewritten<K:Kernel,A:read::Allocator,C:FnOnce(&[u8])->
                 rewrite::finished(edit,actual,initial,size,before.kernel.bytes(),after.kernel.bytes(),
                     before.kernel.buffered(),after.operations@.skip(before.operations@.len() as int),r),
         }
+}
+
+pub(crate) proof fn rewrite_progress<K:Kernel,A:read::Allocator,C:FnOnce(&[u8])->rewrite::Decision<Error>>(
+    a:&Backing<K,A>, b:&Backing<K,A>, initial:u64, size:u64, edit:C,
+    actual:rewrite::Actual<Error>, r:Result<(),Error>,
+)
+    requires rewritten(a,b,initial,size,edit,actual,r), initial == a.kernel.bytes().len(), initial <= usize::MAX,
+        readable(a.kernel,b.kernel), writable(a.kernel,b.kernel), reserved(a.allocator,b.allocator),
+        actual matches Some((_,Ok(Some(bytes)))) ==> bytes@.len() <= i64::MAX,
+    ensures actual matches Some((input,reply)) && input == a.kernel.bytes() && rewrite::returned(edit,input,reply)
+        && match reply {
+            Ok(Some(bytes)) => r is Ok && b.kernel.bytes() == bytes@ && size == bytes.len(),
+            Ok(None) => r is Ok && b.kernel.bytes() == input && size == initial,
+            Err(e) => r == Err(e) && b.kernel.bytes() == input && size == initial,
+        },
+{
+    let ops = b.operations@.skip(a.operations@.len() as int);
+    let (checked,gate) = choose|checked:Backing<K,A>,gate:Result<(),Error>|
+        #[trigger] flag_event(a.kernel,checked.kernel,gate) &&
+        checked.operations == a.operations && checked.allocator == a.allocator &&
+        match gate {
+            Err(e) => *b == checked,
+            Ok(()) => rewrite::Backing::witnessed(&checked,b) &&
+                rewrite::finished(edit,actual,initial,size,a.kernel.bytes(),b.kernel.bytes(),a.kernel.buffered(),ops,r),
+        };
+    if gate is Err { mode_progress(a.kernel,b.kernel,gate); }
+    checked.last_progress(b);
+    assert(a.kernel.bytes().take(initial as int) =~= a.kernel.bytes());
+    assert(b.operations@.last() == ops[ops.len()-1]);
+    if let Some((_,Ok(Some(bytes)))) = actual {
+        assert(b.kernel.bytes() =~= bytes@);
+    }
 }
 
 impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
@@ -762,7 +905,8 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
                     (Self::File(before),Self::File(after)) => before.file.allocator == after.file.allocator &&
                         before.file.operations == after.file.operations &&
                         retains(&before.file.kernel,&after.file.kernel) &&
-                        read_attempt(before.file.kernel,after.file.kernel,offset,final(into)@,r),
+                        read_attempt(before.file.kernel,after.file.kernel,offset,final(into)@,r) &&
+                        (readable(before.file.kernel,after.file.kernel) ==> r is Ok),
                     _ => true,
                 }
             } else { r == Err(Error::Outside) && final(into)@ == old(into)@ && *final(self) == *old(self) },
@@ -786,11 +930,12 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
                     (Self::File(before),Self::File(after)) => before.file.allocator == after.file.allocator &&
                         before.file.operations == after.file.operations &&
                         retains(&before.file.kernel,&after.file.kernel) &&
-                        write_attempt(before.file.kernel,after.file.kernel,offset,bytes@,r),
+                        write_attempt(before.file.kernel,after.file.kernel,offset,bytes@,r) &&
+                        (writable(before.file.kernel,after.file.kernel) ==> r is Ok),
                     _ => true,
                 }
             },
-    { native!("write") }
+    { broadcast use write_progress; native!("write") }
 
     pub(crate) fn rewrite<C: FnOnce(&[u8]) -> rewrite::Decision<Error>>(
         &mut self, edit:C, actual:&mut Ghost<rewrite::Actual<Error>>,

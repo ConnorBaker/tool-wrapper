@@ -170,6 +170,7 @@ verus! {
     pub(super) open spec fn through<A:ArchiveWrites>(begin:&A, end:&A, at:u64, thin:bool, value:Seq<u8>) -> bool
         decreases at,
     {
+        &&& keeps(begin,end)
         &&& end.fault() is None
         &&& if at == 8 { begin.read_step(end,0,8,Ok(())) }
         else { exists|prev:&A,pos:u64| pos < at && #[trigger] member(prev,end,pos,Some(at),thin,value)
@@ -178,7 +179,8 @@ verus! {
 
     pub(super) open spec fn scanned<A:ArchiveWrites>(begin:&A, end:&A, regular:Seq<u8>, thin:Seq<u8>, value:Seq<u8>) -> bool {
         let magic = begin.bytes().take(8);
-        if begin.bytes().len() < 8 { begin == end }
+        &&& keeps(begin,end)
+        &&& if begin.bytes().len() < 8 { begin == end }
         else {
             ||| (status(end) is Err || (magic != regular && magic != thin)) && begin.read_step(end,0,8,status(end))
             ||| (magic == regular || magic == thin) && exists|prev:&A,at:u64,external:bool|
@@ -190,7 +192,8 @@ verus! {
     pub(super) open spec fn edits<A:ArchiveWrites>(begin:&A, end:&A) -> bool
         decreases end.writes().len(),
     {
-        if end.writes().len() == 0 { begin == end }
+        &&& keeps(begin,end)
+        &&& if end.writes().len() == 0 { begin == end }
         else {
             let op = end.writes().last();
             exists|prev:&A| #[trigger] prev.write_step(end,op.0,op.1,op.2)
@@ -243,7 +246,6 @@ proof_trait! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).ready(), old(io).fault() is None, old(io).bytes().len() == limit, old(io).reserves().len() == 0,
     ensures scanned(old(io),final(io),regular@,thin_magic@,value@),
-        keeps(old(io),final(io)),
         unchanged(old(io),final(io)), allocation_phase(final(io).reserves(),match r { Ok(_) => Ok(()), Err(e) => Err(e) }),
         planned(plan(old(io).bytes(),limit,regular@,thin_magic@,value@),final(io).fault(),A::invalid(),r),
         plan(old(io).bytes(),limit,regular@,thin_magic@,value@) matches Some(edits)
@@ -275,7 +277,7 @@ fn collect<A: ArchiveInput>(
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant 8 <= at <= limit, io.ready(), io.bytes().len() == limit, io.fault() is None, unchanged(io,old(io)),
             thin == (old(io).bytes().take(8) != regular@), thin ==> old(io).bytes().take(8) == thin_magic@,
-            through(old(io),io,at,thin,value@), keeps(old(io),io),
+            through(old(io),io,at,thin,value@),
             wanted == plan(old(io).bytes(),limit,regular@,thin_magic@,value@),
             wanted == layout::prepend(offsets@,members(io.bytes(),at,limit,thin,value@)),
             separated(offsets@), reserved(io.reserves(),offsets@.len()),
@@ -383,7 +385,7 @@ pub(super) fn normalize<A: ArchiveInput>(
     proof_decl! { let ghost scan = *io; }
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant io.ready(), io.descriptor() == old(io).descriptor(), io.fault() is None, separated(offsets@),
-            scanned(old(io),&scan,regular@,thin@,value@), edits(&scan,io), keeps(old(io),io),
+            scanned(old(io),&scan,regular@,thin@,value@), edits(&scan,io),
             plan(old(io).bytes(),limit,regular@,thin@,value@) == Some(offsets@), io.bytes().len() == limit,
             io.buffered() == old(io).buffered(), io.memory() == old(io).memory(),
             valid(offsets@,limit), old(io).bytes().len() == limit, reserved(io.reserves(),offsets@.len()),

@@ -56,6 +56,16 @@ struct Archive<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator> {
 }
 
 impl<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator> Archive<'a,K,R,A> {
+    spec fn available(&self,end:&Self) -> bool {
+        &&& forall|i:int| self.allocation.calls().len() <= i < end.allocation.calls().len()
+            ==> (#[trigger] end.allocation.calls()[i]).2 is Ok
+        &&& match (&self.output,&end.output) {
+            (Artifact::File(a),Artifact::File(b)) => artifact::readable(a.file.kernel,b.file.kernel) &&
+                artifact::writable(a.file.kernel,b.file.kernel),
+            _ => true,
+        }
+    }
+
     spec fn gate(&self, end:&Self, r:ArchiveResult<A,()>) -> bool {
         &&& self.frame(end) && self.allocation == end.allocation
         &&& self.bytes() == end.bytes() && self.writes() == end.writes() && self.fault() == end.fault()
@@ -213,12 +223,55 @@ spec fn zeros() -> Seq<u8> {
     Seq::new(24, |i:int| if i == 0 || i == 12 || i == 18 { b'0' } else { b' ' })
 }
 
+// A native failure ends the scan at a read or the edit phase at a write.
+// Earlier observations, including failures before this call, are irrelevant.
+broadcast proof fn progress<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator>(
+    begin:&Archive<'a,K,R,A>,checked:&Archive<'a,K,R,A>,end:&Archive<'a,K,R,A>,
+)
+    requires begin.fault() is None, begin.reserves().len() == 0, begin.available(end), #[trigger] begin.gate(checked,Ok(())),
+        #[trigger] metadata::effects(checked,end,MAGIC@,THIN_MAGIC@,zeros()),
+    ensures if end.writes().len() == 0 { end.fault() is None }
+        else { end.writes().last().2 is Ok },
+{
+    broadcast use artifact::read_progress, artifact::write_progress;
+    let scan = choose|scan:&Archive<'a,K,R,A>| #[trigger] metadata::scanned(checked,scan,MAGIC@,THIN_MAGIC@,zeros()) &&
+        metadata::edits(scan,end);
+    assert(begin.frame(scan));
+    if end.writes().len() > 0 {
+        let op = end.writes().last();
+        let prev = choose|prev:&Archive<'a,K,R,A>| #[trigger] prev.write_step(end,op.0,op.1,op.2) &&
+            metadata::edits(scan,prev);
+        assert(begin.frame(prev));
+        assert(prev.available(end));
+    } else if end.fault() is Some {
+        if end.allocation.calls().len() > 0 {
+            assert(end.allocation.calls()[end.allocation.calls().len()-1].2 is Ok);
+        }
+        assert(scan == end);
+        let r = metadata::status(end);
+        if checked.read_step(end,0,8,r) {
+            assert(checked.available(end));
+        } else {
+            let (prev,at,thin) = choose|prev:&Archive<'a,K,R,A>,at:u64,thin:bool|
+                #[trigger] metadata::through(checked,prev,at,thin,zeros()) &&
+                metadata::member(prev,end,at,None,thin,zeros());
+            assert(begin.frame(prev));
+            assert(prev.read_step(end,at,header::LENGTH as nat,r));
+            assert(prev.available(end));
+        }
+    }
+}
+
 fn normalize<K:Kernel,R:ReadAllocator,A:OffsetAllocator>(output:&mut Archive<'_,K,R,A>) -> (r:ArchiveResult<A,()>)
     requires old(output).ready(), old(output).fault() is None, old(output).writes().len() == 0,
         old(output).reserves().len() == 0,
     ensures old(output).bytes().len() <= u64::MAX, final(output).bytes().len() == old(output).bytes().len(),
         old(output).frame(final(output)), final(output).ready(), final(output).descriptor() == old(output).descriptor(),
         r matches Err(Error::Native(_)) ==> !old(output).memory(),
+        old(output).available(final(output)) ==> r ==
+            if metadata::plan(old(output).bytes(),old(output).bytes().len() as u64,MAGIC@,THIN_MAGIC@,zeros()) is Some {
+                Ok(())
+            } else { Err(Error::Malformed) },
         r == Err(Error::Malformed) ==> final(output).fault() is None &&
             metadata::plan(old(output).bytes(),old(output).bytes().len() as u64,MAGIC@,THIN_MAGIC@,zeros()) is None,
         r matches Err(Error::Reserve(e)) ==> final(output).reserves().len() > 0 &&
@@ -240,6 +293,11 @@ fn normalize<K:Kernel,R:ReadAllocator,A:OffsetAllocator>(output:&mut Archive<'_,
                 old(output).buffered(),old(output).memory(),Error::Malformed,r)
                 && (r is Ok ==> metadata::plan(final(output).bytes(),old(output).bytes().len() as u64,
                     MAGIC@,THIN_MAGIC@,zeros()) == Some(Seq::empty()))),
-{ native!("public") }
+{
+    broadcast use artifact::mode_progress, progress;
+    let result = native!("public");
+    proof { if let Ok(unit) = result { assert(unit == ()); } }
+    result
+}
 
 }

@@ -112,6 +112,19 @@ pub(crate) closed spec fn writing<K:Kernel>(before:&Scoped<K>, after:&Scoped<K>,
     super::completed(before,after,offset,bytes,r)
 }
 
+pub(crate) proof fn progress<K:Kernel>(before:&Scoped<K>,after:&Scoped<K>,start:u64,bytes:Seq<u8>,r:Result<(),Error>)
+    requires writing(before,after,start,bytes,r), transfers::advancing(before.0.calls().len(),after.0.calls()),
+    ensures r is Ok,
+{
+    if r is Err {
+        reveal_with_fuel(transfers::cursor,2);
+        let last = after.0.calls().last();
+        assert(after.0.calls().len() > before.0.calls().len());
+        assert(transfers::admitted(last,before.slot() as int,|s:Seq<u8>| s.len()));
+        assert(after.calls().last() == call(last));
+    }
+}
+
 pub(crate) fn write_file<K:Kernel>(k:K, bytes:&[u8], offset:u64) -> (r: (Result<(),Error>, Scoped<K>))
     requires offset + bytes.len() <= u64::MAX, offset + bytes.len() <= k.bytes().len(),
     ensures writing(&Scoped(k),&r.1,offset,bytes@,r.0), r.1.follows(&Scoped(k)),

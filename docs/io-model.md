@@ -150,9 +150,15 @@ For a given byte image, a checked range selects the same bytes on a borrowed
 slice and a stable file. [Exact reads](../proof/elf_exact_read.rs) and
 [writes](../proof/artifact_exact_write.rs) advance on positive transfers and
 retry an interruption at the same offset. Zero progress with bytes left means
-unexpected EOF or `WriteZero`. A failed read discards the buffer. A buffered
-write can leave an acknowledged prefix. Direct I/O can also damage bytes in
-the final attempted interval.
+unexpected EOF or `WriteZero`. A failed owned read returns no buffer.
+An internal read into borrowed storage can leave a prefix. A failed buffered
+write can change a prefix. Direct I/O can damage the final attempted interval.
+
+For progress, assume requests fit the address space, allocation succeeds
+and each transfer advances after finitely many interruptions. Flag checks
+must succeed with append clear. Any requested resize must fit a signed file
+offset and succeed after finitely many interruptions. These conditions apply
+only to attempts in the current call.
 
 A [rewrite](../src/artifact/rewrite.rs) takes a complete snapshot before
 calling the byte editor. A slice replacement must fit exactly. A file

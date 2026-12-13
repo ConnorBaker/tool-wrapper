@@ -27,6 +27,12 @@ impl<B> Raw<B> {
     }
 }
 
+// Only constrain replies to this request. The implementation must establish
+// which calls are necessary, including whether any are needed at all.
+pub(crate) open spec fn advancing<B>(prior:nat, trace:Seq<Raw<B>>) -> bool {
+    forall|i:int| prior <= i < trace.len() ==> (#[trigger] trace[i]).interrupted() || trace[i].raw > 0
+}
+
 // A transfer extends the physical history as well as the projected cursor.
 // Each appended native attempt uses this slot and samples errno exactly on -1.
 pub(crate) trait History: Sized {

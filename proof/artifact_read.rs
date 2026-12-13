@@ -46,6 +46,8 @@ impl<K:Kernel,A:Allocator> Artifact<'_,K,A> {
                         &&& *final(allocator) == *old(allocator)
                         &&& before.size == after.size && before.file.operations == after.file.operations
                         &&& artifact::retains(&before.file.kernel,&after.file.kernel)
+                        &&& count <= usize::MAX && artifact::readable(before.file.kernel,after.file.kernel) &&
+                            artifact::reserved(before.file.allocator,after.file.allocator) ==> r is Ok
                         &&& exists|raw:Result<Vec<u8>,exact::Error>|
                             #[trigger] exact::exact_effect((Scoped(before.file.kernel),before.file.allocator),
                                 (Scoped(after.file.kernel),after.file.allocator),(offset,count),raw)
@@ -74,6 +76,7 @@ fn is_elf<K:Kernel,A:Allocator>(output:&mut Artifact<'_,K,A>) -> (r:Result<bool,
                     let status = match r { Ok(_) => Ok(()), Err(e) => Err(e) };
                     &&& before.file.allocator == after.file.allocator && before.file.operations == after.file.operations
                     &&& artifact::retains(&before.file.kernel,&after.file.kernel)
+                    &&& artifact::readable(before.file.kernel,after.file.kernel) ==> r is Ok
                     &&& exists|prefix:Seq<u8>| #[trigger] prefix.len() == 4 && (r is Ok ==> prefix == old(output).image().take(4))
                         && artifact::read_attempt(before.file.kernel,after.file.kernel,0,prefix,status)
                 },

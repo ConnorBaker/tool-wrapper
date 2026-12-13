@@ -92,7 +92,8 @@ fn contains_store_hash_candidate<K:Kernel,A:Allocator>(output:&mut Artifact<'_,K
         match (*old(output), *final(output)) {
             (Artifact::Bytes(before), Artifact::Bytes(after)) => before == after && r is Ok,
             (Artifact::File(before), Artifact::File(after)) =>
-                before.size == after.size && scanned(&before.file,&after.file,before.size,r),
+                before.size == after.size && scanned(&before.file,&after.file,before.size,r) &&
+                    (artifact::readable(before.file.kernel,after.file.kernel) ==> r is Ok),
             _ => false,
         },
 {
@@ -104,6 +105,12 @@ fn contains_store_hash_candidate<K:Kernel,A:Allocator>(output:&mut Artifact<'_,K
             if result is Ok {
                 successful_blocks(before.file.kernel,after.file.kernel,reads,before.size);
                 positioned::successful_image(before.file.image(),reads,before.size,result);
+            } else if artifact::readable(before.file.kernel,after.file.kernel) {
+                broadcast use artifact::read_progress;
+                let prev = choose|prev:K| #[trigger] block_refines(prev,after.file.kernel,reads.last()) &&
+                    history(before.file.kernel,prev,reads.drop_last());
+                assert(artifact::readable(prev,after.file.kernel));
+                assert(reads.last().reply is Ok);
             }
         }
     }

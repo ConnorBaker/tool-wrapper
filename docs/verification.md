@@ -124,11 +124,10 @@ hooks must preserve any binding the application relies on.
 
 ### Inputs and response files
 
-- **Paths.** [Directory alias selection](../proof/public_files.rs) uses
-  one [environment snapshot](../proof/public_values_environment.rs)
-  for configured rules. Invalid configuration skips cwd and metadata lookup.
-  The device and inode of an absolute candidate must match `.`. Two
-  native lookups cannot count as one observation.
+- **Paths.** [Directory alias selection](../proof/public_files.rs) takes
+  a map and checks the candidate's device and inode against `.`. The
+  configured caller reads one [environment snapshot](../proof/public_values_environment.rs).
+  A parse error skips cwd and metadata lookup. Two lookups cannot count as one.
 
 - **Reads.** [Open](../proof/response_open.rs) returns the version from
   the new descriptor. Swapping device and inode breaks the proof.
@@ -152,9 +151,10 @@ hooks must preserve any binding the application relies on.
 
 - **Replay.** Every GNU walk has a finite [reference expansion](../proof/gnu_expansion.rs).
   Callbacks give a prefix of each matching expansion and all words on
-  completion. A break cannot imply completion. [Child replay](../proof/response_walker.rs)
-  checks unchanged reads against the same occurrence's descriptor and bytes.
-  A staged occurrence uses its retained file. [GNU](../nix/tests/response.py)
+  completion. [Child replay](../proof/response_walker.rs) after a rewrite
+  requires direct exec without shell fallback. Unchanged includes must reopen
+  the same file with stable bytes. Staged includes use the retained slot.
+  [GNU](../nix/tests/response.py)
   and [Clang](../nix/tests/clang_config.py) fixtures cover concrete invocations.
 
 - **Failure reports.** [Input errors](../src/files/read_error.rs) and
@@ -211,12 +211,12 @@ finite tree and can leave a partial tree on failure.
 
 ### Artifact layout and byte transforms
 
-- **Files and slices.** [Artifact I/O](../proof/native_artifact.rs) rejects
-  append mode and checks reads, writes and whole-file rewrites against the
-  admitted size. A failed snapshot cannot call the editor. A later failure
-  may leave a resize in place. A failed buffered write can leave a changed
-  prefix. [Kani](../proof/positioned_io.rs) checks signed offsets and short
-  transfers.
+- **Files and slices.** Under the [transfer conditions](io-model.md#artifact-source-offsets),
+  [reads](../proof/artifact_read.rs) and [writes](../proof/native_artifact.rs)
+  must implement the requested range. A file rewrite must apply the editor's
+  decision. Allowing zero progress or swallowing an editor error fails.
+  A failed snapshot skips the editor. A later failure can leave a resize or
+  a partial write. [Kani](../proof/positioned_io.rs) checks signed offsets.
 
 - **ELF.** The [pinned `object` reader](../proof/elf_wire_admission.rs)
   supplies little-endian ELF64 rows. [Admission](../src/artifact/table_driver.rs)
@@ -228,11 +228,11 @@ finite tree and can leave a partial tree on failure.
 
 - **Archives.** [Physical headers](../proof/archive_api.rs) stop at a break.
   [Thin visits](../proof/archive_thin_api.rs) validate layout first and
-  visit distinct raw name fields in first occurrence order. Returning an
-  equal slice from the wrong location fails. A nested member offset gets
-  a syntax check only. [Metadata normalization](../proof/archive_metadata.rs)
-  scans before patching. [Idempotence](../proof/archive_normal_form.rs)
-  applies after success.
+  visit distinct raw name fields in first occurrence order. Nested offsets
+  get a syntax check only. With successful I/O and allocation,
+  [normalization](../proof/archive_metadata.rs) must implement the plan or
+  report malformed input exactly when no plan exists. A second pass
+  [needs no writes](../proof/archive_normal_form.rs).
 
 - **Byte operations.** [Splices](../src/byte_edits.rs) preserve untouched
   gaps, [quoting](../src/quoting.rs) preserves escape order, and
@@ -264,6 +264,8 @@ exercises failed copy, sync and exchange.
 
 ### Open connections
 
+- Carry [name offsets](../proof/archive_api.rs) from one dispatch through
+  the full [thin visitor](../src/archive/thin.rs), which tracks byte values.
 - Connect the remaining source projections and build configuration to the
   shipped instructions. The image check covers startup and selected runtime
   calls. It does not prove the compiled Rust body or CPU helper semantics.
@@ -282,7 +284,8 @@ These assumptions limit what either run establishes.
 - **Runtime and CPU.** The loader, compiler, stack and TLS layout, live
   buffers, pointer provenance, allocation, atomics and instruction effects
   remain trusted. The [archive search](../proof/archive_search.rs) also
-  depends on accurate feature detection. CPU initialization must return
+  needs accurate feature detection, same-cell loads and function-pointer
+  round trips. CPU initialization must return
   without changing the saved invocation or inherited process state.
 
 - **Filesystem.** Keep file bytes, lengths and flags stable outside the
@@ -298,9 +301,10 @@ These assumptions limit what either run establishes.
   independent changes to the inherited state. Returning callback proofs do
   not cover arbitrary panic or abort.
 
-- **Dependencies.** The checks cover pinned branches under their primitive
-  contracts. Review changed source, configuration and ABI when a pin moves.
-  The [manifest](../nix/rust-sources.sha256) pins the shared Rust sources.
+- **Dependencies.** [ELF views](../proof/elf_wire_tables.rs) require typed
+  borrows to preserve initialized bytes and their origin. [Deduplication](../proof/archive_hash_provider.rs)
+  needs equal hashes for equal seeded inputs. Review changed source,
+  configuration and ABI when [pins](../nix/rust-sources.sha256) move.
   Installation assumes shell expansion, utility behavior outside the
   model, stable bindings and atomic exchange.
 

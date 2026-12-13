@@ -54,6 +54,24 @@ pub(crate) open spec fn project(fd: i32, trace: Seq<Call>) -> Seq<exact::Call> {
 }
 pub(crate) struct Scoped<K: Kernel>(pub(crate) K);
 
+pub(crate) proof fn progress<K:Kernel>(before:&Scoped<K>,after:&Scoped<K>,start:int,end:int,r:Result<(),exact::Error>)
+    requires after.follows(before), exact::ended(start,end,before.calls().len(),after.calls(),r),
+        transfers::advancing(before.0.calls().len(),after.0.calls()),
+    ensures r is Ok,
+{
+    if r is Err {
+        reveal_with_fuel(transfers::cursor,2);
+        let trace = after.0.calls();
+        let last = trace.last();
+        let prefix = trace.drop_last();
+        assert(trace.len() > before.0.calls().len());
+        assert(transfers::admitted(last,after.0.fd() as int,|n:usize| n as nat));
+        assert(trace =~= prefix.push(last));
+        prefix.lemma_filter_push(last,|c:Call| c.fd == after.0.fd());
+        assert(after.calls().last() == lift(last));
+    }
+}
+
 impl<K:Kernel> History for Scoped<K> {
     open spec fn follows(&self, earlier:&Self) -> bool {
         &&& earlier.0.fd() == self.0.fd()
