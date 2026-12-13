@@ -42,47 +42,19 @@ spec fn vendor(files: Files, at: Address, argv: Words, depth: nat, i: int) -> Op
 
 spec fn include_word(word:Bytes) -> bool { obs::gnu_include(word) }
 
-spec fn source(log:History,root:Address,argv:Words,at:Address) -> Option<Words> {
-    if at == root { Some(argv) }
-    else { match obs::child_input(log,at) { Some(input) => Some(input.prepared), None => None } }
+spec fn admitted(log:History,argv:Words,files:Files) -> bool {
+    &&& obs::keys(log).no_duplicates()
+    &&& obs::gnu_profile(log,argv)
+    &&& same_contents(log,files,false)
 }
 
-spec fn spelling(log:History,root:Address,argv:Words,at:Address,index:int) -> Option<Bytes> {
-    match source(log,root,argv,at) {
-        Some(args) if 0 <= index < args.len() => Some(args[index]),
-        _ => None,
-    }
-}
-
-// Only replies that actually occurred are constrained. In particular a future
-// include has no native contents to compare, and a failed open may be literal.
-spec fn matches_reply(log:History,root:Address,argv:Words,files:Files,reply:Reply) -> bool {
-    match reply {
-        Reply::Group(at,i,Some((next,_,shape))) => {
-            spelling(log,root,argv,at,i) matches Some(word) && next == i+1
-                && if include_word(word) { shape == Shape::Fields(word.skip(1),None) } else { shape is Word }
-        },
-        Reply::Word(at,i,word) => spelling(log,root,argv,at,i) matches Some(raw) && !include_word(raw) && word.word == seq![raw],
-        Reply::Field(at,i,cursor,Ok(reply)) => spelling(log,root,argv,at,i) matches Some(raw) && include_word(raw) && {
-            let len = raw.len()-1;
-            match reply {
-                Some(field) => 0 <= cursor < len && field.span.start == cursor && field.span.end == len
-                    && field.next == len && field.decoded is None,
-                None => cursor == len,
-            }
-        },
-        Reply::Read(at,path,Some(data)) => files(at,path) == Some(data.contents)
-            && lexer::decoded(data.contents,data.decoded) && data.decoded == data.prepared,
-        _ => true,
-    }
-}
-
-spec fn matching(log:History,root:Address,argv:Words,files:Files) -> bool {
-    forall|reply:Reply| #[trigger] log.contains(reply) ==> matches_reply(log,root,argv,files,reply)
-}
-
-spec fn admitted(log:History,root:Address,argv:Words,files:Files) -> bool {
-    obs::keys(log).no_duplicates() && matching(log,root,argv,files)
+proof fn observed_reply(log:History,argv:Words,files:Files,reply:Reply)
+    requires log.contains(reply), admitted(log,argv,files),
+    ensures obs::gnu_reply(log,argv,reply),
+        reply matches Reply::Read(at,path,Some(data)) ==> files(at,path)==Some(data.contents),
+{
+    let i=choose|i:int| 0<=i<log.len() && log[i]==reply;
+    assert(obs::gnu_reply(log,argv,log[i]));
 }
 
 spec fn used(log:History) -> Words {
@@ -141,9 +113,9 @@ spec fn vendor_group(files:Files,at:Address,word:Bytes,depth:nat,index:int) -> O
     }
 }
 
-proof fn frame(log:History,part:History,root:Address,original:Words,files:Files,at:Address,argv:Words,
+proof fn compare_frame(log:History,part:History,original:Words,files:Files,at:Address,argv:Words,
     depth:nat,vendor_depth:nat,replaying:bool,index:int,complete:bool)
-    requires admitted(log,root,original,files), inside(part,log), prefix(root,at), source(log,root,original,at) == Some(argv),
+    requires admitted(log,original,files), inside(part,log), obs::source(log,original,at) == Some(argv),
         order::groups(part,at,argv.len(),depth,true,replaying,index,if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut }),
         vendor(files,at,argv,vendor_depth,index) is Some,
     ensures {
@@ -170,11 +142,11 @@ proof fn frame(log:History,part:History,root:Address,original:Words,files:Files,
             assert(used(part) =~= Words::empty());
         } else {
             let shape = entry->Group_2->Some_0.2;
-            assert(matches_reply(log,root,original,files,entry));
+            observed_reply(log,original,files,entry);
             let whole = part.skip(1);
             slice_inside(part,log,1,part.len() as int);
             if !complete && order::group(whole,at,depth,true,replaying,index,shape,false) {
-                group(log,whole,root,original,files,at,argv,depth,vendor_depth,replaying,index,shape,false);
+                group(log,whole,original,files,at,argv,depth,vendor_depth,replaying,index,shape,false);
                 assert(part =~= seq![entry]+whole);
                 joined(seq![entry],whole);
                 combined(used(whole),expected_head->Some_0,Words::empty(),expected_tail->Some_0);
@@ -186,8 +158,8 @@ proof fn frame(log:History,part:History,root:Address,original:Words,files:Files,
                     if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut },cut));
                 slice_inside(part,log,1,cut);
                 slice_inside(part,log,cut,part.len() as int);
-                group(log,head,root,original,files,at,argv,depth,vendor_depth,replaying,index,shape,true);
-                frame(log,tail,root,original,files,at,argv,depth,vendor_depth,replaying,index+1,complete);
+                group(log,head,original,files,at,argv,depth,vendor_depth,replaying,index,shape,true);
+                compare_frame(log,tail,original,files,at,argv,depth,vendor_depth,replaying,index+1,complete);
                 assert(part =~= seq![entry]+(head+tail));
                 joined(seq![entry],head+tail);
                 joined(head,tail);
@@ -197,9 +169,9 @@ proof fn frame(log:History,part:History,root:Address,original:Words,files:Files,
     }
 }
 
-proof fn group(log:History,part:History,root:Address,original:Words,files:Files,at:Address,argv:Words,
+proof fn group(log:History,part:History,original:Words,files:Files,at:Address,argv:Words,
     depth:nat,vendor_depth:nat,replaying:bool,index:int,shape:Shape,complete:bool)
-    requires admitted(log,root,original,files), inside(part,log), prefix(root,at), source(log,root,original,at) == Some(argv),
+    requires admitted(log,original,files), inside(part,log), obs::source(log,original,at) == Some(argv),
         0 <= index < argv.len(),
         if include_word(argv[index]) { shape == Shape::Fields(argv[index].skip(1),None) } else { shape is Word },
         order::group(part,at,depth,true,replaying,index,shape,complete), vendor_group(files,at,argv[index],vendor_depth,index) is Some,
@@ -214,18 +186,18 @@ proof fn group(log:History,part:History,root:Address,original:Words,files:Files,
         else {
             part.lemma_index_contains(0);
             let reply = part[0];
-            assert(matches_reply(log,root,original,files,reply));
+            observed_reply(log,original,files,reply);
             assert(part =~= seq![reply]);
             singleton(reply);
         }
     } else {
-        file_list(log,part,root,original,files,at,argv,depth,vendor_depth,replaying,index,complete);
+        file_list(log,part,original,files,at,argv,depth,vendor_depth,replaying,index,complete);
     }
 }
 
-proof fn file_list(log:History,part:History,root:Address,original:Words,files:Files,at:Address,argv:Words,
+proof fn file_list(log:History,part:History,original:Words,files:Files,at:Address,argv:Words,
     depth:nat,vendor_depth:nat,replaying:bool,index:int,complete:bool)
-    requires admitted(log,root,original,files), inside(part,log), prefix(root,at), source(log,root,original,at) == Some(argv),
+    requires admitted(log,original,files), inside(part,log), obs::source(log,original,at) == Some(argv),
         0 <= index < argv.len(), include_word(argv[index]),
         order::fields(part,at,depth,true,replaying,index,argv[index].skip(1),0,if complete { ListEnd::Done } else { ListEnd::Cut }),
         vendor_group(files,at,argv[index],vendor_depth,index) is Some,
@@ -241,7 +213,7 @@ proof fn file_list(log:History,part:History,root:Address,original:Words,files:Fi
     else {
         let scan = part[0];
         part.lemma_index_contains(0);
-        assert(matches_reply(log,root,original,files,scan));
+        observed_reply(log,original,files,scan);
         singleton(scan);
         match scan->Field_3 {
             Err(_) => { assert(part =~= seq![scan]); },
@@ -250,7 +222,7 @@ proof fn file_list(log:History,part:History,root:Address,original:Words,files:Fi
                 let whole = part.skip(1);
                 slice_inside(part,log,1,part.len() as int);
                 if !complete && order::field_body(whole,at,depth,true,replaying,index,field,word.skip(1),false) {
-                    included(log,whole,root,original,files,at,argv,depth,vendor_depth,replaying,index,field,false);
+                    included(log,whole,original,files,at,argv,depth,vendor_depth,replaying,index,field,false);
                     assert(part =~= seq![scan]+whole);
                     joined(seq![scan],whole);
                 } else {
@@ -261,10 +233,10 @@ proof fn file_list(log:History,part:History,root:Address,original:Words,files:Fi
                         if complete { ListEnd::Done } else { ListEnd::Cut },cut));
                     slice_inside(part,log,1,cut);
                     slice_inside(part,log,cut,part.len() as int);
-                    included(log,head,root,original,files,at,argv,depth,vendor_depth,replaying,index,field,true);
+                    included(log,head,original,files,at,argv,depth,vendor_depth,replaying,index,field,true);
                     if tail.len() > 0 {
                         tail.lemma_index_contains(0);
-                        assert(matches_reply(log,root,original,files,tail[0]));
+                        observed_reply(log,original,files,tail[0]);
                         assert(order::fields(tail,at,depth,true,replaying,index,word.skip(1),len as int,if complete { ListEnd::Done } else { ListEnd::Cut }));
                         assert(tail.len() == 1);
                         assert(tail =~= seq![tail[0]]);
@@ -280,9 +252,9 @@ proof fn file_list(log:History,part:History,root:Address,original:Words,files:Fi
     }
 }
 
-proof fn included(log:History,part:History,root:Address,original:Words,files:Files,at:Address,argv:Words,
+proof fn included(log:History,part:History,original:Words,files:Files,at:Address,argv:Words,
     depth:nat,vendor_depth:nat,replaying:bool,index:int,field:crate::bounds::IncludeField,complete:bool)
-    requires admitted(log,root,original,files), inside(part,log), prefix(root,at), source(log,root,original,at) == Some(argv),
+    requires admitted(log,original,files), inside(part,log), obs::source(log,original,at) == Some(argv),
         0 <= index < argv.len(), include_word(argv[index]),
         field.span.start == 0 && field.span.end == argv[index].len()-1 && field.decoded is None,
         order::field_body(part,at,depth,true,replaying,index,field,argv[index].skip(1),complete), vendor_group(files,at,argv[index],vendor_depth,index) is Some,
@@ -311,12 +283,10 @@ proof fn included(log:History,part:History,root:Address,original:Words,files:Fil
             None => { assert(body =~= seq![read]); },
             Some(input) => {
                 assert(read matches Reply::Read(address,_,Some(_)) && address == child && depth > 0);
-                assert(child != root);
-                assert(prefix(root,child));
                 assert(child.drop_last() =~= at);
                 obs::lookup_observed(log,choose|i:int| 0 <= i < log.len() && log[i] == read);
-                assert(source(log,root,original,child) == Some(input.prepared));
-                assert(matches_reply(log,root,original,files,read));
+                assert(obs::source(log,original,child) == Some(input.prepared));
+                observed_reply(log,original,files,read);
                 assert(child.last() == (index,0));
                 assert(field.filename(argv[index].skip(1)) =~= argv[index].skip(1));
                 assert(read->Read_1 == argv[index].skip(1) && files(child,argv[index].skip(1)) == Some(input.contents));
@@ -338,22 +308,10 @@ proof fn included(log:History,part:History,root:Address,original:Words,files:Fil
                 assert(arms =~= body.subrange(1,1+arms.len() as int));
                 assert(vendor_depth > 0);
                 assert(vendor_group(files,at,argv[index],vendor_depth,index) == vendor(files,child,input.prepared,(vendor_depth-1) as nat,0));
-                frame(log,arms,root,original,files,child,input.prepared,(depth-1) as nat,(vendor_depth-1) as nat,replaying,0,complete || encoded || staged);
+                compare_frame(log,arms,original,files,child,input.prepared,(depth-1) as nat,(vendor_depth-1) as nat,replaying,0,complete || encoded || staged);
             },
         }
     }
-}
-
-proof fn compare(log:History,root:Address,argv:Words,depth:nat,vendor_depth:nat,replaying:bool,files:Files,complete:bool)
-    requires admitted(log,root,argv,files),
-        order::groups(log,root,argv.len(),depth,true,replaying,0,if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut }),
-        vendor(files,root,argv,vendor_depth,0) is Some,
-    ensures {
-        let expected = vendor(files,root,argv,vendor_depth,0)->Some_0;
-        prefix(used(log),expected) && (complete ==> used(log) == expected)
-    },
-{
-    frame(log,log,root,argv,files,root,argv,depth,vendor_depth,replaying,0,complete);
 }
 
 spec fn visitor_words(trace:Trace) -> Words {
@@ -388,24 +346,106 @@ proof fn same_visits(log:History)
     }
 }
 
-// The finite reference need not use the library's recursion limit. A native
-// limit failure or callback break still gives the vendor word prefix.
-proof fn compare_returning<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,vendor_depth:nat,initial:I,observed:I,files:Files,
-    output:replay::ReplayResult<I::File,E>)
-    requires !I::file_relative(), replay::returned(frame,depth,initial,observed,output), initial.progress().history.len() == 0,
-        matching(observed.progress().history,I::address(frame),I::argv(frame),files),
-        vendor(files,I::address(frame),I::argv(frame),vendor_depth,0) is Some,
-    ensures {
-        let expected = vendor(files,I::address(frame),I::argv(frame),vendor_depth,0)->Some_0;
-        let callbacks = visitor_words(observed.progress().visits());
-        prefix(callbacks,expected) && (observed.progress().fault is None ==> callbacks == expected)
-    },
+// Compare the words as received by callbacks, before applying any edits.
+// A failed or unreached include supplies no constraint on a vendor lookup.
+pub(crate) open spec fn uses_original(log:History,at:Address,edited:bool) -> bool {
+    !edited || obs::lookup(log,(at,Site::Stage)) is None
+}
+
+pub(crate) open spec fn same_contents(log:History,files:Files,edited:bool) -> bool {
+    forall|i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
+        Reply::Read(at,path,Some(input)) => uses_original(log,at,edited) ==> files(at,path)==Some(input.contents),
+        _ => true,
+    }
+}
+
+// The universal prefix law has a finite witness even after a failed
+// include. Supply only observed inputs, leaving other names literal.
+pub(crate) closed spec fn comparable(log:History,argv:Words) -> bool {
+    exists|files:Files,d:nat| #[trigger] vendor(files,Address::empty(),argv,d,0) is Some &&
+        same_contents(log,files,false)
+}
+
+proof fn bound(log:History) -> (n:nat)
+    ensures forall|i:int| 0<=i<log.len() ==> (#[trigger] log[i]).key().0.len()<=n,
+    decreases log.len(),
 {
-    let progress = observed.progress();
-    let log = progress.history;
+    if log.len()==0 { 0 } else {
+        let d=bound(log.drop_last());
+        let n=d+log.last().key().0.len();
+        assert forall|i:int| 0<=i<log.len() implies (#[trigger] log[i]).key().0.len()<=n by {
+            if i+1<log.len() { assert(log.drop_last()[i]==log[i]); }
+        }
+        n
+    }
+}
+
+proof fn finite(files:Files,at:Address,argv:Words,d:nat,i:int)
+    requires 0<=i<=argv.len(), forall|a:Address,p:Bytes| a.len()>at.len()+d ==> #[trigger] files(a,p) is None,
+    ensures vendor(files,at,argv,d,i) is Some,
+    decreases d,argv.len()-i,
+{
+    if i<argv.len() {
+        let child=at.push((i,0));
+        if include_word(argv[i]) {
+            if let Some(bytes)=files(child,argv[i].skip(1)) {
+                finite(files,child,lexer::tokens(bytes),(d-1) as nat,0);
+            }
+        }
+        finite(files,at,argv,d,i+1);
+        assert(vendor_group(files,at,argv[i],d,i) is Some);
+    }
+}
+
+pub(crate) proof fn witness(log:History,argv:Words)
+    requires obs::keys(log).no_duplicates(),
+    ensures comparable(log,argv),
+{
+    let files=|at:Address,path:Bytes| match obs::lookup(log,(at,Site::Read)) {
+        Some(Reply::Read(_,name,Some(input))) if name==path => Some(input.contents),
+        _ => None,
+    };
+    assert(same_contents(log,files,false)) by {
+        assert forall|i:int| 0<=i<log.len() implies (#[trigger] log[i] matches Reply::Read(a,p,Some(r)) ==>
+            files(a,p)==Some(r.contents)) by { obs::lookup_observed(log,i); }
+    }
+    let d=bound(log);
+    assert forall|a:Address,p:Bytes| a.len()>d implies #[trigger] files(a,p) is None by {
+        let key=(a,Site::Read);
+        obs::keys(log).index_of_first_ensures(key);
+        if let Some(i)=obs::keys(log).index_of_first(key) { assert(log[i].key()==key); }
+    }
+    finite(files,Address::empty(),argv,d,0);
+}
+
+pub(crate) closed spec fn visited(log:History,argv:Words,complete:bool,files:Files) -> bool {
+    forall|d:nat| #[trigger] vendor(files,Address::empty(),argv,d,0) matches Some(expected) ==> {
+        let callbacks=visitor_words(obs::effects(log));
+        prefix(callbacks,expected) && (complete ==> callbacks==expected)
+    }
+}
+
+pub(crate) proof fn native_visits<I:replay::Session<F,E>,F,E>(
+    frame:&F,depth:nat,initial:I,observed:I,output:replay::ReplayResult<I::File,E>,files:Files)
+    requires replay::returned(frame,depth,initial,observed,output),
+        I::address(frame)==Address::empty(), !I::file_relative(), initial.progress().history.len()==0,
+        obs::gnu_profile(observed.progress().history,I::argv(frame)),
+        same_contents(observed.progress().history,files,false),
+    ensures visited(observed.progress().history,I::argv(frame),
+        output matches Ok(core::ops::ControlFlow::Continue(_)),files),
+{
+    let log=observed.progress().history;
+    let argv=I::argv(frame);
+    let root=Address::empty();
     assert(log.skip(0) =~= log);
-    compare(log,I::address(frame),I::argv(frame),depth,vendor_depth,I::replay_mode(frame),files,progress.fault is None);
     same_visits(log);
+    assert forall|d:nat| #[trigger] vendor(files,root,argv,d,0) is Some implies {
+        let expected=vendor(files,root,argv,d,0)->Some_0;
+        let callbacks=visitor_words(obs::effects(log));
+        prefix(callbacks,expected) && (observed.progress().fault is None ==> callbacks==expected)
+    } by {
+        compare_frame(log,log,argv,files,root,argv,depth,d,I::replay_mode(frame),0,observed.progress().fault is None);
+    }
 }
 
 spec fn backing_index<F:OpenFile>(owners:Seq<Arc<F>>, image:Image) -> int {
@@ -484,7 +524,9 @@ fn read_staged<N:Namespace>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut
             match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),
         ({
             let id=N::inode(installed.3[stage.slot]);
-            final(input).identifies(id) && final(input).stable(contents(id)) ==> match r {
+            &&& !path@.contains(0u8) && final(input).available(stage.bytes) ==>
+                final(input).budgeted(*old(remaining),*final(remaining),match r {Ok(b)=>Ok(b@),Err(e)=>Err(e)},stage.bytes)
+            &&& final(input).identifies(id) && final(input).stable(contents(id)) ==> match r {
                 Ok(bytes) => bytes@==stage.bytes && *old(remaining)==*final(remaining)+stage.bytes.len()
                     && (final(input).events()[2] matches FileEvent::Stat(_,Ok((sample,true))) &&
                         sample.sampled_identity()==id),
@@ -606,26 +648,19 @@ pub(crate) proof fn installed_rewrite<I:replay::Session<F,E>,F,E>(
     same_expansion(borrowed,actual,Address::empty(),crate::quoting::word_bytes(args@),depth,0);
 }
 
-spec fn edited_reply(log:History,root:Address,argv:Words,other:Files,reply:Reply) -> bool {
-    match reply {
-        Reply::Group(at,i,Some((_,prefix,shape))) =>
-            prefix == (if shape is Word { Bytes::empty() } else { seq![b'@'] })
-                && matches_reply(log,root,argv,other,reply),
-        Reply::Word(_,_,word) =>
-            (word.replacement matches Some(bytes) ==> !include_word(bytes) && !bytes.contains(0))
-                && matches_reply(log,root,argv,other,reply),
-        Reply::Read(at,path,Some(data)) => obs::lookup(log,(at,Site::Stage)) is None ==>
-            other(at,path) == Some(data.contents)
-                && lexer::decoded(data.contents,data.decoded) && data.decoded == data.prepared,
-        Reply::Encode(_,_,_,path,answer) => answer == Some(path),
-        _ => matches_reply(log,root,argv,other,reply),
+spec fn edited_reply(log:History,argv:Words,other:Files,reply:Reply) -> bool {
+    &&& obs::gnu_reply(log,argv,reply)
+    &&& match reply {
+        Reply::Word(_,_,word) => word.replacement matches Some(bytes) ==> !include_word(bytes) && !bytes.contains(0),
+        Reply::Read(at,path,Some(data)) => obs::lookup(log,(at,Site::Stage)) is None ==> other(at,path)==Some(data.contents),
+        _ => true,
     }
 }
 
-spec fn edited_profile(log:History,root:Address,argv:Words,other:Files) -> bool {
+spec fn edited_profile(log:History,argv:Words,other:Files) -> bool {
     &&& obs::keys(log).no_duplicates()
     &&& render::staged_since(Seq::empty(),log,|argv:Words,bytes:Bytes| gnu_represents(bytes,argv))
-    &&& forall|reply:Reply| #[trigger] log.contains(reply) ==> edited_reply(log,root,argv,other,reply)
+    &&& forall|reply:Reply| #[trigger] log.contains(reply) ==> edited_reply(log,argv,other,reply)
 }
 
 spec fn edited_words(log:History) -> Words {
@@ -680,13 +715,12 @@ spec fn selected_args(log:History,at:Address,argv:Words,rendered:bool) -> Words 
 }
 
 #[verifier::rlimit(50)]
-proof fn edited_frame(log:History,start:int,end:int,root:Address,original:Words,files:Files,
+proof fn edited_frame(log:History,start:int,end:int,original:Words,files:Files,
     at:Address,argv:Words,depth:nat,index:int,rendered:bool)
     requires
         0 <= start <= end <= log.len(),
-        edited_profile(log,root,original,files),
-        source(log,root,original,at) == Some(argv),
-        prefix(root,at),
+        edited_profile(log,original,files),
+        obs::source(log,original,at) == Some(argv),
         0 <= index <= argv.len(),
         order::groups(log.subrange(start,end),at,argv.len(),depth,true,true,index,ArgEnd::At(argv.len() as int)),
         obs::fresh(log.take(start),obs::group_suffix(at,index)),
@@ -710,7 +744,7 @@ proof fn edited_frame(log:History,start:int,end:int,root:Address,original:Words,
     } else {
         let entry = part[0];
         within(log,start,end,entry,0);
-        assert(edited_reply(log,root,original,files,entry));
+        assert(edited_reply(log,original,files,entry));
         let (next,_,shape) = entry->Group_2->Some_0;
         assert(next == index+1);
         let cut = order::boundary(part,(at,Site::Group(next)));
@@ -739,12 +773,12 @@ proof fn edited_frame(log:History,start:int,end:int,root:Address,original:Words,
         }
         assert(actual.len() == argv.len());
         assert(next <= actual.len());
-        edited_frame(log,split,end,root,original,files,at,argv,depth,next,rendered);
+        edited_frame(log,split,end,original,files,at,argv,depth,next,rendered);
         if shape is Word {
             assert(body.len() == 1);
             let word = body[0];
             within(log,start+1,split,word,0);
-            assert(edited_reply(log,root,original,files,word));
+            assert(edited_reply(log,original,files,word));
             obs::lookup_observed(log,start+1);
             let expected = word->Word_2.replacement.unwrap_or(argv[index]);
             assert(rendered ==> actual[index] == expected);
@@ -762,7 +796,7 @@ proof fn edited_frame(log:History,start:int,end:int,root:Address,original:Words,
             assert(obs::fresh(log.skip(end),lane));
             assert(obs::fresh(tail,lane));
             fresh_after(log,end,split,lane);
-            edited_include(log,start+1,split,root,original,files,at,argv,depth,index,entry,rendered);
+            edited_include(log,start+1,split,original,files,at,argv,depth,index,entry,rendered);
         }
         edits_single(entry);
         edits_join(seq![entry],body+tail);
@@ -870,12 +904,13 @@ proof fn staged_child(log:History,end:int,child:Address,argv:Words)
 }
 
 #[verifier::spinoff_prover]
-proof fn edited_include(log:History,start:int,end:int,root:Address,original:Words,files:Files,
+#[verifier::rlimit(30)]
+proof fn edited_include(log:History,start:int,end:int,original:Words,files:Files,
     at:Address,argv:Words,depth:nat,index:int,entry:Reply,rendered:bool)
     requires
         0 <= start <= end <= log.len(),
-        edited_profile(log,root,original,files),
-        source(log,root,original,at) == Some(argv), prefix(root,at),
+        edited_profile(log,original,files),
+        obs::source(log,original,at) == Some(argv),
         0 <= index < argv.len(), include_word(argv[index]),
         entry == Reply::Group(at,index,Some((index+1,seq![b'@'],Shape::Fields(argv[index].skip(1),None)))),
         log.contains(entry),
@@ -893,7 +928,7 @@ proof fn edited_include(log:History,start:int,end:int,root:Address,original:Word
     let length = operand.len() as int;
     let scan = group[0];
     within(log,start,end,scan,0);
-    assert(edited_reply(log,root,original,files,scan));
+    assert(edited_reply(log,original,files,scan));
     let field = scan->Field_3->Ok_0->Some_0;
     let cut = order::boundary(group,(at,Site::Field(index,length)));
     assert(scan == Reply::Field(at,index,0,Ok(Some(field))));
@@ -903,7 +938,7 @@ proof fn edited_include(log:History,start:int,end:int,root:Address,original:Word
     let stop = group[cut];
     assert(group.skip(cut).len() != 0);
     within(log,start,end,stop,cut);
-    assert(edited_reply(log,root,original,files,stop));
+    assert(edited_reply(log,original,files,stop));
     assert(stop == Reply::Field(at,index,length,Ok(None)));
     assert(group.len() == cut+1);
     let portion = group.subrange(1,cut);
@@ -934,9 +969,8 @@ proof fn edited_include(log:History,start:int,end:int,root:Address,original:Word
     order::frame_scope(arms,child,data.prepared.len(),(depth-1) as nat,true,true,0,ArgEnd::At(data.prepared.len() as int));
     within(log,start,end,read,1);
     obs::lookup_observed(log,start+1);
-    assert(source(log,root,original,child) == Some(data.prepared));
-    assert(edited_reply(log,root,original,files,read));
-    assert(prefix(root,child));
+    assert(obs::source(log,original,child) == Some(data.prepared));
+    assert(edited_reply(log,original,files,read));
     let lane = obs::group_suffix(child,0);
     assert(obs::fresh(log.take(start),lane));
     assert(obs::fresh(log.subrange(start,child_start),lane)) by {
@@ -952,7 +986,7 @@ proof fn edited_include(log:History,start:int,end:int,root:Address,original:Word
         assert(log[child_end] == item);
         log.lemma_index_contains(child_end);
         obs::lookup_observed(log,child_end);
-        assert(edited_reply(log,root,original,files,portion.last())) by {
+        assert(edited_reply(log,original,files,portion.last())) by {
             assert(log[child_end+1] == portion.last());
             log.lemma_index_contains(child_end+1);
         }
@@ -974,7 +1008,7 @@ proof fn edited_include(log:History,start:int,end:int,root:Address,original:Word
         no_stage_outside(log,start,end,at,index,arms,scan,read,stop);
         lexer::decoded_tokens(data.contents,data.decoded);
     }
-    edited_frame(log,child_start,child_end,root,original,files,child,data.prepared,(depth-1) as nat,0,stage);
+    edited_frame(log,child_start,child_end,original,files,child,data.prepared,(depth-1) as nat,0,stage);
     let staged = if stage { Some(body.last()->Stage_0) } else { None };
     let base = seq![scan,read] + arms;
     if stage {
@@ -1047,13 +1081,13 @@ proof fn compare_rewritten<I:replay::Session<F,E>,F,E>(
     frame:&F,depth:nat,initial:I,observed:I,output:replay::ReplayResult<I::File,E>,files:Files,
 )
     requires
-        replay::returned(frame,depth,initial,observed,output),
+        replay::returned(frame,depth,initial,observed,output), I::address(frame).len()==0,
         output matches Ok(core::ops::ControlFlow::Continue(_)),
         !I::file_relative() && I::replay_mode(frame),
         initial.progress().history.len() == 0,
         I::encoding() == |argv:Words,bytes:Bytes| gnu_represents(bytes,argv),
         forall|reply:Reply| #[trigger] observed.progress().history.contains(reply) ==>
-            edited_reply(observed.progress().history,I::address(frame),I::argv(frame),files,reply),
+            edited_reply(observed.progress().history,I::argv(frame),files,reply),
     ensures {
         let log = observed.progress().history;
         let actual = match output {
@@ -1070,16 +1104,7 @@ proof fn compare_rewritten<I:replay::Session<F,E>,F,E>(
     assert(log.subrange(0,log.len() as int) =~= log);
     assert(log.take(0) =~= History::empty());
     assert(log.skip(log.len() as int) =~= History::empty());
-    edited_frame(log,0,log.len() as int,root,original,files,root,original,depth,0,rendered);
-}
-
-// The environment supplies bytes only for occurrences that still open their
-// original files after replay. A staged occurrence uses its registered image.
-pub(crate) closed spec fn unchanged_files(log:History,files:Files) -> bool {
-    forall|i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
-        Reply::Read(at,path,Some(input)) => obs::lookup(log,(at,Site::Stage)) is None ==> files(at,path) == Some(input.contents),
-        _ => true,
-    }
+    edited_frame(log,0,log.len() as int,original,files,root,original,depth,0,rendered);
 }
 
 pub(crate) closed spec fn rewritten_agrees(log:History,depth:nat,actual:Words,files:Files) -> bool {
@@ -1098,7 +1123,7 @@ pub(crate) proof fn native_rewrite<I:replay::Session<F,E>,F,E>(frame:&F,depth:na
         forall|word:Bytes| #[trigger] I::ordinary(word) ==> !obs::gnu_include(word),
         I::encoding() == |argv:Words,bytes:Bytes| gnu_represents(bytes,argv),
         obs::gnu_profile(observed.progress().history,I::argv(frame)),
-        unchanged_files(observed.progress().history,files),
+        same_contents(observed.progress().history,files,true),
     ensures {
         let actual = match output {
             Ok(core::ops::ControlFlow::Continue(Some((args,_)))) => crate::quoting::word_bytes(args@),
@@ -1108,41 +1133,20 @@ pub(crate) proof fn native_rewrite<I:replay::Session<F,E>,F,E>(frame:&F,depth:na
     },
 {
     let log = observed.progress().history;
-    let at = I::address(frame);
     let original = I::argv(frame);
-    assert(at =~= Address::empty());
-    assert forall|reply:Reply| #[trigger] log.contains(reply) implies edited_reply(log,at,original,files,reply) by {
+    assert forall|reply:Reply| #[trigger] log.contains(reply) implies edited_reply(log,original,files,reply) by {
         let i = choose|i:int| 0 <= i < log.len() && log[i] == reply;
         assert(obs::gnu_reply(log,original,reply));
-        match reply {
-            Reply::Group(addr,k,Some(_)) | Reply::Word(addr,k,_) | Reply::Field(addr,k,_,Ok(_)) => {
-                assert(obs::original(log,original,addr,k) == spelling(log,at,original,addr,k)) by {
-                    if addr.len() == 0 { assert(addr =~= at); }
-                }
-                if let Reply::Group(_,_,Some((_,prefix,Shape::Word))) = reply {
-                    assert(prefix =~= Bytes::empty());
-                }
-                if let Reply::Word(_,_,word) = reply {
-                    if let Some(value) = word.replacement {
-                        assert(obs::admitted_word(log,i,|word:Bytes| I::ordinary(word)));
-                        assert(obs::gnu_reply(log,original,log[i-1]));
-                        assert(log[i-1]->Group_2->Some_0.1 + value =~= value);
-                        assert(!value.contains(0) && I::ordinary(value));
-                        assert(!include_word(value));
-                    }
-                }
-                assert(matches_reply(log,at,original,files,reply));
-                assert(edited_reply(log,at,original,files,reply));
-            },
-            Reply::Read(addr,path,Some(input)) => {
-                if obs::lookup(log,(addr,Site::Stage)) is None {
-                    assert(files(addr,path) == Some(input.contents));
-                }
-                assert(edited_reply(log,at,original,files,reply));
-            },
-            _ => { assert(edited_reply(log,at,original,files,reply)); },
+        if let Reply::Word(_,_,word)=reply {
+            if let Some(value)=word.replacement {
+                assert(obs::admitted_word(log,i,|word:Bytes| I::ordinary(word)));
+                assert(obs::gnu_reply(log,original,log[i-1]));
+                assert(log[i-1]->Group_2->Some_0.1 + value =~= value);
+                assert(!value.contains(0) && I::ordinary(value));
+            }
         }
     }
+    assert(I::address(frame) =~= Address::empty());
     compare_rewritten(frame,depth,initial,observed,output,files);
 }
 

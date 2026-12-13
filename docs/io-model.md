@@ -40,18 +40,21 @@ survive an error.
    the fresh slot and its sampled version.
 2. [Measure](../src/files/read_budget.rs) by seeking to the end. Reject
    an over-budget length before rewind. Otherwise rewind the same file and
-   [collect](../proof/response_take.rs) at most the measurement plus one,
-   saturating at the offset limit. A short positive read continues. Finishing
-   below the cap requires EOF, even at exactly the expected length.
+   [collect](../proof/response_take.rs) at most the measurement plus one.
+   A short positive read continues. Finishing below the cap requires EOF,
+   even at exactly the expected length.
 3. Accept only the measured count and debit exactly that amount. A failed
    read can consume bytes but returns no partial buffer and spends no budget.
    The read helper releases its slot on return. A late close failure cannot
    replace a read error.
 
-For a [stable stream](../proof/response_take.rs), each successful read
-continues at the first unread byte. Only EOF can return zero for a positive
-request. A successful load then returns the whole file. Concurrent changes
-can preserve the byte count and invalidate that conclusion.
+A [stable stream](../proof/response_take.rs) returns consecutive bytes
+and reports zero for a positive request only at EOF. Assume regular
+metadata, successful seeks and allocation, and a correct end measurement.
+Open and read attempts may fail only with `EINTR`, with finitely many
+interruptions per request. The [reader](../proof/response_open.rs) then returns
+the whole file if it fits, or reports the size after one seek and no reads.
+Concurrent edits can preserve the byte count and invalidate the result.
 
 [`ReadError`](../src/files/read_error.rs) distinguishes the two type checks,
 excessive size, length mismatch and the I/O operation that failed. Rewind and
@@ -74,13 +77,13 @@ unchanged even if earlier callbacks had effects. Failures retain the cause and
 reached path or word position where applicable. Custom syntax, callbacks and
 destructors may change unrelated slots.
 
-For GNU syntax, [expansion](../proof/gnu_expansion.rs) compares callback order
-with a finite C-locale expansion on the same reached input bytes. A stop or
-error gives a prefix. The reference tool can keep a missing include where the
-library reports an error. Replaying a completed rewrite in the installed child
-requires stable unchanged inputs, live staged slots and successful procfs
-opens of the same objects with the registered bytes. Other vendor grammars
-need their own correspondence.
+For GNU syntax the callback words match each finite C-locale
+[expansion](../proof/gnu_expansion.rs) that agrees with successful reads.
+A stop or error gives a prefix. One such expansion uses only the recorded
+reads and leaves all other includes literal. For a completed rewrite the
+child must read the same stable files at unchanged occurrences and reopen
+each retained stage through procfs. Other vendor grammars need their own
+correspondence.
 
 ### Working directory aliases
 
@@ -412,9 +415,10 @@ terminal failure stops later steps. Completed effects can remain. In-place
 setup can allocate closed standard slots. For example, `dup2(1, 1)` leaves
 close-on-exec unchanged.
 
-On failure the wrapper keeps the Rust error, drops the updated command and
-attempts a diagnostic only if the `SIGPIPE` guard succeeds. A normal failure
-return gives 127. A hook panic instead follows Rust's panic mode.
+On failure the wrapper keeps the Rust error and copies the program
+from the command before dropping it. The [diagnostic](../proof/diagnostic_exit.rs)
+needs a successful `SIGPIPE` guard. A normal failure returns 127.
+A hook panic follows Rust's panic mode.
 
 ### Program lookup and image replacement
 

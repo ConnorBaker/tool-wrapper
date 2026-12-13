@@ -203,6 +203,52 @@ impl<N: Namespace> RegularInput<N> {
         }
     }
 
+    // Regular metadata, a successful or interrupted open, and a stable
+    // readable stream. A late close error is immaterial to this result.
+    pub(crate) open spec fn available(&self,image:Seq<u8>) -> bool {
+        let seen=self.actor().history();
+        &&& forall|i:int| self.origin().1.history().len()<=i<seen.len() ==> {
+            let (request,reply)=#[trigger] seen[i];
+            match request {
+                Call::StatAt(..) | Call::StatFd(..) => reply matches Reply::Metadata(s) && entry_value(s).regular,
+                Call::Open(..) => reply is Opened || reply==Reply::Error(crate::transfers::libc::EINTR),
+                _ => true,
+            }
+        }
+        &&& self.retired() matches Some(file) ==> file.available(image)
+    }
+
+    pub(crate) open spec fn budgeted(&self,before:usize,after:usize,
+        result:Result<Seq<u8>,ReadError<Os<N>>>,image:Seq<u8>) -> bool {
+        if image.len()<=before { result==Ok(image) && before==after+image.len() }
+        else {
+            &&& before==after
+            &&& result matches Err(ReadError::TooLarge{measured,remaining}) && measured==image.len() && remaining==before
+            &&& self.retired() matches Some(file) && file.state() is AtEnd &&
+                file.endpoint().read_calls()==file.initial().read_calls() &&
+                file.endpoint().seek_calls().len()==file.initial().seek_calls().len()+1
+        }
+    }
+
+    proof fn progress(&self,path:Seq<u8>,before:usize,after:usize,
+        result:Result<Seq<u8>,ReadError<Os<N>>>,image:Seq<u8>)
+        requires !path.contains(0u8), self.available(image), self.stream_bound(), self.restored(),
+            read_budget::read_result::<Self>(self.events(),path,before,after,result),
+            result matches Err(e) ==> self.failure(path,e),
+        ensures self.budgeted(before,after,result,image),
+    {
+        self.stable_result(path,before,after,result,image);
+        if let Some(file)=self.retired() { file.available_length(image); }
+        let seen=self.actor().history();
+        let from=self.origin().1.history().len() as int;
+        if from<seen.len() { assert(seen.skip(from)[0]==seen[from]); }
+        if result matches Err(ReadError::PathNotRegular) {
+            let info=choose|info:Entry| !info.regular &&
+                #[trigger] followed_entry(self.origin().0,path,seen.skip(from),Ok(info));
+            assert(info.regular);
+        }
+    }
+
     // An admission errno belongs to its original call. In particular, a
     // close after a failed fstat cannot replace the fstat error.
     pub(crate) open spec fn failure(&self,path:Seq<u8>,cause:ReadError<Os<N>>) -> bool {
@@ -294,6 +340,8 @@ impl<N: Namespace> RegularInput<N> {
     pub(crate) proof fn finish(&self,path:Seq<u8>,before:usize,after:usize,result:Result<Seq<u8>,ReadError<Os<N>>>)
         requires self.recorded(), read_budget::read_result::<Self>(self.events(),path,before,after,result),
         ensures self.restored(), self.stream_bound(), result matches Err(e) ==> self.failure(path,e),
+            forall|image:Seq<u8>| !path.contains(0u8) && #[trigger] self.available(image) ==>
+                self.budgeted(before,after,result,image),
     {
         let log = self.log@;
         let first = self.origin().1;
@@ -319,6 +367,10 @@ impl<N: Namespace> RegularInput<N> {
             (#[trigger] log[i] matches FileEvent::Open(_,Ok(fd)) ==>
                 0 <= fd <= i32::MAX && !slots.contains_key(fd as u32)) by {
             assert(i==0 || i==1 || i==2 || i==3);
+        }
+        assert forall|image:Seq<u8>| !path.contains(0u8) && #[trigger] self.available(image) implies
+            self.budgeted(before,after,result,image) by {
+            self.progress(path,before,after,result,image);
         }
     }
 
@@ -411,6 +463,8 @@ pub(crate) fn read_regular<N: Namespace>(io: &mut RegularInput<N>, path: &[u8], 
     requires old(io).events().len() == 0,
     ensures final(io).origin()==old(io).origin(), final(io).recorded(), final(io).restored(), final(io).stream_bound(),
         r matches Err(e) ==> final(io).failure(path@,e),
+        forall|image:Seq<u8>| !path@.contains(0u8) && #[trigger] final(io).available(image) ==>
+            final(io).budgeted(*old(remaining),*final(remaining),match r { Ok(b)=>Ok(b@),Err(e)=>Err(e) },image),
         crate::read_budget::read_result::<RegularInput<N>>(
         final(io).events(), path@, *old(remaining), *final(remaining),
         match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),

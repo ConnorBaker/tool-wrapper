@@ -115,20 +115,9 @@ runCommand "rust-linux-exec-tail" { } ''
 
   source ${./original-arguments.sh}
 
-  # The same command builder runs for the binary and the library. Interpret
-  # the observed Restore setting as the native captured caller hook and the
-  # inherited owners as the empty set for this specific executable.
-  reader=${src}/src/process/command_words.rs
-  {
-    echo '{'
-    awk '/^    let mut command = C::create\(vendor\);$/{left=4} left{print;left--}' "$reader" | sed \
-      -e 's/C::create(vendor)/Command::new(program)/' \
-      -e 's/command.arg0(argv0)/command.set_arg_0(first)/' \
-      -e 's/command.inherit(inputs)/command.inherit_empty()/'
-    echo 'command'
-    echo '}'
-  } > "$out/build_command.rs"
-  sed -n '/^    for word in words {$/,+1p' "$reader" | sed -n '2s/command.argument(word)/command.arg(\&tail[index])/; 2s/;$//p' > "$out/append_word.rs"
+  # Verus checks command_slice itself for the shim and public Tool. Its
+  # physical adapter lowers these single calls to the pinned Unix methods.
+  grep -Fxq 'pub type InputFiles = staged::Owners<Arc<File>>;' ${src}/src/files.rs
   reader=${src}/src/process.rs
   single_call 'create(' 'Command::new(OsStr::from_bytes(program))'
   single_call 'arg0(' 'CommandExt::arg0(self, OsStr::from_bytes(word));'
@@ -136,7 +125,6 @@ runCommand "rust-linux-exec-tail" { } ''
   single_call 'inherit(' 'inputs.attach(self);'
   single_call 'argument(' 'self.arg(OsStr::from_bytes(word));'
   single_call 'exec(' 'command.exec()'
-  grep -Fxq '    if !files.is_empty() {' ${src}/src/files/inheritance.rs
   reader=${src}/src/process/invocation.rs
   {
     echo '{'
@@ -206,7 +194,7 @@ runCommand "rust-linux-exec-tail" { } ''
     test "$(wc -l < "$out/execve-$arch.rs")" -eq 1
   done
   for fragment in raw-execve return-exec-error; do test -s "$out/$fragment.rs"; done
-  for fragment in reset raw_reset callback exec musl args array_new array_write array_push command_new command_arg0 command_arg register build_command append_word caller_hook setup_io capture_env env_unchanged env_capture inherited_stdio exec_setup; do
+  for fragment in reset raw_reset callback exec musl args array_new array_write array_push command_new command_arg0 command_arg register caller_hook setup_io capture_env env_unchanged env_capture inherited_stdio exec_setup; do
     test -s "$out/$fragment.rs"
   done
   for fragment in self_exe link_capacity link_read link_complete link_return link_grow; do

@@ -48,15 +48,15 @@ fn report_exec<K: Linux + Formatter>(io: &mut K, name: &[u8], program: &[u8], er
     receipt
 }
 
-pub(super) fn exec_failure<K: Linux + Formatter>(io: &mut K, name: &[u8], program: &[u8], error: i32)
+pub(super) fn exec_failure<K: Linux + Formatter>(io: &mut K, name: &[u8], command: crate::command_runtime::Command, error: i32)
     -> (r: (i32, Option<WriteResult>))
-    requires old(io).errno_state() == Errno::Read(error), old(io).installed() is None, old(io).image().1 != SIG_ERR,
+    requires command.inherits(), old(io).errno_state() == Errno::Read(error), old(io).installed() is None, old(io).image().1 != SIG_ERR,
     ensures r.0 == 127, final(io).frame().0 == old(io).frame().0,
         final(io).image().0 == old(io).image().0, final(io).installed() == old(io).installed(),
         guard_attempt(old(io),final(io),r.1 is Some),
         match r.1 {
             Some(receipt) => diag::stderr_after(old(io),final(io))
-                && diag::printed(old(io),final(io),diag::message(K::spelling(),name@,Some(program@),Some(error)),receipt),
+                && diag::printed(old(io),final(io),diag::message(K::spelling(),name@,Some(command.program()),Some(error)),receipt),
             None => final(io).image() == old(io).image() && final(io).frame() == old(io).frame(),
         },
 {

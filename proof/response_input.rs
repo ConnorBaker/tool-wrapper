@@ -291,6 +291,36 @@ impl<K: Kernel> File<K> {
         crate::response_take::stable(self.initial().read_calls(),self.endpoint().read_calls(),image)
     }
 
+    // Constrain only replies to requests actually made on this opening.
+    pub(crate) open spec fn available(&self,image:Seq<u8>) -> bool {
+        let seeks=self.endpoint().seek_calls();
+        let reads=self.endpoint().read_calls();
+        &&& self.stable(image) && !self.allocation_failed()
+        &&& forall|i:int| self.initial().seek_calls().len()<=i<seeks.len() ==> {
+            let q=#[trigger] seeks[i];
+            q.reply matches Ok(at) && (q.whence==libc::SEEK_END ==> at==image.len())
+        }
+        &&& forall|i:int| self.initial().read_calls().len()<=i<reads.len() ==>
+            (#[trigger] reads[i].reply matches Err(e) ==> e.raw_errno()==Some(EINTR))
+    }
+
+    pub(crate) proof fn available_length(&self,image:Seq<u8>)
+        requires self.on_owner(self.handle()), self.available(image),
+        ensures !(self.state() is Failed),
+            self.state() matches ReadState::AtEnd(n) ==> n==image.len(),
+            self.state() matches ReadState::Observed(n,_) ==> n==image.len(),
+    {
+        let cut=self.initial().seek_calls().len() as int;
+        let seeks=self.endpoint().seek_calls();
+        if cut<seeks.len() { assert(seeks[cut].reply->Ok_0==image.len()); }
+        let reads=self.endpoint().read_calls();
+        let prior=self.initial().read_calls().len();
+        if prior<reads.len() {
+            assert(reads[reads.len()-1].reply matches Err(e) ==> Self::retryable(e));
+        }
+        assert(terminal_read_error(prior,self) is None);
+    }
+
     pub(crate) open spec fn accepted(&self) -> Seq<u8> {
         collected(self.endpoint().read_calls()).skip(collected(self.initial().read_calls()).len() as int)
     }

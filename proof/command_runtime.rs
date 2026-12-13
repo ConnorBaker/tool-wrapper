@@ -300,11 +300,14 @@ impl Command {
         proof { assert(self.hooks() =~= old(self).hooks() + caller_hooks(state)); }
     }
 
-    // The standalone supplies InputFiles::default(). The shared attach
-    // contract has no registration for that empty owner sequence.
-    fn inherit_empty(&mut self)
-        ensures *final(self) == *old(self),
-    {}
+    // The static command has inherited streams and only caller-state hooks.
+    pub(super) fn release(self) -> (word:Vec<u8>)
+        requires self.inherits(),
+        ensures word@==self.program(),
+    {
+        let command=self;
+        include!(concat!(env!("PUBLIC_EXEC"), "/release_empty.rs"))
+    }
 }
 
 impl CommandLine {
@@ -357,44 +360,7 @@ impl CommandLine {
     }
 }
 
-#[verus_spec(command =>
-    requires nul_free(program@), nul_free(first@),
-        forall|i: int| 0 <= i < tail.len() ==> nul_free((#[trigger] tail@[i])@),
-    ensures command.program() == program@, command.inherits(), kernel_words(&command, first@, tail@),
-        command.hooks() == caller_hooks(state),
-)]
-pub(super) fn prepare(
-    program: &[u8],
-    first: &[u8],
-    state: CallerState,
-    tail: &[Vec<u8>],
-) -> Command {
-    let mut command = include!(concat!(env!("RUST_EXEC_TAIL"), "/build_command.rs"));
-    proof! { assert(kernel_words(&command, first@, tail@.take(0))); }
-    #[verus_spec(invariant
-        command.program() == program@, command.inherits(), kernel_words(&command, first@, tail@.take(index as int)),
-        command.hooks() == caller_hooks(state),
-        forall|i: int| 0 <= i < tail.len() ==> nul_free((#[trigger] tail@[i])@),
-    )]
-    for index in 0..tail.len() {
-        proof_decl! { let ghost before = command.argv(); }
-        include!(concat!(env!("RUST_EXEC_TAIL"), "/append_word.rs"));
-        proof! {
-            let prior = command.argv().take(before.len() - 1);
-            assert(before.drop_last()[0] == before[0]);
-            assert(prior[0] == command.argv()[0]);
-            assert forall|i: int| 0 <= i < index + 1 implies
-                ((#[trigger] command.argv()[i + 1]) matches Some(word) && word@ == tail@.take(index + 1)[i]@) by {
-                if i < index {
-                    assert(prior[i + 1] == command.argv()[i + 1]);
-                    assert(before.drop_last()[i + 1] == before[i + 1]);
-                }
-            }
-        }
-    }
-    proof! { assert(tail@.take(tail.len() as int) =~= tail@); }
-    command
-}
+pub(super) use materialization::prepare;
 
 // Interpret the C array that the native runtime hands to execve. The count
 // here is the proven extent up to the sole null pointer.

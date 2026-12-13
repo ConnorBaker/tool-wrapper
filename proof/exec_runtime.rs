@@ -187,6 +187,7 @@ fn pinned_exec_tail<I: Runtime>(
     ensures final(io).ready(), final(io).context() == old(io).context(),
         exec_prefix(final(io).log(), caller_hooks(state), program@, result.1@, environment@, result.0),
         byte_words(result.1@) == seq![first@] + byte_words(tail@),
+        result.2.program()==program@, result.2.inherits(),
 )]
 fn execute_packaged<I: Runtime>(
     io: &mut I,
@@ -196,7 +197,11 @@ fn execute_packaged<I: Runtime>(
     tail: &[Vec<u8>],
     inherited: usize,
     environment: Ghost<Seq<Seq<u8>>>,
-) -> (Result<(), I::Error>, Ghost<Seq<Vec<u8>>>) {
+) -> (
+    Result<(), I::Error>,
+    Ghost<Seq<Vec<u8>>>,
+    command_runtime::Command,
+) {
     let command = command_runtime::prepare(program, first, state, tail);
     let address = rust_startup::environment::inherited_environment_address(&command, inherited);
     let (path, words) = command_runtime::exec_arguments(
@@ -205,7 +210,7 @@ fn execute_packaged<I: Runtime>(
         verus_exec_expr!(Ghost(tail@)),
     );
     let result = pinned_exec_tail(io, path, &words, address, environment);
-    (result, verus_exec_expr!(Ghost(words@)))
+    (result, verus_exec_expr!(Ghost(words@)), command)
 }
 
 verus! {
@@ -524,7 +529,7 @@ verus! {
     // new image only after the actual restoration and direct replacement.
     fn native_overlay<K:KernelExec>(
         kernel:K, plan:&StandalonePlan, caller:CallerState, envp:usize, environment:Ghost<Seq<Seq<u8>>>,
-    ) -> (outcome:(K,Result<(),i32>,Ghost<OverlayTrace>))
+    ) -> (outcome:(K,Result<(),i32>,Ghost<OverlayTrace>,command_runtime::Command))
         requires
             kernel.installed() is None, !(kernel.errno_state() is Pending), kernel.image().1 != libc::SIG_ERR,
             original_environment::<K>(kernel.frame()) == (envp,environment@), envp != 0, envp % WORD == 0,
@@ -532,6 +537,7 @@ verus! {
             forall|i:int| 0 <= i < plan.arguments.len() ==> nul_free((#[trigger] plan.arguments@[i])@),
         ensures
             outcome.0.installed() is Some <==> outcome.1 is Ok,
+            outcome.3.program()==plan.vendor@, outcome.3.inherits(),
             outcome.0.frame() == kernel.frame(), outcome.0.self_links() == kernel.self_links(), outcome.0.shutdown()==kernel.shutdown(),
             outcome.0.image().1 != libc::SIG_ERR,
             outcome.1 matches Err(e) ==> outcome.0.errno_state() == Errno::Read(e),
@@ -550,7 +556,7 @@ verus! {
         let ghost initial_frame = native_invocation::exec_frame(&kernel);
         let mut session = NativeExec { prior:Ghost(controls(&kernel)),kernel:Some(kernel), initial:Ghost(initial),
             frame:Ghost(initial_frame), state, trace:Ghost(Seq::empty()) };
-        let (reply,Ghost(argv)) = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/packaged.rs"));
+        let (reply,Ghost(argv),command) = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/packaged.rs"));
         let ghost log = session.trace@;
         let ghost expected = session.kernel->Some_0;
         let kernel = session.kernel.unwrap();
@@ -573,7 +579,7 @@ verus! {
                 assert(overlay_reply(log) == reply);
             }
         }
-        (kernel,reply,Ghost(OverlayTrace { caller,attempts:log,words:argv }))
+        (kernel,reply,Ghost(OverlayTrace { caller,attempts:log,words:argv }),command)
     }
 
     pub(super) trait ReadLink: Linux {
@@ -870,7 +876,7 @@ verus! {
         }
         let ghost runtime = kernel.image();
         let environment = Ghost(original_environment::<K>(kernel.frame()).1);
-        let (mut kernel,reply,attempts) = native_overlay(kernel,&plan,caller,envp,environment);
+        let (mut kernel,reply,attempts,command) = native_overlay(kernel,&plan,caller,envp,environment);
         proof {
             seen.overlay = Some(attempts@);
             seen.before = kernel;
@@ -886,7 +892,7 @@ verus! {
         let result = match reply {
             Ok(()) => RunOutcome::Transferred,
             Err(error) => {
-                let (code,receipt) = diagnostic_exit::exec_failure(&mut kernel,&plan.name,&plan.vendor,error);
+                let (code,receipt) = diagnostic_exit::exec_failure(&mut kernel,&plan.name,command,error);
                 RunOutcome::ExecFailed(code,error,receipt)
             },
         };

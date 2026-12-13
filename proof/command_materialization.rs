@@ -221,6 +221,36 @@ proof fn recipe<F:OpenFile>(p:Seq<u8>,a:Seq<u8>,state:CallerState,owners:Owners<
     }
 }
 
+// The static shim supplies InputFiles::default(). Use the same Image
+// implementation and argument iterator as public Tool commands.
+pub(crate) fn prepare(program:&[u8],first:&[u8],state:CallerState,tail:&[Vec<u8>]) -> (command:Command)
+    requires nul_free(program@), nul_free(first@),
+        forall|i:int| 0<=i<tail.len() ==> nul_free((#[trigger] tail@[i])@),
+    ensures command.program()==program@, command.inherits(), kernel_words(&command,first@,tail@),
+        command.hooks()==caller_hooks(state),
+{
+    let inputs=Owners(Vec::new());
+    let image=command_words::command_slice::<Physical<crate::native_pipes::Lease>>(program,first,state,&inputs,tail);
+    proof {
+        let words=tail@.map_values(|w:Vec<u8>| w@);
+        image.identifies(first@,state,inputs,words);
+        assert(image.captured().len()==0);
+        assert(!rejected(program@,first@,words));
+        let slots=image.unix.argv();
+        assert(image.faithful());
+        assert(image.output().arguments.len()==words.len());
+        assert(slots.len()==tail.len()+2);
+        assert(slots[0] matches Some(word) && word@==first@);
+        assert forall|i:int| 0<=i<tail.len() implies
+            ((#[trigger] slots[i+1]) matches Some(word) && word@==tail@[i]@) by {
+            assert(image.output().arguments[i]==native_word(words[i]));
+            assert(slots.drop_last().skip(1)[i]==slots.drop_last()[i+1]);
+            assert(slots.drop_last()[i+1]==slots[i+1]);
+        }
+    }
+    image.unix
+}
+
 pub(crate) struct Observed<'a> {
     pub(crate) program: &'a [u8],
     pub(crate) arguments: std::slice::Iter<'a,Option<Vec<u8>>>,

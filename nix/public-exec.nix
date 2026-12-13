@@ -36,9 +36,15 @@ runCommand "tool-wrapper-public-exec-source" { } ''
   test "$(sed -n '/^pub(super) fn overlay</,/^}$/p' "${src}/src/process/entry.rs" | sed '1d;$d')" = '    let error = io.exec(&mut command);
       after_failure(io, command, error)'
   sed -n '/^impl entry::ExecFailure for LinuxExec/,/^}$/p' "$reader" > "$TMPDIR/impl.rs"
-  body 'fn release' "$TMPDIR/impl.rs" | sed \
-    -e 's/command.get_program().as_bytes().to_vec()/copy_word(command.program_word())/' \
-    -e 's/drop(command)/drop_command(\&mut self.kernel,command)/' | block > "$out/release.rs"
+  # The static command owns no descriptors. Moving it into the release
+  # scope models drop because only the saved program is returned from there.
+  body 'fn release' "$TMPDIR/impl.rs" |
+    sed 's|; //.*|;|; s/command.get_program().as_bytes().to_vec()/copy_word(command.get_program())/' > "$TMPDIR/release"
+  test "$(tail -2 "$TMPDIR/release")" = '        drop(command);
+          program'
+  sed 's/drop(command)/let _released = command/' "$TMPDIR/release" | block > "$out/release_empty.rs"
+  sed -e 's/command.get_program()/command.program_word()/' \
+    -e 's/drop(command)/drop_command(\&mut self.kernel,command)/' "$TMPDIR/release" | block > "$out/release.rs"
   body 'fn report' "$TMPDIR/impl.rs" | sed \
     -e 's/\&self.0, OsStr::from_bytes(\&program)/\&mut self.kernel, self.name, program.as_slice()/' \
     -e 's/;[[:space:]]*$//' > "$out/report.rs"

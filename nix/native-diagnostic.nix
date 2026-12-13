@@ -117,9 +117,10 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
   reader=${src}/src/process/entry.rs
   {
     echo 'verus_exec_expr!({'
-    sed -n '/^    if .*io.protect_diagnostic()/,/^    LAUNCH_FAILED$/p' "$reader" | sed \
+    sed -n '/^pub(super) fn after_failure</,/^}$/p' "$reader" | sed '1,/^) -> i32 {$/d;$d' | sed \
+      -e 's/io.release(command)/command.release()/' \
       -e 's/io.protect_diagnostic()/protect(io)/' \
-      -e 's/io.report(program, error);/report = Some(report_exec(io,name,program,error,Ghost(before)));/'
+      -e 's/io.report(program, error);/report = Some(report_exec(io,name,program.as_slice(),error,Ghost(before)));/'
     echo '})'
   } > "$out/overlay_exit.rs"
   reader="$TMPDIR/scratch-drop.rs"

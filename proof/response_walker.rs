@@ -10,8 +10,9 @@ use crate::issue::{Contextual, GrammarError, contextual};
 use crate::launch_channel::{self, ForkOrigin};
 use crate::load::{self, FileError, Grammar, Loaded};
 use crate::model::gnu_expansion::{
-    ChildReads, Files, child_bytes, child_expands, installed_rewrite, native_rewrite,
-    rewritten_agrees, staged_reopens, unchanged_files,
+    ChildReads, Files, child_bytes, child_expands, comparable, installed_rewrite, native_rewrite,
+    native_visits, rewritten_agrees, same_contents, staged_reopens, uses_original, visited,
+    witness,
 };
 use crate::model::{self, Address, Registration, Words};
 use crate::native_commit::{self, Call, Observations};
@@ -99,7 +100,9 @@ fn stage_encoded<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
 // A decode or preparation failure can follow a successful, charged read.
 spec fn parser_input<N:Namespace>(files:RegularInput<N>,log:Seq<load::Event<Os<N>>>,before:usize,after:usize) -> bool {
     let i:int=if log.len()>0 && log.first() is Absolute {1} else {0};
-    i<log.len() ==> (log[i] matches load::Event::Decode(bytes,_) &&
+    &&& files.events().len()>0 && !files.events()[0]->Path_0.contains(0u8) ==>
+        forall|image:Seq<u8>| #[trigger] files.available(image) ==> (i<log.len() <==> image.len()<=before)
+    &&& i<log.len() ==> (log[i] matches load::Event::Decode(bytes,_) &&
         bytes==files.events()[3]->Closed_1->Observed_1 && before==after+bytes.len() &&
         forall|image:Seq<u8>| #[trigger] files.stable(image) ==> bytes==image)
 }
@@ -2532,8 +2535,11 @@ fn entry<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             !(output matches Ok(ControlFlow::Continue(Some(_)))) &&
             forall|i:int| 0<=i<after.history@.len() ==> !(#[trigger] after.history@[i] is Stage) && !(after.history@[i] is FailedStage)
         &&& !route.stops() ==> !(output matches Ok(ControlFlow::Break(_)))
+        &&& built_in::<S>() ==> comparable(after.history@,word_bytes(args@))
+        &&& built_in::<S>() ==> forall|files:Files| #[trigger] same_contents(after.history@,files,false) ==>
+            visited(after.history@,word_bytes(args@),output matches Ok(ControlFlow::Continue(_)),files)
         &&& built_in::<S>() && route.rewrites() ==> (output matches Ok(ControlFlow::Continue(value)) ==> forall|files:Files|
-            #[trigger] unchanged_files(after.history@,files) ==>
+            #[trigger] same_contents(after.history@,files,true) ==>
                 rewritten_agrees(after.history@,depth as nat,
                     match value { Some((words,_)) => word_bytes(words@), None => word_bytes(args@) },files))
     },
@@ -2565,13 +2571,20 @@ fn entry<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             assert(log[i] is Word);
             assert(after.steps@[i].0 matches Action::Edit(_,_,_,Err(replay::Failure::Stopped),None));
         }
+        if built_in::<S>() {
+            witness(after.history@,word_bytes(args@));
+            assert forall|files:Files| #[trigger] same_contents(after.history@,files,false) implies
+                visited(after.history@,word_bytes(args@),output matches Ok(ControlFlow::Continue(_)),files) by {
+                native_visits(&original,depth as nat,initial,after,output,files);
+            }
+        }
         if !replay {
             visit_effects::<K,F,E,S>(after.steps@,after.history@,Start {io:storage,left:bytes,editor:edit,syntax,root:word_bytes(args@)},after.point());
             assert(after.history@.skip(0) =~= after.history@);
         } else if let Ok(ControlFlow::Continue(value)) = output {
             let actual = match value { Some((words,_)) => word_bytes(words@), None => word_bytes(args@) };
             if built_in::<S>() {
-            assert forall|files:Files| #[trigger] unchanged_files(after.history@,files)
+            assert forall|files:Files| #[trigger] same_contents(after.history@,files,true)
                 implies rewritten_agrees(after.history@,depth as nat,actual,files) by {
                 native_rewrite(&original,depth as nat,initial,after,output,files);
             }
@@ -2652,6 +2665,70 @@ pub(crate) proof fn prepared_install<F:OpenFile,C:CallerHooks>(
 }
 
 // The public Some result fixes the words and owners of this launch.
+// A vendor supplies a fresh lookup and bytes. Compare the same occurrence
+// with the descriptor and individual transfers, before any decoding.
+spec fn same_object<N:Namespace>(files:RegularInput<N>,sample:Option<(FileIdentity,Seq<u8>)>) -> bool {
+    sample matches Some((id,bytes)) && files.identifies(id) && files.stable(bytes)
+}
+
+proof fn stable_sample<N:Namespace>(files:RegularInput<N>,path:Seq<u8>,before:usize,after:usize,
+    data:Seq<u8>,sample:Option<(FileIdentity,Seq<u8>)>)
+    requires files.stream_bound(), same_object(files,sample),
+        read_budget::read_result::<RegularInput<N>>(files.events(),path,before,after,Ok(data)),
+    ensures files.events()[2] matches FileEvent::Stat(_,Ok((version,true))) &&
+        sample==Some((version.sampled_identity(),data)),
+{
+    files.stable_result(path,before,after,Ok(data),sample->Some_0.1);
+}
+
+spec fn reopens<K:Environment+Kernel,F,E,I>(steps:Steps<K,F,E,I>,log:History,reads:ChildReads,edited:bool) -> bool {
+    forall|i:int| 0<=i<log.len() ==> match #[trigger] log[i] {
+        Reply::Read(addr,path,Some(_)) => uses_original(log,addr,edited) ==> {
+            same_object(steps[i].0->Read_0,reads(addr,path))
+        },
+        _ => true,
+    }
+}
+
+spec fn sampled<K:Environment+Kernel,F,E,I>(steps:Steps<K,F,E,I>,log:History,reads:ChildReads,edited:bool) -> bool {
+    forall|i:int| 0<=i<log.len() ==> match #[trigger] log[i] {
+        Reply::Read(addr,path,Some(input)) => uses_original(log,addr,edited) ==> {
+            let files=steps[i].0->Read_0;
+            steps[i].0 is Read && (files.events()[2] matches FileEvent::Stat(_,Ok((version,true))) &&
+                reads(addr,path)==Some((version.sampled_identity(),input.contents)))
+        },
+        _ => true,
+    }
+}
+
+proof fn reopened<K:Environment+Kernel,F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+    steps:Steps<K,F,E,S::Issue>,log:History,start:Start<K,F,S>,end:Point<K,F>,reads:ChildReads,edited:bool)
+    requires trace::<K,F,E,S>(steps,log,start,end), !S::relative(), reopens(steps,log,reads,edited),
+    ensures same_contents(log,child_bytes(reads),edited), sampled(steps,log,reads,edited),
+{
+    assert forall|i:int| 0<=i<log.len() implies match #[trigger] log[i] {
+        Reply::Read(addr,path,Some(input)) => uses_original(log,addr,edited) ==> {
+            let files=steps[i].0->Read_0;
+            steps[i].0 is Read && (files.events()[2] matches FileEvent::Stat(_,Ok((version,true))) &&
+                reads(addr,path)==Some((version.sampled_identity(),input.contents)))
+        },
+        _ => true,
+    } by {
+        if let Reply::Read(addr,path,Some(input))=log[i] {
+            if uses_original(log,addr,edited) {
+                let files=steps[i].0->Read_0;
+                let receipt=steps[i].0->Read_1;
+                let before=at(steps,start,i).left;
+                let after=steps[i].1.left;
+                assert(steps[i].0 is Read);
+                assert(parser_input(files,receipt.events,before,after));
+                assert(receipt.events[0] is Decode);
+                stable_sample(files,path,before,after,input.contents,reads(addr,path));
+            }
+        }
+    }
+}
+
 // Derive expansion over the installed child's reads. Shell fallback
 // retains the descriptors but changes argv.
 proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
@@ -2662,20 +2739,20 @@ proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     args:Vec<Vec<u8>>,owners:Owners<Arc<StageFile<K>>>,
     prior:&PreparedTool,tool:&PreparedTool,capture:u8,identity:int,
     admission:Admission,origin:ForkOrigin,lease:Option<Lease>,state:Transfer<C>,writer:i32,
-    reads:ChildReads,object:spec_fn(int)->FileIdentity,contents:spec_fn(FileIdentity)->Seq<u8>,
+    reads:ChildReads,contents:spec_fn(FileIdentity)->Seq<u8>,
 )
     requires
         root(original,initial,frame,bytes,true),
         replay::returned(frame,depth,initial,observed,output),
         replay::rewrite_report(output,Ok(Some((args,owners)))),
-        unchanged_files(observed.history@,child_bytes(reads)),
+        reopens(observed.steps@,observed.history@,reads,true),
         tool.prepared(prior,args,owners),
         submitted(tool,capture,identity,admission,origin,lease),
         launch_channel::installed(state,origin,writer),
-        staged_reopens(observed.history@,child_exec::installed_image(&state.0),reads,object,contents),
+        staged_reopens(observed.history@,child_exec::installed_image(&state.0),reads,|description:int| K::inode(description),contents),
         !launch_channel::shell_fallback(&state.0),
     ensures child_expands(observed.history@,child_exec::installed_image(&state.0),depth,reads),
-        observed.progress().holds_stages(),
+        sampled(observed.steps@,observed.history@,reads,true), observed.progress().holds_stages(),
         forall|reg:Registration| #[trigger] observed.progress().registrations().contains(reg) ==> {
             let slot = reg.image.slot;
             let staged = observed.storage.table()[slot];
@@ -2683,6 +2760,7 @@ proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             &&& crate::exec_runtime::installed_fd(child_exec::installed_image(&state.0).3,slot) == Some(staged.description)
         },
 {
+    reopened::<K,F,E,Gnu<K>>(observed.steps@,observed.history@,observed.origin(),observed.point(),reads,true);
     native_rewrite(frame,depth,initial,observed,output,child_bytes(reads));
     prepared_install(prior,args,owners,tool,capture,identity,admission,origin,lease,state,writer);
     let child = &state.0;
@@ -2697,7 +2775,7 @@ proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         }
     }
     installed_rewrite(frame,depth,initial,observed,output,args,owners,child.table(),
-        image,reads,object,contents);
+        image,reads,|description:int| K::inode(description),contents);
 }
 
 }

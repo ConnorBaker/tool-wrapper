@@ -36,16 +36,19 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
   constructor slot. [Relocation](../proof/musl_startup.rs) preserves the
   unique capture. The [entry proof](../proof/exec_runtime.rs) follows
   [`forward_main`](../src/process/invocation.rs) through exec or
-  [shutdown](../proof/static_exit.rs). Using a fresh [caller-state cell](../proof/native_invocation.rs)
-  or dropping argument zero breaks the proof. The [source check](../nix/native-diagnostic.nix)
-  rejects a second lookup or a startup diagnostic on the success path.
+  [shutdown](../proof/static_exit.rs). The shim uses the library's
+  [command builder](../proof/command_materialization.rs) with empty inputs.
+  Using a fresh [caller-state cell](../proof/native_invocation.rs) or dropping
+  argument zero fails. The [source check](../nix/native-diagnostic.nix)
+  rejects a second lookup or a startup diagnostic on success.
 
 - **Direct exec.** [Forwarding](../proof/public_exec.rs) and
   [command admission](../proof/supervised_command.rs) preserve the selected
   program, arguments, working directory, environment, streams and hook
   order through [libc lookup](../proof/execvp.rs). On returning failure,
-  the wrapper releases temporary owners, attempts to restore close-on-exec
-  on staged files and yields 127. The [Linux test](../nix/tests/descriptor_effects.py)
+  the wrapper copies the failed command's program before
+  [release](../nix/public-exec.nix), attempts to restore close-on-exec on
+  staged files and yields 127. The [Linux test](../nix/tests/descriptor_effects.py)
   injects a failed restoration and checks which slot stays enabled.
 
 ### Process lifecycle
@@ -129,10 +132,10 @@ hooks must preserve any binding the application relies on.
 
 - **Reads.** [Open](../proof/response_open.rs) returns the version from
   the new descriptor. Swapping device and inode breaks the proof.
-  For [stable reads](../proof/response_take.rs), [collection](../proof/response_input.rs)
-  proves the exact file on success and the accepted prefix on failure.
-  Early EOF breaks the proof. Only successful reads spend bytes, even if
-  [decoding](../proof/response_walker.rs) later fails.
+  [Stable reads](../proof/response_take.rs) give the whole file on success
+  and a prefix on failure. Under the [progress assumptions](io-model.md#file-reads),
+  a file that exactly fits must reach [decoding](../proof/response_walker.rs).
+  A larger one cannot reach rewind. Decoding failure keeps the charge.
 
 - **Staging.** [Anonymous inputs](../proof/response_stage.rs) write the
   requested bytes and bind the procfs path to its retained slot.
@@ -147,12 +150,12 @@ hooks must preserve any binding the application relies on.
   storing after the first refused word breaks the
   [occurrence law](../src/response/model.rs).
 
-- **Replay.** [GNU expansion](../proof/gnu_expansion.rs) gives the reached
-  prefix on failure or stop and the full word sequence on completion for
-  matching C-locale expansions. The Rust reader derives staged bytes
-  from procfs identity and stable reads. An external child must reopen the
-  intended files with the same contents. [GNU](../nix/tests/response.py) and [Clang](../nix/tests/clang_config.py)
-  fixtures cover concrete invocations.
+- **Replay.** Every GNU walk has a finite [reference expansion](../proof/gnu_expansion.rs).
+  Callbacks give a prefix of each matching expansion and all words on
+  completion. A break cannot imply completion. [Child replay](../proof/response_walker.rs)
+  checks unchanged reads against the same occurrence's descriptor and bytes.
+  A staged occurrence uses its retained file. [GNU](../nix/tests/response.py)
+  and [Clang](../nix/tests/clang_config.py) fixtures cover concrete invocations.
 
 - **Failure reports.** [Input errors](../src/files/read_error.rs) and
   [response diagnostics](../proof/response_diagnostic.rs) preserve the
