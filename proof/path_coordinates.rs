@@ -436,11 +436,18 @@ verus! {
         assert(!suffix.contains(b'/'));
     }
 
+    // A normalized output and a shim with this spelling select the same
+    // name and parent through their respective Rust path operations.
     proof fn named_actual_entry(path: Seq<u8>, i: int)
         requires name_at(path,i),
         ensures entry_spelling(path,path.take(parent_end(i)),path.skip(i)),
+            name_bytes(path)==Some(path.skip(i)), parent_bytes(path)==Some(path.take(parent_end(i))),
     {
         let parent = path.take(parent_end(i));
+        prior_ends(path,i);
+        highest_end(parent);
+        assert(path.take(path.len() as int) =~= path);
+        last_name(path,path,i);
         if i <= 2 {
             assert(parent.len() == 1 && parent[0] == b'/');
             if i == 1 { assert(path =~= parent + path.skip(i)); }
@@ -664,34 +671,43 @@ proof fn prior_ends(path:Seq<u8>,at:int)
     if !component(path.skip(at)) { assert(ends(path).remove(n) =~= ends(path)); }
 }
 
-// The installed shim has an absolute name with ordinary final and
-// penultimate components. Earlier bytes remain exactly as read.
-spec fn ordinary_end(path:Seq<u8>,at:int)->bool {
-    rooted(path) && 1<=at<path.len() && terminal(path,at)
-        && !dot(path.skip(at)) && !dotdot(path.skip(at))
-}
-
-pub(super) closed spec fn installed_name(path:Seq<u8>,at:int,prior:int)->bool {
-    ordinary_end(path,at) && (at!=1 ==> ordinary_end(path.take(parent_end(at)),prior))
-}
-
-pub(super) proof fn installed(path:Seq<u8>,at:int,prior:int)
-    requires installed_name(path,at,prior),
-    ensures 1<=at<path.len(), path[0]==b'/', name_bytes(path)==Some(path.skip(at)),
-        parent_bytes(path) matches Some(dir) && rooted(dir) && prefix(dir)==path.take(at)
-            && dir.len()<=at && dir==path.take(dir.len() as int),
+// The root is always a cut. A named path therefore has both a final
+// component and a rooted parent even with redundant separators or dots.
+proof fn root_cut(cuts:ISet<int>,limit:int)
+    requires cuts.contains(1), forall|i:int| #[trigger] cuts.contains(i) ==> 1<=i<=limit,
+    ensures exists|i:int| cuts.contains(i) && forall|j:int| #[trigger] cuts.contains(j) ==> j<=i,
+    decreases limit,
 {
-    let dir=path.take(parent_end(at));
-    assert(!path.skip(at).contains(b'/'));
-    if at!=1 {
-        assert(!dir.skip(prior).contains(b'/'));
-        assert(settled(dir));
+    if cuts.contains(limit) {
+        assert(cuts.contains(limit) && forall|j:int| #[trigger] cuts.contains(j) ==> j<=limit);
+    } else { root_cut(cuts,limit-1); }
+}
+
+pub(super) proof fn named_parent(path:Seq<u8>)
+    requires rooted(path), !path.contains(0), name_bytes(path) is Some,
+    ensures !name_bytes(path).unwrap().contains(0),
+        parent_bytes(path) matches Some(dir) && rooted(dir) && !dir.contains(0)
+            && dir.len()<path.len() && dir==path.take(dir.len() as int),
+{
+    let cuts=ends(path);
+    root_cut(cuts,path.len() as int);
+    let n=highest(cuts);
+    let last=path.take(n);
+    terminal_exists(last);
+    let at=choose|i:int| terminal(last,i);
+    if n==1 { assert(last[0]==b'/'); assert(terminal(last,1)); terminal_unique(last,at,1); }
+    if last.skip(at).contains(0) {
+        let i=choose|i:int| 0<=i<last.skip(at).len() && last.skip(at)[i]==0;
+        assert(path[at+i]==0);
     }
-    prior_ends(path,at);
-    highest_end(dir);
-    assert(path.take(path.len() as int) =~= path);
-    last_name(path,path,at);
-    assert(prefix(dir) =~= path.take(at));
+    let prior=cuts.remove(n);
+    root_cut(prior,n-1);
+    let dir=path.take(highest(prior));
+    assert(dir[0]==path[0]);
+    if dir.contains(0) {
+        let i=choose|i:int| 0<=i<dir.len() && dir[i]==0;
+        assert(path[i]==0);
+    }
 }
 
 // next_back and trim_right use the same body parser. The former consumes
@@ -772,7 +788,8 @@ pub(super) fn parent(path:&[u8])->(r:Option<&[u8]>)
 fn split(path: &[u8], Ghost(at): Ghost<int>) -> (r: Option<(&[u8],&[u8])>)
     requires name_at(path@,at),
     ensures r matches Some((parent,name)) && parent@ == path@.take(parent_end(at))
-        && name@ == path@.skip(at) && entry_spelling(path@,parent@,name@),
+        && name@ == path@.skip(at) && entry_spelling(path@,parent@,name@)
+        && parent_bytes(path@)==Some(parent@) && name_bytes(path@)==Some(name@),
 {
     let (size, component) = parse_back(path,Ghost(at));
     let rest = pinned!("back-consume.rs");
@@ -879,7 +896,8 @@ pub(super) fn split_output<'a>(path:&'a [u8],Ghost(input):Ghost<Seq<u8>>)
     requires same_name(input,path@),
     ensures r matches Some((parent,name))
         && parent.len() > 0 && parent@[0] == b'/' && entry_spelling(path@,parent@,name@)
-        && (parent@,name@) == coordinates(path@),
+        && (parent@,name@) == coordinates(path@)
+        && parent_bytes(path@)==Some(parent@) && name_bytes(path@)==Some(name@),
         r matches Some((_,name)) ==> crate::publication::component(name@),
         !path@.contains(0) ==> (r matches Some((parent,name)) && !parent@.contains(0) && !name@.contains(0)),
 {

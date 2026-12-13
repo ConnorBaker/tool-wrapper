@@ -4,6 +4,12 @@ use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_mod_multiples_v
 use vstd::prelude::*;
 
 #[verus_verify]
+#[path = "initializer_table.rs"]
+pub(super) mod initializer_table;
+
+use initializer_table::binding;
+
+#[verus_verify]
 #[path = "musl_libc_setup.rs"]
 pub(super) mod libc_setup;
 
@@ -351,9 +357,8 @@ verus! {
                 let record = #[trigger] self.slots@[i];
                 &&& record < self.records@.len()
                 &&& self.records@[record as int].0 == self.init_offset + i * WORD
-                &&& (self.records@[record as int].1 == self.capture_offset) == (i == capture)
             }
-            &&& 0 <= capture < self.slots@.len()
+            &&& binding(Seq::new(self.slots@.len(),|i:int| self.addend(i)),capture,self.capture_offset)
         }
     }
 
@@ -367,10 +372,8 @@ verus! {
             table(loaded.1,loaded.2,loaded.0@.len()),
             loaded.1 == pie.bias + pie.init_offset,
             loaded.3 == pie.bias + pie.capture_offset,
-            0 <= capture < loaded.0@.len(),
+            binding(loaded.0@,capture,loaded.3),
             forall|i:int| 0 <= i < loaded.0@.len() ==> #[trigger] loaded.0@[i] == pie.bias + pie.addend(i),
-            loaded.0@[capture] == loaded.3,
-            forall|i:int| 0 <= i < loaded.0@.len() && i != capture ==> #[trigger] loaded.0@[i] != loaded.3,
     {
         let base = load_base(pie.dynamic,pie.dynamic_offset,pie.bias);
         let writes = relocate(base,pie.table_offset,pie.table_size,pie.records);
@@ -395,7 +398,11 @@ verus! {
             lemma_fundamental_div_mod(base as int,WORD as int);
             lemma_mod_multiples_vanish((base / WORD) as int, pie.init_offset as int, WORD as int);
             assert(first % WORD == 0);
-            assert(pie.addend(capture) == pie.capture_offset);
+            let offsets=Seq::new(pie.slots@.len(),|i:int| pie.addend(i));
+            assert(offsets[capture] == pie.capture_offset);
+            assert forall|i:int| 0<=i<words.len() && i!=capture implies #[trigger] words@[i]!=base+pie.capture_offset by {
+                assert(offsets[i]!=pie.capture_offset);
+            }
         }
         let save = base + pie.capture_offset;
         let end = first + words.len() * WORD;
@@ -407,8 +414,7 @@ verus! {
     pub(super) proof fn saved_invocation_order(log: Seq<Event>, image: Seq<usize>, first: usize, aux: Aux,
         argc: u32, argv: usize, envp: usize, save: usize, index: int)
         requires reached_rust(log, image, first, aux, argc, argv, envp),
-            0 <= index < image.len(), image[index] == save,
-            forall|i: int| 0 <= i < image.len() && i != index ==> #[trigger] image[i] != save,
+            binding(image,index,save),
         ensures
             0 <= 2 + (if ordinary_entry(aux) { 0int } else { 1int }) + index < log.len(),
             log[2 + (if ordinary_entry(aux) { 0int } else { 1int }) + index]

@@ -189,9 +189,11 @@ pub fn wrapper_main(
 // can be checked together against the original process arguments.
 #[doc(hidden)]
 pub fn forward_main() -> ExitCode {
-    ExitCode::from(command_words::standalone(&mut LinuxExec(Cow::Borrowed(
-        OsStr::new("tool"),
-    ))))
+    let words = command_words::capture(original_arguments());
+    let path = executable();
+    let plan = command_words::prepare_standalone(words, path);
+    let mut io = LinuxExec(Cow::Borrowed(OsStr::new("tool")));
+    ExitCode::from(command_words::standalone(&mut io, plan))
 }
 
 fn executable() -> io::Result<PathBuf> {
@@ -227,17 +229,7 @@ impl<P: AsRef<Path>> command_words::Location for P {
 }
 
 impl command_words::Standalone for LinuxExec<'_> {
-    type Source = Original;
-    type Path = PathBuf;
     type Inputs = InputFiles;
-
-    fn arguments(&self) -> Original {
-        original_arguments()
-    }
-
-    fn installed_executable(&self) -> io::Result<PathBuf> {
-        executable()
-    }
 
     fn caller_state(&self) -> CallerState {
         caller_state()
@@ -247,8 +239,8 @@ impl command_words::Standalone for LinuxExec<'_> {
         InputFiles::default()
     }
 
-    fn label(&mut self, name: &[u8]) {
-        self.0 = Cow::Owned(OsStr::from_bytes(name).to_owned());
+    fn label(&mut self, name: Vec<u8>) {
+        self.0 = Cow::Owned(OsString::from_vec(name));
     }
 
     fn startup_failed(&mut self, error: Option<io::Error>) {

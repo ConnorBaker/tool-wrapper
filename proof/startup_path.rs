@@ -2,7 +2,8 @@
 
 use crate::command_runtime::nul_free;
 use crate::command_words::{self, Location};
-pub(super) use crate::path_coordinates::installed_name;
+use crate::path_coordinates::{name_bytes, parent_bytes, rooted};
+use crate::unix_path::prefix;
 use vstd::prelude::*;
 
 verus! {
@@ -112,6 +113,7 @@ fn read_link<I: Link>(io: &mut I, p: &[u8]) -> Result<Vec<u8>, I::Error> {
         old(io).target().len() < isize::MAX,
     ensures resolution(final(io).log(), (b"/proc/self/exe")@, old(io).target(), result),
         final(io).log().len() > 0, final(io).log().last().2 == result, final(io).frame() == old(io).frame(),
+        result matches Ok(path) ==> path@ == old(io).target(),
         final(io).ready(), result matches Err(e) ==> final(io).observed_error(e),
 )]
 pub(super) fn installed_executable<I: Link>(io: &mut I) -> Result<Vec<u8>, I::Error> {
@@ -122,58 +124,31 @@ pub(super) fn installed_executable<I: Link>(io: &mut I) -> Result<Vec<u8>, I::Er
 }
 
 verus! {
-    proof fn resolved(path:Vec<u8>, name:int, parent:int)
-        requires installed_name(path@,name,parent),
-        ensures path.name() == Some(path@.skip(name)),
-            command_words::vendor_path(path.base(),path@.skip(name)) ==
-                path@.take(name).push(b'.') + path@.skip(name) + command_words::WRAPPED@,
-            nul_free(path@) ==> nul_free(path.base()) && nul_free(path@.skip(name))
-                && nul_free(command_words::vendor_path(path.base(),path@.skip(name))),
-            path.base().len() > 0 && path.base()[0] == b'/',
-    {
-        crate::path_coordinates::installed(path@,name,parent);
-        if nul_free(path@) {
-            assert(!path.base().contains(0u8) && !path@.skip(name).contains(0u8));
-            let program = command_words::vendor_path(path.base(),path@.skip(name));
-            assert forall|i:int| 0 <= i < program.len() implies #[trigger] program[i] != 0u8 by {
-                if i < name { assert(program[i] == path@[i]); }
-                else if i == name { assert(program[i] == b'.'); }
-                else if i < path.len() + 1 { assert(program[i] == path@[i - 1]); }
-                else {
-                    let suffix = command_words::WRAPPED@;
-                    assert(suffix =~= seq![b'-', b'w', b'r', b'a', b'p', b'p', b'e', b'd']);
-                    assert(program[i] == suffix[i - path.len() - 1]);
-                }
-            }
-        }
+    // Derive the adjacent basename and directory from the same Unix bytes
+    // as the library entry. A lookup can succeed without a filename.
+    pub(super) open spec fn vendor_at(path:Seq<u8>) -> Seq<u8> {
+        prefix(parent_bytes(path).unwrap()).push(b'.') + name_bytes(path).unwrap() + b"-wrapped"@
     }
 
-    pub(super) fn adjacent<I: Link>(io: &mut I, original: Option<Vec<u8>>,
-        Ghost(name): Ghost<int>, Ghost(parent): Ghost<int>,
-    ) -> (reply:Result<(Vec<u8>,Vec<u8>,Vec<u8>),I::Error>)
-        requires old(io).log().len() == 0, old(io).address() == (b"/proc/self/exe")@, old(io).ready(),
-            old(io).target().len() < isize::MAX, installed_name(old(io).target(),name,parent),
-        ensures final(io).frame() == old(io).frame(), final(io).ready(), final(io).log().len() > 0,
-            resolution(final(io).log(),(b"/proc/self/exe")@,old(io).target(),final(io).log().last().2),
-            match reply {
-            Ok((basename,vendor,argv0)) => {
-                let target = old(io).target();
-                &&& basename@ == target.skip(name)
-                &&& vendor@ == target.take(name).push(b'.') + target.skip(name) + command_words::WRAPPED@
-                &&& argv0@ == match original { Some(word) => word@, None => target.skip(name) }
-                &&& vendor@.contains(b'/')
-                &&& nul_free(target) ==> nul_free(vendor@)
-                    && (original matches Some(word) ==> nul_free(word@) ==> nul_free(argv0@))
-                    && (original is None ==> nul_free(argv0@))
-                &&& final(io).log().last().2 matches Ok(bytes) && bytes@ == target
-            },
-            Err(e) => final(io).log().last().2 == Err(e) && final(io).observed_error(e),
-        },
+    pub(super) proof fn resolved(path:Vec<u8>)
+        requires rooted(path@), nul_free(path@), path.name() is Some,
+        ensures nul_free(path.name().unwrap()), nul_free(vendor_at(path@)),
+            vendor_at(path@).contains(b'/'),
+            command_words::vendor_path(path.base(),path.name().unwrap()) == vendor_at(path@),
     {
-        let path = installed_executable(io)?;
-        proof { resolved(path,name,parent); }
-        let selected = command_words::tool_names(&path,None,original).unwrap();
-        proof { assert(selected.vendor@[0] == b'/'); }
-        Ok((crate::exec_runtime::copy_word(selected.name),selected.vendor,selected.argv0))
+        crate::path_coordinates::named_parent(path@);
+        let dir=prefix(path.base());
+        let name=path.name().unwrap();
+        let program=vendor_at(path@);
+        reveal_byteslit(b"-wrapped");
+        assert(command_words::WRAPPED@ =~= b"-wrapped"@);
+        assert(program[0]==b'/');
+        assert forall|i:int| 0<=i<program.len() implies #[trigger] program[i]!=0u8 by {
+            if i<path.base().len() { assert(program[i]==path.base()[i]); }
+            else if i<dir.len() { assert(program[i]==b'/'); }
+            else if i==dir.len() { assert(program[i]==b'.'); }
+            else if i<dir.len()+1+name.len() { assert(program[i]==name[i-dir.len()-1]); }
+            else { assert(program[i]==b"-wrapped"@[i-dir.len()-1-name.len()]); }
+        }
     }
 }

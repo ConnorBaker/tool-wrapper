@@ -162,7 +162,8 @@
                       postPatch = ''
                         cp ${./nix/tests/contracts.rs} examples/contracts.rs
                         cp ${./nix/tests/linked-startup.rs} examples/linked-startup.rs
-                        mkdir -p examples/contracts
+                        mkdir -p examples/contracts proof
+                        cp ${./proof/initializer_table.rs} proof/initializer_table.rs
                         cp ${./nix/tests/descriptor_hooks.rs} examples/contracts/descriptor_hooks.rs
                       '';
                       doCheck = false;

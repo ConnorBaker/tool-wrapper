@@ -295,28 +295,18 @@ pub(super) fn tool_names<'a, L: Location>(
 proof_trait! {
     trait Standalone: entry::Exec {
         spec {
-            spec fn original(&self) -> Seq<Vec<u8>>;
-            spec fn executable(&self) -> Result<Self::Path,Self::Error>;
             spec fn caller(&self) -> CallerState;
             spec fn empty_inputs(&self) -> Self::Inputs;
             spec fn startup_error(&self) -> Option<Option<Self::Error>>;
         }
-        type Source: Iterator<Item = Vec<u8>>;
-        type Path: Location;
         type Inputs;
-        fn arguments(&self) -> (r: Self::Source) {
-            ensures r.obeys_prophetic_iter_laws(), r.remaining() == self.original(),
-        }
-        fn installed_executable(&self) -> (r: Result<Self::Path,Self::Error>) {
-            ensures r == self.executable(),
-        }
         fn caller_state(&self) -> (r: CallerState) {
             ensures r == self.caller(),
         }
         fn unprepared(&self) -> (r: Self::Inputs) {
             ensures r == self.empty_inputs(),
         }
-        fn label(&mut self, name: &[u8]) -> (r: ()) {
+        fn label(&mut self, name: Vec<u8>) -> (r: ()) {
             ensures old(self).valid() ==> final(self).valid(), final(self).events() == old(self).events(), final(self).diagnostic_name() == name@,
                 final(self).empty_inputs() == old(self).empty_inputs(),
         }
@@ -333,15 +323,11 @@ verus! {
     }
 
     // Interpreted before exec, including on runs where exec never returns.
-    pub(super) open spec fn standalone_image<S: Standalone>(io: &S, path: S::Path, name: Seq<u8>, image: S::Command) -> bool
+    pub(super) open spec fn standalone_image<S: Standalone>(io: &S, plan: StandalonePlan, image: S::Command) -> bool
         where S::Command: Image<Inputs = S::Inputs>
     {
-        let original = io.original();
-        let zero = if original.len() == 0 { name } else { original[0]@ };
-        let tail = if original.len() == 0 { Seq::<Vec<u8>>::empty() } else { original.skip(1) };
-        &&& path.name() == Some(name)
-        &&& image.program() == vendor_path(path.base(),name)
-        &&& image.settings() == settings(zero,io.caller(),io.empty_inputs(),tail.map_values(|w:Vec<u8>| w@))
+        &&& image.program() == plan.vendor@
+        &&& image.settings() == settings(plan.argv0@,io.caller(),io.empty_inputs(),plan.arguments@.map_values(|w:Vec<u8>| w@))
     }
 }
 
@@ -349,87 +335,76 @@ pub(super) struct StandalonePlan {
     pub vendor: Vec<u8>,
     pub argv0: Vec<u8>,
     pub arguments: Vec<Vec<u8>>,
-    pub caller: CallerState,
+    pub name: Vec<u8>,
 }
 
-verus! {
-    pub(super) open spec fn plan_for<S: Standalone>(io: &S, path: S::Path, name: Seq<u8>, plan: StandalonePlan) -> bool {
-        let original = io.original();
-        &&& path.name() == Some(name)
-        &&& plan.vendor@ == vendor_path(path.base(),name)
-        &&& plan.caller == io.caller()
-        &&& if original.len() == 0 { plan.argv0@ == name && plan.arguments.len() == 0 }
-            else { plan.argv0@ == original[0]@ && plan.arguments@ == original.skip(1) }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(plan =>
-    requires old(io).events().len() == 0,
-    ensures old(io).valid() ==> final(io).valid(), final(io).events().len() == 0, match old(io).executable() {
-        Err(error) => plan is None && final(io).startup_error() == Some(Some(error)),
+// Selection depends only on the captured words and the executable lookup.
+// A missing name is distinct from a failed lookup.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures match executable {
+        Err(error) => result == Err(Some(error)),
         Ok(path) => match path.name() {
-            None => plan is None && final(io).startup_error() == Some(None),
-            Some(name) => final(io).diagnostic_name() == name &&
-                (plan matches Some(chosen) && plan_for(old(io),path,name,chosen)),
+            None => result == Err(None),
+            Some(name) => result matches Ok(plan) &&
+                plan.name@ == name && plan.vendor@ == vendor_path(path.base(),name)
+                && plan.argv0@ == (match captured.0 {Some(w)=>w@, None=>name})
+                && plan.arguments == captured.1,
         },
-    }, final(io).empty_inputs() == old(io).empty_inputs(),
+    },
 ))]
-pub(super) fn prepare_standalone<S: Standalone>(io: &mut S) -> Option<StandalonePlan> {
-    let (argv0, args) = capture(io.arguments());
-    let path = match io.installed_executable() {
+pub(super) fn prepare_standalone<L: Location, E>(
+    captured: (Option<Vec<u8>>, Vec<Vec<u8>>),
+    executable: Result<L, E>,
+) -> Result<StandalonePlan, Option<E>> {
+    let path = match executable {
         Ok(path) => path,
-        Err(error) => {
-            io.startup_failed(Some(error));
-            return None;
-        }
+        Err(error) => return Err(Some(error)),
     };
-    let Some(names) = tool_names(&path, None, argv0) else {
-        io.startup_failed(None);
-        return None;
+    let Some(names) = tool_names(&path, None, captured.0) else {
+        return Err(None);
     };
-    let state = io.caller_state();
-    io.label(names.name);
-    proof! {
-        if old(io).original().len() > 0 {
-            assert(args@ =~= old(io).original().skip(1));
-            assert(argv0 matches Some(w) && w == old(io).original()[0]);
-        }
-    }
-    Some(StandalonePlan {
+    let mut name = Vec::new();
+    name.extend_from_slice(names.name);
+    Ok(StandalonePlan {
+        name,
         vendor: names.vendor,
         argv0: names.argv0,
-        arguments: args,
-        caller: state,
+        arguments: captured.1,
     })
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(status =>
     requires old(io).valid(), old(io).events().len() == 0,
-    ensures final(io).valid(), match old(io).executable() {
-        Err(error) => status == 1 && final(io).events().len() == 0 && final(io).startup_error() == Some(Some(error)),
-        Ok(path) => match path.name() {
-            None => status == 1 && final(io).events().len() == 0 && final(io).startup_error() == Some(None),
-            Some(name) => status == entry::LAUNCH_FAILED as u8 &&
-                (final(io).events()[0] matches entry::ExecEvent::Failed(_, tried, _) &&
-                    standalone_image(old(io), path, name, tried) && entry::overlay_failure(final(io).events(), tried, name)),
-        },
+    ensures final(io).valid(), match selection {
+        Err(error) => status == 1 && final(io).events().len() == 0 && final(io).startup_error() == Some(error),
+        Ok(plan) => status == entry::LAUNCH_FAILED as u8 &&
+            (final(io).events()[0] matches entry::ExecEvent::Failed(_, tried, _) &&
+                standalone_image(old(io), plan, tried) && entry::overlay_failure(final(io).events(), tried, plan.name@)),
     },
 ))]
-pub(super) fn standalone<S: Standalone>(io: &mut S) -> u8
+pub(super) fn standalone<S: Standalone>(
+    io: &mut S,
+    selection: Result<StandalonePlan, Option<S::Error>>,
+) -> u8
 where
     S::Command: Image<Inputs = S::Inputs>,
 {
-    match prepare_standalone(io) {
-        Some(plan) => {
+    match selection {
+        Ok(plan) => {
+            let state = io.caller_state();
+            io.label(plan.name);
             let image = command_slice(
                 &plan.vendor,
                 &plan.argv0,
-                plan.caller,
+                state,
                 &io.unprepared(),
                 &plan.arguments,
             );
             entry::overlay(io, image) as u8
         }
-        None => 1,
+        Err(error) => {
+            io.startup_failed(error);
+            1
+        }
     }
 }

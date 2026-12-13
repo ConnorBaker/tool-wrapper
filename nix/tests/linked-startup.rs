@@ -7,6 +7,9 @@ use object::{LittleEndian, Object, ObjectSection, ObjectSymbol, SymbolKind};
 use std::collections::BTreeMap;
 use std::mem::{offset_of, size_of};
 
+#[path = "../proof/initializer_table.rs"]
+mod initializer_table;
+
 const LE: LittleEndian = LittleEndian;
 type Elf<'a> = ElfFile64<'a, LittleEndian>;
 type Header = FileHeader64<LittleEndian>;
@@ -233,19 +236,20 @@ impl Code<'_, '_> {
         assert_eq!(self.rip_operand(ip, opcode, &[]), target);
     }
 
-    fn private_flag(&self, address: u64, name: &str, array: std::ops::Range<u64>) {
+    fn private_state(&self, address: u64, size: u64, name: &str, array: std::ops::Range<u64>) {
         let flag = self.file.symbol_by_name(name).unwrap();
         assert_eq!(flag.kind(), SymbolKind::Data);
         assert_eq!(flag.address(), address);
-        assert_eq!(flag.size(), 1);
-        assert!(!array.contains(&address));
+        assert_eq!(flag.size(), size);
+        let end = address.checked_add(size).unwrap();
+        assert!(end <= array.start || address >= array.end);
         assert!(self.file.elf_program_headers().iter().any(|p| {
             p.p_type(LE) == elf::PT_LOAD
                 && p.p_flags(LE).contains(elf::PF_W)
                 && !p.p_flags(LE).contains(elf::PF_X)
-                && address
-                    .checked_sub(p.p_vaddr(LE))
-                    .is_some_and(|offset| offset < p.p_memsz(LE))
+                && address.checked_sub(p.p_vaddr(LE)).is_some_and(|offset| {
+                    offset.checked_add(size).is_some_and(|n| n <= p.p_memsz(LE))
+                })
         }));
     }
 
@@ -292,10 +296,7 @@ impl Code<'_, '_> {
         );
     }
 
-    fn a64_predecessors(&self, first: u64, end: u64, predecessors: &[u64]) {
-        let lse = symbol(self.file, "init_have_lse_atomics");
-        let unwind = symbol(self.file, "__do_init");
-        assert_eq!(predecessors, [lse, unwind]);
+    fn a64_initializers(&self, first: u64, end: u64, unwind: u64, lse: u64, cpu: u64) {
         self.a64_words(
             symbol(self.file, "_init"),
             &[0xa9bf7bfd, 0x910003fd, 0xa8c17bfd, 0xd65f03c0],
@@ -310,8 +311,9 @@ impl Code<'_, '_> {
         assert_eq!(self.a64(lse + 20), 0xf84107fe); // restore LR
         let store = self.a64(lse + 24);
         assert_eq!(store & 0xffc003ff, 0x39000020);
-        self.private_flag(
+        self.private_state(
             page + u64::from((store >> 10) & 0xfff),
+            1,
             "__aarch64_have_lse_atomics",
             first..end,
         );
@@ -332,24 +334,51 @@ impl Code<'_, '_> {
         let store = self.a64(unwind + 32);
         assert_eq!(store & 0xffc003ff, 0x39000022);
         assert_eq!((read >> 10) & 0xfff, (store >> 10) & 0xfff);
-        self.private_flag(
+        self.private_state(
             page + u64::from((store >> 10) & 0xfff),
+            1,
             "__initialized.2",
             first..end,
         );
         assert_eq!(self.a64(unwind + 36), 0xb40000e0); // null target, return
         self.a64_words(unwind + 64, &[0xa8c17bfd, 0xd65f03c0]);
+
+        // The constructor after capture queries AT_HWCAP and AT_HWCAP2.
+        // Its helper must preserve the saved invocation and process state.
+        let features = self.a64_address(cpu, 0);
+        self.private_state(features, 8, "__aarch64_cpu_features", first..end);
+        let saved = self
+            .file
+            .symbols()
+            .find(|s| {
+                s.name()
+                    .is_ok_and(|n| n.ends_with("_12tool_wrapper7process10invocation10INVOCATION.0"))
+            })
+            .unwrap();
+        assert_eq!(saved.size(), 1);
+        assert!(!(features..features + 8).contains(&saved.address()));
+        self.a64_words(
+            cpu + 8,
+            &[0xf9400000, 0xb4000040, 0xd65f03c0, 0xa9bd4ffe, 0xd2800200],
+        );
+        self.a64_branch(cpu + 28, 0x94000000, aux);
+        self.a64_words(cpu + 32, &[0xaa0003f3, 0xd2800340]);
+        self.a64_branch(cpu + 40, 0x94000000, aux);
+        self.a64_words(
+            cpu + 44,
+            &[
+                0xaa0003e2, 0xd2800303, 0xb2420260, 0x8b2363e1, 0xa901cfe3, 0xf90017e2,
+            ],
+        );
+        self.a64_branch(
+            cpu + 68,
+            0x94000000,
+            symbol(self.file, "__init_cpu_features_constructor"),
+        );
+        self.a64_words(cpu + 72, &[0xa8c34ffe, 0xd65f03c0]);
     }
 
-    fn x86_predecessors(
-        &self,
-        first: u64,
-        end: u64,
-        predecessors: &[u64],
-        relative: &BTreeMap<u64, u64>,
-    ) {
-        let unwind = symbol(self.file, "__do_init");
-        assert_eq!(predecessors, [unwind]);
+    fn x86_initializers(&self, first: u64, end: u64, unwind: u64, relative: &BTreeMap<u64, u64>) {
         assert_eq!(self.at(symbol(self.file, "_init"), 3), [0x50, 0x58, 0xc3]);
         let flag = self.rip_operand(unwind, &[0x80, 0x3d], &[0]);
         assert_eq!(self.at(unwind + 7, 2), [0x75, 0x27]); // already initialized, return
@@ -362,7 +391,7 @@ impl Code<'_, '_> {
             "unexpected unwind registration target"
         );
         assert_eq!(self.rip_operand(unwind + 17, &[0xc6, 0x05], &[1]), flag);
-        self.private_flag(flag, "__initialized.2", first..end);
+        self.private_state(flag, 1, "__initialized.2", first..end);
         assert!(!(weak..weak + 8).contains(&flag));
         assert_eq!(self.at(unwind + 24, 2), [0x74, 0x16]); // null target, return
         assert_eq!(self.at(unwind + 48, 1), [0xc3]);
@@ -948,7 +977,7 @@ fn main() {
     assert_eq!(capture.kind(), SymbolKind::Text);
 
     assert_eq!(words.len() % 8, 0);
-    let mut predecessors = Vec::new();
+    let mut targets = Vec::new();
     for (i, bytes) in words.chunks_exact(8).enumerate() {
         let address = first + 8 * i as u64;
         let target = if relative.is_empty() {
@@ -957,23 +986,36 @@ fn main() {
             relative[&address]
         };
         mapped(&twin, &debug, target, 1, elf::PF_X);
-        assert_eq!(
-            target == capture.address(),
-            address == slot.address(),
-            "retained slot has wrong capture binding at {address:#x}"
-        );
-        if address < slot.address() {
-            predecessors.push(target);
+        targets.push(usize::try_from(target).unwrap());
+    }
+    let unwind = symbol(&twin, "__do_init");
+    let cpu = match header.e_machine(LE) {
+        elf::EM_AARCH64 => {
+            let atomics = symbol(&twin, "init_have_lse_atomics");
+            let features = symbol(&twin, "__init_cpu_features");
+            code.a64_initializers(first, end, unwind, atomics, features);
+            Some((atomics.try_into().unwrap(), features.try_into().unwrap()))
         }
-    }
-    match header.e_machine(LE) {
-        elf::EM_AARCH64 => code.a64_predecessors(first, end, &predecessors),
-        elf::EM_X86_64 => code.x86_predecessors(first, end, &predecessors, &relative),
+        elf::EM_X86_64 => {
+            code.x86_initializers(first, end, unwind, &relative);
+            None
+        }
         _ => unreachable!(),
-    }
+    };
+    let retained = usize::try_from((slot.address() - first) / 8).unwrap();
+    assert!(
+        initializer_table::constructor_order(
+            &targets,
+            retained,
+            capture.address().try_into().unwrap(),
+            unwind.try_into().unwrap(),
+            cpu
+        ),
+        "unexpected linked constructor table"
+    );
     println!(
         "linked startup: initializer slot {} of {} targets save_invocation",
-        (slot.address() - first) / 8,
-        words.len() / 8
+        retained,
+        targets.len()
     );
 }

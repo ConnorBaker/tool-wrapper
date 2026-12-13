@@ -281,7 +281,9 @@ Rust can fill missing standard descriptors or ignore `SIGPIPE`, the
 [capture hook](../proof/native_invocation.rs) probes slots 0, 1 and 2 and
 the disposition. It retries interruptions. Any other descriptor probe failure
 marks that slot closed. A failed signal query leaves the ignored bit clear.
-Exact preservation requires accurate probes.
+Exact preservation requires accurate probes. The [linked table](../proof/initializer_table.rs)
+also binds the AArch64 CPU initializer after capture. Its feature probe must
+return without changing the saved invocation or inherited state.
 
 The exec hook marks each captured closed slot close-on-exec, tolerates an
 absent slot and stops on other errors. Earlier changes remain. It restores
@@ -289,7 +291,7 @@ an observed ignored `SIGPIPE` when reached. Secure startup, privileged image
 replacement and runtime initialization failure have different effects.
 
 A standalone lookup retries a full `/proc/self/exe` buffer with greater
-capacity. It needs a stable finite target and successful allocation.
+capacity. It needs a stable, absolute, NUL-free target and successful allocation.
 The [installed path](../proof/startup_path.rs) selects the adjacent
 `.<name>-wrapped`. Launcher mode uses its operand instead. Standalone
 forwarding keeps argument bytes and the ordered raw environment, including

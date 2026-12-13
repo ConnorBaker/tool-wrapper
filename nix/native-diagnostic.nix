@@ -84,15 +84,26 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
   sed -n '/^    fn protect_diagnostic(/,/^    }$/p' "$reader" | sed '1d;$d' |
     sed 's/invocation::ignore_sigpipe()/ignore_sigpipe(io)/' > "$out/protect.rs"
   reader=${src}/src/process/invocation.rs
-  test "$(sed -n '/^pub fn forward_main()/,/^}$/p' "$reader" | sed '3d')" = 'pub fn forward_main() -> ExitCode {
-      ExitCode::from(command_words::standalone(&mut LinuxExec(Cow::Borrowed(
-      ))))
-  }'
-  sed -n '/^pub fn forward_main()/,/^}$/p' "$reader" |
-    sed -n 's/^ *OsStr::new("\(.*\)"),$/b"\1"/p' > "$out/startup_name.rs"
+  # Project the complete observation sequence from the binary adapter.
+  # Each acquisition consumes its input. The overlay gets the plan alone.
+  sed -n '/^pub fn forward_main()/,/^}$/p' "$reader" > "$TMPDIR/forward.rs"
+  test "$(sed '4,5d' "$TMPDIR/forward.rs")" = 'pub fn forward_main() -> ExitCode {
+      let words = command_words::capture(original_arguments());
+      let path = executable();
+      ExitCode::from(command_words::standalone(&mut io, plan))
+  }' || { echo 'unexpected static shim observation sequence' >&2; exit 1; }
+  {
+    echo 'verus_exec_expr!({'
+    sed -n '2,4p' "$TMPDIR/forward.rs" | sed \
+      -e 's/original_arguments()/original.into_iter()/' \
+      -e 's/executable()/startup_path::installed_executable(\&mut lookup)/'
+    echo '(plan, Ghost((words,path))) })'
+  } > "$out/forward.rs"
+  sed -n '5s/^    let mut io = LinuxExec(Cow::Borrowed(OsStr::new("\(.*\)")));$/b"\1"/p' \
+    "$TMPDIR/forward.rs" > "$out/startup_name.rs"
   reader=${src}/src/process/command_words.rs
   sed -n '/^pub(super) fn standalone</,/^}$/p' "$reader" |
-    sed -n 's/^ *None => \(.*\),$/\1/p' > "$out/startup_exit.rs"
+    sed -n '/^ *io.startup_failed(error);$/{n;s/^ *//p;}' > "$out/startup_exit.rs"
   reader=${src}/src/process/entry.rs
   {
     echo 'verus_exec_expr!({'

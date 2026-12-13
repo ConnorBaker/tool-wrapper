@@ -31,14 +31,14 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
   callback supplies the low exit byte. On error the wrapper attempts one
   [diagnostic](../proof/native_diagnostic.rs) on the current stderr and returns 1.
 
-- **Static shim.** The [packaged path](../proof/exec_runtime.rs) follows
-  [musl startup](../proof/musl_startup.rs) to image replacement or
-  [shutdown](../proof/static_exit.rs). The [image check](../nix/tests/linked-startup.rs)
-  inspects capture and handoff before Rust initializes standard streams.
-  With a stable installation and successful queries, transfer preserves
-  argument bytes, environment, streams, mask and `SIGPIPE` at vendor entry.
-  Skipping a required flag operation breaks the proof. When shutdown
-  completes, failed path lookup yields 1 and failed exec yields 127.
+- **Static shim.** The [image check](../nix/tests/linked-startup.rs)
+  uses a [verified predicate](../proof/initializer_table.rs) for every
+  constructor slot. [Relocation](../proof/musl_startup.rs) preserves the
+  unique capture. The [entry proof](../proof/exec_runtime.rs) follows the
+  [production selection](../src/process/command_words.rs) through exec or
+  [shutdown](../proof/static_exit.rs). Dropping argument zero or substituting
+  an errno for an invalid name breaks the proof. The [source check](../nix/native-diagnostic.nix)
+  rejects a second executable lookup.
 
 - **Direct exec.** [Forwarding](../proof/public_exec.rs) and
   [command admission](../proof/supervised_command.rs) preserve the selected
@@ -258,9 +258,9 @@ exercises failed copy, sync and exchange.
 
 ### Open connections
 
-- Check the remaining correspondence between the pinned source projections,
-  build configuration and actual instructions of the static executable.
-  The [linked image check](../nix/tests/linked-startup.rs) inspects selected instructions.
+- Connect the remaining source projections and build configuration to the
+  shipped instructions. The image check covers startup and selected runtime
+  calls. It does not prove the compiled Rust body or CPU helper semantics.
 
 ### Obligations by owner
 
@@ -276,9 +276,8 @@ These assumptions limit what either run establishes.
 - **Runtime and CPU.** The loader, compiler, stack and TLS layout, live
   buffers, pointer provenance, allocation, atomics and instruction effects
   remain trusted. The [archive search](../proof/archive_search.rs) also
-  depends on accurate feature detection. Source extraction and image checks
-  cover selected branches and instructions. A proof of the complete linked
-  program would need to connect the rest.
+  depends on accurate feature detection. CPU initialization must return
+  without changing the saved invocation or inherited process state.
 
 - **Filesystem.** Keep file bytes, lengths and flags stable outside the
   specified edits. A checked name can change before unlink or rename.

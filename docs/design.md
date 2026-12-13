@@ -257,12 +257,14 @@ at the same PID. A returning exec failure retains completed hook effects,
 guards the diagnostic by ignoring `SIGPIPE` and returns 127. A failed guard
 suppresses that diagnostic.
 
-The [static shim](../src/bin/tool-wrapper.rs) resolves `/proc/self/exe`
-and forwards the original argv, environment, cwd and signal mask under ordinary
-nonprivileged exec. A returning lookup failure yields 1. After successful setup, the
-shim must attempt the selected vendor. A returning setup or exec error on
-that path yields 127. A normal exit exposes the chosen byte to the reaper. Abort,
-interrupted shutdown and transfer leave different histories.
+The [static shim](../src/bin/tool-wrapper.rs) captures argv before one
+`/proc/self/exe` lookup. The absolute target supplies the parent and
+filename. Failed lookup and missing name each call for one diagnostic,
+no exec and status 1. With a name and successful setup the shim must
+attempt the adjacent vendor with the original argv, environment, cwd and
+signal mask. A returning setup or exec error yields 127. Normal shutdown
+exposes the chosen byte to the reaper. Abort, interrupted shutdown and
+successful transfer leave different histories.
 
 ### Deriving command descriptor inheritance
 
