@@ -279,6 +279,10 @@ interrupted shutdown and successful transfer leave different histories.
 
 ### Deriving command descriptor inheritance
 
+A supervised launch checks standard slots in order from zero. The guard
+reserves any missing slots before the one spawn attempt and releases the
+reservations on return. A reservation failure prevents the spawn.
+
 The pre-main hook records standard slots whose flag probes failed and
 whether `SIGPIPE` was observed ignored. Interrupted probes retry. Other
 probe failures count as absent slots or default `SIGPIPE`. Before exec, mark

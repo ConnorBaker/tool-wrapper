@@ -6,9 +6,31 @@ runCommand "library-wrapper-entry" { } ''
   # These wrapper modes share the pinned argument, readlink and diagnostic
   # leaves with the packaged entry. Bind the public macro and the empty owner.
   macros=${../src/lib.rs}
-  grep -Fxq '        $crate::wrap_tool!(@invoke $crate::process::Invocation::Launcher, $adapt)' "$macros"
-  grep -Fxq '        $crate::wrap_tool!(@invoke $crate::process::Invocation::Standalone($name), $adapt)' "$macros"
-  grep -Fxq '        $crate::wrap_tool!(@initialize $crate::process::wrapper_main($invocation, $adapt))' "$macros"
+  # Check all arms in order, including any added earlier arm and the initializer.
+  sed -n '/^macro_rules! wrap_tool {$/,/^}$/p' "$macros" |
+    sed '/^ *\/\//d' > "$TMPDIR/wrap-tool"
+  cat <<'WRAP_TOOL' | cmp - "$TMPDIR/wrap-tool"
+  macro_rules! wrap_tool {
+      (launcher => $adapt:expr $(,)?) => {
+          $crate::wrap_tool!(@invoke $crate::process::Invocation::Launcher, $adapt)
+      };
+      ($name:expr, $adapt:expr $(,)?) => {
+          $crate::wrap_tool!(@invoke $crate::process::Invocation::Standalone($name), $adapt)
+      };
+      (@forward) => {
+          $crate::wrap_tool!(@initialize $crate::process::forward_main())
+      };
+      (@invoke $invocation:expr, $adapt:expr) => {
+          $crate::wrap_tool!(@initialize $crate::process::wrapper_main($invocation, $adapt))
+      };
+      (@initialize $main:expr) => {{
+          #[used]
+          #[unsafe(link_section = ".init_array")]
+          static SAVE_INVOCATION: extern "C" fn() = $crate::process::save_invocation;
+          $main
+      }};
+  }
+  WRAP_TOOL
   grep -Fxq '    io::Error::other("invalid installed wrapper name")' "$source"
   grep -Fxq 'pub type InputFiles = staged::Owners<Arc<File>>;' ${../src/files.rs}
   grep -Fxq '        Self(Vec::new())' ${../src/files/staged.rs}

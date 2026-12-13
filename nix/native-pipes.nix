@@ -413,8 +413,15 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     case "$arch" in aarch64) pipe2=59;; x86_64) pipe2=293;; esac
     grep -Fxq "pub const __NR_pipe2: u32 = $pipe2;" "$uapi"
   done
-  grep -Fxq '    protect(&mut Native, command, 0)' "$guard"
-  grep -Fxq '        command.spawn()' "$guard"
+  # Bind both whole bodies. An extra spawn can occur while the original
+  # guard and spawn calls are still present.
+  test "$(sed -n '/^pub(super) fn spawn(/,/^}$/p' "$guard")" = 'pub(super) fn spawn(command: &mut Command) -> io::Result<Child> {
+      protect(&mut Native, command, 0)
+  }'
+  native=$(sed -n '/^impl Slots for Native {$/,/^}$/p' "$guard")
+  test "$(sed -n '/^    fn launch(/,/^    }$/p' <<< "$native")" = '    fn launch(&mut self, command: &mut Command) -> io::Result<Child> {
+          command.spawn()
+      }'
   {
     echo '{'
     sed -n '/^    fn reserve(/,/^    }/p' "$guard" | sed '1d;$d' | sed \

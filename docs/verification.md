@@ -31,6 +31,10 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
   callback supplies the low exit byte. On error the wrapper attempts one
   [diagnostic](../proof/native_diagnostic.rs) on the current stderr and returns 1.
 
+- **Public entry.** The [macro check](../nix/library-entry.nix) checks
+  all invocation arms in order. An earlier matching arm or an early
+  return from initialization fails the check.
+
 - **Static shim.** The [image check](../nix/tests/linked-startup.rs)
   reads the shipped executable using symbols from the same link.
   On AArch64 it also checks the call to `forward_main` and the loads and
@@ -61,7 +65,8 @@ rules out. The [assumptions](#obligations-by-owner) apply across entries.
   state, selects the process group and registers the supervisor after the
   existing hooks and optional lease. [Registration](../nix/native-parent.nix)
   rejects an extra environment change. The [stdio guard](../proof/native_stdio_guard.rs)
-  reserves missing slots. [Launch](../proof/launch_channel.rs) ties the
+  reserves missing slots before spawning. The [source check](../nix/native-pipes.nix)
+  rejects a spawn outside the guard. [Launch](../proof/launch_channel.rs) ties the
   error packet or child to one fork. Filtering out [parent PID 1](../proof/pre_exec.rs)
   breaks the proof. A [traced stop](../proof/launch_channel.rs) distinguishes
   a returning wait from a terminal status. EOF permits supervision. If the
