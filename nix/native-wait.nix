@@ -20,7 +20,7 @@ runCommand "rustix-1.1.6-native-wait" { } ''
   # Keep the production flags, owned PID, retry invocation and raw result.
   {
     echo '{'
-    awk '/^    fn wait_raw\(&mut self\)/,/^    }/' ${../src/process.rs} |
+    awk '/^    fn wait_raw\(&mut self\)/,/^    }/' ${../src/process/linux.rs} |
       sed '1d;$d' | sed \
         -e 's/Pid::from_child(\&self.handle)/pid_from_child(child_id)/' \
         -e 's/WaitOptions::/RUSTIX_/g' \
@@ -29,11 +29,11 @@ runCommand "rustix-1.1.6-native-wait" { } ''
     echo '}'
   } > "$out/native.rs"
 
-  test "$(sed -n '/^fn owned_wait(/,/^}$/p' ${../src/process.rs})" = "$(printf '%s\n' \
+  test "$(sed -n '/^fn owned_wait(/,/^}$/p' ${../src/process/linux.rs})" = "$(printf '%s\n' \
     'fn owned_wait(pid: Pid, flags: WaitOptions) -> rustix::io::Result<Option<(i32, i32)>> {' \
     '    waitpid(Some(pid), flags)' \
     '        .map(|pair| pair.map(|(actual, status)| (actual.as_raw_pid(), status.as_raw())))' '}')"
-  app=${../src/process.rs}
+  app=${../src/process/linux.rs}
   {
     echo '{'
     awk '/^    fn poll\(&mut self, _:/,/^    }/' "$app" | sed '1d;$d' | sed \

@@ -1,7 +1,7 @@
 { runCommand }:
 runCommand "tool-wrapper-native-parent" { } ''
   mkdir -p "$out"
-  parent=${../src/process.rs}
+  parent=${../src/process/linux.rs}
   files=${../src/files.rs}
   # Keep the production registration of the supervisor callback. Its actual
   # returning child body is checked by the pinned pre-exec refinement.

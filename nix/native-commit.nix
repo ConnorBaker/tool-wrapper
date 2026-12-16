@@ -221,15 +221,15 @@ runCommand "native-publication-commit" { } ''
   entry follow 's/statat(CWD, path, AtFlags::empty())/statat_bytes(io, abi, cwd, path, 0)/' > "$out/entry-follow.rs"
   entry from_file 's/rustix::fs::fstat(file)/fstat(io, abi, file)/' > "$out/entry-file.rs"
 
-  files=${src}/src/files.rs
+  generated=${src}/src/files/generated.rs
   {
     echo '{'
-    fragment '^fn output_metadata[(]' "$files" | sed \
+    fragment '^fn output_metadata[(]' "$generated" | sed \
       -e 's/Entry::at(path)/entry_at(io, abi, path)/' \
       -e 's/error.kind() == io::ErrorKind::NotFound/not_found(error)/'
     echo '}'
   } > "$out/output-metadata.rs"
-  awk '/^impl<C:.* direct::Output<PathBuf/,/^}/' "$files" > "$TMPDIR/direct-output"
+  awk '/^impl<C:.* direct::Output<PathBuf/,/^}/' "$generated" > "$TMPDIR/direct-output"
   fragment '^    fn lookup[(]' "$TMPDIR/direct-output" | sed 's/output_metadata(path)/output_metadata(io, abi, path)/' > "$out/direct-lookup.rs"
   {
     echo '{'

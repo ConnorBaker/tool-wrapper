@@ -118,7 +118,7 @@ runCommand "rust-linux-exec-tail" { } ''
   # Verus checks command_slice itself for the shim and public Tool. Its
   # physical adapter lowers these single calls to the pinned Unix methods.
   grep -Fxq 'pub type InputFiles = staged::Owners<Arc<File>>;' ${src}/src/files.rs
-  reader=${src}/src/process.rs
+  reader=${src}/src/process/exec.rs
   single_call 'create(' 'Command::new(OsStr::from_bytes(program))'
   single_call 'arg0(' 'CommandExt::arg0(self, OsStr::from_bytes(word));'
   single_call 'restore(&mut self, state:' 'state.restore(self);'

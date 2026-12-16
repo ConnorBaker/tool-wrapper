@@ -1,5 +1,5 @@
 //! Check the returning native stop path over one Linux ABI call sequence.
-use super::suspend_linux;
+use super::linux::suspend_linux;
 
 unsafe extern "C" {
     fn stop_script(

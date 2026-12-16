@@ -9,12 +9,13 @@
 runCommand "linux-native-delivery" { } ''
   mkdir -p "$out"
   app=${../src/process.rs}
-  sed -n '/^const WATCHED:/,/^};/p' "$app" | sed 's/libc:://g' > "$out/watched.rs"
+  linux=${../src/process/linux.rs}
+  sed -n '/^const WATCHED:/,/^};/p' "$linux" | sed 's/libc:://g' > "$out/watched.rs"
 
   # Pass the abstract signal set and receipt fields instead of C pointers.
   {
     echo '{'
-    awk '/^fn receive_signal\(/,/^}/' "$app" | sed '1d;$d' | sed \
+    awk '/^pub[(]super[)] fn receive_signal\(/,/^}/' "$linux" | sed '1,/^).*{$/d;$d' | sed \
       -e 's/MaybeUninit::<libc::siginfo_t>::zeroed()/None/' \
       -e 's/unsafe { libc::sigwaitinfo(watched, info.as_mut_ptr()) }/libc_wait(io, watched_set, \&mut info)/' \
       -e 's/check_errno(number)/check_errno(io, number)/; s/libc::EINTR/EINTR/; s/io::Error::from_raw_os_error(error)/error/' \
@@ -24,13 +25,13 @@ runCommand "linux-native-delivery" { } ''
   } > "$out/receive.rs"
   {
     echo '{'
-    awk '/^fn check_errno\(/,/^}/' "$app" | sed '1d;$d' |       sed 's/unsafe { \*libc::__errno_location() }/io.errno()/'
+    awk '/^fn check_errno\(/,/^}/' "$linux" | sed '1d;$d' |       sed 's/unsafe { \*libc::__errno_location() }/io.errno()/'
     echo '}'
   } > "$out/errno.rs"
   sed 's/io.errno()/io.receive_errno()/' "$out/errno.rs" > "$out/receive-errno.rs"
   {
     echo '{'
-    awk '/^fn watched_signals\(/,/^}/' "$app" | sed '1d;$d' | sed \
+    awk '/^pub[(]super[)] fn watched_signals\(/,/^}/' "$linux" | sed '1d;$d' | sed \
       -e '/^    unsafe {$/d; /^    }$/d' \
       -e 's/std::mem::zeroed()/Mask { word: 0 }/' \
       -e 's/libc::sigemptyset(\&raw mut watched);/sigemptyset(libc, \&mut watched);/' \
@@ -46,7 +47,7 @@ runCommand "linux-native-delivery" { } ''
       sed '1d;$d;s/completion::propagate(\&mut LinuxExit, status)/completion::propagate(io, status)/'
     echo '})'
   } > "$out/exit.rs"
-  sed -n '/^impl completion::ExitIo for LinuxExit/,/^}/p' "$app" > "$TMPDIR/exit"
+  sed -n '/^impl completion::ExitIo for LinuxExit/,/^}/p' "$linux" > "$TMPDIR/exit"
   exit_body() {
     {
       echo 'verus_exec_expr!({'
@@ -69,7 +70,7 @@ runCommand "linux-native-delivery" { } ''
     local start="$1"
     shift
     echo '{'
-    awk -v start="$start" '$0 ~ start,/^    }/' "$app" | sed '1d;$d' | sed "$@"
+    awk -v start="$start" '$0 ~ start,/^    }/' "$linux" | sed '1d;$d' | sed "$@"
     echo '}'
   }
   {
@@ -81,7 +82,7 @@ runCommand "linux-native-delivery" { } ''
   awk '/^    fn run_command_report[(]/,/^    }$/' "$app" |
     sed '1,/ -> RunReport {$/d;$d' > "$TMPDIR/report-command"
   head -n 1 "$TMPDIR/report-command" |
-    sed 's/Self::supervise_command(/supervise_command(parent, /;s/lease);/lease, signals, kernel, arch, libc); (report,command)/' |
+    sed 's/linux::supervise(/supervise_command(parent, /;s/lease);/lease, signals, kernel, arch, libc); (report,command)/' |
     { echo '{'; cat; echo '}'; } > "$out/run-command.rs"
   {
     echo '{'
@@ -95,15 +96,19 @@ runCommand "linux-native-delivery" { } ''
   } > "$out/report-retire.rs"
   test "$(wc -l < "$out/run-command.rs")" -eq 3
   test "$(wc -l < "$out/report-retire.rs")" -gt 4
-  body '^    fn supervise_command[(]' \
-    -e 's/launch::run(/drive(/;s/\&mut LinuxLaunch { saved: \(.*\) },/parent, \1,/' \
-    -e 's/\&mut LinuxSignalIo,/signals,/' \
-    -e 's/rustix::process::getpid().as_raw_pid()/getpid(kernel, arch)/' \
-    -e 's/\&watched_signals(),/\&watched_signals(libc), expected,/' > "$out/supervise-command.rs"
+  {
+    echo '{'
+    sed -n '/^pub(super) fn supervise(/,/^}$/p' "$linux" | sed '1d;$d' | sed \
+      -e 's/launch::run(/drive(/;s/\&mut LinuxLaunch { saved: \(.*\) },/parent, \1,/' \
+      -e 's/\&mut LinuxSignalIo,/signals,/' \
+      -e 's/rustix::process::getpid().as_raw_pid()/getpid(kernel, arch)/' \
+      -e 's/\&watched_signals(),/\&watched_signals(libc), expected,/'
+    echo '}'
+  } > "$out/supervise-command.rs"
   body '^    fn protect[(]' 's/self.saved/*saved/' > "$out/protect-guard.rs"
   {
     echo '{'
-    sed -n '/^impl launch::Parent for LinuxLaunch {$/,/^}$/p' "$app" |
+    sed -n '/^impl launch::Parent for LinuxLaunch {$/,/^}$/p' "$linux" |
       sed -n '/^    fn release[(]/,/^    }/p' | sed '1d;$d;s/self.saved/*saved/'
     echo '}'
   } > "$out/release-guard.rs"

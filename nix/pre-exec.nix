@@ -43,7 +43,7 @@ runCommand "rust-linux-pre-exec" { nativeBuildInputs = [ xz ]; } ''
   # Keep the native arm and parent adapter around the two returning calls.
   # The raw backend returns a nonnegative parent number, with zero mapping
   # to absence. The prctl effect receives its Linux operation and signal.
-  source=${../src/process.rs}
+  source=${../src/process/linux.rs}
   {
     echo '{'
     awk '/^    fn arm_kill\(/,/^    }/' "$source" | sed '1d;$d' | sed \

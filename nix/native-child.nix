@@ -5,7 +5,7 @@
 }:
 runCommand "tool-wrapper-native-child" { } ''
   mkdir -p "$out"
-  app=${../src/process.rs}
+  app=${../src/process/linux.rs}
   sed -n '/^impl supervision::DirectChild for LinuxChild/,/^}/p' "$app" > "$TMPDIR/child"
   body() {
     method=$1

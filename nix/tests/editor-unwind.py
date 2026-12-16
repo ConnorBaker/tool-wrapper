@@ -189,7 +189,7 @@ def reservation_drops(owner):
 def supervised_parent(mir, abort):
     # The restoration proof abstracts the guard as a mutable Option. Bind it
     # to the owned native temporary and its actual compiler cleanup edge.
-    scope = Body(mir, r"::supervise_command\(_1: &mut Command,")
+    scope = Body(mir, r"^process::linux::supervise\(_1: &mut Command,")
     launch = scope.call(r"launch::run::<LinuxLaunch>\(")
     call = scope.blocks[launch][1][-1]
     ref = re.search(r"\(copy (_\d+), copy _1, copy _2,", call)[1]
@@ -220,13 +220,13 @@ def supervised_parent(mir, abort):
         caller.check_unwind(handoff, abort, ())
 
     owner = Body(mir, r"::run_command_report\(_1: Command,")
-    supervise_call = "Tool::supervise_command("
+    supervise_call = "process::linux::supervise("
     diagnostic_call = "launch_failed("
     program_call = "Command::get_program("
     release_call = "std::mem::drop::<Command>("
     supervise = owner.call(re.escape(supervise_call))
     call = owner.blocks[supervise][1][-1]
-    report, ref = re.search(r"(_\d+) = Tool::supervise_command\(copy (_\d+),", call).groups()
+    report, ref = re.search(rf"(_\d+) = {re.escape(supervise_call)}copy (_\d+),", call).groups()
     assert f"{ref} = &mut _1;" in owner.blocks[supervise][1], (owner.name, call)
     owner.check_unwind(supervise, abort, ("_1",))
 

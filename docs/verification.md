@@ -319,10 +319,10 @@ of the packaged build's inputs.
 
 | Production obligation | Rejected change |
 | --- | --- |
-| [Group selection](../src/process.rs) uses the observed policy before spawn. | Returning child-led before running the policy. [Source check](../nix/native-group.nix) |
-| [Terminal open](../src/process.rs) opens `/dev/tty` read-only with `O_NOCTTY` and reports the result. | Returning `None` before the open. [Source check](../nix/native-group.nix) |
-| [Current group](../src/process.rs) supplies the observed group, including zero. | Returning zero without calling `getpgrp`. [Source check](../nix/native-group.nix) |
-| [Foreground group](../src/process.rs) probes the opened terminal and maps its reply. | Returning `None` without the probe. [Source check](../nix/native-group.nix) |
+| [Group selection](../src/process/linux.rs) uses the observed policy before spawn. | Returning child-led before running the policy. [Source check](../nix/native-group.nix) |
+| [Terminal open](../src/process/linux.rs) opens `/dev/tty` read-only with `O_NOCTTY` and reports the result. | Returning `None` before the open. [Source check](../nix/native-group.nix) |
+| [Current group](../src/process/linux.rs) supplies the observed group, including zero. | Returning zero without calling `getpgrp`. [Source check](../nix/native-group.nix) |
+| [Foreground group](../src/process/linux.rs) probes the opened terminal and maps its reply. | Returning `None` without the probe. [Source check](../nix/native-group.nix) |
 | [Descriptor flags](../src/process/invocation.rs) performs the requested `F_GETFD` or `F_SETFD` and returns its reply. | Reporting success before calling `fcntl`. [Source check](../nix/native-invocation.nix) |
 | [ELF cache initialization](../src/artifact/object_elf.rs) starts with vacant slots and no pending error. | Preloading an error or a slot. [Source check](../nix/elf-editor.nix) |
 | [ELF cache slot adapters](../src/artifact/metadata_cache.rs) retain the observed record and expose its borrowed bytes. | Hiding a hit, changing the stored offset, or substituting an empty borrow. [Source check](../nix/elf-editor.nix) |

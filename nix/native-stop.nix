@@ -7,7 +7,7 @@
 }:
 runCommand "linux-native-stop" { nativeBuildInputs = [ xz ]; } ''
   mkdir -p "$out"
-  app=${../src/process.rs}
+  app=${../src/process/linux.rs}
   sed -n '/^impl LinuxStop/,/^}/p; /^impl signals::StopIo for LinuxStop/,/^}/p' "$app" > "$TMPDIR/stop"
 
   # Interpret C buffers as values and keep the operation, arguments and result
@@ -44,7 +44,7 @@ runCommand "linux-native-stop" { nativeBuildInputs = [ xz ]; } ''
   # Lower Result::map_err so the proof can name the mutable report slot.
   {
     echo '{'
-    awk '/^fn suspend_linux\(/,/^}/' "$app" | sed '1,4d;$d' | sed \
+    awk '/^pub[(]super[)] fn suspend_linux\(/,/^}/' "$app" | sed '1,/^).*{$/d;$d' | sed \
       -e 's/signals::suspend(\&mut LinuxStop::new(signal)).map_err(|failure| {/let mut io = new_stop(native, signal); let driver = signals::suspend(\&mut io); proof! { assert(driver_result(io.phase(),driver)); } proof_decl! { let ghost original_driver = driver; } let outcome = match driver { Ok(()) => Ok(()), Err(failure) => {/' \
       -e 's/io::Error::from_raw_os_error(restore)/restore/; s/io::Error::from_raw_os_error(errno)/Err(errno)/' \
       -e 's/^    })$/    } }; proof! { assert(projected(original_driver,signal,before,*unrestored_stop,outcome)); report_law(io.phase(),original_driver,signal,before,*unrestored_stop,outcome); } (outcome, io)/'

@@ -10,7 +10,8 @@ runCommand "tool-wrapper-public-exec-source" { } ''
     body "pub fn $field" "$reader" | sed 's/^        \&self\.\([a-z0-9_]*\)$/self.\1.as_slice()/' > "$out/tool_$field.rs"
   done
   body 'pub const fn new' "$reader" > "$out/prepared.rs"
-  body 'pub fn with_prepared_args' "$reader" | block > "$out/with_prepared.rs"
+  body 'pub fn with_prepared_args' "$reader" |
+    sed 's/prepared.map(|value| (value.args, value.inputs.0))/prepared.map(parts)/' | block > "$out/with_prepared.rs"
   body 'pub fn use_installed_name' "$reader" | sed 's/self.installed.clone().into_os_string()/copy_word(self.installed.as_slice())/' | block > "$out/use_installed.rs"
   body 'pub fn set_vendor' "$reader" | block > "$out/set_vendor.rs"
   body "pub fn command_from<'a>" "$reader" |
@@ -29,6 +30,7 @@ runCommand "tool-wrapper-public-exec-source" { } ''
     -e 's/self.argv0.as_bytes()/self.argv0.as_slice()/' \
     -e 's/caller_state()/native_invocation::load(word,permission)/' | block > "$out/forward.rs"
 
+  reader=${src}/src/process/exec.rs
   sed -n '/^impl entry::Exec for LinuxExec/,/^}$/p' "$reader" > "$TMPDIR/impl.rs"
   body 'fn exec' "$TMPDIR/impl.rs" |
     sed 's/command.exec()/command_exec(\&mut io.kernel,command)/' > "$out/exec.rs"
@@ -50,9 +52,6 @@ runCommand "tool-wrapper-public-exec-source" { } ''
     -e 's/;[[:space:]]*$//' > "$out/report.rs"
   grep -Fxq '        inputs.attach(self);' "$reader"
   reader=${src}/src/files.rs
-  sed -n '/^    pub(crate) fn apply_args(/,/^    }$/p' "$reader" |
-    sed '1,/^    ) {$/d;$d;s/crate::process::command_words/command_words/;
-      s/prepared.map(|value| (value.args, value.inputs.0))/prepared.map(parts)/' | block > "$out/apply_args.rs"
   grep -Fxq '        unsafe { self.pre_exec(hook::callback(hook, LinuxDescriptors)) };' "$reader"
   body 'pub(crate) fn attach' "$reader" |
     sed 's/\&self.0/\&inputs.0/; s/;$//' > "$out/attach.rs"

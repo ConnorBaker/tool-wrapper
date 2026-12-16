@@ -21,7 +21,7 @@ runCommand "rustix-1.1.6-native-forward" { } ''
   # the syscall boundary proof receivers instead of a std::process::Child.
   {
     echo '{'
-    awk '/^    fn forward\(&mut self, target: supervision::Target, delivery: Delivery<Signal>\)/,/^    }/' ${../src/process.rs} |
+    awk '/^    fn forward\(&mut self, target: supervision::Target, delivery: Delivery<Signal>\)/,/^    }/' ${../src/process/linux.rs} |
       sed '1d;$d' | sed \
         -e 's/Pid::from_child(\&self.handle)/pid_from_child(child_id)/; s/Pid::INIT/PID_INIT/; s/delivery.signal/signal/g' \
         -e 's/supervision::Target::/Target::/g; s/kill_process(pid/kill_process(io, pid/; s/kill_process_group(pid/kill_process_group(io, pid/'

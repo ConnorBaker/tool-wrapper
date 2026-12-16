@@ -439,7 +439,7 @@ runCommand "rust-spawn-pipe-ownership" { } ''
     sed -n '/^    fn release(/,/^    }/p' "$guard" | sed '1d;$d; s/drop(owner)/close_holder(io, owner)/'
     echo '}'
   } > "$out/release-stdio.rs"
-  app=${../src/process.rs}
+  app=${../src/process/linux.rs}
   {
     echo '{'
     sed -n '/^impl launch::Parent for LinuxLaunch/,/^}/p' "$app" | \

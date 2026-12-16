@@ -54,6 +54,25 @@ maps, in-place edits to named, uncompressed sections in little-endian ELF64,
 and normalization of regular and thin `ar` archive dates and ownership. The
 artifact APIs run on Unix and accept mutable byte slices or open files.
 
+## Source layout
+
+- [Artifact and archive editing](src/artifact.rs) owns the byte edits. The
+  [archive module](src/archive.rs) drives archive traversal over `object` readers.
+- [Files](src/files.rs) stages inputs and admits regular files for reading.
+  [Generated outputs](src/files/generated.rs) joins the direct-edit law to
+  native file operations. [Publication](src/output.rs) owns the separate
+  staging and rename protocol.
+- [Response arguments](src/response.rs) follows and rewrites tool-specific
+  argument files. [Scratch directories](src/scratch.rs) manages filesystem
+  leases that can outlive the launching process.
+- [Process](src/process.rs) exposes tool commands and reports. Its
+  [exec adapter](src/process/exec.rs) builds and replaces an image. Its
+  [Linux adapter](src/process/linux.rs) binds supervision to child handles,
+  process groups, signal state and waits. The [shim](src/bin/tool-wrapper.rs)
+  calls the library entry point.
+- [Production connections](docs/production-connections.md) maps these paths to
+  shared Rust proof bodies, boundary models in `proof/` and check drivers in `nix/`.
+
 ## Tests
 
 Run these on Linux.

@@ -1,4 +1,4 @@
-use super::{Arguments, CallerState, LinuxExec, Tool, caller, command_words};
+use super::{Arguments, CallerState, Tool, caller, command_words, exec::LinuxExec};
 use crate::files::InputFiles;
 use command_words::LauncherArgs;
 use libc::SIGPIPE;

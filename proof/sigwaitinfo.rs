@@ -1,5 +1,9 @@
 //! Assertions for a single synchronous Linux signal receipt.
-use super::{receive_signal, supervision::SignalKind, wake::Notice, watched_signals};
+use super::{
+    linux::{receive_signal, watched_signals},
+    supervision::SignalKind,
+    wake::Notice,
+};
 
 unsafe extern "C" {
     fn receipt_script(

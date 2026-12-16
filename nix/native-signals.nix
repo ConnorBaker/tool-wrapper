@@ -30,7 +30,7 @@ runCommand "tool-wrapper-native-signals" { } ''
   echo '}' >> "$out/constants.rs"
 
   cd "$TMPDIR"
-  reader=${src}/src/process.rs
+  reader=${src}/src/process/linux.rs
   grep -Fxq 'use libc::SIGCHLD;' "$reader"
   sed -n '/^impl signals::SignalIo for LinuxSignalIo {$/,/^}$/p' "$reader" > adapter.rs
   grep -Fxq '    type Mask = libc::sigset_t;' adapter.rs

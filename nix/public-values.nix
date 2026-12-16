@@ -93,7 +93,7 @@ runCommand "public-byte-path-branches" { } ''
     -e 's/components.any(|part| matches!(part, Component::ParentDir))/contains_parent(\&mut components)/;s/item.as_bytes()/item/' "$out/store_path.rs"
   emit "$stores" '    pub fn blank_in(' blank_hash
   sed -i 's/\.map(Self)/.map(Self::wrap)/' "$out"/{bare_hash,store_path}.rs
-  direct=${../src/files.rs}
+  direct=${../src/files/generated.rs}
   artifact=${../src/artifact.rs}
   # Select the whole method body independently of a multiline signature.
   method() {

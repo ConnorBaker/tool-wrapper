@@ -1,6 +1,6 @@
 //! Check the ownership transfer to Linux close and the interpretation of its reply.
 
-use super::{DirectOutput, direct};
+use super::{direct, generated::DirectOutput};
 use std::{fs::File, io, os::fd::FromRawFd, path::PathBuf};
 
 unsafe extern "C" {

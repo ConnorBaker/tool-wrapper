@@ -6,7 +6,7 @@
 }:
 runCommand "linux-launch-group" { } ''
   mkdir -p "$out"
-  app=${../src/process.rs}
+  app=${../src/process/linux.rs}
   sed -n '/^impl launch::Parent for LinuxLaunch/,/^}/p' "$app" > "$TMPDIR/parent"
   sed -n '/^impl group::Terminal for LinuxLaunch/,/^}/p' "$app" > "$TMPDIR/probes"
 

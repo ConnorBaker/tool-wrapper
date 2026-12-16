@@ -38,8 +38,8 @@ grep -Fxq '        self.inner.env_mut().set(key.as_ref(), val.as_ref());' proces
 grep -Fxq '        self.inner.env_mut().remove(key.as_ref());' process.rs
 grep -Fxq '        self.inner.env_mut().clear();' process.rs
 grep -Fxq '        self.inner.spawn(imp::Stdio::Inherit, true).map(Child::from_inner)' process.rs
-grep -Fxq '            command.pre_exec(move || {' "$wrapper/src/process.rs"
-grep -Fxq '        let mut handle = stdio::spawn(command)?;' "$wrapper/src/process.rs"
+grep -Fxq '            command.pre_exec(move || {' "$wrapper/src/process/linux.rs"
+grep -Fxq '        let mut handle = stdio::spawn(command)?;' "$wrapper/src/process/linux.rs"
 grep -Fxq '        command.spawn()' "$wrapper/src/process/stdio.rs"
 grep -Fxq '    &raw mut environ' sys/env/unix.rs
 reader=sys/process/env.rs

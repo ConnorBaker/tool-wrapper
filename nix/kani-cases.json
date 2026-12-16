@@ -79,7 +79,7 @@
     "no name terminator", "last-byte GNU terminator", "last-byte COFF terminator",
     "earlier invalid newline beats later NUL"
   ],
-  "process::producer_runner::native_producer_returns_launch_result": [
+  "process::linux::producer_runner::native_producer_returns_launch_result": [
     "zero exit blocked by restoration failure", "distinct cleanup wait word",
     "primary cleanup and restoration failures coexist", "job-control restoration retains its own signal and errno",
     "supervision errno", "launch errno", "original supervision error payload", "original launch error payload",

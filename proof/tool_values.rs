@@ -35,15 +35,6 @@ fn parts<F>(value: PreparedArgs<F>) -> (r: (Vec<Vec<u8>>, Vec<Arc<F>>))
     ensures r == (value.args, value.inputs.0),
 { (value.args, value.inputs.0) }
 
-impl<F> Owners<Arc<F>> {
-    fn apply_args(&mut self, args: &mut Vec<Vec<u8>>, prepared: Option<PreparedArgs<F>>)
-        ensures match prepared {
-            None => *final(args) == *old(args) && *final(self) == *old(self),
-            Some(p) => *final(args) == p.args && final(self).0@ == old(self).0@ + p.inputs.0@,
-        },
-    { source!("apply_args") }
-}
-
 impl<F> Tool<Owners<Arc<F>>> {
     fn with_prepared_args(mut self, prepared: Option<PreparedArgs<F>>) -> (r: Self)
         ensures match prepared {

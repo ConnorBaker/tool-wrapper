@@ -1,7 +1,9 @@
 //! Bind direct output lookup, open and unlink to the exact native operands.
 
 use super::direct::Output;
-use super::{Artifact, DirectOutput, Entry};
+use super::generated::DirectOutput;
+use crate::artifact::Artifact;
+use crate::file_identity::Entry;
 use rustix::fs::{self, AtFlags, Mode, OFlags, Stat};
 use rustix::io::Errno;
 use rustix::path::Arg;

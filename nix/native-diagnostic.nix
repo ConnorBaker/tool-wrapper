@@ -62,10 +62,10 @@ runCommand "tool-wrapper-native-diagnostic" { } ''
   sed -n '/^fn invalid_name()/,/^}$/p' "$reader" |
     sed '1d;$d;s/^    io::Error::other("\(.*\)")$/b"\1"/' > "$out/invalid_name.rs"
 
-  process=${src}/src/process.rs
-  sed -n '/^fn launch_failed(/,/^}$/p' "$process" > "$TMPDIR/diagnostic.rs"
+  process=${src}/src/process/exec.rs
+  sed -n '/^pub(super) fn launch_failed(/,/^}$/p' "$process" > "$TMPDIR/diagnostic.rs"
   reader="$TMPDIR/diagnostic.rs"
-  test "$(sed '4d' "$reader")" = 'fn launch_failed(name: &OsStr, program: &OsStr, error: &io::Error) {
+  test "$(sed '4d' "$reader")" = 'pub(super) fn launch_failed(name: &OsStr, program: &OsStr, error: &io::Error) {
       let _ = writeln!(
           io::stderr().lock(),
           name.to_string_lossy(),

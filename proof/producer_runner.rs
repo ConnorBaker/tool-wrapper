@@ -1,11 +1,13 @@
 //! Observe the concrete Runner at the entry to the Verus-checked launch driver.
 
-use super::{
-    ChildCleanup, LinuxLaunch, Pid, RunOutcome, SignalRestoration, Tool, UnrestoredStop, child,
-    launch, producer,
-};
+use super::{LinuxLaunch, watched_signals};
 use crate::files::inheritance::HookTarget;
+use crate::process::{
+    ChildCleanup, RunOutcome, SignalRestoration, Tool, UnrestoredStop, child, exec, launch,
+    producer,
+};
 use producer::Runner;
+use rustix::process::Pid;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io;
@@ -233,8 +235,8 @@ unsafe fn c_str_owner(value: *mut std::ffi::c_char) -> CString {
 #[kani::unwind(5)]
 #[kani::stub(launch::run, launch_model)]
 #[kani::stub(rustix::process::getpid, parent_id)]
-#[kani::stub(super::watched_signals, watched)]
-#[kani::stub(super::launch_failed, observe_diagnostic)]
+#[kani::stub(watched_signals, watched)]
+#[kani::stub(exec::launch_failed, observe_diagnostic)]
 #[kani::stub(CStr::from_ptr, c_str_borrow)]
 #[kani::stub(CString::from_raw, c_str_owner)]
 fn native_producer_returns_launch_result() {

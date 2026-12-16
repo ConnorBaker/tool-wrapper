@@ -5,7 +5,7 @@
 runCommand "linux-public-producer" { } ''
   mkdir -p "$out"
   process=${../src/process.rs}
-  files=${../src/files.rs}
+  generated=${../src/files/generated.rs}
 
   method() {
     awk -v start="$1" -v end="$2" '$0 ~ start,$0 ~ end' "$3" |
@@ -74,7 +74,7 @@ runCommand "linux-public-producer" { } ''
 
   {
     echo '{'
-    method '^pub[(]crate[)] fn edit_after[(]' '^}' "$files" |
+    method '^pub[(]crate[)] fn edit_after[(]' '^}' "$generated" |
       sed -e 's/let mut runner = tool;/let result =/' \
         -e 's/\&mut DirectOutput,/fs,/; s/\&mut runner,/runner,/; s/\&mut RunCompletion,/resources,/' \
         -e 's/^    )$/    );/' \
@@ -122,7 +122,7 @@ runCommand "linux-public-producer" { } ''
   grep -Fq 'self.build_for_supervise' "$out/supervise.rs"
   test "$(wc -l < "$out/supervise-callback.rs")" -eq 3
 
-  sed -n '/^pub(crate) struct RunCompletion;/,/^const WATCHED:/p' "$process" > "$TMPDIR/resources"
+  sed -n '/^impl<C> completion::Resources<C> for RunCompletion {$/,/^}$/p; /^impl<C: FnOnce() -> io::Result<()>> completion::Completion<C> for RunCompletion {$/,/^}$/p' "$process" > "$TMPDIR/resources"
   for operation in release_scratch discard; do
     case "$operation" in
       release_scratch) argument=scratch ;;
