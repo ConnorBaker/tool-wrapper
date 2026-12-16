@@ -133,7 +133,7 @@ replies and process death around copy, sync and exchange under the
 Check consumer response grammars against the real compiler or linker.
 A consumer accepting an additional ELF version supplies layout compatibility.
 Cargo feature unification can select Rustix's libc backend. The descriptor
-and process proofs use `linux_raw`, checked in the [build](../flake.nix).
+and process proofs use `linux_raw`, checked in the [build](../nix/package.nix).
 
 ## Choice of verifier
 
@@ -141,16 +141,22 @@ and process proofs use `linux_raw`, checked in the [build](../flake.nix).
 | --- | --- |
 | Verus | [Direct verification](../nix/verification.nix) of [the proof crate](../proof/lib.rs), which imports production Rust. It uses `--no-cheating` under the named contracts. |
 | Kani | [Bounded harnesses](../verification/check-kani.sh) run standalone, as separate C ABI links and against the Cargo library. [Each report](../verification/kani-results.jq) must be fresh, nonempty and successful with every reported cover satisfied. Removing a harness or cover changes coverage. |
-| Rust | [Cargo](../flake.nix) tests the base and all-feature builds, lints all three feature configurations and checks rustdoc and MIR. |
+| Rust | [Cargo](../nix/native-tests.nix) tests the base and all-feature builds, lints all three feature configurations and checks rustdoc and MIR. |
 | Process | [Native integration](../verification/check-process.sh) uses the actual shim and its pre-strip symbol image, GNU and static musl probes, Python process and fault drivers, and the installed Bash hook. |
 
 ### Build selection
 
-The static shim uses musl with `wrapper`. The [Nix build](../flake.nix)
-checks the Rustix backend. The shim, native probes and ordinary Cargo
-checks use Nixpkgs Rust. `nix develop` supplies those tools and the
-[verifier releases](../nix/verification.nix). Verus uses Rust 1.100.0 and
-Kani uses nightly-2026-08-21, supplied through rust-overlay's library.
+The [package recipe](../nix/package.nix) builds the static musl shim with
+`wrapper`, checks the Rustix backend, and keeps the symbols from the same
+link for the startup check. The [flake](../flake.nix) exports the package,
+setup hook, development shell, and formatting tools.
+
+The shim, native probes and ordinary Cargo use Nixpkgs Rust. The
+[verifier recipes](../nix/verification.nix) use Nixpkgs' binary Rust
+installer with hash-pinned official distributions. The Verus release
+loads Rust 1.100.0 and Kani loads nightly-2026-08-21. The default
+development shell puts those compiler builds on the verifier commands'
+paths.
 
 Run from the repository root in `nix develop`.
 

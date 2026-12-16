@@ -1,8 +1,34 @@
-{ pkgs, rust-bin }:
+{ pkgs }:
 let
   inherit (pkgs.stdenv.hostPlatform) system;
+  platform = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+
+  # The pinned Nixpkgs bootstrap recipe installs rustc, rust-std, and cargo.
+  rustToolchain =
+    {
+      channel,
+      date,
+      hashes,
+    }:
+    (pkgs.callPackage (pkgs.path + "/pkgs/development/compilers/rust/binary.nix") {
+      inherit platform;
+      version = "${channel}-${date}";
+      versionType = "bootstrap";
+      src = pkgs.fetchurl {
+        url = "https://static.rust-lang.org/dist/${date}/rust-${channel}-${platform}.tar.xz";
+        sha256 = hashes.${system};
+      };
+    }).rustc-unwrapped;
+
   verusVersion = "0.2026.11.29.f823b28";
-  verusRust = rust-bin.stable."1.100.0".minimal;
+  verusRust = rustToolchain {
+    channel = "1.100.0";
+    date = "2026-11-12";
+    hashes = {
+      aarch64-linux = "a21f6a21818df07c1e2e7addb570af5444b3fa9dd61e3a207f4fb1c5a5e665c9";
+      x86_64-linux = "98ee6bec240e1cfe944f17e7092412dc5ef6e008484bb668c6936d35a7d15acd";
+    };
+  };
   verusRelease =
     {
       aarch64-linux = {
@@ -37,7 +63,14 @@ let
     '';
   };
   kaniVersion = "0.68.0";
-  kaniRust = rust-bin.nightly."2026-08-21".minimal;
+  kaniRust = rustToolchain {
+    channel = "nightly";
+    date = "2026-08-21";
+    hashes = {
+      aarch64-linux = "dd5dd77d8a3fad31d7bb54de5f43529386bb2c9907f8df95293e5aed05c6978a";
+      x86_64-linux = "5f4f6ace67a5ae8bf312753cbcc24b69439b1fa19b0cffb52cb04ad851bff6d5";
+    };
+  };
   kaniArchive = "kani-${kaniVersion}-${pkgs.stdenv.hostPlatform.config}.tar.gz";
   kani = pkgs.stdenvNoCC.mkDerivation {
     pname = "kani";

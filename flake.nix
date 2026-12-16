@@ -3,10 +3,6 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     flake-parts = {
       url = "github:hercules-ci/flake-parts";
       inputs.nixpkgs-lib.follows = "nixpkgs";
@@ -37,193 +33,23 @@
       perSystem =
         {
           config,
-          lib,
           pkgs,
           ...
         }:
         let
-          verification = import ./nix/verification.nix {
-            inherit pkgs;
-            rust-bin = inputs.rust-overlay.lib.mkRustBin { } pkgs;
-          };
-          cargoSources =
-            extra:
-            lib.fileset.toSource {
-              root = ./.;
-              fileset = lib.fileset.unions (
-                [
-                  ./Cargo.lock
-                  ./Cargo.toml
-                  ./examples
-                  ./src
-                ]
-                ++ extra
-              );
-            };
-          probeSrc = cargoSources [
-            ./verification/tests/contracts.rs
-            ./verification/tests/descriptor_hooks.rs
-            ./verification/tests/launcher-entry.rs
-            ./verification/tests/linked-startup.rs
-            ./proof/initializer_table.rs
-          ];
-          cargoArgs = {
-            version = (lib.importTOML ./Cargo.toml).package.version;
-            src = cargoSources [ ];
-            cargoLock.lockFile = ./Cargo.lock;
-            buildFeatures = [ "wrapper" ];
-          };
-          checkRustixBackend = ''
-            mapfile -t rustixBuilds < <(find "''${CARGO_TARGET_DIR:-target}" -type f -path '*/build/rustix-*/output')
-            test "''${#rustixBuilds[@]}" -gt 0
-            for receipt in "''${rustixBuilds[@]}"; do
-              if ! grep -Fxq 'cargo:rustc-cfg=linux_raw' "$receipt" || grep -Fxq 'cargo:rustc-cfg=libc' "$receipt"; then
-                echo "Expected the modeled rustix Linux backend in $receipt" >&2
-                exit 1
-              fi
-            done
-          '';
-
-          packageTests = {
-            rust = pkgs.rustPlatform.buildRustPackage (
-              cargoArgs
-              // {
-                pname = "tool-wrapper-rust-check";
-                src = probeSrc;
-                checkType = "debug";
-                nativeCheckInputs = [
-                  pkgs.clippy
-                  pkgs.python3
-                ];
-                cargoTestFlags = [
-                  "--locked"
-                  "--all-features"
-                  "--all-targets"
-                ];
-                postCheck = ''
-                  cargo test --locked --offline --no-default-features --lib
-                  cargo clippy --locked --offline --no-default-features --all-targets -- -D warnings
-                  cargo clippy --locked --offline --features wrapper --all-targets -- -D warnings
-                  cargo clippy --locked --offline --all-features --all-targets -- -D warnings
-                  RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline --all-features --no-deps
-                  for strategy in unwind abort; do
-                    cargo rustc --locked --offline --all-features --lib -- \
-                      --emit=mir="$TMPDIR/editor-$strategy.mir" -C panic="$strategy"
-                  done
-                  ${checkRustixBackend}
-                  python3 -E ${./verification/tests/editor-unwind.py} \
-                    "$TMPDIR/editor-unwind.mir" "$TMPDIR/editor-abort.mir"
-                '';
-              }
-            );
-
-            process =
-              let
-                examples = [
-                  "supervise"
-                  "contracts"
-                  "launcher-entry"
-                  "rewrite-ar"
-                  "rewrite-clang-config"
-                  "normalize-ar"
-                  "publish-output"
-                  "linked-startup"
-                ];
-                buildProbes =
-                  platform: selected:
-                  platform.buildRustPackage (
-                    cargoArgs
-                    // {
-                      pname = "tool-wrapper-supervisor-test";
-                      src = probeSrc;
-                      buildFeatures = [ "publish" ];
-                      cargoBuildFlags = lib.concatMap (example: [
-                        "--example"
-                        example
-                      ]) selected;
-                      doCheck = false;
-                      postBuild = checkRustixBackend;
-                      installPhase = ''
-                        mkdir -p "$out/bin"
-                        for example in ${lib.escapeShellArgs selected}; do
-                          install "$(find target -path "*/release/examples/$example" -type f -print -quit)" "$out/bin/"
-                        done
-                      '';
-                    }
-                  );
-                supervisor = buildProbes pkgs.rustPlatform examples;
-                musl = buildProbes pkgs.pkgsStatic.rustPlatform [ "contracts" ];
-              in
-              pkgs.runCommand "tool-wrapper-process-check"
-                {
-                  SHIM = lib.getExe config.packages.tool-wrapper;
-                  SHIM_SYMBOLS = "${config.packages.tool-wrapper.symbols}/tool-wrapper";
-                  PROBES = supervisor;
-                  MUSL_PROBES = musl;
-                  COREUTILS = pkgs.coreutils;
-                  DIFFUTILS = pkgs.diffutils;
-                  RUNTIME_SHELL = pkgs.runtimeShell;
-                  INSTALLED_HOOK = "${config.packages.install-adjacent-wrapper-hook}/nix-support/setup-hook";
-                  HOOK_SOURCE = ./nix/install-adjacent-wrapper.sh;
-                  ARCHIVER = "${pkgs.binutils-unwrapped}/bin/ar";
-                  CLANG = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
-                  nativeBuildInputs = [
-                    pkgs.coreutils
-                    pkgs.diffutils
-                    pkgs.gawk
-                    pkgs.gnumake
-                    pkgs.ninja
-                    pkgs.python3
-                    pkgs.strace
-                  ];
-                }
-                ''
-                  bash ${./verification}/check-process.sh
-                  touch "$out"
-                '';
-          };
-
+          verification = import ./nix/verification.nix { inherit pkgs; };
         in
         {
-          packages = {
-            default = config.packages.tool-wrapper;
+          packages = rec {
+            default = tool-wrapper;
             install-adjacent-wrapper-hook = pkgs.makeSetupHook {
               name = "install-adjacent-wrapper-hook";
               propagatedBuildInputs = [ pkgs.diffutils ];
             } ./nix/install-adjacent-wrapper.sh;
-            tool-wrapper = pkgs.pkgsStatic.rustPlatform.buildRustPackage (
-              cargoArgs
-              // {
-                pname = "tool-wrapper";
-                doCheck = false;
-                passthru.tests = verification.tests // packageTests;
-                postBuild = checkRustixBackend;
-                allowedReferences = [ ];
-                # Keep the input to strip from this very link for the startup check.
-                outputs = [
-                  "out"
-                  "symbols"
-                ];
-                preFixup = ''
-                  install -Dm444 "$out/bin/tool-wrapper" "$symbols/tool-wrapper"
-                '';
-                stripDebugFlags = [
-                  "--strip-all"
-                  "-p"
-                ];
-                env = {
-                  CARGO_PROFILE_RELEASE_LTO = "fat";
-                  CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
-                  CARGO_PROFILE_RELEASE_OPT_LEVEL = "z";
-                };
-                meta = {
-                  description = "Pass-through Linux executable shim";
-                  mainProgram = "tool-wrapper";
-                  license = lib.licenses.mit;
-                  platforms = lib.platforms.linux;
-                };
-              }
-            );
+            tool-wrapper = pkgs.callPackage ./nix/package.nix {
+              inherit install-adjacent-wrapper-hook;
+              formalTests = verification.tests;
+            };
           };
 
           devShells.default = pkgs.mkShell (
