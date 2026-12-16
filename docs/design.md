@@ -231,14 +231,16 @@ flowchart TD
     callback -->|Continue successfully| item
 ```
 
-- **Grouping.** Group the unedited suffix. Inline equals suppresses
-  lookahead even for empty operands. Plain include fields take consecutive
-  nonempty runs between separators.
+- **Grouping.** Group the unedited suffix and deliver the exact typed word
+  from that group to the callback. Inline equals suppresses lookahead even
+  for empty operands. Plain include fields take consecutive nonempty runs
+  between separators.
 - **Replacement.** Each editor gets an empty staging collection. A selected
   replacement counts even with identical bytes. Reject NUL before validating
   the prefixed word. Transfer selected owners with the arguments.
-- **Replay.** Preserve group positions and file boundaries. Stage changed
-  files and ancestors. Rebase unchanged relative references on relocation.
+- **Replay.** Preserve group positions and file boundaries. Stage a file
+  only from the completed, changed replay of that occurrence. Rebase
+  unchanged relative references on relocation.
   Validate final words in order to the first refusal. Encode a fully accepted
   list once, even if empty. The supported [GNU decoder](../src/response/gnu.rs)
   recovers those words. Child replay needs compatible syntax and stable files.
@@ -248,6 +250,13 @@ flowchart TD
   survive. A failed write can leave a prefix. The first failure keeps its
   phase, available path and cause or refusal position. Format the cause
   only after writing the quoted path, when present.
+
+An occurrence contains the groups it reached in order. Each include field
+owns the child it actually entered, including a child that stopped partway.
+A stopped frame keeps its completed siblings and its reached frontier.
+Project the chronological observations in depth-first order. Render arguments
+from the same groups and fields, using offsets into the original operands.
+The occurrence tree lives in Verus ghost code and is erased at runtime.
 
 ## Commands
 

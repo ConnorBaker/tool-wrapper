@@ -1,9 +1,8 @@
-//! A response history is a sequence of complete groups and at most one unfinished group.
+//! Ordered observations from response traversal, including its last incomplete occurrence.
 
 use super::{
-    bounds::IncludeField,
     model::Address,
-    observations::{self as obs, History, Key, Reply, Shape, Site},
+    observations::{self as obs, History, Key, Reply, Shape},
 };
 use vstd::prelude::*;
 
@@ -12,268 +11,471 @@ verus! {
 pub(super) enum ArgEnd { At(int), Cut }
 pub(super) enum ListEnd { At(int), Done, Cut }
 
-pub(super) open spec fn slice(log:History,start:int,end:int) -> History {
-    log.subrange(start,end)
+pub(super) struct Frame {
+    pub(super) groups: Seq<Group>,
+    pub(super) cut: Option<Group>,
+}
+pub(super) enum Group {
+    Rejected(Reply),
+    Word(Reply, Option<Reply>),
+    Paths(Reply, Fields),
+}
+pub(super) struct Fields {
+    pub(super) items: Seq<Field>,
+    pub(super) tail: FieldTail,
+}
+pub(super) enum FieldTail {
+    Pending,
+    Scan(Reply),
+    Cut(Field),
+}
+pub(super) struct Field {
+    pub(super) scan: Reply,
+    pub(super) child: Child,
+    pub(super) encoded: Option<Reply>,
+}
+pub(super) enum Child {
+    Unentered,
+    Refused(Reply),
+    Loaded(Reply, Box<Frame>, Option<Reply>),
 }
 
-// Within a completed group or field, the next sibling key is absent.
-// The next sibling, when present, starts the next segment of this log.
-pub(super) open spec fn boundary(log:History,key:Key) -> int {
-    match obs::keys(log).skip(1).index_of_first(key) {
-        Some(i) => i+1,
-        None => log.len() as int,
+#[verifier::opaque]
+pub(super) open spec fn frame_trace(frame: Frame) -> History
+    decreases frame,
+{
+    groups_trace(frame.groups) + match frame.cut {
+        Some(group) => group_trace(group),
+        None => Seq::empty(),
     }
 }
 
-pub(super) proof fn bounded(log:History,key:Key)
-    requires log.len() > 0,
-    ensures 1 <= boundary(log,key) <= log.len(),
+pub(super) open spec fn group_trace(group: Group) -> History
+    decreases group,
 {
-    obs::keys(log).skip(1).index_of_first_ensures(key);
+    match group {
+        Group::Rejected(header) => seq![header],
+        Group::Word(header, word) => seq![header] + optional_reply(word),
+        Group::Paths(header, fields) => seq![header] + fields_trace(fields),
+    }
 }
 
-pub(super) proof fn stable_cut(left:History,right:History,key:Key)
-    requires left.len() > 0, right.len() > 0 && boundary(left,key) == left.len() ==> right[0].key() == key,
-    ensures boundary(left+right,key) == boundary(left,key),
+pub(super) open spec fn fields_trace(fields: Fields) -> History
+    decreases fields,
 {
-    let before = obs::keys(left).skip(1);
-    let after = obs::keys(left+right).skip(1);
-    assert(after =~= before+obs::keys(right));
-    before.index_of_first_ensures(key);
-    after.index_of_first_ensures(key);
-    match before.index_of_first(key) {
-        Some(i) => {
-            after.lemma_index_contains(i);
-            after.index_of_first_ensures(key);
-            let j = after.index_of_first(key)->Some_0;
-            assert(j <= i);
-            assert(before[j] == key);
+    field_items_trace(fields.items) + match fields.tail {
+        FieldTail::Pending => Seq::empty(),
+        FieldTail::Scan(scan) => seq![scan],
+        FieldTail::Cut(field) => field_trace(field),
+    }
+}
+
+pub(super) open spec fn field_trace(field: Field) -> History
+    decreases field,
+{
+    seq![field.scan] + child_trace(field.child) + optional_reply(field.encoded)
+}
+
+pub(super) open spec fn child_trace(child: Child) -> History
+    decreases child,
+{
+    match child {
+        Child::Unentered => Seq::empty(),
+        Child::Refused(read) => seq![read],
+        Child::Loaded(read, frame, stage) => seq![read] + frame_trace(*frame) + optional_reply(stage),
+    }
+}
+
+pub(super) open spec fn optional_reply(answer: Option<Reply>) -> History {
+    match answer {
+        Some(reply) => seq![reply],
+        None => Seq::empty(),
+    }
+}
+
+pub(super) open spec fn groups_trace(groups: Seq<Group>) -> History
+    decreases groups, 1int,
+{
+    groups_pieces(groups).flatten()
+}
+
+pub(super) open spec fn groups_pieces(groups: Seq<Group>) -> Seq<History>
+    decreases groups, 0int,
+{
+    Seq::new(groups.len(), |i: int| if 0 <= i < groups.len() { group_trace(groups[i]) } else { Seq::empty() })
+}
+
+pub(super) proof fn groups_trace_push(groups: Seq<Group>, group: Group)
+    ensures groups_trace(groups.push(group)) == groups_trace(groups) + group_trace(group),
+{
+    assert(groups_pieces(groups.push(group)) =~= groups_pieces(groups).push(group_trace(group)));
+    groups_pieces(groups).lemma_flatten_push(group_trace(group));
+}
+
+pub(super) proof fn groups_trace_first(groups: Seq<Group>)
+    requires groups.len() > 0,
+    ensures groups_trace(groups) == group_trace(groups[0]) + groups_trace(groups.skip(1)),
+{
+    assert(groups_pieces(groups).drop_first() =~= groups_pieces(groups.skip(1)));
+}
+
+pub(super) open spec fn field_items_trace(items: Seq<Field>) -> History
+    decreases items, 1int,
+{
+    field_items_pieces(items).flatten()
+}
+
+pub(super) open spec fn field_items_pieces(items: Seq<Field>) -> Seq<History>
+    decreases items, 0int,
+{
+    Seq::new(items.len(), |i: int| if 0 <= i < items.len() { field_trace(items[i]) } else { Seq::empty() })
+}
+
+pub(super) proof fn field_items_trace_push(items: Seq<Field>, field: Field)
+    ensures field_items_trace(items.push(field)) == field_items_trace(items) + field_trace(field),
+{
+    assert(field_items_pieces(items.push(field)) =~= field_items_pieces(items).push(field_trace(field)));
+    field_items_pieces(items).lemma_flatten_push(field_trace(field));
+}
+
+pub(super) proof fn field_items_trace_first(items: Seq<Field>)
+    requires items.len() > 0,
+    ensures field_items_trace(items) == field_trace(items[0]) + field_items_trace(items.skip(1)),
+{
+    assert(field_items_pieces(items).drop_first() =~= field_items_pieces(items.skip(1)));
+}
+
+pub(super) open spec fn empty_frame() -> Frame {
+    Frame { groups: Seq::empty(), cut: None }
+}
+
+pub(super) open spec fn empty_fields() -> Fields {
+    Fields { items: Seq::empty(), tail: FieldTail::Pending }
+}
+
+pub(super) open spec fn group_entry(group: Group) -> Reply {
+    match group {
+        Group::Rejected(reply) | Group::Word(reply, _) | Group::Paths(reply, _) => reply,
+    }
+}
+
+pub(super) open spec fn group_next(group: Group) -> int {
+    group_entry(group)->Group_2->Some_0.0
+}
+
+pub(super) open spec fn field_next(field: Field) -> int {
+    field.scan->Field_3->Ok_0->Some_0.next as int
+}
+
+pub(super) open spec fn group_index(groups: Seq<Group>, first: int, i: int) -> int {
+    if i == 0 { first } else { group_next(groups[i - 1]) }
+}
+
+pub(super) open spec fn field_cursor(items: Seq<Field>, first: int, i: int) -> int {
+    if i == 0 { first } else { field_next(items[i - 1]) }
+}
+
+#[verifier::opaque]
+pub(super) open spec fn frame_valid(
+    frame: Frame, at: Address, width: nat, depth: nat, cwd: bool, replaying: bool, first: int, end: ArgEnd,
+) -> bool
+    decreases frame,
+{
+    let groups = frame.groups;
+    let next = group_index(groups, first, groups.len() as int);
+    &&& forall|i: int| 0 <= i < groups.len() ==>
+        group_valid(#[trigger] groups[i], at, width, depth, cwd, replaying, group_index(groups, first, i), true)
+    &&& match frame.cut {
+        None => end is Cut || end == ArgEnd::At(next),
+        Some(group) => end is Cut && group_valid(group, at, width, depth, cwd, replaying, next, false),
+    }
+}
+
+#[verifier::opaque]
+pub(super) open spec fn fields_within(fields:Fields,at:Address,index:int) -> bool {
+    forall|reply:Reply| #[trigger] fields_trace(fields).contains(reply) ==>
+        (obs::field_suffix(at,index,0))(reply.key())
+}
+
+pub(super) open spec fn group_valid(
+    group: Group, at: Address, width: nat, depth: nat, cwd: bool, replaying: bool, i: int, complete: bool,
+) -> bool
+    decreases group,
+{
+    let entry = group_entry(group);
+    &&& 0 <= i < width
+    &&& entry is Group && entry->Group_0 == at && entry->Group_1 == i
+    &&& match (group,entry->Group_2) {
+        (Group::Rejected(_),None) => !complete,
+        (Group::Word(_,word),Some((next,_,Shape::Word))) => i < next <= width && match word {
+            None => !complete,
+            Some(reply) => reply matches Reply::Word(address,index,_) && address == at && index == i,
         },
-        None => {
-            if right.len() > 0 {
-                assert(after[before.len() as int] == key);
-                after.lemma_index_contains(before.len() as int);
-                after.index_of_first_ensures(key);
-                let j = after.index_of_first(key)->Some_0;
-                if j < before.len() {
-                    before.lemma_index_contains(j);
-                    assert(false);
-                }
-            } else { assert(after =~= before); }
+        (Group::Paths(_,fields),Some((next,_,Shape::Fields(operand,_)))) => i < next <= width
+            && fields_valid(fields,at,depth,cwd,replaying,i,operand,0,if complete { ListEnd::Done } else { ListEnd::Cut })
+            && fields_within(fields,at,i),
+        _ => false,
+    }
+}
+
+pub(super) proof fn valid_path_group(
+    entry: Reply, fields: Fields, at: Address, width: nat, depth: nat, cwd: bool, replaying: bool, index: int, complete: bool,
+    before: History, after: History,
+)
+    requires 0 <= index < width,
+        entry matches Reply::Group(address, group, Some((next, _, Shape::Fields(operand, _))))
+            && address == at && group == index && index < next <= width
+            && fields_valid(fields,at,depth,cwd,replaying,index,operand,0,if complete { ListEnd::Done } else { ListEnd::Cut }),
+        obs::grows(before,after,obs::field_suffix(at,index,0)),
+        fields_trace(fields) == after.skip(before.len() as int),
+    ensures group_valid(Group::Paths(entry,fields),at,width,depth,cwd,replaying,index,complete),
+{
+    reveal(group_valid);
+    reveal(fields_valid);
+    let selection = entry->Group_2->Some_0;
+    let operand = selection.2->Fields_0;
+    let end = if complete { ListEnd::Done } else { ListEnd::Cut };
+    assert(fields_valid(fields,at,depth,cwd,replaying,index,operand,0,end));
+    assert(fields_within(fields,at,index)) by {
+        reveal(fields_within);
+        let suffix = fields_trace(fields);
+        assert forall|reply:Reply| #[trigger] suffix.contains(reply) implies
+            (obs::field_suffix(at,index,0))(reply.key()) by {
+            let i = choose|i:int| 0 <= i < suffix.len() && suffix[i] == reply;
+            assert(after[before.len()+i] == reply);
+        }
+    }
+}
+
+#[verifier::opaque]
+pub(super) open spec fn fields_valid(
+    fields: Fields, at: Address, depth: nat, cwd: bool, replaying: bool, group: int, operand: Seq<u8>, first: int, end: ListEnd,
+) -> bool
+    decreases fields,
+{
+    let items = fields.items;
+    let next = field_cursor(items, first, items.len() as int);
+    &&& forall|i: int| 0 <= i < items.len() ==>
+        field_valid(#[trigger] items[i], at, depth, cwd, replaying, group, operand, field_cursor(items, first, i), true)
+    &&& match fields.tail {
+        FieldTail::Pending => end is Cut || end == ListEnd::At(next),
+        FieldTail::Scan(reply) => reply matches Reply::Field(address, index, cursor, result)
+            && address == at && index == group && cursor == next && 0 <= cursor <= operand.len()
+            && match result {
+                Ok(None) => end is Done || end is Cut,
+                Ok(Some(field)) => end is Cut && !field.valid(cursor, operand.len()),
+                Err(_) => end is Cut,
+            },
+        FieldTail::Cut(field) => end is Cut && field_valid(field, at, depth, cwd, replaying, group, operand, next, false),
+    }
+}
+
+pub(super) open spec fn field_valid(
+    field: Field, at: Address, depth: nat, cwd: bool, replaying: bool, group: int, operand: Seq<u8>, cursor: int, complete: bool,
+) -> bool
+    decreases field,
+{
+    &&& 0 <= cursor <= operand.len()
+    &&& field.scan matches Reply::Field(address, index, scanned, Ok(Some(bounds)))
+        && address == at && index == group && scanned == cursor && bounds.valid(cursor, operand.len()) && {
+        let start = bounds.span.start as int;
+        let child = at.push((group, start));
+        let spelling = bounds.filename(operand);
+        let edited = obs::edited(child_trace(field.child));
+        match field.encoded {
+            None => child_valid(field.child, child, depth, cwd, replaying, spelling, complete)
+                && (complete && replaying ==> !edited),
+            Some(reply) => reply matches Reply::Encode(address, index, offset, path, value)
+                && address == at && index == group && offset == start
+                && child_valid(field.child, child, depth, cwd, replaying, spelling, true)
+                && (cwd && replaying ==> edited)
+                && (replaying && edited ==> (
+                    field.child matches Child::Loaded(_, _, Some(Reply::Stage(reg)))
+                    && reg.image.path == path && (complete ==> value is Some)
+                )),
+        }
+    }
+}
+
+#[verifier::opaque]
+pub(super) open spec fn child_valid(
+    child: Child, at: Address, depth: nat, cwd: bool, replaying: bool, spelling: Seq<u8>, complete: bool,
+) -> bool
+    decreases child,
+{
+    match child {
+        Child::Unentered => !complete,
+        Child::Refused(read) => read matches Reply::Read(address, path, None)
+            && address == at && depth > 0 && (cwd ==> path == spelling) && !complete,
+        Child::Loaded(read, frame, stage) => read matches Reply::Read(address, path, Some(input))
+            && address == at && depth > 0 && (cwd ==> path == spelling)
+            && match stage {
+                Some(Reply::Stage(reg)) => reg.address == at
+                    && super::replay::changed_child(read,*frame,at,input.source,reg.image.words),
+                Some(Reply::FailedStage(place)) => place == at && !complete
+                    && super::replay::changed_child(read,*frame,at,input.source,
+                        super::render::frame(*frame,input.prepared).words),
+                Some(_) => false,
+                None => true,
+            }
+            && (complete && replaying ==> (stage is Some) == obs::edited(frame_trace(*frame)))
+            && frame_valid(*frame, at, input.prepared.len(), (depth - 1) as nat, cwd, replaying, 0,
+                if stage is Some || complete { ArgEnd::At(input.prepared.len() as int) } else { ArgEnd::Cut }),
+    }
+}
+
+pub(super) proof fn frame_tail(
+    frame: Frame, at: Address, width: nat, depth: nat, cwd: bool, replaying: bool, first: int, end: ArgEnd,
+)
+    requires frame.groups.len() > 0, frame_valid(frame, at, width, depth, cwd, replaying, first, end),
+    ensures group_valid(frame.groups[0], at, width, depth, cwd, replaying, first, true),
+        first < group_next(frame.groups[0]),
+        frame_valid(Frame { groups: frame.groups.skip(1), cut: frame.cut },
+            at, width, depth, cwd, replaying, group_next(frame.groups[0]), end),
+{
+    reveal(frame_valid);
+    let tail = frame.groups.skip(1);
+    let next = group_next(frame.groups[0]);
+    assert(group_valid(frame.groups[0], at, width, depth, cwd, replaying, first, true));
+    assert forall|i: int| 0 <= i < tail.len() implies
+        group_valid(#[trigger] tail[i], at, width, depth, cwd, replaying, group_index(tail, next, i), true) by {
+        assert(tail[i] == frame.groups[i + 1]);
+        assert(group_index(tail, next, i) == group_index(frame.groups, first, i + 1));
+    }
+    assert(group_index(tail, next, tail.len() as int) == group_index(frame.groups, first, frame.groups.len() as int));
+}
+
+pub(super) open spec fn frame_record(prior: Frame, item: Group, complete: bool) -> Frame {
+    if complete { Frame { groups: prior.groups.push(item), cut: None } }
+    else { Frame { groups: prior.groups, cut: Some(item) } }
+}
+
+pub(super) proof fn frame_append(
+    prior: Frame, item: Group, at: Address, width: nat, depth: nat, cwd: bool, replaying: bool, first: int, index: int, complete: bool,
+)
+    requires frame_valid(prior, at, width, depth, cwd, replaying, first, ArgEnd::At(index)),
+        group_valid(item, at, width, depth, cwd, replaying, index, complete),
+    ensures frame_trace(frame_record(prior,item,complete)) == frame_trace(prior) + group_trace(item),
+        frame_valid(frame_record(prior,item,complete), at, width, depth, cwd, replaying, first,
+            if complete { ArgEnd::At(group_next(item)) } else { ArgEnd::Cut }),
+{
+    reveal(frame_valid);
+    assert(prior.cut is None);
+    assert(frame_trace(frame_record(prior,item,complete)) == frame_trace(prior) + group_trace(item)) by {
+        reveal(frame_trace);
+        if complete { groups_trace_push(prior.groups,item); }
+    }
+    if complete {
+        let groups = prior.groups.push(item);
+        assert forall|i: int| 0 <= i < groups.len() implies
+            group_valid(#[trigger] groups[i], at, width, depth, cwd, replaying, group_index(groups, first, i), true) by {
+            if i < prior.groups.len() {
+                assert(groups[i] == prior.groups[i]);
+                assert(group_valid(prior.groups[i], at, width, depth, cwd, replaying, group_index(prior.groups, first, i), true));
+            } else {
+                assert(groups[i] == item);
+                assert(group_index(groups, first, i) == index);
+            }
+        }
+        assert(group_index(groups,first,groups.len() as int) == group_next(item));
+    }
+}
+
+proof fn earlier_group(at: Address, first:int, next:int, key:Key)
+    requires first <= next, (obs::group_suffix(at,next))(key),
+    ensures (obs::group_suffix(at,first))(key),
+{}
+
+proof fn frame_cut_valid(
+    frame:Frame,at:Address,width:nat,depth:nat,cwd:bool,replaying:bool,first:int,end:ArgEnd,
+)
+    requires frame.groups.len()==0, frame.cut is Some,
+        frame_valid(frame,at,width,depth,cwd,replaying,first,end),
+    ensures group_valid(frame.cut->Some_0,at,width,depth,cwd,replaying,first,false),
+{
+    reveal(frame_valid);
+}
+
+pub(super) proof fn frame_complete(
+    frame:Frame,at:Address,width:nat,depth:nat,cwd:bool,replaying:bool,first:int,next:int,
+)
+    requires frame_valid(frame,at,width,depth,cwd,replaying,first,ArgEnd::At(next)),
+    ensures frame.cut is None, frame_valid(frame,at,width,depth,cwd,replaying,first,ArgEnd::Cut),
+{
+    reveal(frame_valid);
+}
+
+pub(super) proof fn fields_done(
+    fields:Fields,at:Address,depth:nat,cwd:bool,replaying:bool,group:int,operand:Seq<u8>,first:int,
+)
+    requires fields_valid(fields,at,depth,cwd,replaying,group,operand,first,ListEnd::Done),
+    ensures fields.tail matches FieldTail::Scan(Reply::Field(_,_,_,Ok(None))),
+{
+    reveal(fields_valid);
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn frame_reply(
+    frame:Frame,at:Address,width:nat,depth:nat,cwd:bool,replaying:bool,first:int,end:ArgEnd,reply:Reply,
+)
+    requires frame_valid(frame,at,width,depth,cwd,replaying,first,end), frame_trace(frame).contains(reply),
+    ensures (obs::group_suffix(at,first))(reply.key()),
+    decreases frame.groups.len(),
+{
+    hide(group_valid);
+    reveal(frame_trace);
+    if frame.groups.len()>0 {
+        let group=frame.groups[0];
+        let tail=Frame { groups:frame.groups.skip(1), cut:frame.cut };
+        frame_tail(frame,at,width,depth,cwd,replaying,first,end);
+        groups_trace_first(frame.groups);
+        let head = group_trace(group);
+        let rest = frame_trace(tail);
+        assert(frame_trace(frame) =~= head + rest);
+        let whole = frame_trace(frame);
+        let index = choose|i:int| 0 <= i < whole.len() && whole[i] == reply;
+        if index < head.len() {
+            assert(head[index] == reply);
+            head.lemma_index_contains(index);
+            group_reply(group,at,width,depth,cwd,replaying,first,true,reply);
+        } else {
+            assert(rest[index - head.len() as int] == reply);
+            rest.lemma_index_contains(index - head.len() as int);
+            assert(first < group_next(group));
+            frame_reply(tail,at,width,depth,cwd,replaying,group_next(group),end,reply);
+            earlier_group(at,first,group_next(group),reply.key());
+        }
+    } else if let Some(group)=frame.cut {
+        assert(groups_trace(frame.groups) =~= History::empty());
+        frame_cut_valid(frame,at,width,depth,cwd,replaying,first,end);
+        group_reply(group,at,width,depth,cwd,replaying,first,false,reply);
+    } else { assert(frame_trace(frame) =~= History::empty()); }
+}
+
+pub(super) proof fn group_reply(
+    group:Group,at:Address,width:nat,depth:nat,cwd:bool,replaying:bool,first:int,complete:bool,reply:Reply,
+)
+    requires group_valid(group,at,width,depth,cwd,replaying,first,complete), group_trace(group).contains(reply),
+    ensures only_group(at,first)(reply.key()),
+{
+    reveal(frame_trace);
+    reveal(fields_within);
+    let trace = group_trace(group);
+    let index = choose|i:int| 0 <= i < trace.len() && trace[i] == reply;
+    match group {
+        Group::Paths(entry,fields) if reply != entry => {
+            let body = fields_trace(fields);
+            assert(trace =~= seq![entry]+body);
+            assert(index > 0 && body[index-1] == reply);
+            body.lemma_index_contains(index-1);
+            assert((obs::field_suffix(at,first,0))(reply.key()));
+        },
+        Group::Rejected(entry) | Group::Paths(entry,_) => { assert(reply == entry); },
+        Group::Word(entry,word) => {
+            assert(trace =~= seq![entry]+optional_reply(word));
+            assert(reply == entry || word == Some(reply));
         },
     }
-}
-
-pub(super) proof fn body_fresh(before:History,after:History,region:obs::Region,key:Key)
-    requires obs::grows(before,after,region), !region(key),
-    ensures obs::fresh(after.skip(before.len() as int),|later:Key| later == key),
-{
-    let body = after.skip(before.len() as int);
-    assert forall|i:int| 0 <= i < body.len() implies #[trigger] body[i].key() != key by {
-        assert(body[i] == after[i+before.len()]);
-        assert(region(after[i+before.len()].key()));
-    }
-}
-
-pub(super) proof fn body_boundary(entry:Reply,body:History,key:Key)
-    requires obs::fresh(body,|later:Key| later == key),
-    ensures boundary(seq![entry]+body,key) == 1+body.len(),
-{
-    let tail = obs::keys(seq![entry]+body).skip(1);
-    assert(tail =~= obs::keys(body));
-    tail.index_of_first_ensures(key);
-    if let Some(i) = tail.index_of_first(key) { assert(body[i].key() == key); }
-}
-
-pub(super) open spec fn groups(log:History,at:Address,width:nat,depth:nat,cwd:bool,replaying:bool,index:int,end:ArgEnd) -> bool
-    decreases log.len(), 3int,
-{
-    if log.len() == 0 { end == ArgEnd::At(index) || end is Cut }
-    else if log[0] matches Reply::Group(address,key,_) && address == at && key == index && 0 <= index < width {
-        match log[0]->Group_2 {
-            None => end is Cut && log.len() == 1,
-            Some((next,_,shape)) if index < next <= width => {
-                ||| end is Cut && group(log.skip(1),at,depth,cwd,replaying,index,shape,false)
-                ||| group_ending(log,at,width,depth,cwd,replaying,index,next,shape,end,boundary(log,(at,Site::Group(next))))
-            },
-            _ => false,
-        }
-    } else { false }
-}
-
-pub(super) open spec fn group_ending(log:History,at:Address,width:nat,depth:nat,cwd:bool,replaying:bool,index:int,next:int,shape:Shape,end:ArgEnd,cut:int) -> bool
-    decreases log.len(), 2int,
-{
-    1 <= cut <= log.len() && group(slice(log,1,cut),at,depth,cwd,replaying,index,shape,true)
-        && groups(log.skip(cut),at,width,depth,cwd,replaying,next,end)
-}
-
-pub(super) open spec fn group(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,index:int,shape:Shape,complete:bool) -> bool
-    decreases log.len(), 2int,
-{
-    match shape {
-        Shape::Word => (log[0] matches Reply::Word(address,key,_) && address == at && key == index && log.len() == 1)
-            || (!complete && log.len() == 0),
-        Shape::Fields(operand,_) => fields(log,at,depth,cwd,replaying,index,operand,0,if complete { ListEnd::Done } else { ListEnd::Cut }),
-    }
-}
-
-pub(super) open spec fn fields(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,group:int,operand:Seq<u8>,cursor:int,end:ListEnd) -> bool
-    decreases log.len(), 1int,
-{
-    if log.len() == 0 { end == ListEnd::At(cursor) || end is Cut }
-    else if log[0] matches Reply::Field(address,key,scan,_)
-        && address == at && key == group && scan == cursor && 0 <= cursor <= operand.len()
-    {
-        match log[0]->Field_3 {
-            Ok(None) => (end is Done || end is Cut) && log.len() == 1,
-            Ok(Some(field)) if field.valid(cursor,operand.len()) => {
-                ||| end is Cut && field_body(log.skip(1),at,depth,cwd,replaying,group,field,operand,false)
-                ||| field_ending(log,at,depth,cwd,replaying,group,operand,field,end,
-                    boundary(log,(at,Site::Field(group,field.next as int))))
-            },
-            _ => end is Cut && log.len() == 1,
-        }
-    } else { false }
-}
-
-pub(super) open spec fn field_ending(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,group:int,operand:Seq<u8>,field:IncludeField,end:ListEnd,cut:int) -> bool
-    decreases log.len(), 0int,
-{
-    1 <= cut <= log.len() && field_body(slice(log,1,cut),at,depth,cwd,replaying,group,field,operand,true)
-        && fields(log.skip(cut),at,depth,cwd,replaying,group,operand,field.next as int,end)
-}
-
-pub(super) open spec fn field_body(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,group:int,field:IncludeField,operand:Seq<u8>,complete:bool) -> bool
-    decreases log.len(), 4int,
-{
-    let start = field.span.start as int;
-    let occurrence = at.push((group,start));
-    let spelling = field.filename(operand);
-    if log.last() matches Reply::Encode(address,i,s,_,_) && address == at && i == group && s == start && log.len() > 0 {
-        let body = log.drop_last();
-        &&& child(body,occurrence,depth,cwd,replaying,spelling,true)
-        &&& (cwd && replaying ==> obs::edited(body))
-        &&& (replaying && obs::edited(body) ==> (body.last() matches Reply::Stage(reg) && reg.image.path == log.last()->Encode_3
-            && (complete ==> log.last()->Encode_4 is Some)))
-    } else {
-        child(log,occurrence,depth,cwd,replaying,spelling,complete) && (complete && replaying ==> !obs::edited(log))
-    }
-}
-
-pub(super) open spec fn child(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,spelling:Seq<u8>,complete:bool) -> bool
-    decreases log.len(), 3int,
-{
-    if log.len() == 0 { !complete }
-    else if log[0] matches Reply::Read(address,path,_) && address == at && depth > 0 && (cwd ==> path == spelling) {
-        match log[0]->Read_2 {
-            None => !complete && log.len() == 1,
-            Some(data) => {
-                let width = data.prepared.len();
-                let frame_end = ArgEnd::At(width as int);
-                let items = log.skip(1);
-                let staged = items.len() > 0 && end_stage(items.last(),at);
-                &&& (complete && replaying ==> staged == obs::edited(items))
-                &&& if staged {
-                    (!complete || items.last() is Stage)
-                        && groups(items.drop_last(),at,width,(depth-1) as nat,cwd,replaying,0,frame_end)
-                } else {
-                    groups(items,at,width,(depth-1) as nat,cwd,replaying,0,if complete { frame_end } else { ArgEnd::Cut })
-                }
-            },
-        }
-    } else { false }
-}
-
-// Reading a complete prefix does not constrain its later returning effects.
-pub(super) proof fn join_groups(left:History,right:History,at:Address,width:nat,depth:nat,cwd:bool,replaying:bool,start:int,middle:int,end:ArgEnd)
-    requires groups(left,at,width,depth,cwd,replaying,start,ArgEnd::At(middle)),
-        groups(right,at,width,depth,cwd,replaying,middle,end),
-    ensures groups(left+right,at,width,depth,cwd,replaying,start,end),
-    decreases left.len(),
-{
-    if left.len() == 0 { assert(left+right =~= right); }
-    else {
-        let (next,_,shape) = left[0]->Group_2->Some_0;
-        let key = (at,Site::Group(next));
-        let cut = boundary(left,key);
-        assert(group_ending(left,at,width,depth,cwd,replaying,start,next,shape,ArgEnd::At(middle),cut));
-        let remaining = left.skip(cut);
-        if cut == left.len() {
-            assert(remaining =~= Seq::<Reply>::empty());
-            assert(next == middle);
-        }
-        join_groups(remaining,right,at,width,depth,cwd,replaying,next,middle,end);
-        stable_cut(left,right,key);
-        assert((left+right).skip(cut) =~= remaining+right);
-        assert(slice(left+right,1,cut) =~= slice(left,1,cut));
-        assert((left+right)[0] == left[0]);
-    }
-}
-
-pub(super) proof fn join_fields(left:History,right:History,at:Address,depth:nat,cwd:bool,replaying:bool,index:int,operand:Seq<u8>,start:int,middle:int,end:ListEnd)
-    requires fields(left,at,depth,cwd,replaying,index,operand,start,ListEnd::At(middle)),
-        fields(right,at,depth,cwd,replaying,index,operand,middle,end),
-    ensures fields(left+right,at,depth,cwd,replaying,index,operand,start,end),
-    decreases left.len(),
-{
-    if left.len() == 0 { assert(left+right =~= right); }
-    else {
-        let field = left[0]->Field_3->Ok_0->Some_0;
-        let next = field.next as int;
-        let key = (at,Site::Field(index,next));
-        let cut = boundary(left,key);
-        assert(field_ending(left,at,depth,cwd,replaying,index,operand,field,ListEnd::At(middle),cut));
-        let remaining = left.skip(cut);
-        if cut == left.len() {
-            assert(remaining =~= Seq::<Reply>::empty());
-            assert(next == middle);
-        }
-        join_fields(remaining,right,at,depth,cwd,replaying,index,operand,next,middle,end);
-        stable_cut(left,right,key);
-        assert((left+right).skip(cut) =~= remaining+right);
-        assert(slice(left+right,1,cut) =~= slice(left,1,cut));
-        assert((left+right)[0] == left[0]);
-    }
-}
-
-pub(super) proof fn group_step(entry:Reply,body:History,at:Address,width:nat,depth:nat,cwd:bool,replaying:bool,index:int,next:int,end:ArgEnd)
-    requires entry matches Reply::Group(address,i,Some((end_index,_,shape))) && address == at && i == index && end_index == next
-            && group(body,at,depth,cwd,replaying,index,shape,end is At),
-        0 <= index < next <= width,
-        end is At ==> end == ArgEnd::At(next) && obs::fresh(body,|key:Key| key == (at,Site::Group(next))),
-    ensures groups(seq![entry]+body,at,width,depth,cwd,replaying,index,end),
-{
-    let log = seq![entry]+body;
-    assert(slice(log,1,log.len() as int) =~= body);
-    assert(log.skip(log.len() as int) =~= Seq::<Reply>::empty());
-    assert(log[0] == entry);
-    let shape = entry->Group_2->Some_0.2;
-    if end is At {
-        assert(group_ending(log,at,width,depth,cwd,replaying,index,next,shape,end,log.len() as int));
-        body_boundary(entry,body,(at,Site::Group(next)));
-    }
-    else { assert(log.skip(1) =~= body); }
-}
-
-pub(super) proof fn field_step(entry:Reply,body:History,at:Address,depth:nat,cwd:bool,replaying:bool,index:int,operand:Seq<u8>,cursor:int,next:int,end:ListEnd)
-    requires entry matches Reply::Field(address,i,scan,Ok(Some(field))) && address == at && i == index && scan == cursor
-            && field.valid(cursor,operand.len()) && field.next == next && field_body(body,at,depth,cwd,replaying,index,field,operand,end is At),
-        0 <= cursor <= operand.len(),
-        end is At ==> end == ListEnd::At(next) && obs::fresh(body,|key:Key| key == (at,Site::Field(index,next))),
-        !(end is Done),
-    ensures fields(seq![entry]+body,at,depth,cwd,replaying,index,operand,cursor,end),
-{
-    let log = seq![entry]+body;
-    assert(slice(log,1,log.len() as int) =~= body);
-    assert(log.skip(log.len() as int) =~= Seq::<Reply>::empty());
-    assert(log[0] == entry);
-    let field = entry->Field_3->Ok_0->Some_0;
-    if end is At {
-        assert(field_ending(log,at,depth,cwd,replaying,index,operand,field,end,log.len() as int));
-        body_boundary(entry,body,(at,Site::Field(index,next)));
-    }
-    else { assert(log.skip(1) =~= body); }
 }
 
 pub(super) proof fn step_suffix(before:History,middle:History,after:History,base:int)
@@ -289,166 +491,7 @@ pub(super) proof fn step_suffix(before:History,middle:History,after:History,base
     assert(after.skip(before.len() as int) =~= middle.skip(before.len() as int) + after.skip(middle.len() as int));
 }
 
-
-pub(super) open spec fn end_stage(item:Reply,at:Address) -> bool {
-    (item matches Reply::Stage(r) && r.address == at) || item == Reply::FailedStage(at)
-}
-
-pub(super) proof fn rejected_read(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,spelling:Seq<u8>)
-    requires log.len() > 0 ==> {
-        &&& depth > 0
-        &&& log.len() == 1
-        &&& log[0] matches Reply::Read(address,path,None) && address == at && (cwd ==> path == spelling)
-    },
-    ensures child(log,at,depth,cwd,replaying,spelling,false),
-{}
-
-pub(super) proof fn close_child(entry:Reply,body:History,stage:Option<Reply>,at:Address,depth:nat,cwd:bool,replaying:bool,spelling:Seq<u8>,complete:bool)
-    requires entry matches Reply::Read(address,path,Some(_)) && address == at && (cwd ==> path == spelling),
-        depth > 0, body.len() > 0 ==> !end_stage(body.last(),at),
-        stage matches Some(item) ==> end_stage(item,at) && (complete ==> item is Stage),
-        complete && replaying ==> (stage is Some) == obs::edited(body),
-        {
-            let width = entry->Read_2->Some_0.prepared.len();
-            let end = if stage is Some || complete { ArgEnd::At(width as int) } else { ArgEnd::Cut };
-            groups(body,at,width,(depth-1) as nat,cwd,replaying,0,end)
-        },
-    ensures child(seq![entry]+match stage { Some(item) => body.push(item), None => body },at,depth,cwd,replaying,spelling,complete),
-{
-    let trace = seq![entry]+match stage { Some(item) => body.push(item), None => body };
-    let elements = trace.skip(1);
-    assert(trace[0] == entry);
-    if stage is Some {
-        assert(elements.drop_last() =~= body);
-        let item = stage->Some_0;
-        assert(elements =~= body+seq![item]);
-        obs::edited_join(body,seq![item]);
-    } else { assert(elements =~= body); }
-}
-
-
-pub(super) proof fn frame_scope(log:History,at:Address,width:nat,depth:nat,cwd:bool,replaying:bool,index:int,end:ArgEnd)
-    requires groups(log,at,width,depth,cwd,replaying,index,end),
-    ensures obs::grows(Seq::empty(),log,obs::group_suffix(at,index)),
-    decreases log.len(),3int,
-{
-    if log.len() != 0 {
-        if let Some((next,_,shape)) = log[0]->Group_2 {
-            if end is Cut && group(log.skip(1),at,depth,cwd,replaying,index,shape,false) {
-                group_scope(log.skip(1),at,depth,cwd,replaying,index,shape,false);
-            } else {
-                let cut = boundary(log,(at,Site::Group(next)));
-                group_scope(log.subrange(1,cut),at,depth,cwd,replaying,index,shape,true);
-                frame_scope(log.skip(cut),at,width,depth,cwd,replaying,next,end);
-            }
-        }
-        assert forall|i:int| 0 <= i < log.len() implies (obs::group_suffix(at,index))(#[trigger] log[i].key()) by {
-            if i > 0 && log[0]->Group_2 is Some {
-                let (next,_,shape) = log[0]->Group_2->Some_0;
-                let whole = log.skip(1);
-                if end is Cut && group(whole,at,depth,cwd,replaying,index,shape,false) {
-                    assert(whole[i-1] == log[i]);
-                } else {
-                    let cut = boundary(log,(at,Site::Group(next)));
-                    if i < cut { assert(log.subrange(1,cut)[i-1] == log[i]); }
-                    else { assert(log.skip(cut)[i-cut] == log[i]); }
-                }
-            }
-        }
-    }
-}
-
 pub(super) open spec fn only_group(at:Address,index:int) -> obs::Region {
     |key:Key| (obs::group_suffix(at,index))(key) && !(obs::group_suffix(at,index+1))(key)
 }
-
-pub(super) proof fn group_scope(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,index:int,shape:Shape,complete:bool)
-    requires group(log,at,depth,cwd,replaying,index,shape,complete), index >= 0,
-    ensures obs::grows(Seq::empty(),log,only_group(at,index)),
-    decreases log.len(),2int,
-{
-    if let Shape::Fields(operand,_) = shape {
-        field_scope(log,at,depth,cwd,replaying,index,operand,0,if complete { ListEnd::Done } else { ListEnd::Cut });
-    }
-    assert forall|i:int| 0 <= i < log.len() implies only_group(at,index)(#[trigger] log[i].key()) by {
-        if shape is Fields { assert((obs::field_suffix(at,index,0))(log[i].key())); }
-    }
-}
-
-proof fn field_scope(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,index:int,operand:Seq<u8>,cursor:int,end:ListEnd)
-    requires fields(log,at,depth,cwd,replaying,index,operand,cursor,end), cursor >= 0,
-    ensures obs::grows(Seq::empty(),log,obs::field_suffix(at,index,0)),
-    decreases log.len(),1int,
-{
-    if log.len() != 0 {
-        if log[0]->Field_3 matches Ok(Some(field)) && field.valid(cursor,operand.len()) {
-            let field = log[0]->Field_3->Ok_0->Some_0;
-            if end is Cut && field_body(log.skip(1),at,depth,cwd,replaying,index,field,operand,false) {
-                field_body_scope(log.skip(1),at,depth,cwd,replaying,index,field,operand,false);
-            } else {
-                let cut = boundary(log,(at,Site::Field(index,field.next as int)));
-                field_body_scope(log.subrange(1,cut),at,depth,cwd,replaying,index,field,operand,true);
-                field_scope(log.skip(cut),at,depth,cwd,replaying,index,operand,field.next as int,end);
-            }
-        }
-        assert forall|i:int| 0 <= i < log.len() implies (obs::field_suffix(at,index,0))(#[trigger] log[i].key()) by {
-            if i > 0 {
-                let field = log[0]->Field_3->Ok_0->Some_0;
-                let all = log.skip(1);
-                if end is Cut && field_body(all,at,depth,cwd,replaying,index,field,operand,false) {
-                    assert(all[i-1] == log[i]);
-                } else {
-                    let cut = boundary(log,(at,Site::Field(index,field.next as int)));
-                    if i < cut { assert(log.subrange(1,cut)[i-1] == log[i]); }
-                    else { assert(log.skip(cut)[i-cut] == log[i]); }
-                }
-            }
-        }
-    }
-}
-
-proof fn field_body_scope(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,index:int,field:IncludeField,operand:Seq<u8>,complete:bool)
-    requires field_body(log,at,depth,cwd,replaying,index,field,operand,complete),
-    ensures obs::grows(Seq::empty(),log,obs::field_suffix(at,index,0)),
-    decreases log.len(),5int,
-{
-    let start = field.span.start as int;
-    let at_child = at.push((index,start));
-    let with_encode = log.last() matches Reply::Encode(address,i,s,_,_) && address == at && i == index && s == start && log.len() > 0;
-    let body = if with_encode { log.drop_last() } else { log };
-    child_scope(body,at_child,depth,cwd,replaying,field.filename(operand),complete || with_encode);
-    assert forall|i:int| 0 <= i < log.len() implies (obs::field_suffix(at,index,0))(#[trigger] log[i].key()) by {
-        if i < body.len() {
-            assert(body[i] == log[i]);
-            assert((obs::subtree(at_child))(body[i].key()));
-            let key = log[i].key();
-            assert(super::replay::prefix(at,key.0));
-            assert(key.0[at.len() as int] == (index,start));
-        } else { assert(log[i] == log.last()); }
-    }
-}
-
-proof fn child_scope(log:History,at:Address,depth:nat,cwd:bool,replaying:bool,spelling:Seq<u8>,complete:bool)
-    requires child(log,at,depth,cwd,replaying,spelling,complete),
-    ensures obs::grows(Seq::empty(),log,obs::subtree(at)),
-    decreases log.len(),4int,
-{
-    if log.len() != 0 {
-        let items = log.skip(1);
-        let stage = items.len() > 0 && end_stage(items.last(),at);
-        let groups = if stage { items.drop_last() } else { items };
-        if let Some(data) = log[0]->Read_2 {
-            let end = if stage || complete { ArgEnd::At(data.prepared.len() as int) } else { ArgEnd::Cut };
-            frame_scope(groups,at,data.prepared.len(),(depth-1) as nat,cwd,replaying,0,end);
-        }
-        assert forall|i:int| 0 <= i < log.len() implies (obs::subtree(at))(#[trigger] log[i].key()) by {
-            if i == 0 || stage && i == log.len()-1 {
-                assert(log[i].key().0 == at);
-            } else {
-                assert(groups[i-1] == log[i]);
-            }
-        }
-    }
-}
-
 }

@@ -61,6 +61,18 @@ pub(super) open spec fn edited(log:History) -> bool {
     exists|i:int| 0 <= i < log.len() && replacement(#[trigger] log[i])
 }
 
+pub(super) proof fn edited_reply(reply:Reply)
+    ensures edited(seq![reply]) == replacement(reply),
+{
+    let one = seq![reply];
+    if replacement(reply) {
+        assert(one[0] == reply);
+    } else if edited(one) {
+        let i = choose|i:int| 0 <= i < one.len() && replacement(#[trigger] one[i]);
+        assert(i == 0);
+    }
+}
+
 pub(super) proof fn edited_suffix(log:History,start:int)
     requires 0 <= start <= log.len(), edited(log.skip(start)),
     ensures edited(log),
@@ -97,6 +109,15 @@ pub(super) open spec fn effects(log: History) -> Trace {
 
 pub(super) open spec fn registrations(log: History) -> Registrations {
     log.filter(|r:Reply| r is Stage).map_values(|r:Reply| r->Stage_0).to_set()
+}
+
+pub(super) open spec fn encoded_stages(log: History, encodes: spec_fn(Words, Seq<u8>) -> bool) -> bool {
+    forall|i:int| 0 <= i < log.len() ==> ((#[trigger] log[i]) matches Reply::Stage(reg) ==> {
+        let image = reg.image;
+        &&& image.slot >= 3
+        &&& crate::staged::names_slot(image.path, image.slot)
+        &&& encodes(image.words, image.bytes)
+    })
 }
 
 pub(super) proof fn append(log:History,reply:Reply)

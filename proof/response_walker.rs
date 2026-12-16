@@ -3,6 +3,7 @@
 use crate::artifact_exact_write::pwrite::Scoped;
 use crate::bounds;
 use crate::bounds::IncludeField;
+use crate::chronology as order;
 use crate::command_drop::{self, ArcDrop, release_arcs};
 use crate::file_identity::FileIdentity;
 use crate::inheritance::{self, HookTarget, Table};
@@ -21,7 +22,7 @@ use crate::native_pipes::{
     native_parent::{self, CallerHooks},
 };
 use crate::observations::{self, History, Reply};
-use crate::option::Group;
+use crate::option::{Group, Kind};
 use crate::path_coordinates::{self, ResolveError, WorkingDirectory};
 use crate::public_exec::Tool;
 use crate::public_files::{Cwd, CwdKernel, stage};
@@ -723,6 +724,7 @@ fn reject<E>(reason: replay::Rejection<'_, Option<&[u8]>>) -> (r:Contextual<E>)
 
 type Prepared<F> = (Vec<Vec<u8>>,Owners<Arc<F>>);
 type Outcome<F,E> = Result<ControlFlow<(),Option<Prepared<F>>>,E>;
+type Receipt<I,End> = (I,End,order::Frame);
 
 #[verifier::prophetic]
 spec fn root<I:Session<F,E>,F,E>(args:Seq<Vec<u8>>, walker:I, frame:&F, bytes:usize, mode:bool) -> bool {
@@ -736,7 +738,7 @@ spec fn root<I:Session<F,E>,F,E>(args:Seq<Vec<u8>>, walker:I, frame:&F, bytes:us
     &&& progress.root_words == I::argv(frame)
 }
 
-fn walk<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize, mode:bool, actual:&mut Ghost<(I,I::End)>)
+fn walk<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize, mode:bool, actual:&mut Ghost<Receipt<I,I::End>>)
     -> (r:Outcome<I::File,E>)
     requires root(args@,walker,&frame,bytes,mode),
     ensures replay::concluded(&frame,depth as nat,walker,final(actual)@,r),
@@ -744,7 +746,7 @@ fn walk<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:
     replay::session(walker,frame,depth,actual)
 }
 
-fn visit_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize,actual:&mut Ghost<(I,I::End)>)
+fn visit_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize,actual:&mut Ghost<Receipt<I,I::End>>)
     -> (r:Result<ControlFlow<()>,E>)
     requires root(args@,walker,&frame,bytes,false),
     ensures exists|output:Outcome<I::File,E>|
@@ -757,7 +759,7 @@ fn visit_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8,
     replay::visited(walk(args,walker,frame,depth,bytes,false,actual))
 }
 
-fn rewrite_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize,actual:&mut Ghost<(I,I::End)>)
+fn rewrite_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize,actual:&mut Ghost<Receipt<I,I::End>>)
     -> (r:Result<Option<Prepared<I::File>>,E>)
     requires root(args@,walker,&frame,bytes,true),
     ensures exists|output:Outcome<I::File,E>|
@@ -766,7 +768,7 @@ fn rewrite_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u
     replay::rewritten(walk(args,walker,frame,depth,bytes,true,actual))
 }
 
-fn visit_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes:usize,actual:&mut Ghost<(I,I::End)>)
+fn visit_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes:usize,actual:&mut Ghost<Receipt<I,I::End>>)
     -> (r:Result<(),E>)
     requires root(args@,walker,&frame,bytes,false),
     ensures exists|output:Outcome<I::File,E>|
@@ -777,7 +779,7 @@ fn visit_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes
     visit_until(args,walker,frame,depth,bytes,actual).map(|_| ())
 }
 
-fn rewrite_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes:usize,actual:&mut Ghost<(I,I::End)>)
+fn rewrite_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes:usize,actual:&mut Ghost<Receipt<I,I::End>>)
     -> (r:Result<Option<Prepared<I::File>>,E>)
     requires root(args@,walker,&frame,bytes,true),
     ensures exists|output:Outcome<I::File,E>|
@@ -1409,7 +1411,7 @@ struct Walker<D:Inputs<K>,K:Environment+Kernel,
     inputs: D,
     storage: LinuxDescriptors<K>,
     start: Ghost<(K,usize,F)>,
-    steps: Ghost<Steps<K,F,E,S::Issue>>,
+    steps: Ghost<Steps<K,F,E,S>>,
     files: Owners<Arc<StageFile<K>>>,
     history: callback::Calls<Arc<StageFile<K>>,E,F,S>,
     remaining: usize,
@@ -1428,20 +1430,22 @@ struct Point<K:Kernel,F> {
     left: usize,
 }
 
-enum Action<K:Environment+Kernel,E,I> {
-    Grammar(Result<(),Contextual<I>>),
+enum Action<K:Environment+Kernel,E,S:Vocabulary> {
+    // A logical snapshot. The executable word still borrows its frame.
+    Group(Classified<'static,S::Word<'static>,S::Issue>),
+    Grammar(Result<(),Contextual<S::Issue>>),
     Read(RegularInput<K>,ReadLog<K>,Loaded<Os<K>>),
-    Edit(Seq<Arc<StageFile<K>>>,K,Seq<usize>,Result<Option<Vec<u8>>,replay::Failure<Cause<E,Os<K>,I>>>,Option<(K,Result<(),Contextual<I>>)>),
-    Stage(K,Seq<u8>,Seq<Vec<u8>>,Result<Vec<u8>,FileError<StageError<Os<K>>>>),
+    Edit(Seq<Arc<StageFile<K>>>,K,Seq<usize>,Result<Option<Vec<u8>>,replay::Failure<Cause<E,Os<K>,S::Issue>>>,Option<(K,Result<(),Contextual<S::Issue>>)>),
+    Stage(K,(int,order::Frame,u8,bool),Seq<Vec<u8>>,Result<Vec<u8>,FileError<StageError<Os<K>>>>),
 }
 
-type Steps<K,F,E,I> = Seq<(Action<K,E,I>,Point<K,F>)>;
+type Steps<K,F,E,S> = Seq<(Action<K,E,S>,Point<K,F>)>;
 
-spec fn pending<K:Environment+Kernel,E,I>(action:Action<K,E,I>) -> bool {
+spec fn pending<K:Environment+Kernel,E,S:Vocabulary>(action:Action<K,E,S>) -> bool {
     action matches Action::Edit(_,_,_,Ok(Some(_)),None)
 }
 
-spec fn reviewed<K:Environment+Kernel,E,I>(action:Action<K,E,I>,io:K,result:Result<(),Contextual<I>>) -> Action<K,E,I> {
+spec fn reviewed<K:Environment+Kernel,E,S:Vocabulary>(action:Action<K,E,S>,io:K,result:Result<(),Contextual<S::Issue>>) -> Action<K,E,S> {
     Action::Edit(action->Edit_0,action->Edit_1,action->Edit_2,action->Edit_3,Some((io,result)))
 }
 
@@ -1451,8 +1455,9 @@ spec fn status<T,I>(r:Result<T,I>) -> Result<(),I> {
 
 // Only a callback can request a stop. A primitive error retains that
 // occurrence's own diagnostic. An unrepresentable rebase can be deferred.
-spec fn halt<K:Environment+Kernel,E,I>(action:Action<K,E,I>) -> Option<replay::Failure<Cause<E,Os<K>,I>>> {
+spec fn halt<K:Environment+Kernel,E,S:Vocabulary>(action:Action<K,E,S>) -> Option<replay::Failure<Cause<E,Os<K>,S::Issue>>> {
     match action {
+        Action::Group(r) => observed_failure(status(r),|e| Cause::Grammar(e)),
         Action::Grammar(r) => observed_failure(r,|e| Cause::Grammar(e)),
         Action::Read(_,_,r) => observed_failure(r,|e| Cause::Load(e)),
         Action::Stage(_,_,_,r) => observed_failure(r,|e| Cause::Stage(e)),
@@ -1466,13 +1471,24 @@ spec fn halt<K:Environment+Kernel,E,I>(action:Action<K,E,I>) -> Option<replay::F
     }
 }
 
-spec fn advances<K:Environment+Kernel,E,I>(action:Action<K,E,I>) -> bool {
+spec fn advances<K:Environment+Kernel,E,S:Vocabulary>(action:Action<K,E,S>) -> bool {
     !pending(action) && halt(action) is None
 }
 
-spec fn at<K:Environment+Kernel,F,E,S,I>(steps:Steps<K,F,E,I>,start:Start<K,F,S>,i:int) -> Point<K,F> {
+spec fn at<K:Environment+Kernel,F,E,S:Vocabulary>(steps:Steps<K,F,E,S>,start:Start<K,F,S>,i:int) -> Point<K,F> {
     if i == 0 { Point { editor:start.editor, io:start.io, owners:Seq::empty(), left:start.left } }
     else { steps[i-1].1 }
+}
+
+spec fn classified_word<K:Environment+Kernel,F,E,S:Vocabulary>(steps:Steps<K,F,E,S>,i:int) -> Option<S::Word<'static>> {
+    if 0<i<=steps.len() {
+        match steps[i-1].0 {
+            Action::Group(Ok((_,Group {kind:Kind::Word(word),..}))) => Some(word),
+            _ => None,
+        }
+    } else {
+        None
+    }
 }
 
 spec fn held<K:native_commit::Observations>(log:History,io:&K) -> bool {
@@ -1495,10 +1511,8 @@ spec fn scanned<S:Fields>(syntax:&S,log:History,at:Address,i:int,cursor:int,answ
         && syntax.permits(FieldCall::Scan(input,sep,cursor as usize,answer))
 }
 
-spec fn grammar_reply<S:Classify+Fields>(syntax:&S,root:Words,log:History,reply:Reply,out:Result<(),Contextual<S::Issue>>) -> bool {
+spec fn grammar_reply<S:Fields>(syntax:&S,log:History,reply:Reply,out:Result<(),Contextual<S::Issue>>) -> bool {
     match reply {
-        Reply::Group(at,i,_) => exists|r:Classified<'_,S::Word<'_>,S::Issue>|
-            #[trigger] grouped(syntax,root,log,at,i,r) && replay::group_reply(at,i,r)==reply && status(r)==out,
         Reply::Field(at,i,cursor,Ok(r)) => out is Ok && scanned(syntax,log,at,i,cursor,Ok(r)),
         Reply::Field(at,i,cursor,Err(_)) => out matches Err((p,GrammarError::Field(e))) &&
             location(p)==observations::origin(log,at) && scanned(syntax,log,at,i,cursor,Err(e)),
@@ -1508,34 +1522,45 @@ spec fn grammar_reply<S:Classify+Fields>(syntax:&S,root:Words,log:History,reply:
     }
 }
 
-// Match the actual typed callback argument against the grammar's answer
-// on the original suffix. The single Group immediately before the Word
-// already contains its extent and prefix.
-spec fn selected<S:Classify>(syntax:&S,root:Words,log:History,at:Address,i:int,raw:S::Word<'_>) -> bool {
+spec fn word_group(log:History,at:Address,i:int) -> bool {
     &&& log.len()>0
-    &&& observations::source(log,root,at) matches Some(args) && 0<=i<args.len() &&
-        (log.last() matches Reply::Group(address,key,Some((next,prefix,observations::Shape::Word))) &&
-         address==at && key==i && i<next<=args.len() && {
-            let tail = args.skip(i);
-            let source = observations::origin(log,at);
-            exists|group:Group<'_,S::Word<'_>>| #[trigger] syntax.grouping(tail,source,Ok(group))
-                && group.words==next-i && group.prefix@==prefix && group.kind==crate::option::Kind::Word(raw)
-        })
+    &&& log.last() matches Reply::Group(address,key,Some((_,_,observations::Shape::Word))) && address==at && key==i
+}
+
+#[verifier::opaque]
+spec fn completed_stage(
+    log:History, occurrence:(int,order::Frame,u8,bool), at:Address, cwd:bool, words:Words,
+) -> bool {
+    let (entered,child,depth,replaying) = occurrence;
+    let read = log[entered-1];
+    let input = read->Read_2->Some_0;
+    let width = input.prepared.len();
+    &&& 0 < entered <= log.len()
+    &&& order::frame_trace(child) == log.skip(entered)
+    &&& order::frame_valid(child,at,width,depth as nat,cwd,replaying,0,order::ArgEnd::At(width as int))
+    &&& replay::changed_child(read,child,at,input.source,words)
 }
 
 #[verifier::prophetic]
 spec fn transition<K:Environment+Kernel,
     F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
-    syntax:&S,root:Words,log:History,reply:Reply,before:Point<K,F>,action:Action<K,E,S::Issue>,after:Point<K,F>,
+    syntax:&S,root:Words,log:History,reply:Reply,before:Point<K,F>,action:Action<K,E,S>,after:Point<K,F>,
+    selected:Option<S::Word<'static>>,
 ) -> bool {
     &&& native_commit::retains(&before.io,&after.io)
     &&& held(log,&before.io)
     &&& !(reply is Read) ==> before.left == after.left
     &&& !(reply is Word) ==> before.editor == after.editor
     &&& match action {
-        Action::Grammar(out) => before.owners == after.owners && grammar_reply(syntax,root,log,reply,out)
+        Action::Group(r) => {
+            &&& before.owners == after.owners
+            &&& reply matches Reply::Group(addr,i,_) && grouped(syntax,root,log,addr,i,r) && reply==replay::group_reply(addr,i,r)
+            &&& grammar_returned(&before.io,&after.io,before.owners,log,reply,S::gnu())
+        },
+        Action::Grammar(out) => before.owners == after.owners && grammar_reply(syntax,log,reply,out)
             && grammar_returned(&before.io,&after.io,before.owners,log,reply,S::gnu()),
         Action::Read(files,receipt,result) => reply matches Reply::Read(_,path,data) && {
+            &&& crate::paths::follows(log,reply,S::relative())
             &&& files.origin() == (crate::native_task::HOST,before.io)
             &&& grammar_returned(&files.actor(),&after.io,before.owners,log,reply,S::gnu() || !receipt.decoded())
             &&& files.restored() && files.stream_bound() && before.owners == after.owners
@@ -1548,7 +1573,8 @@ spec fn transition<K:Environment+Kernel,
         Action::Edit(unused,mid,counts,r,review) => reply matches Reply::Word(addr,i,word) && {
             let released_at = match review { Some((io,_)) => io, None => after.io };
             &&& reply == replay::word_reply(addr,i,word.word,r)
-            &&& exists|raw:S::Word<'_>| word.word==#[trigger] S::observed(&raw) && selected(syntax,root,log,addr,i,raw) &&
+            &&& word_group(log,addr,i)
+            &&& selected matches Some(raw) && word.word==S::observed(&raw) &&
                 callback::committed(before.editor,after.editor,raw,before.owners,after.owners,unused,r)
             &&& editor_returned(&LinuxDescriptors(before.io),&LinuxDescriptors(mid),log.len()+1)
             &&& held(log,&mid) && held(log,&after.io)
@@ -1563,12 +1589,13 @@ spec fn transition<K:Environment+Kernel,
             &&& if word.replacement is Some { unused.len()==0 && replay::prefix(before.owners,after.owners) }
                 else { before.owners==after.owners }
         },
-        Action::Stage(ready,path,words,result) => {
-            &&& observations::edited(log)
+        Action::Stage(ready,occurrence,words,result) => {
+            let path = log[occurrence.0-1]->Read_2->Some_0.source;
+            &&& completed_stage(log,occurrence,reply.key().0,!S::relative(),word_bytes(words))
             &&& stored_file(syntax,&before.io,log,&LinuxDescriptors(ready),&LinuxDescriptors(after.io),before.owners,after.owners,path,words,result)
             &&& match result {
                 Ok(name) => reply matches Reply::Stage(reg) &&
-                    reg == observations::owned_stage(reg.address,reg.depth,name@,word_bytes(words),after.owners.last()),
+                    reg == observations::owned_stage(reg.address,occurrence.2 as nat,name@,word_bytes(words),after.owners.last()),
                 Err(_) => reply is FailedStage,
             }
         },
@@ -1578,14 +1605,37 @@ spec fn transition<K:Environment+Kernel,
 #[verifier::prophetic]
 spec fn trace<K:Environment+Kernel,
     F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
-    steps:Steps<K,F,E,S::Issue>, log:History, start:Start<K,F,S>, end:Point<K,F>,
+    steps:Steps<K,F,E,S>, log:History, start:Start<K,F,S>, end:Point<K,F>,
 ) -> bool {
     &&& steps.len()==log.len() && at(steps,start,log.len() as int)==end
     &&& native_commit::retains(&start.io,&end.io)
     &&& forall|i:int| 0<=i<log.len() ==> {
-        &&& transition::<K,F,E,S>(&start.syntax,start.root,log.take(i),#[trigger] log[i],at(steps,start,i),steps[i].0,steps[i].1)
+        &&& transition::<K,F,E,S>(&start.syntax,start.root,log.take(i),#[trigger] log[i],at(steps,start,i),steps[i].0,steps[i].1,classified_word(steps,i))
         &&& native_commit::retains(&steps[i].1.io,&end.io)
         &&& i+1<log.len() ==> advances(steps[i].0)
+    }
+}
+
+proof fn encoded_stages<K:Environment+Kernel,
+    F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+    steps:Steps<K,F,E,S>, log:History, start:Start<K,F,S>, end:Point<K,F>,
+)
+    requires trace::<K,F,E,S>(steps,log,start,end),
+    ensures observations::encoded_stages(log,S::encoding()),
+{
+    assert forall|i:int| 0 <= i < log.len() implies ((#[trigger] log[i]) matches Reply::Stage(reg) ==> {
+        let image = reg.image;
+        &&& image.slot >= 3
+        &&& crate::staged::names_slot(image.path,image.slot)
+        &&& (S::encoding())(image.words,image.bytes)
+    }) by {
+        if log[i] is Stage {
+            let before = at(steps,start,i);
+            let (action,after) = steps[i];
+            let prefix = log.take(i);
+            assert(transition::<K,F,E,S>(&start.syntax,start.root,prefix,log[i],before,action,after,classified_word(steps,i)));
+            assert(action matches Action::Stage(_,_,_,Ok(_)));
+        }
     }
 }
 
@@ -1596,8 +1646,8 @@ spec fn occupied<K:Kernel>(files:Seq<Arc<StageFile<K>>>,io:&K) -> bool {
     forall|i:int| 0<=i<files.len() ==> descriptor_table(io).contains_key((#[trigger] files[i]).slot())
 }
 
-spec fn isolated<K:Environment+Kernel,F,E,I>(
-    log:History,before:Point<K,F>,action:Action<K,E,I>,after:Point<K,F>,
+spec fn isolated<K:Environment+Kernel,F,E,S:Vocabulary>(
+    log:History,before:Point<K,F>,action:Action<K,E,S>,after:Point<K,F>,
 ) -> bool {
     action matches Action::Edit(_,mid,_,_,_) ==> {
         let appended=after.owners.skip(before.owners.len() as int);
@@ -1611,7 +1661,7 @@ spec fn isolated<K:Environment+Kernel,F,E,I>(
 // Later callback proposals and later stages leave that multiplicity alone.
 proof fn private_prefix<K:Environment+Kernel,
     F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
-    steps:Steps<K,F,E,S::Issue>,log:History,start:Start<K,F,S>,end:Point<K,F>,n:int,
+    steps:Steps<K,F,E,S>,log:History,start:Start<K,F,S>,end:Point<K,F>,n:int,
 )
     requires trace::<K,F,E,S>(steps,log,start,end), 0<=n<=log.len(),
         forall|i:int| 0<=i<n ==> isolated(log.take(i),at(steps,start,i),(#[trigger] steps[i]).0,steps[i].1),
@@ -1620,6 +1670,9 @@ proof fn private_prefix<K:Environment+Kernel,
             crate::native_arc::strong(at(steps,start,n).owners,reg.image.slot)==crate::native_arc::FIRST,
     decreases n,
 {
+    hide(grouped);
+    hide(classified_word);
+    hide(word_group);
     if n==0 {
         assert(log.take(0) =~= Seq::<Reply>::empty());
         return;
@@ -1631,7 +1684,7 @@ proof fn private_prefix<K:Environment+Kernel,
     let after=steps[i].1;
     let action=steps[i].0;
     let reply=log[i];
-    assert(transition::<K,F,E,S>(&start.syntax,start.root,prior,reply,before,action,after));
+    assert(transition::<K,F,E,S>(&start.syntax,start.root,prior,reply,before,action,after,classified_word(steps,i)));
     assert(isolated(prior,before,action,after));
     observations::append(prior,reply);
     assert(log.take(n) =~= prior.push(reply));
@@ -1678,7 +1731,7 @@ proof fn private_prefix<K:Environment+Kernel,
 
 // An internal rejection can follow a successful primitive. Otherwise
 // the result is fixed by the last action, even for nondeterministic syntax.
-spec fn failure<K:Environment+Kernel,F,E,I>(steps:Steps<K,F,E,I>,fault:replay::Failure<Cause<E,Os<K>,I>>) -> bool {
+spec fn failure<K:Environment+Kernel,F,E,S:Vocabulary>(steps:Steps<K,F,E,S>,fault:replay::Failure<Cause<E,Os<K>,S::Issue>>) -> bool {
     match if steps.len()>0 { halt(steps.last().0) } else { None } {
         Some(observed) => fault == observed,
         None => fault matches replay::Failure::Error(Cause::Grammar((_,reason))) &&
@@ -1781,7 +1834,7 @@ impl<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         } by {
             if i+1<log.len() {
                 assert(transition::<K,F,E,S>(&self.syntax,self.history.root(),log.take(i),log[i],
-                    at(self.steps@,self.origin(),i),self.steps@[i].0,self.steps@[i].1));
+                    at(self.steps@,self.origin(),i),self.steps@[i].0,self.steps@[i].1,classified_word(self.steps@,i)));
             } else { assert(self.steps@[i]==self.steps@.last()); }
         }
     }
@@ -1804,7 +1857,7 @@ impl<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         let last = previous.len()-1;
         let entry = at(previous,start,last);
         assert(previous[last].1==before.point());
-        assert(transition::<K,F,E,S>(&start.syntax,start.root,log.take(last),log[last],entry,previous[last].0,previous[last].1));
+        assert(transition::<K,F,E,S>(&start.syntax,start.root,log.take(last),log[last],entry,previous[last].0,previous[last].1,classified_word(previous,last)));
         assert(log.take(last).push(log[last]) =~= log);
         observations::append(log.take(last),log[last]);
         assert(self.steps@.take(last) =~= previous.take(last));
@@ -1823,7 +1876,7 @@ impl<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             before.history@.take(log.len()-1)==log.take(log.len()-1),
             before.steps@.take(log.len()-1)==self.steps@.take(log.len()-1),
             transition::<K,F,E,S>(&self.syntax,self.history.root(),log.take(log.len()-1),log.last(),
-                at(before.steps@,before.origin(),log.len()-1),self.steps@.last().0,self.point()),
+                at(before.steps@,before.origin(),log.len()-1),self.steps@.last().0,self.point(),classified_word(self.steps@,log.len()-1)),
         ensures trace::<K,F,E,S>(self.steps@,log,self.origin(),self.point()),
     {
         hide(transition);
@@ -1833,7 +1886,7 @@ impl<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         let last = log.len()-1;
         native_commit::retain(&start.io,&before.storage.0,&self.storage.0);
         assert forall|i:int| 0<=i<log.len() implies {
-            &&& transition::<K,F,E,S>(&start.syntax,start.root,log.take(i),#[trigger] log[i],at(steps,start,i),steps[i].0,steps[i].1)
+            &&& transition::<K,F,E,S>(&start.syntax,start.root,log.take(i),#[trigger] log[i],at(steps,start,i),steps[i].0,steps[i].1,classified_word(steps,i))
             &&& native_commit::retains(&steps[i].1.io,&self.storage.0)
             &&& i+1<log.len() ==> advances(steps[i].0)
         } by {
@@ -1854,7 +1907,7 @@ impl<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         requires self.origin()==before.origin(), before.progress().ready(),
             self.steps@ == before.steps@.push((self.steps@.last().0,self.point())),
             before.progress().input_origin is Some ==>
-                transition::<K,F,E,S>(&self.syntax,self.history.root(),before.history@,reply,before.point(),self.steps@.last().0,self.point()),
+                transition::<K,F,E,S>(&self.syntax,self.history.root(),before.history@,reply,before.point(),self.steps@.last().0,self.point(),classified_word(self.steps@,before.steps@.len() as int)),
         ensures before.progress().input_origin is Some ==>
             trace::<K,F,E,S>(self.steps@,before.history@.push(reply),self.origin(),self.point()),
     {
@@ -1878,8 +1931,11 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     type Origin = Start<K,F,S>;
     type Word<'w> = S::Word<'w>;
 
+    closed spec fn history(&self) -> History { self.history@ }
+
     closed spec fn chosen(&self,frame:&Frame<'a>,index:usize,word:S::Word<'_>) -> bool {
-        selected(&self.syntax,self.history.root(),self.history@,frame.at@,index as int,word)
+        word_group(self.history@,frame.at@,index as int) &&
+            classified_word(self.steps@,self.steps@.len() as int) == Some(word)
     }
 
     #[verifier::prophetic]
@@ -1943,25 +1999,13 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         };
         let ghost reply = history@.last();
         self.inputs.after_grammar(&mut self.storage,&self.syntax,&self.files,history,Ghost(true));
-        self.steps = Ghost(self.steps@.push((Action::Grammar(status(classified)),self.point())));
+        self.steps = Ghost(self.steps@.push((Action::Group(classified),self.point())));
         proof {
             observations::preserve_source(self.history@,self.history@.push(reply),self.history.root(),frame.at@);
             observations::append(self.history@,reply);
             self.align(old(self),reply);
         }
         self.history.record(Ghost(reply));
-        let ghost returned = r;
-        proof {
-            if let Ok((next,group)) = returned {
-                let args = observations::source(self.history@,self.history.root(),frame.at@)->Some_0;
-                let tail = args.skip(index as int);
-                let source = observations::origin(self.history@,frame.at@);
-                assert(self.syntax.grouping(tail,source,Ok(group)));
-                assert(tail.len() == frame.args.words().len() - index);
-                assert(tail.len() == args.len() - index);
-
-            }
-        }
         r
     }
 
@@ -2039,6 +2083,7 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         self.steps = Ghost(self.steps@.push((Action::Read(end,log,loaded),self.point())));
         let ghost reply = history@.last();
         proof {
+            reveal(crate::paths::follows);
             assert(history@ == old(self).history@.push(reply));
             assert(reply.effect() == Some(crate::model::Event::Read(at@,path@)));
             observations::append(old(self).history@,reply);
@@ -2055,13 +2100,14 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         }
     }
 
-    fn stage(&mut self,child:Frame<'a>,depth:u8) -> (r:Result<Vec<u8>,Self::Error>) {
+    #[verifier::spinoff_prover]
+    fn stage(&mut self,child:Frame<'a>,depth:u8,Ghost(entered):Ghost<(int,order::Frame)>) -> (r:Result<Vec<u8>,Self::Error>) {
         let mut ready = Ghost(self.storage.0);
         let staged = stage_file(&self.syntax,&mut self.storage,&mut self.files,child.source,child.args.as_slice(),
             &mut self.inputs,Ghost(self.history@),&mut ready);
         proof { native_commit::retain(&old(self).storage.0,&ready@,&self.storage.0); }
         let ghost raw = staged;
-        let ghost action = Action::Stage(ready@,spelling_vec(child.source)->Some_0,child.args.words(),raw);
+        let ghost action = Action::Stage(ready@,(entered.0,entered.1,depth,child.replay),child.args.words(),raw);
         self.steps = Ghost(self.steps@.push((action,self.point())));
         let ghost reply = match raw {
             Ok(path) => Reply::Stage(observations::owned_stage(child.at@,depth as nat,path@,word_bytes(child.args.words()),self.files.0@.last())),
@@ -2075,7 +2121,10 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
                     model::register_owner(regs,old(self).files.0@,reg,self.files.0@.last());
                 }
             }
+            reveal(completed_stage);
+            reveal(replay::changed_child);
             self.align(old(self),reply);
+            observations::lookup_observed(self.history@,entered.0-1);
             observations::lookup_prefix(self.history@,self.history@.push(reply),(child.at@,observations::Site::Read));
         }
         self.history.record(Ghost(reply));
@@ -2215,16 +2264,20 @@ spec fn field_path(log:History,path:Seq<u8>) -> bool {
 proof fn from_field(log:History,r:Reply)
     requires crate::paths::follows(log,r,true), r is Read,
     ensures field_path(log,r->Read_1),
-{ reveal(field_path); }
+{
+    reveal(crate::paths::follows);
+    reveal(field_path);
+}
 
 #[verifier::spinoff_prover]
 proof fn resolution<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     S:Syntax<K>+Vocabulary<Issue=Os<K>>,F:callback::Editor<Arc<StageFile<K>>,Os<K>,S>>(
     frame:&Frame<'a>,depth:nat,before:Walker<D,K,F,Os<K>,S>,after:Walker<D,K,F,Os<K>,S>,
+    tree:order::Frame,
     output:Outcome<StageFile<K>,Diagnostic<Os<K>>>,route:callback::Route,
     report:Report<StageFile<K>,Diagnostic<Os<K>>>,i:int,
 )
-    requires replay::returned(frame,depth,before,after,output), reported(route,output,report),
+    requires replay::returned(frame,depth,before,after,tree,output), reported(route,output,report),
     ensures ({
         let steps=after.steps@;
         let log=after.history@;
@@ -2261,6 +2314,7 @@ proof fn resolution<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     hide(read_budget::read_result);
     hide(gnu_event);
     hide(literal);
+    hide(crate::paths::request);
     let steps=after.steps@;
     let log=after.history@;
     if S::relative() && 0<=i<log.len() && log[i] is Read {
@@ -2273,7 +2327,7 @@ proof fn resolution<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     if let Err(Diagnostic::Load(FileError {source:load::LoadError::Resolve(_),..}))=output {
         let j=steps.len()-1;
         assert(transition::<K,F,Os<K>,S>(&after.syntax,after.history.root(),log.take(j),log[j],
-            at(steps,after.origin(),j),steps[j].0,steps[j].1));
+            at(steps,after.origin(),j),steps[j].0,steps[j].1,classified_word(steps,j)));
     }
 }
 
@@ -2282,10 +2336,11 @@ proof fn resolution<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
 proof fn file_refusal<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
     frame:&Frame<'a>,depth:nat,before:Walker<D,K,F,E,S>,after:Walker<D,K,F,E,S>,
+    tree:order::Frame,
     output:Outcome<StageFile<K>,Cause<E,Os<K>,S::Issue>>,route:callback::Route,
     report:Report<StageFile<K>,Cause<E,Os<K>,S::Issue>>,cause:Cause<E,Os<K>,S::Issue>,
 )
-    requires replay::returned(frame,depth,before,after,output), reported(route,output,report),
+    requires replay::returned(frame,depth,before,after,tree,output), reported(route,output,report),
         report==Report::Visit(Err(cause)) || report==Report::Until(Err(cause)) || report==Report::Edit(Err(cause)),
     ensures ({
         let steps=after.steps@;
@@ -2297,8 +2352,9 @@ proof fn file_refusal<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
                 && unspent && !receipt.decoded() && failed.path==path && failed.source==load::LoadError::Read(e)
                 && files.origin()==(crate::native_task::HOST,prior.io)
                 && files.restored() && files.stream_bound() && files.failure(path@,e),
-            Cause::Stage(issue) => steps.last().0 matches Action::Stage(ready,path,words,Err(failed))
-                && unspent && failed==issue && path==issue.path@ && descriptor_table(&ready)==descriptor_table(&after.point().io)
+            Cause::Stage(issue) => steps.last().0 matches Action::Stage(ready,(entered,_,_,_),words,Err(failed))
+                && unspent && failed==issue && after.history@.drop_last()[entered-1]->Read_2->Some_0.source==issue.path@
+                && descriptor_table(&ready)==descriptor_table(&after.point().io)
                 && match issue.source {
                     StageError::Word(i) => ready==after.point().io && i<words.len()
                         && accepted_words(&after.syntax,words,i as int) && after.syntax.accepts(words[i as int]@,false),
@@ -2316,8 +2372,9 @@ proof fn file_refusal<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         let log=after.history@;
         let i=steps.len()-1;
         let prior=at(steps,after.origin(),i);
+        assert(log.take(i) =~= log.drop_last());
         assert(transition::<K,F,E,S>(&after.syntax,after.history.root(),log.take(i),log[i],
-            prior,steps[i].0,steps[i].1));
+            prior,steps[i].0,steps[i].1,classified_word(steps,i)));
         if let Cause::Load(FileError {path,source:load::LoadError::Read(e)})=cause {
             let files=steps[i].0->Read_0;
             assert(read_budget::read_result::<RegularInput<K>>(files.events(),path@,prior.left,after.remaining,Err(e)));
@@ -2332,10 +2389,11 @@ fn diagnose<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     S:Syntax<K>+Vocabulary<Issue=Os<K>>,F:callback::Editor<Arc<StageFile<K>>,Os<K>,S>>(
     Ghost(frame):Ghost<&Frame<'a>>,Ghost(depth):Ghost<nat>,
     Ghost(before):Ghost<Walker<D,K,F,Os<K>,S>>,Ghost(after):Ghost<Walker<D,K,F,Os<K>,S>>,
+    Ghost(tree):Ghost<order::Frame>,
     Ghost(output):Ghost<Outcome<StageFile<K>,Diagnostic<Os<K>>>>,Ghost(route):Ghost<callback::Route>,
     report:Report<StageFile<K>,Diagnostic<Os<K>>>,
 ) -> (r:Option<Os<K>>)
-    requires replay::returned(frame,depth,before,after,output), reported(route,output,report),
+    requires replay::returned(frame,depth,before,after,tree,output), reported(route,output,report),
     ensures match output {
         Err(cause) => {
             let fault=replay::Failure::Error(cause);
@@ -2367,10 +2425,11 @@ fn diagnose<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
 proof fn gnu_rejection<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     F:callback::Editor<Arc<StageFile<K>>,E,Gnu<K>>,E>(
     frame:&Frame<'a>,depth:nat,before:Walker<D,K,F,E,Gnu<K>>,after:Walker<D,K,F,E,Gnu<K>>,
+    tree:order::Frame,
     output:Outcome<StageFile<K>,Cause<E,Os<K>,Os<K>>>,route:callback::Route,
     report:Report<StageFile<K>,Cause<E,Os<K>,Os<K>>>,cause:Cause<E,Os<K>,Os<K>>,
 )
-    requires replay::returned(frame,depth,before,after,output), reported(route,output,report),
+    requires replay::returned(frame,depth,before,after,tree,output), reported(route,output,report),
         report==Report::Visit(Err(cause)) || report==Report::Until(Err(cause)) || report==Report::Edit(Err(cause)),
     ensures match cause {
         Cause::Load(FileError { source:load::LoadError::Decode(e),.. }) => invalid(e,Rejection::Quoting),
@@ -2383,7 +2442,7 @@ proof fn gnu_rejection<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         let log=after.history@;
         let i=steps.len()-1;
         assert(transition::<K,F,E,Gnu<K>>(&after.syntax,after.history.root(),log.take(i),log[i],
-            at(steps,after.origin(),i),steps[i].0,steps[i].1));
+            at(steps,after.origin(),i),steps[i].0,steps[i].1,classified_word(steps,i)));
         if let Action::Read(_,receipt,_) = steps[i].0 {
             assert(gnu_event::<K>(receipt.events[0]));
         }
@@ -2392,7 +2451,7 @@ proof fn gnu_rejection<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
 
 proof fn no_owners<K:Environment+Kernel,
     F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
-    steps:Steps<K,F,E,S::Issue>,log:History,start:Start<K,F,S>,end:Point<K,F>,i:int,
+    steps:Steps<K,F,E,S>,log:History,start:Start<K,F,S>,end:Point<K,F>,i:int,
 )
     requires trace::<K,F,E,S>(steps,log,start,end), !F::route().rewrites(),
         forall|j:int| 0<=j<log.len() ==> !(#[trigger] log[j] is Stage) && !(log[j] is FailedStage),
@@ -2402,7 +2461,7 @@ proof fn no_owners<K:Environment+Kernel,
 {
     if i>0 {
         no_owners::<K,F,E,S>(steps,log,start,end,i-1);
-        assert(transition::<K,F,E,S>(&start.syntax,start.root,log.take(i-1),log[i-1],at(steps,start,i-1),steps[i-1].0,steps[i-1].1));
+        assert(transition::<K,F,E,S>(&start.syntax,start.root,log.take(i-1),log[i-1],at(steps,start,i-1),steps[i-1].0,steps[i-1].1,classified_word(steps,i-1)));
     }
 }
 
@@ -2459,7 +2518,7 @@ proof fn registered_delivery<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
 // would need an earlier replacement, including attempts that fail.
 proof fn visit_effects<K:Environment+Kernel,
     F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
-    steps:Steps<K,F,E,S::Issue>,log:History,start:Start<K,F,S>,end:Point<K,F>,
+    steps:Steps<K,F,E,S>,log:History,start:Start<K,F,S>,end:Point<K,F>,
 )
     requires trace::<K,F,E,S>(steps,log,start,end), !F::route().rewrites(),
     ensures !observations::edited(log),
@@ -2472,8 +2531,16 @@ proof fn visit_effects<K:Environment+Kernel,
     }
     assert forall|i:int| 0<=i<log.len() implies !(#[trigger] log[i] is Stage) && !(log[i] is FailedStage) by {
         if log[i] is Stage || log[i] is FailedStage {
-            observations::edited_join(log.take(i),log.skip(i));
-            assert(log.take(i)+log.skip(i) =~= log);
+            let before = log.take(i);
+            let action = steps[i].0;
+            assert(transition::<K,F,E,S>(&start.syntax,start.root,before,log[i],
+                at(steps,start,i),action,steps[i].1,classified_word(steps,i)));
+            assert(action is Stage);
+            reveal(completed_stage);
+            reveal(replay::changed_child);
+            observations::edited_suffix(before,action->Stage_1.0);
+            observations::edited_join(before,log.skip(i));
+            assert(before+log.skip(i) =~= log);
         }
     }
     no_owners::<K,F,E,S>(steps,log,start,end,log.len() as int);
@@ -2495,7 +2562,7 @@ proof fn gnu_profile<P:Environment>()
 fn entry<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
     args:&'a [Vec<u8>], input:D, storage:K, syntax:S, edit:F, route:callback::Route, depth:u8, bytes:usize,
-    actual:&mut Ghost<(Walker<D,K,F,E,S>,WalkEnd<K>)>,
+    actual:&mut Ghost<Receipt<Walker<D,K,F,E,S>,WalkEnd<K>>>,
 ) -> (r:Report<StageFile<K>,Cause<E,Os<K>,S::Issue>>)
     requires callback::admitted::<Arc<StageFile<K>>,E,S,F>(edit), route==F::route(),
     ensures exists|initial:Walker<D,K,F,E,S>,frame:Frame<'a>,after:Walker<D,K,F,E,S>,
@@ -2503,7 +2570,7 @@ fn entry<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         &&& root(args@,initial,&frame,bytes,route.rewrites())
         &&& initial.syntax==syntax && after.syntax==syntax && initial.history.editor() == edit && initial.inputs == input && initial.storage.0 == storage
         &&& final(actual)@.0 == after && after.finished(r matches Report::Edit(Ok(Some(_))),final(actual)@.1)
-        &&& #[trigger] replay::returned(&frame,depth as nat,initial,after,output)
+        &&& #[trigger] replay::returned(&frame,depth as nat,initial,after,final(actual)@.2,output)
         &&& reported(route,output,r)
         &&& after.progress().holds_stages()
         &&& native_commit::retains(&storage,&after.storage.0)
@@ -2541,6 +2608,7 @@ fn entry<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     };
     proof {
         let after = actual@.0;
+        let tree = actual@.2;
         let output = choose|output:Outcome<StageFile<K>,Cause<E,Os<K>,S::Issue>>|
             #[trigger] replay::concluded(&original,depth as nat,initial,actual@,output) && reported(route,output,r);
         after.settlement();
@@ -2554,19 +2622,20 @@ fn entry<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             witness(after.history@,word_bytes(args@));
             assert forall|files:Files| #[trigger] same_contents(after.history@,files,false) implies
                 visited(after.history@,word_bytes(args@),output matches Ok(ControlFlow::Continue(_)),files) by {
-                native_visits(&original,depth as nat,initial,after,output,files);
+                native_visits(&original,depth as nat,initial,after,tree,output,files);
             }
         }
         if !replay {
             visit_effects::<K,F,E,S>(after.steps@,after.history@,Start {io:storage,left:bytes,editor:edit,syntax,root:word_bytes(args@)},after.point());
             assert(after.history@.skip(0) =~= after.history@);
         } else if let Ok(ControlFlow::Continue(value)) = output {
-            let actual = match value { Some((words,_)) => word_bytes(words@), None => word_bytes(args@) };
+            let argv = match value { Some((words,_)) => word_bytes(words@), None => word_bytes(args@) };
             if built_in::<S>() {
-            assert forall|files:Files| #[trigger] same_contents(after.history@,files,true)
-                implies rewritten_agrees(after.history@,depth as nat,actual,files) by {
-                native_rewrite(&original,depth as nat,initial,after,output,files);
-            }
+                encoded_stages::<K,F,E,S>(after.steps@,after.history@,after.origin(),after.point());
+                assert forall|files:Files| #[trigger] same_contents(after.history@,files,true)
+                    implies rewritten_agrees(after.history@,depth as nat,argv,files) by {
+                    native_rewrite(&original,depth as nat,initial,after,tree,output,files);
+                }
             }
         }
     }
@@ -2660,7 +2729,7 @@ proof fn stable_sample<N:Namespace>(files:RegularInput<N>,path:Seq<u8>,before:us
     files.stable_result(path,before,after,Ok(data),sample->Some_0.1);
 }
 
-spec fn reopens<K:Environment+Kernel,F,E,I>(steps:Steps<K,F,E,I>,log:History,reads:ChildReads,edited:bool) -> bool {
+spec fn reopens<K:Environment+Kernel,F,E,S:Vocabulary>(steps:Steps<K,F,E,S>,log:History,reads:ChildReads,edited:bool) -> bool {
     forall|i:int| 0<=i<log.len() ==> match #[trigger] log[i] {
         Reply::Read(addr,path,Some(_)) => uses_original(log,addr,edited) ==> {
             same_object(steps[i].0->Read_0,reads(addr,path))
@@ -2669,7 +2738,7 @@ spec fn reopens<K:Environment+Kernel,F,E,I>(steps:Steps<K,F,E,I>,log:History,rea
     }
 }
 
-spec fn sampled<K:Environment+Kernel,F,E,I>(steps:Steps<K,F,E,I>,log:History,reads:ChildReads,edited:bool) -> bool {
+spec fn sampled<K:Environment+Kernel,F,E,S:Vocabulary>(steps:Steps<K,F,E,S>,log:History,reads:ChildReads,edited:bool) -> bool {
     forall|i:int| 0<=i<log.len() ==> match #[trigger] log[i] {
         Reply::Read(addr,path,Some(input)) => uses_original(log,addr,edited) ==> {
             let files=steps[i].0->Read_0;
@@ -2681,7 +2750,7 @@ spec fn sampled<K:Environment+Kernel,F,E,I>(steps:Steps<K,F,E,I>,log:History,rea
 }
 
 proof fn reopened<K:Environment+Kernel,F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
-    steps:Steps<K,F,E,S::Issue>,log:History,start:Start<K,F,S>,end:Point<K,F>,reads:ChildReads,edited:bool)
+    steps:Steps<K,F,E,S>,log:History,start:Start<K,F,S>,end:Point<K,F>,reads:ChildReads,edited:bool)
     requires trace::<K,F,E,S>(steps,log,start,end), !S::relative(), reopens(steps,log,reads,edited),
     ensures same_contents(log,child_bytes(reads),edited), sampled(steps,log,reads,edited),
 {
@@ -2714,6 +2783,7 @@ proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     F:callback::Editor<Arc<StageFile<K>>,E,Gnu<K>>,E,C:CallerHooks>(
     original:Seq<Vec<u8>>,frame:&Frame<'a>,depth:nat,bytes:usize,
     initial:Walker<D,K,F,E,Gnu<K>>,observed:Walker<D,K,F,E,Gnu<K>>,
+    tree:order::Frame,
     output:Outcome<StageFile<K>,Cause<E,Os<K>,Os<K>>>,
     args:Vec<Vec<u8>>,owners:Owners<Arc<StageFile<K>>>,
     prior:&PreparedTool,tool:&PreparedTool,capture:u8,identity:int,
@@ -2722,7 +2792,7 @@ proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
 )
     requires
         root(original,initial,frame,bytes,true),
-        replay::returned(frame,depth,initial,observed,output),
+        replay::returned(frame,depth,initial,observed,tree,output),
         replay::rewrite_report(output,Ok(Some((args,owners)))),
         reopens(observed.steps@,observed.history@,reads,true),
         tool.prepared(prior,args,owners),
@@ -2740,7 +2810,8 @@ proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         },
 {
     reopened::<K,F,E,Gnu<K>>(observed.steps@,observed.history@,observed.origin(),observed.point(),reads,true);
-    native_rewrite(frame,depth,initial,observed,output,child_bytes(reads));
+    encoded_stages::<K,F,E,Gnu<K>>(observed.steps@,observed.history@,observed.origin(),observed.point());
+    native_rewrite(frame,depth,initial,observed,tree,output,child_bytes(reads));
     prepared_install(prior,args,owners,tool,capture,identity,admission,origin,lease,state,writer);
     let child = &state.0;
     let image = child_exec::installed_image(child);
@@ -2753,7 +2824,7 @@ proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             assert(image.1.skip(1)[j] == image.1[j+1]);
         }
     }
-    installed_rewrite(frame,depth,initial,observed,output,args,owners,child.table(),
+    installed_rewrite(frame,depth,initial,observed,tree,output,args,owners,child.table(),
         image,reads,|description:int| K::inode(description),contents);
 }
 
