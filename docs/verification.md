@@ -301,6 +301,11 @@ edge. The [staging tests](../src/output/tests.rs) retain an open handle to
 show that unlink does not undo earlier writes. These guarantees require
 Rust's drop semantics and completing cleanup.
 
+The MIR check establishes selected calls and cleanup edges in this crate.
+For example, it checks whether supervision unwinds through the signal
+guard's destructor call. Restoration inside that destructor requires its
+own evidence, as does the effect of dropping a standard-library file.
+
 The [generated-file core](../src/files/generated_state.rs) preserves the
 original name, the sampled version and the primary edit error. Native
 [`Display` tests](../src/files/generated.rs) exercise the formatted diagnostic.
@@ -314,8 +319,9 @@ confinement in a stable finite tree and the allowed partial tree on
 failure. Verus composes the returning library effect with the production
 lease and publication drivers. The library's internal traversal and
 descriptor retirement are assumed. The
-[compiled check and fault injections](../nix/directory-unwind.nix)
-exercise stream retirement on recursive error and unwind.
+[native probes](../nix/directory-unwind.nix) exercise retirement order,
+returned errors, unwind and abort against GNU and musl std. Those cases
+support the library contract. They cover selected executions.
 
 ### Artifact layout and byte transforms
 
@@ -393,12 +399,11 @@ words. These checks give no global memory, stack or runtime bound.
 
 The [hook](../nix/install-adjacent-wrapper.sh) compares the staged shim
 before the exchange that switches the public and hidden names.
-[Shell control-flow checks](../verification/tests/installer-proof.py)
-enumerate a finite model of name bindings and replies under the
-[external operation contracts](io-model.md#installer-effects). The
 [Linux fixture](../verification/tests/install-adjacent-wrapper.sh)
 checks refusal after a same-length byte change or comparison error and
-exercises failed copy, sync and exchange.
+exercises failures, lost replies and process death around copy, sync and
+exchange. The [effect contracts](io-model.md#installer-effects) state the
+premises for a proof over all admitted histories.
 
 ## Remaining proof obligations
 
@@ -432,7 +437,7 @@ and documented Linux terminal adapter contracts.
 | Open work | What closes it |
 | --- | --- |
 | **Library and static executable composition.** The [production map](production-connections.md) lists the maintained paths and evidence. | Establish the entry-point claims from the connected parts. Check that each compiled adapter satisfies its named contract through dispatch, error paths, cleanup and build selection. |
-| **Adjacent installation, tracked alongside the library and shim.** The [process gate](../verification/check-process.sh) checks the actual shell source and utility bindings. The finite shell check assumes command effects, including byte comparison. | A whole-program claim for the installer must state the assumed Bash interpretation and command effects and use those contracts in the composition with the [installation law](design.md#adjacent-installation). |
+| **Adjacent installation, tracked alongside the library and shim.** The [process gate](../verification/check-process.sh) runs the packaged hook with the pinned utility bindings. Its injected faults cover selected histories. | Compose the [installation law](design.md#adjacent-installation) with the Bash and command effect contracts for all admitted histories. |
 | **Two-target gates.** The [gate command](#choice-of-verifier) is shared by AArch64 and x86-64. | Record the four package test results on the final revision for each target. The current x86-64 run is outstanding. |
 
 The [build checks](production-connections.md#build-selection) bind the
@@ -488,8 +493,8 @@ These contracts apply on `aarch64-linux` and `x86_64-linux`.
   recursive deletion prunes only the admitted subtree. The proof needs the
   caller's live slots restored after a cursor closes. The library's internal
   `opendir`, `fdopendir`, `readdir` and `closedir` schedules are outside
-  this proof. The [unwind gate](../nix/directory-unwind.nix) checks cleanup
-  edges in the compiled standard library and runs fault probes.
+  this proof. The [unwind gate](../nix/directory-unwind.nix) observes the
+  externally visible effects of selected failures in the shipped standard library.
 
 - **Libc lookup.** The [lookup contract](../proof/execvp.rs) supplies the
   ordered syscall attempts and returning errno from the pinned GNU or musl
@@ -552,9 +557,10 @@ comparison covers the tested inputs and versions.
   runs with `--no-cheating`. Its counts refer to functions and lemmas.
 
 - **Kani** checks Rust within each harness’s input and loop bounds,
-  using the specified stubs. The [result check](../verification/kani-results.jq) requires every
-  [listed harness and cover](../verification/kani-cases.json), including witnesses
-  for error paths.
+  using the specified stubs. The [result check](../verification/kani-results.jq)
+  requires fresh, nonempty results from each invocation and a witness for
+  every reported cover. Removing a Rust harness or cover is a coverage change
+  reviewed against this inventory.
 
 - **[Rust and Linux checks](../flake.nix)** compile feature configurations,
   inspect compiler output and the release image, and exercise actual Linux

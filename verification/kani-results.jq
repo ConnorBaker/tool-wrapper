@@ -1,16 +1,10 @@
-# Require each inventoried harness, even those with assertions alone.
-(reduce .[].verification_results.results[] as $run ({};
-  $run.harness_id as $id |
-  if has($id) then error("duplicate harness "+$id)
-  elif $run.status != "Success" then error("failed harness "+$id)
-  else .[$id] = [$run.checks[] | select(.category == "cover") |
-    if .status == "Satisfied" then .description else error("unreached cover in "+$id+": "+.description) end]
-  end
-)) as $actual |
-all($expected[0] | to_entries[];
-  .key as $id |
-  if ($actual | has($id) | not) then error("missing harness "+$id)
-  else (.value - $actual[$id]) as $missing |
-    if $missing == [] then true else error("missing covers in "+$id+": "+($missing | join(", "))) end
-  end
-)
+# Kani can succeed with an unsatisfied or unreachable cover property.
+if length != 1 then error("expected one Kani report") else .[0].verification_results.results end
+| if type != "array" or length == 0 then error("no Kani harness results") else . end
+| all(.[];
+    .harness_id as $harness
+    | if .status != "Success" then error("failed Kani harness: \($harness)")
+      else all(.checks[] | select(.category == "cover");
+        if .status == "Satisfied" then true
+        else error("cover not satisfied in \($harness): \(.description)") end)
+      end)

@@ -29,7 +29,7 @@ establish the exercised cases or inspected artifact properties. The
 | Path resolution and coordinates used by publication, scratch, response files and the shim | [The coordinate proof](../proof/path_coordinates.rs) uses contracts for the [standard Unix path operations](io-model.md#unix-path-coordinates). The native [coordinate fixture](../verification/tests/contracts.rs) exercises these APIs on GNU and musl. |
 | Input staging, duplicate and retained owners, attached hooks and final release | [Shared staging](../src/files/staged.rs), [staging effect refinement](../proof/response_stage.rs) and the [anonymous input contracts](io-model.md#anonymous-input-failures). Native [descriptor effects](../verification/tests/descriptor_effects.py) exercise creation, duplication and flag updates. [Count and retirement composition](../proof/command_drop.rs) uses the [Rust drop contract](io-model.md#strong-owner-occurrences). |
 | Regular reads, size and budget, response visit and rewrite, GNU replay, option and error reports | The [shared admission and read drivers](../src/files/read_budget.rs) and [response walk](../src/response/replay.rs) use the [file](io-model.md#file-reads) and [response adapter contracts](io-model.md#response-files). [Open](../proof/response_open.rs) proves observation order and ownership. [Stream receipts](../proof/response_take.rs) establish capped reads and stable-image results. [Traversal composition](../proof/response_walker.rs) checks callback history and GNU replay. Native [GNU](../verification/tests/response.py) and [Clang](../verification/tests/clang_config.py) fixtures. |
-| Scratch ID, acquisition, marker, locking, directory walk, release and drop | Direct checks of [ID framing](../src/scratch/stable_id.rs), [admission](../src/scratch/acquire.rs), [preparation](../src/scratch/prepare.rs) and [release](../src/scratch/cleanup.rs). The [adapter model](../proof/scratch_lease.rs) composes ownership and locking under the [Rust and Linux contracts](io-model.md#scratch-directory-contents). Native [leases and recovery](../src/scratch.rs), [MIR and native unwind](../nix/directory-unwind.nix). |
+| Scratch ID, acquisition, marker, locking, directory walk, release and drop | Direct checks of [ID framing](../src/scratch/stable_id.rs), [admission](../src/scratch/acquire.rs), [preparation](../src/scratch/prepare.rs) and [release](../src/scratch/cleanup.rs). The [adapter model](../proof/scratch_lease.rs) composes ownership and locking under the [Rust and Linux contracts](io-model.md#scratch-directory-contents). Native [leases and recovery](../src/scratch.rs) and [recursive removal fault probes](../nix/directory-unwind.nix). |
 
 ## Commands and the static executable
 
@@ -52,15 +52,13 @@ establish the exercised cases or inspected artifact properties. The
 ## Adjacent installer
 
 The [installed hook](../nix/install-adjacent-wrapper.sh) is packaged by
-[the flake](../flake.nix). The process gate checks the loaded function and
-utility bindings and reads the installed hook as the input to the shell
-model.
-[A finite shell model](../verification/tests/installer-proof.py) checks name bindings
-and replies under the [Bash and utility contracts](io-model.md#installer-effects).
+[the flake](../flake.nix). The [process gate](../verification/check-process.sh)
+loads the packaged hook explicitly after checking the selected utilities.
 The [native fixture](../verification/tests/install-adjacent-wrapper.sh)
-exercises the packaged hook and utilities, including the comparison of
-the source shim and a same-length corrupted copy. The shell interpretation
-and utility effects are trusted at that boundary.
+checks status and name bindings after selected failures and lost replies,
+including comparison of the source shim and a same-length corrupted copy.
+The [Bash and utility contracts](io-model.md#installer-effects) state the
+remaining assumptions.
 
 ## Build selection
 
@@ -70,7 +68,7 @@ and utility effects are trusted at that boundary.
 | Verus proof crate | [The Verus runner](../verification/check.sh) checks [the proof crate](../proof/lib.rs) with `--no-cheating`. The crate imports the production Rust directly. |
 | Rust and dependencies | The [Cargo](../Cargo.lock) and [Nix](../flake.lock) pins select the tested libraries and toolchains. The model uses their named APIs under the repository's production features and ABI contracts. |
 | Rustix syscall backend | [The builds](../flake.nix) check Cargo's Rustix configuration for the static shim, the native process fixtures and the library gate. These builds select `linux_raw`, the backend used by the descriptor and process proofs. |
-| Kani harnesses | [The Kani runner](../verification/check-kani.sh) selects the standalone harnesses, the `publish` library and the wrapper ABI harnesses. The [manifest](../verification/kani-cases.json) records the required harnesses and covers. |
+| Kani harnesses | [The Kani runner](../verification/check-kani.sh) selects the standalone harnesses, the `publish` library and the wrapper ABI harnesses. Harnesses and covers live in Rust. The [report check](../verification/kani-results.jq) requires each reported cover to be satisfied. |
 | Native process fixtures | The [process gate](../flake.nix) builds the GNU examples and static musl contracts with `publish`. It also runs the packaged shim. |
 | Adjacent installer setup hook | The [process gate](../verification/check-process.sh) checks the packaged shell source and the coreutils and diffutils programs selected by Bash. |
 | Shipped static executable | The [package](../flake.nix) builds the shim with `wrapper` and static musl. The [linked-image check](../verification/tests/linked-startup.rs) checks initializer and selected startup instructions on both architectures, with additional AArch64 wrapper probes. Rust body correspondence relies on compiler correctness. |

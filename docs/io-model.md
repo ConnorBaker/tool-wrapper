@@ -376,8 +376,8 @@ admitted root and leaves the rest of the namespace and the caller's
 descriptors intact. Success leaves the root absent. Errors may leave a
 partially pruned tree. Traversal and transient resource cleanup within
 `std::fs::remove_dir_all` are library obligations. The
-[compiled MIR and live fault injections](../nix/directory-unwind.nix)
-check selected exceptional paths on the pinned GNU and musl builds.
+[native fault probes](../nix/directory-unwind.nix) check selected exceptional
+paths in the pinned GNU and musl standard libraries.
 [Rust remove_dir_all](https://doc.rust-lang.org/std/fs/fn.remove_dir_all.html)
 
 The [unlink contracts](../proof/native_unlink.rs) assume returning libc
@@ -930,7 +930,7 @@ contracts. [Production connections](production-connections.md#adjacent-installer
 Other installers may compete to claim the hidden name. Claim is exclusive,
 and a failed claim supplies no authority to unlink a competing entry.
 
-| Operation | Effect used by the shell model |
+| Operation | Assumed effect |
 | --- | --- |
 | Allocate and capture | Any created file is private and has the generated name. A partial output or failed reply can leave the file behind. Only a complete name passes the guard. |
 | Copy and file sync | The copy targets the private file. Even a successful copy may have wrong bytes. A successful file sync persists the verified contents and mode. |
@@ -938,11 +938,9 @@ and a failed claim supplies no authority to unlink a competing entry.
 | Claim and unlink | A successful hard link retains the staged inode under the hidden name without replacement. Unlink affects only its named entry. Cleanup can fail or lose its reply. |
 | Directory sync and exchange | A successful sync persists the reached bindings. Exchange atomically swaps the public and hidden entries. An unsuccessful or lost reply may follow a completed exchange. |
 
-The [shell model](../verification/tests/installer-proof.py) checks the possible
-prefixes under these effects. The [native fixture](../verification/tests/install-adjacent-wrapper.sh)
-exercises selected cases with the packaged utilities. The
-[installer inventory](verification.md#open-connections) records the shell
-and utility contracts assumed by the finite check.
+The [native fixture](../verification/tests/install-adjacent-wrapper.sh)
+exercises selected prefixes with the packaged utilities. Composition over
+all admitted prefixes remains open. [Installer inventory](verification.md#open-connections)
 
 ## Connecting the model to Linux
 

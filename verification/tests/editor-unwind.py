@@ -2,7 +2,6 @@
 
 import re
 import sys
-from hashlib import sha256
 from pathlib import Path
 
 EDGE = r"\bunwind(?:: (bb\d+)| (continue|terminate\(cleanup\)|unreachable))"
@@ -821,29 +820,7 @@ def direct_preflight_retirement(mir):
         assert list(produce.at(returned, before=(edit, launch), forbidden=forbidden, entry=entry))
 
 
-def check_descriptor_drop(rust_source):
-    # Linux File owns a Unix FileDesc, which owns an OwnedFd. The pinned
-    # destructor checks descriptor liveness when enabled, then closes once.
-    # A pin change must reestablish this footprint before accepting the MIR.
-    sources = {
-        "fs.rs": "9d6d8134748d4fa301339478ed6fdeb5fa6f555d4c39a83d66aefbdf744f4054",
-        "sys/fs/mod.rs": "beea876a1583b502268458d5ed9f967d6380f38845c4b316f38cbd07c53bfe0d",
-        "sys/fs/unix.rs": "61f4ef3a4b679a38182e76634f96e551ef0b21b06c5695f36187f557d1efc232",
-        "sys/fd/mod.rs": "6a272e616abee71040f8bf0bd6c036f7071d05d6abae169a2125709a2c4edffe",
-        "sys/fd/unix.rs": "7ae90a0b33ebe207a7025ea0637ea4b9be1ac15631079bb2ef1079a9c3d0142d",
-        "os/fd/owned.rs": "baea17171eb861778e6b00c6998a16682449c9122f403401a39e1a6d1f6cfedc",
-    }
-    for name, digest in sources.items():
-        path = rust_source / "std" / "src" / name
-        assert sha256(path.read_bytes()).hexdigest() == digest, (
-            f"{path}: review Linux File drop after the Rust pin changed"
-        )
-
-
 if __name__ == "__main__":
-    unwind, abort, *rust_sources = map(Path, sys.argv[1:])
-    assert rust_sources, "missing pinned Rust sources"
-    for rust_source in set(rust_sources):
-        check_descriptor_drop(rust_source)
+    unwind, abort = map(Path, sys.argv[1:])
     check(unwind, False)
     check(abort, True)

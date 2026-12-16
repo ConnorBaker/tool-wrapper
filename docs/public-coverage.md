@@ -6,8 +6,8 @@ The [production map](production-connections.md) links each route to the actual
 build gates and adapter contracts. The [Linux model](io-model.md) explains
 what an OS reply, callback or successful sync lets a caller infer.
 Result types, trait implementations and drop behavior are listed with the
-operations that expose them. Proof-only `cfg(kani)` entry points are listed
-in the [harness manifest](../verification/kani-cases.json).
+operations that expose them. The [Kani runner](../verification/check-kani.sh)
+selects the Rust targets that contain the bounded harnesses.
 
 ## Base library
 

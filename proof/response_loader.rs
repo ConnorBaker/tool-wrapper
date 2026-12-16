@@ -150,6 +150,7 @@ fn staging_during_visit<A, E>(
 }
 
 #[kani::proof]
+#[kani::solver(cadical)]
 #[kani::unwind(4)]
 #[kani::stub(crate::read_budget::regular, regular)]
 #[kani::stub(crate::staged::Owners::stage_encoded, staging_during_visit)]

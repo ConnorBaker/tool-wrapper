@@ -910,6 +910,7 @@ fn object_elf64_payload_reads_match_wire_extent() {
 }
 
 #[kani::proof]
+#[kani::solver(kissat)]
 #[kani::stub(super::Metadata::file_bytes_at, unreachable_positioned_cache)]
 #[kani::unwind(7)]
 fn native_tables_from_symbolic_sized_image() {

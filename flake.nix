@@ -98,8 +98,7 @@
                   done
                   ${checkRustixBackend}
                   python3 -E ${./verification/tests/editor-unwind.py} \
-                    "$TMPDIR/editor-unwind.mir" "$TMPDIR/editor-abort.mir" \
-                    ${pkgs.rustPlatform.rustLibSrc} ${pkgs.pkgsStatic.rustPlatform.rustLibSrc}
+                    "$TMPDIR/editor-unwind.mir" "$TMPDIR/editor-abort.mir"
                 '';
               }
             );
@@ -164,16 +163,17 @@
                   nativeBuildInputs = [
                     pkgs.binutils
                     pkgs.coreutils
+                    pkgs.diffutils
+                    pkgs.gawk
                     pkgs.gnumake
                     pkgs.ninja
                     pkgs.python3
                     pkgs.strace
-                    config.packages.install-adjacent-wrapper-hook
                   ];
                 }
                 ''
                   cat ${import ./nix/directory-unwind.nix { inherit pkgs; }}/receipt
-                  source ${./verification}/check-process.sh
+                  bash ${./verification}/check-process.sh
                   touch "$out"
                 '';
           };

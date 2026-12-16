@@ -117,8 +117,10 @@
 
     # Failure or SIGKILL at each boundary leaves the public name executable.
     # A failed final directory sync reports failure with the installed pair visible.
-    for fault in short-allocation failed-allocation-output copy corrupt compare-read compare-close file-sync collision release-private absent-private lost-release before-exchange cleanup final-sync \
-        kill-copy kill-reserve kill-exchange lost-allocation lost-reserve lost-exchange lost-final-sync; do (
+    for fault in short-allocation failed-allocation-output copy corrupt compare-read compare-close \
+        file-sync collision release-private absent-private before-exchange cleanup final-sync \
+        kill-copy kill-reserve kill-before-exchange kill-exchange lost-allocation lost-copy \
+        lost-file-sync lost-reserve lost-release lost-before-exchange lost-exchange lost-final-sync; do (
         mkdir -- "$fault"
         cd -- "$fault"
         ln -s -- "$vendor_executable" program
@@ -134,24 +136,26 @@
             command mktemp "$@" || return
             if [[ $fault == lost-allocation ]]; then kill -KILL "$BASHPID"; fi
         }
-        install() {
-            if [[ $fault == copy ]]; then return 9; fi
-            command install "$@" || return
-            if [[ $fault == corrupt ]]; then
-                printf '%s\n' "${!#}" > corrupt-stage
-                printf '\0' | dd of="${!#}" conv=notrunc status=none
-            fi
-            if [[ $fault == kill-copy ]]; then kill -KILL "$BASHPID"; fi
-        }
         after_call() {
             local phase=$1
             shift
             if [[ $fault == lost-$phase ]]; then
-                (command "$@" && kill -KILL "$BASHPID")
+                (command "$@" && printf '%s\n' "$phase" > completed && kill -KILL "$BASHPID")
                 return
             fi
             command "$@" || return
-            if [[ $fault == kill-$phase ]]; then kill -KILL "$BASHPID"; fi
+            if [[ $fault == kill-$phase ]]; then
+                printf '%s\n' "$phase" > completed
+                kill -KILL "$BASHPID"
+            fi
+        }
+        install() {
+            if [[ $fault == copy ]]; then return 9; fi
+            after_call copy install "$@" || return
+            if [[ $fault == corrupt ]]; then
+                printf '%s\n' "${!#}" > corrupt-stage
+                printf '\0' | dd of="${!#}" conv=notrunc status=none
+            fi
         }
         ln() {
             if [[ $fault == collision ]]; then command ln -s -- competing .program-wrapped; fi
@@ -177,16 +181,18 @@
         }
         mv() { after_call exchange mv "$@"; }
         sync() {
-            case "$fault" in
-                file-sync) [[ ${!#} != ./.tool-wrapper.* ]] || return 18 ;;
-                before-exchange|cleanup) [[ ${!#} != . ]] || return 19 ;;
-                final-sync) [[ -L program || ${!#} != . ]] || return 20 ;;
-            esac
-            if [[ $fault == lost-final-sync && ${!#} == . && ! -L program ]]; then
-                (command sync "$@" && kill -KILL "$BASHPID")
-                return
+            local phase=before-exchange
+            if [[ ${!#} == ./.tool-wrapper.* ]]; then
+                phase=file-sync
+            elif [[ ! -L program ]]; then
+                phase=final-sync
             fi
-            command sync "$@"
+            case "$fault:$phase" in
+                file-sync:file-sync) return 18 ;;
+                before-exchange:before-exchange|cleanup:before-exchange) return 19 ;;
+                final-sync:final-sync) return 20 ;;
+            esac
+            after_call "$phase" sync "$@"
         }
         unlink() {
             if [[ $fault == release-private ]]; then return 18; fi
@@ -205,6 +211,10 @@
             final-sync) test "$status" -eq 20 ;;
             *) test "$status" -eq 1 ;;
         esac
+        case $fault in
+            lost-allocation) ;;
+            kill-*|lost-*) test "$(cat completed)" = "${fault#*-}" ;;
+        esac
 
         if [[ $fault == corrupt ]]; then
             test "$(cat compare-status)" = 1
@@ -219,7 +229,7 @@
             test "$(readlink -- program)" = "$vendor_executable"
             case $fault in
                 collision) test "$(readlink -- .program-wrapped)" = competing ;;
-                cleanup|kill-reserve|lost-reserve) cmp -- "$wrapper" .program-wrapped ;;
+                cleanup|kill-reserve|lost-reserve|kill-before-exchange) cmp -- "$wrapper" .program-wrapped ;;
                 *) [[ ! -e .program-wrapped && ! -L .program-wrapped ]] ;;
             esac
         fi
