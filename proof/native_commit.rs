@@ -131,14 +131,6 @@ pub(super) fn errno(raw: i64) -> (r: i32)
     (-raw) as i32
 }
 
-pub(super) fn owned_fd(raw: i64) -> (r: Result<i32,i32>)
-    requires -4095 <= raw <= i32::MAX,
-    ensures r == if raw < 0 { Err((-(raw as int)) as i32) } else { Ok(raw as i32) },
-        fd_reply(r) == fd_word(raw),
-{
-    if raw < 0 { Err(errno(raw)) } else { Ok(raw as i32) }
-}
-
 pub(super) fn rustix_unit(raw: i64) -> (r: Result<(),i32>)
     requires -4095 <= raw <= 0,
     ensures unit_reply(r) == unit_word(raw),
@@ -308,19 +300,6 @@ pub(super) trait Linux: Observations + Sized {
         ensures finished(sync_call(target.abi(),fd),old(self).history(),final(self).history(),unit_reply(r)),
             unchanged_slots(old(self),final(self));
 
-}
-
-pub(super) proof fn extend_opening<I:Observations>(before:&I, during:&I, after:&I, call:Call, reply:Reply)
-    requires unchanged_slots(before,during), opening(during,after,call,reply),
-        before.history().len() <= during.history().len(), after.history().len() == during.history().len()+1,
-    ensures opening(before,after,call,reply),
-        reply == Reply::Error(4) ==> unchanged_slots(before,after),
-{
-    carry_slots(before,during,after);
-    assert forall|i:int| before.history().len() <= i < after.history().len()
-        implies #[trigger] after.slots_at(i) == current_slots(before) by {
-        assert(after.slots_at(i) == during.slots_at(i));
-    }
 }
 
 pub(super) open spec fn retry_attempt<I:Observations>(before:&I, after:&I, call:Call, reply:Reply) -> bool {

@@ -1,5 +1,5 @@
 //! Connect the caller's positioned reader to the archive reader contract.
-use super::read::{Archive, MAGIC_SIZE, table_length};
+use crate::archive_read::{Archive, MAGIC_SIZE, table_length};
 use crate::header::THIN_MAGIC;
 use crate::index::{Indexed, Reader as _, Request, Table};
 use crate::thin::Members as _;

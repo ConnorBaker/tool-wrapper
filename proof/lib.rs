@@ -151,9 +151,12 @@ mod native_stdio_guard;
 mod stdio_guard;
 
 #[verus_verify]
-mod archive_api;
-#[verus_verify]
 mod archive_metadata;
+#[path = "../src/archive/read.rs"]
+#[verus_verify]
+mod archive_read;
+#[verus_verify]
+mod archive_thin_api;
 #[verus_verify]
 mod artifact_exact_write;
 #[verus_verify]

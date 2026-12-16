@@ -26,10 +26,7 @@ use crate::{
     producer,
     public_files::{Cwd, CwdKernel},
     publication, reservation,
-    scratch_lease::{
-        CoordinateScope,
-        named_cleanup::{NamedRemoval, ready, retired},
-    },
+    scratch_lease::CoordinateScope,
 };
 use vstd::prelude::*;
 
@@ -190,13 +187,6 @@ impl<P:NativePath> Pending<P> {
         }
         r
     }
-}
-
-fn drop_pending<P,L:NamedRemoval>(pending:Pending<P>,cleanup:&mut L)
-    requires !pending.0._directory.disable_cleanup, ready(old(cleanup),pending.0._directory.path@),
-    ensures retired(old(cleanup),final(cleanup),pending.0._directory.path@),
-{
-    pending.0._directory.drop(cleanup);
 }
 
 fn drop_pending_native<P,K:CleanupView>(pending:Pending<P>,mut actor:K,target:crate::native_fcntl::Target)

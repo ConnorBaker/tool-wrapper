@@ -72,44 +72,65 @@ let
     python3
     stdenv.cc
   ];
-  environment = {
-    VENDOR = pkgs.rustPlatform.importCargoLock { lockFile = ../Cargo.lock; };
-    VERUS_BIN = "${verus}/verus";
-    VERUS_TOOLCHAIN = "${verusRust}";
-    KANI_BIN = "${kani}/bin";
-    KANI_TOOLCHAIN = "${kaniRust}";
-  };
-  verificationSource = pkgs.lib.fileset.toSource {
-    root = ../.;
-    fileset = pkgs.lib.fileset.unions [
-      ../Cargo.lock
-      ../Cargo.toml
-      ../examples
-      ../proof
-      ../src
-      ../verification
-    ];
-  };
-  test =
-    suite:
-    pkgs.runCommand "tool-wrapper-${suite}" (environment // { nativeBuildInputs = tools; }) ''
-      bash ${verificationSource}/verification/check.sh ${suite} "$out"
+  environment.VENDOR = pkgs.rustPlatform.importCargoLock { lockFile = ../Cargo.lock; };
+  verusCommand = pkgs.writeShellScriptBin "verus" ''
+    export PATH="${verusRust}/bin:$PATH" VERUS_USE_RUSTUP=0
+    exec ${verus}/verus "$@"
+  '';
+  kaniCommand =
+    name: executable:
+    pkgs.writeShellScriptBin name ''
+      export PATH="${kaniRust}/bin:${kani}/bin:$PATH"
+      exec ${kani}/bin/${executable} "$@"
     '';
+  kaniCommands = [
+    (kaniCommand "kani" "kani")
+    (kaniCommand "cargo-kani" "kani-driver")
+  ];
+  proofSources = [
+    ../proof
+    ../src
+  ];
+  source =
+    paths:
+    pkgs.lib.fileset.toSource {
+      root = ../.;
+      fileset = pkgs.lib.fileset.unions (proofSources ++ paths);
+    };
+  verusSource = source [ ];
+  kaniSource = source [
+    ../Cargo.lock
+    ../Cargo.toml
+    ../examples
+    ../verification/check-kani.sh
+    ../verification/kani-results.jq
+  ];
 in
 {
   inherit environment;
-  shellTools = tools ++ [
-    (pkgs.writeShellScriptBin "verus" ''
-      export PATH="${verusRust}/bin:$PATH" VERUS_USE_RUSTUP=0
-      exec ${verus}/verus "$@"
-    '')
-    (pkgs.writeShellScriptBin "kani" ''
-      export PATH="${kaniRust}/bin:${kani}/bin:$PATH"
-      exec ${kani}/bin/kani "$@"
-    '')
-  ];
+  shellTools = tools ++ kaniCommands ++ [ verusCommand ];
   tests = {
-    verus = test "verus";
-    kani = test "kani";
+    verus = pkgs.runCommand "tool-wrapper-verus" { nativeBuildInputs = [ verusCommand ]; } ''
+      set -o pipefail
+      mkdir -- "$out"
+      verus --crate-type lib --edition 2024 --no-cheating --num-threads "''${NIX_BUILD_CORES:-2}" \
+        ${verusSource}/proof/lib.rs 2>&1 |
+        tee "$out/verus.txt"
+    '';
+    kani =
+      pkgs.runCommand "tool-wrapper-kani"
+        (
+          environment
+          // {
+            nativeBuildInputs = kaniCommands ++ [
+              kaniRust
+              pkgs.jq
+              pkgs.stdenv.cc
+            ];
+          }
+        )
+        ''
+          bash ${kaniSource}/verification/check-kani.sh "$out"
+        '';
   };
 }

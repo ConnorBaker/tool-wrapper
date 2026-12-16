@@ -41,7 +41,7 @@ Choose the launch and editing APIs according to the tool's policy.
 | Use case | Adapter call site |
 | --- | --- |
 | Pass the caller's arguments through | Call `tool.forward()`. See the [pass-through shim](../src/bin/tool-wrapper.rs). |
-| Wait and relay exit status | Call `tool.supervise()` with the current arguments. Use `Tool::run_command` to inspect the outcome of a configured command or pass a scratch lease. |
+| Wait and relay exit status | Call `tool.supervise()` with the current arguments. Use `Tool::run_command` to inspect the outcome of a configured command or pass a scratch lease. See the [supervisor example](../examples/supervise.rs). |
 | Run custom post-processing after a successful exit | Call `Tool::run_then` with the configured command, optional scratch directory, and callback. |
 | Inspect or rewrite nested response files | Use `response::visit` or `response::rewrite` with the tool's grammar. See the [GNU ar response-file example](../examples/rewrite-ar.rs). |
 | Supply rewritten inputs | Stage bytes with `InputFiles::stage`, attach the descriptors to the argument list with `PreparedArgs`, then launch. See the [staged input example](../examples/stage-input.rs). |
@@ -63,8 +63,9 @@ fn main() -> ExitCode {
 }
 ```
 
-The shell examples use `cat`, `cp`, GNU `ar`, and Clang. From the repository
-root, build the first examples and install their shims in a temporary directory.
+The demos use `cat`, `cp`, GNU `ar`, and Clang from your PATH. Run the
+build commands from the repository root. The first block creates a
+temporary directory that the later demos reuse.
 
 ```sh
 cargo build --locked --release --features wrapper --examples
@@ -218,8 +219,10 @@ ordinary exec, even if the adapter set up redirection for them.
 
 Use `Tool::run_command` when you need the raw outcome. It returns
 `RunReport` without issuing a launch diagnostic or propagating status.
-Inspect `restoration` even on failure. For a CLI, `into_cli_status` and
-`supervise` use the following rules.
+Inspect `restoration` even on failure. The report records signal restoration
+before dropping the command. Destructors on command captures may change
+process state afterward. For a CLI, `into_cli_status` and `supervise` use
+the following rules.
 
 | Observation | CLI behavior |
 | --- | --- |

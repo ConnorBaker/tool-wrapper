@@ -12,8 +12,8 @@ use vstd::{cell::CellId, prelude::*};
 pub(crate) mod history;
 
 #[cfg(verus_keep_ghost)]
-#[path = "../../proof/once/index.rs"]
-pub(crate) mod once;
+#[path = "../../proof/elf_cache_witness.rs"]
+pub(crate) mod witness;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const SLOTS: usize = 4;
@@ -96,7 +96,7 @@ verus! {
     /// Authority for one native cache, issued at the fresh-array boundary.
     pub(crate) tracked struct CacheState {
         ghost inner: CacheView,
-        tracked caps: Map<int, once::State>,
+        tracked caps: Map<int, witness::State>,
     }
 
     impl View for CacheState {

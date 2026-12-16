@@ -3,11 +3,6 @@ set -euo pipefail
 
 tests=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/tests" && pwd)
 wrapper=$SHIM
-headers=$(readelf -lW -dW "$wrapper")
-if grep -Eq '^[[:space:]]+INTERP[[:space:]]|\(NEEDED\)' <<< "$headers"; then
-  echo "Expected a static executable: $wrapper" >&2
-  exit 1
-fi
 "$PROBES"/bin/linked-startup "$wrapper" "$SHIM_SYMBOLS"
 "$PROBES"/bin/contracts path-coordinates unused
 "$MUSL_PROBES"/bin/contracts path-coordinates unused

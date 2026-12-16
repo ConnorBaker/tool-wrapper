@@ -21,11 +21,7 @@ use crate::{
         self, DOUBLE_DOT_PREFIX, Event, Reservation, Reserved, child_named, chosen,
         directory_spelling,
     },
-    scratch_lease::{
-        named_admitted,
-        named_cleanup::{NamedRemoval, ready, retired},
-        named_outside, named_tree, run_named,
-    },
+    scratch_lease::{named_admitted, named_outside, named_tree, run_named},
     unix_path::{directory_prefix, prefix},
 };
 use vstd::prelude::*;
@@ -105,13 +101,6 @@ verus! {
 
 }
 
-#[verus_spec(r => ensures r@ == bytes@,)]
-pub(super) fn copy_path(bytes: &[u8]) -> Vec<u8> {
-    let mut path = Vec::new();
-    path.extend_from_slice(bytes);
-    path
-}
-
 #[verus_spec(r => requires !name@.contains(b'/'), ensures r@ == prefix(base@) + name@,)]
 pub(super) fn join(base: &[u8], name: &[u8]) -> Vec<u8> {
     let mut path = directory_prefix(base);
@@ -187,13 +176,6 @@ fn remove_staged<K:CurrentRoot>(mut io:K,target:Target,path:&[u8]) -> (r:(K,Resu
 
 impl TempDir {
     pub(super) fn path(&self) -> (r: &[u8]) ensures r@ == self.path@, { self.path.as_slice() }
-
-    pub(super) fn drop<I:NamedRemoval>(self, io:&mut I)
-        requires self.disable_cleanup || ready(old(io),self.path@),
-        ensures if self.disable_cleanup { *final(io) == *old(io) } else {
-            retired(old(io),final(io),self.path@)
-        },
-    { if !self.disable_cleanup { let _ = io.remove_dir_all(self.path()); } }
 
     pub(super) fn drop_native<K:CurrentRoot>(self,io:K,target:Target)
         -> (r:(K,Ghost<Option<NativeCleanup<K>>>))

@@ -11,9 +11,8 @@ Run `nix build` to build the generic `tool-wrapper` shim as a static musl
 executable on aarch64 or x86-64 Linux.
 
 Use `nix develop` for the Rust and verification toolchains and Git hooks, and
-`nix fmt` for formatting. Run verification separately from the build with
-`verification/check.sh verus` or `verification/check.sh kani` in the development shell.
-Nix can also build a result for each [out-of-band test](docs/verification.md#choice-of-verifier).
+`nix fmt` for formatting. The [verification commands](docs/verification.md#choice-of-verifier)
+run separately from the build.
 The [domain laws](docs/design.md#domain-laws) describe what callers can
 observe. The [verification inventory](docs/verification.md#work-status-and-next-steps)
 links each law to the code and records outstanding obligations.

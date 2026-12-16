@@ -1,9 +1,7 @@
 //! Refine the private Linux channel used by Rust's ordinary supervised fork.
 use crate::inheritance::HookTarget;
 use crate::inheritance::{DescriptorTable, Table, after_exec, retains};
-use crate::native_commit::{
-    self, Call, Observations, Reply, carries_slots, current_slots, unchanged_slots,
-};
+use crate::native_commit::{self, Call, Observations, Reply, current_slots, unchanged_slots};
 use crate::native_directory::descriptors;
 use crate::native_fcntl::Target;
 use crate::native_invocation::Running;
@@ -85,11 +83,6 @@ pub(super) proof fn project_event(history: Seq<(Call, Reply)>, step: (Call, Repl
     after.lemma_filter_map_take_succ(|observation:(Call, Reply)| event(observation), history.len() as int);
     assert(after.take(history.len() as int) =~= history);
     assert(after.take(after.len() as int) =~= after);
-}
-
-pub(super) closed spec fn append<I: Observations>(before: &I, after: &I, event: Event, reply: Reply) -> bool {
-    after.history() == before.history().push((Call::ForkChannel(event), reply))
-        && carries_slots(before,after)
 }
 
 pub(super) closed spec fn framed<I: Observations>(before: &I, after: &I, event: Event) -> bool {

@@ -1,6 +1,6 @@
 //! Dispatch the public file helpers through the shared native file laws.
 
-use crate::artifact_exact_write::pwrite::{self, Scoped};
+use crate::artifact_exact_write::pwrite::Scoped;
 use crate::inputs::RewriteError;
 use crate::read_budget::{ReadSource, RegularFiles};
 use crate::response_input::{
@@ -287,12 +287,6 @@ pub(super) fn descriptor_path<U:Utf8>(raw:i32) -> (path:Vec<u8>)
     let result = ascii_string::<U>(ascii_slot_path(raw_slot(raw)));
     let Ok(path) = result else { unreachable!() };
     path
-}
-
-fn descriptor_file<U:Utf8,K:pwrite::Kernel>(file:&Scoped<K>) -> (path:Vec<u8>)
-    ensures staged::names_slot(path@,file.slot()),
-{
-    descriptor_path::<U>(file.0.descriptor())
 }
 
 type Bytes = Seq<u8>;

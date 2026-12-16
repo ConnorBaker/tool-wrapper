@@ -15,8 +15,8 @@ selects the Rust targets that contain the bounded harnesses.
 
 | API | What to check |
 | --- | --- |
-| `Archive::open`, `visit_headers`, `MemberHeader::date` | [Magic read, physical header offsets and first error](../proof/archive_api.rs) |
-| `Archive::visit_thin_paths` | [Reader buffer](../proof/archive_thin_api.rs) and [ordered name borrows](../src/archive/thin.rs) |
+| `Archive::open`, `visit_headers`, `MemberHeader::date` | [Magic read, physical header offsets and first error](../src/archive/read.rs) and [bounded date-field borrow](../proof/kani_object.rs#L43) |
+| `Archive::visit_thin_paths` | [Reader buffer](../proof/archive_thin_api.rs), [ordered name borrows](../src/archive/thin.rs), and [public callback-prefix regression](../src/tests.rs#L583) |
 | `Artifact::file`, `FileArtifact`, `size` | [Descriptor admission and sampled length](../proof/native_artifact.rs) |
 | `Artifact::{read,write,rewrite}` | [Range, snapshot, editor and surviving bytes](../proof/native_artifact.rs) |
 | `is_elf` | [Four-byte prefix and short inputs](../proof/artifact_read.rs) |

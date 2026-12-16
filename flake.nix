@@ -161,7 +161,6 @@
                   ARCHIVER = "${pkgs.binutils-unwrapped}/bin/ar";
                   CLANG = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
                   nativeBuildInputs = [
-                    pkgs.binutils
                     pkgs.coreutils
                     pkgs.diffutils
                     pkgs.gawk

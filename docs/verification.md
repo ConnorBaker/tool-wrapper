@@ -341,7 +341,7 @@ support the library contract. They cover selected executions.
   [supported metadata](design.md#elf-sections). Each [64-byte row](../proof/elf_wire_tables.rs)
   keeps its position even on rejected inputs. Repeating row zero would
   make admission impossible and fails this proof. [Indexing](../proof/slice.rs)
-  keeps the original input or [cache](../proof/once/index.rs) allocation.
+  keeps the original input or [cache](../src/artifact/metadata_cache.rs) allocation.
   The [ELF adapter contracts](production-connections.md#elf-adapter-contracts)
   bind vacant initialization, retained slot lookup and insertion, and the native
   reborrow. [Kani](../proof/object_elf.rs) checks equal bytes at distinct offsets.
@@ -445,6 +445,26 @@ Rustix Linux backend assumed by the process and descriptor proofs. The
 [startup contract](io-model.md#startup) is assumed. The linked-image
 check attests to selected instructions and bindings. Other compiled Rust
 bodies rely on compiler correctness.
+
+### Proof consolidation
+
+- Express `Command::spawn` at the [launch boundary](../proof/native_pipes.rs)
+  as a child or error with its ownership and effect receipt. The parent
+  proof already consumes this contract. The [native traces](../verification/tests/process_lifecycle.py)
+  exercise the pinned implementation's private channel and reaping. The
+  [child model](../proof/launch_channel.rs) supplies an installation witness
+  for the response replay proof and a separate paired-channel theorem.
+  A smaller model needs to preserve those connections, including hook order,
+  descriptor effects, and the failure report.
+- Use pinned `object` calls under the [ELF contracts](production-connections.md#elf-adapter-contracts)
+  for row and table observations. The [wire equations](../proof/elf_wire_admission.rs)
+  remain the independent check of byte ranges, lengths, allocation identity,
+  and edit order. The [native adapter harnesses](../proof/object_elf.rs)
+  exercise that connection within their bounds.
+- Share the production transitions for [response traversal](../src/response.rs)
+  and [publication](../src/output.rs). Derive the report and trace from the
+  same history so the proofs can check ownership, first failure, and partial
+  effects without reconstructing them in separate adapter models.
 
 ### Obligations by owner
 
@@ -553,8 +573,8 @@ comparison covers the tested inputs and versions.
 ## Choice of verifier
 
 - **[Verus](../proof/lib.rs)** checks shared production Rust and composes
-  domain laws under the adapter contracts. The [verification command](../verification/check.sh)
-  runs with `--no-cheating`. Its counts refer to functions and lemmas.
+  domain laws under the adapter contracts. The gate invokes Verus directly
+  with `--no-cheating`. Its counts refer to functions and lemmas.
 
 - **Kani** checks Rust within each harness’s input and loop bounds,
   using the specified stubs. The [result check](../verification/kani-results.jq)
@@ -566,17 +586,24 @@ comparison covers the tested inputs and versions.
   inspect compiler output and the release image, and exercise actual Linux
   calls. A passing run establishes those cases only.
 
-The default `nix develop` puts `verus` and `kani` on PATH and supplies
-the pinned inputs. These commands run the repository suites and accept an
-optional output directory for their reports.
+The default `nix develop` supplies the pinned tools, including `cargo kani`.
+Ordinary Rust tests use Cargo. The package process gate supplies the shipped
+shim, its pre-strip symbol image, GNU and musl probes and the external utilities.
+Its Python fixtures drive child processes, terminal sessions and injected
+Linux syscall failures. The installer fixture exercises the actual Bash hook.
 
 ```bash
-verification/check.sh verus
-verification/check.sh kani
+verus --crate-type lib --edition 2024 --no-cheating proof/lib.rs
+verification/check-kani.sh
 ```
 
-Nix exposes the same commands and the Rust and process suites as
-`tool-wrapper.passthru.tests`. Request them separately from the release build.
+`cargo kani --lib --features publish -Z stubbing --cbmc-args --unwindset memcmp.0:9`
+runs the library harnesses. The [full Kani runner](../verification/check-kani.sh)
+also links the ABI models separately and checks every reported cover.
+It accepts an optional report directory.
+
+Nix exposes the full suites as `tool-wrapper.passthru.tests`. Request them
+separately from the release build.
 Formatting and pre-commit checks remain available through `nix flake check`.
 
 ```bash

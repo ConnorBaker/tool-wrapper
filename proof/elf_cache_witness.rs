@@ -1,11 +1,9 @@
-//! A permission witness for the cache slot contract.
+//! A Verus permission witness for ELF metadata cache slots.
 //!
-//! A native OnceCell starts vacant, borrows its retained block, and installs
-//! into a vacant slot exactly once. The cache depends only on that interface.
+//! Tracks authority to fill a vacant slot and retain the allocation used by
+//! subsequent borrows. Production instantiates the slot contract with OnceCell.
 
-use super::{
-    CacheState, CacheView, Placement, SLOTS, Slice, Slot, bound, bytes_at, covers, needs_load, owns,
-};
+use super::{CacheState, CacheView, SLOTS, Slice, Slot, owns};
 use crate::{
     file_bytes::located,
     slice::{MemoryViews, VecViews},
@@ -166,67 +164,6 @@ pub(crate) fn empty<C:VecViews>(Ghost(image): Ghost<Seq<u8>>)
         caps,
     };
     (slots,Tracked(cache))
-}
-
-fn from_fresh<C:VecViews>(image:&[u8], at:u64, input:Vec<u8>, next:u64, later:Vec<u8>, relative:u64, n:u64)
-    requires input.len() > 0, later.len() > 0, n > 0,
-        located(image@,at as int,input@), relative + n <= input.len(),
-        at + input.len() <= next, located(image@,next as int,later@),
-{
-    let (slots,mut state) = empty::<C>(Ghost(image@));
-    let ghost original = input;
-    let ghost expected_base = C::allocation(&input);
-    let len = input.len() as u64;
-    let mut pending = None;
-    let mut io = ();
-
-    let load = |_:&mut (),p:u64,count:u64| -> (r:Result<Vec<u8>,()>)
-        requires p == at, count == len,
-        ensures r == Ok(original),
-    { Ok(input) };
-    let first = bytes_at(image.len() as u64,at,len,&slots,&mut pending,&mut io,load,&mut state).unwrap();
-    assert(state@@.blocks =~= seq![(at,original)]);
-    assert(crate::metadata_cache::displaced(first.pointer(),expected_base,0));
-
-    let ghost second_input = later;
-    let next_len = later.len() as u64;
-    let load_next = |_:&mut (),p:u64,count:u64| -> (r:Result<Vec<u8>,()>)
-        requires p == next, count == next_len,
-        ensures r == Ok(second_input),
-    { Ok(later) };
-    let second = bytes_at(image.len() as u64,next,next_len,&slots,&mut pending,&mut io,load_next,&mut state).unwrap();
-    assert(crate::metadata_cache::displaced(second.pointer(),C::allocation(&second_input),0));
-    assert(state@@.blocks =~= seq![(at,original),(next,second_input)]);
-    assert(state@@.keys() =~= seq![(at,len),(next,next_len)]);
-    assert(covers(state@@.keys()[0],(at+relative) as u64,n));
-    assert(!needs_load(state@@,SLOTS as nat,(at+relative) as u64,n));
-    let forbidden = |_:&mut (),_:u64,_:u64| -> (r:Result<Vec<u8>,()>)
-        requires false, ensures false,
-    { unreachable!() };
-    let hit = bytes_at(image.len() as u64,at+relative,n,&slots,&mut pending,&mut io,forbidden,&mut state).unwrap();
-    assert(state@@.blocks =~= seq![(at,original),(next,second_input)]);
-    assert(crate::metadata_cache::displaced(hit.pointer(),expected_base,relative as int));
-    assert(crate::metadata_cache::displaced(first.pointer(),expected_base,0));
-}
-
-proof fn foreign_cell(tracked fresh:&mut CacheState, tracked live:&CacheState, i:int,j:int)
-    requires old(fresh)@.blocks.len() == 0, 0 <= i < old(fresh)@.owner.len(), 0 <= j < live@.owner.len(),
-    ensures *final(fresh) == *old(fresh), final(fresh)@.owner[i] != live@.owner[j],
-{
-    use_type_invariant(&*fresh);
-    use_type_invariant(live);
-    assert(live.caps[j].permission().id() == live@.owner[j] && live.caps.dom().contains(j));
-    assert(fresh.caps[i].permission().id() == fresh@.owner[i] && fresh.caps.dom().contains(i));
-    let ghost original = fresh.caps;
-    let tracked mut detached = empty_state(fresh@.image);
-    vstd::modes::tracked_swap(fresh,&mut detached);
-    let tracked CacheState { inner, mut caps } = detached;
-    let tracked cap = caps.tracked_remove(i);
-    let tracked mut perm = match cap { State::Vacant(p) => p, State::Retained(_) => proof_from_false() };
-    perm.is_exclusive(live.caps.tracked_borrow(j).borrow());
-    caps.tracked_insert(i,State::Vacant(perm));
-    assert(caps =~= original);
-    *fresh = CacheState { inner, caps };
 }
 
 }

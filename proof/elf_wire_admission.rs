@@ -1159,11 +1159,11 @@ fn edit_elf_sections_with_versions<V:for<'a> Views<'a>,
     requires sections::accepts_visits(old(output).update),
         old(output).admitted(), old(output).entry@ == (None,None),
         old(output).visits().len() == 0, old(output).payload() is Ready,
-    ensures finished::<cache::once::Indexed<A::Placement>,V,K,A,F,B,_>(old(output),final(output),name@,accept_additional_version,r),
+    ensures finished::<cache::witness::Indexed<A::Placement>,V,K,A,F,B,_>(old(output),final(output),name@,accept_additional_version,r),
 {
     sections::edit_admitted!(output, |editor| {
-        let (slots, cache) = cache::once::empty::<A::Placement>(verus_exec_expr!(Ghost(editor.image())));
-        prepare_artifact::<cache::once::Indexed<A::Placement>,V,K,A,F,B,P>(
+        let (slots, cache) = cache::witness::empty::<A::Placement>(verus_exec_expr!(Ghost(editor.image())));
+        prepare_artifact::<cache::witness::Indexed<A::Placement>,V,K,A,F,B,P>(
             editor,name,accept_additional_version,&slots,cache,
         )
     })
@@ -1186,7 +1186,7 @@ fn edit_elf_sections<V:for<'a> Views<'a>,
     requires sections::accepts_visits(old(output).update),
         old(output).admitted(), old(output).entry@ == (None,None),
         old(output).visits().len() == 0, old(output).payload() is Ready,
-    ensures finished::<cache::once::Indexed<A::Placement>,V,K,A,F,B,_>(old(output),final(output),name@,RejectVersions,r),
+    ensures finished::<cache::witness::Indexed<A::Placement>,V,K,A,F,B,_>(old(output),final(output),name@,RejectVersions,r),
 {
     edit_elf_sections_with_versions::<V,K,A,F,B,RejectVersions>(output,name,RejectVersions)
 }

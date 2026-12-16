@@ -65,7 +65,7 @@ remaining assumptions.
 | Build | Connection to the proof or check |
 | --- | --- |
 | Base, `wrapper`, and `publish` library configurations | [Cargo features](../Cargo.toml) select the library modules. The flake's [Rust gate](../flake.nix) tests the base and all-feature configurations and lints all three. |
-| Verus proof crate | [The Verus runner](../verification/check.sh) checks [the proof crate](../proof/lib.rs) with `--no-cheating`. The crate imports the production Rust directly. |
+| Verus proof crate | The [Verus gate](../nix/verification.nix) invokes Verus directly on [the proof crate](../proof/lib.rs) with `--no-cheating`. The crate imports the production Rust directly. |
 | Rust and dependencies | The [Cargo](../Cargo.lock) and [Nix](../flake.lock) pins select the tested libraries and toolchains. The model uses their named APIs under the repository's production features and ABI contracts. |
 | Rustix syscall backend | [The builds](../flake.nix) check Cargo's Rustix configuration for the static shim, the native process fixtures and the library gate. These builds select `linux_raw`, the backend used by the descriptor and process proofs. |
 | Kani harnesses | [The Kani runner](../verification/check-kani.sh) selects the standalone harnesses, the `publish` library and the wrapper ABI harnesses. Harnesses and covers live in Rust. The [report check](../verification/kani-results.jq) requires each reported cover to be satisfied. |
@@ -80,9 +80,10 @@ remaining assumptions.
   vacant slot. The shared borrow remains valid across visits to other slots.
   `Cell::take` and `Cell::set` move the pending error through a returning,
   non-reentrant read. The [shared cache driver](../src/artifact/metadata_cache.rs)
-  and [permission witness](../proof/once/index.rs) establish the prefix and
-  first-containing-block laws. The [native cache harnesses](../proof/object_elf.rs)
-  exercise cold initialization, allocation identity and preservation of errno.
+  establishes the prefix and first-containing-block laws. Its [Verus witness](../proof/elf_cache_witness.rs)
+  supplies vacant slot permissions and preserves installed borrows. The
+  [native cache harnesses](../proof/object_elf.rs) exercise cold initialization,
+  allocation identity and preservation of errno with the standard library adapter.
 - `Vec::as_slice` borrows the owner's bytes. A valid shared range of those bytes
   or the input image preserves lifetime and allocation provenance. Its start is
   displaced by the requested offset, including for an empty range. Verus proves
