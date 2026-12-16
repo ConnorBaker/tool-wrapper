@@ -264,6 +264,17 @@ pub(super) fn tables<'a>(
 
 impl elf::ObjectRow for SectionHeader64<LittleEndian> {
     fn read<'a>(&self, names: &'a [u8]) -> Result<Option<elf::Row<'a>>, ()> {
-        elf::read_row!(self, names)
+        elf::read_row!(
+            names,
+            self.sh_type(LittleEndian) == abi::SHT_NULL,
+            self.sh_name(LittleEndian),
+            self.name(
+                LittleEndian,
+                StringTable::lazy(names, 0, names.len() as u64)
+            )
+            .map_err(|_| ()),
+            self.file_range(LittleEndian),
+            self.sh_flags(LittleEndian).contains(abi::SHF_COMPRESSED),
+        )
     }
 }

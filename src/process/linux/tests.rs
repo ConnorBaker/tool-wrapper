@@ -1,6 +1,117 @@
 use super::*;
 use crate::process::ChildCleanup;
+use std::cell::Cell;
 use std::os::unix::process::ExitStatusExt;
+use std::panic::{catch_unwind, panic_any};
+
+thread_local! {
+    static UNWIND_AFTER_PROTECT: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SignalState {
+    blocked: Vec<i32>,
+    child_handler: libc::sighandler_t,
+    child_flags: libc::c_int,
+    child_mask: Vec<i32>,
+}
+
+fn signal_state() -> io::Result<SignalState> {
+    fn members(set: &libc::sigset_t) -> Vec<i32> {
+        (1..=libc::SIGRTMAX())
+            // SAFETY: the set is initialized and the signal number is in range.
+            .filter(|&signal| unsafe { libc::sigismember(set, signal) } == 1)
+            .collect()
+    }
+
+    // SAFETY: null new-state pointers request observations only. The output
+    // pointers refer to disjoint writable storage.
+    unsafe {
+        let mut mask = std::mem::zeroed();
+        let mut child: libc::sigaction = std::mem::zeroed();
+        check(libc::sigprocmask(
+            libc::SIG_SETMASK,
+            std::ptr::null(),
+            &raw mut mask,
+        ))?;
+        check(libc::sigaction(SIGCHLD, std::ptr::null(), &raw mut child))?;
+        Ok(SignalState {
+            blocked: members(&mask),
+            child_handler: child.sa_sigaction,
+            child_flags: child.sa_flags,
+            child_mask: members(&child.sa_mask),
+        })
+    }
+}
+
+pub(super) fn unwind_after_protect() {
+    if UNWIND_AFTER_PROTECT.replace(false) {
+        panic_any(signal_state().unwrap());
+    }
+}
+
+#[test]
+fn armed_supervision_restores_signals_on_unwind() -> io::Result<()> {
+    const ISOLATED: &str = "TOOL_WRAPPER_TEST_ARMED_SUPERVISION_UNWIND";
+    const OBSERVED: &str = "observed restored signal state after unwind";
+    if std::env::var_os(ISOLATED).is_none() {
+        // SIGCHLD disposition is process-wide. Keep other tests outside it.
+        let output = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "process::linux::tests::armed_supervision_restores_signals_on_unwind",
+                "--nocapture",
+            ])
+            .env(ISOLATED, "1")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(OBSERVED));
+        return Ok(());
+    }
+
+    // SAFETY: this isolated process has no child of its own. The sets and
+    // action are initialized, and both signals are valid Linux signal numbers.
+    unsafe {
+        let mut mask = std::mem::zeroed();
+        check(libc::sigemptyset(&raw mut mask))?;
+        check(libc::sigaddset(&raw mut mask, libc::SIGALRM))?;
+        check(libc::sigprocmask(
+            libc::SIG_SETMASK,
+            &raw const mask,
+            std::ptr::null_mut(),
+        ))?;
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_IGN;
+        action.sa_flags = libc::SA_NOCLDWAIT;
+        check(libc::sigemptyset(&raw mut action.sa_mask))?;
+        check(libc::sigaddset(&raw mut action.sa_mask, libc::SIGUSR2))?;
+        check(libc::sigaction(
+            SIGCHLD,
+            &raw const action,
+            std::ptr::null_mut(),
+        ))?;
+    }
+    let original = signal_state()?;
+    assert_eq!(original.blocked, [libc::SIGALRM]);
+    assert_eq!(original.child_handler, libc::SIG_IGN);
+    assert_eq!(original.child_mask, [libc::SIGUSR2]);
+    assert_ne!(original.child_flags & libc::SA_NOCLDWAIT, 0);
+
+    UNWIND_AFTER_PROTECT.set(true);
+    let panic = catch_unwind(|| supervise(&mut Command::new("/unused"), None)).unwrap_err();
+    let armed = panic
+        .downcast::<SignalState>()
+        .expect("panic at the armed guard");
+    let mut expected_blocked = Vec::from(wake::WATCHED.members());
+    expected_blocked.push(libc::SIGALRM);
+    expected_blocked.sort_unstable();
+    assert_eq!(armed.blocked, expected_blocked);
+    assert_eq!(armed.child_handler, libc::SIG_DFL);
+    assert_eq!(armed.child_flags & libc::SA_NOCLDWAIT, 0);
+    assert_eq!(signal_state()?, original);
+    println!("{OBSERVED}");
+    Ok(())
+}
 
 #[test]
 fn fatal_supervision_error_reaps_only_the_owned_child() -> io::Result<()> {

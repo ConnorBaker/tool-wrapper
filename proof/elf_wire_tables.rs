@@ -2,8 +2,8 @@
 
 use crate::{
     elf::{Headers, TableValues},
-    elf_typed_reads::{self, Borrow, Positioned, byte_reply},
-    elf_wire_rows::{self, LittleEndian, WireRow, native_value, wire_value},
+    elf_wire_admission::HeaderRead,
+    elf_wire_rows::{self, RowRead, WireRow, wire_value},
     file_bytes::located,
     metadata_cache::{Slice, history::ReadFailure},
     slice::MemoryViews,
@@ -13,29 +13,6 @@ use crate::{
 };
 use vstd::bytes::{spec_u32_from_le_bytes, spec_u64_from_le_bytes};
 use vstd::prelude::*;
-
-macro_rules! section_zero {
-    ($get:ident, $bytes:expr) => {
-        Zero {
-            sh_size: $get!($bytes, sh_size, 32, u64),
-            sh_link: $get!($bytes, sh_link, 40, u32),
-            sh_info: $get!($bytes, sh_info, 44, u32),
-        }
-    };
-}
-
-macro_rules! section_slice {
-    ($reader:ty, $result:expr) => {
-        match $result {
-            Ok(None) => {
-                let empty: &[WireRow] = &[];
-                Ok(empty)
-            }
-            Ok(Some(view)) => Ok(section_rows::<<$reader as Slices>::View>(view)),
-            Err(error) => Err(error),
-        }
-    };
-}
 
 verus! {
 
@@ -52,8 +29,6 @@ pub(super) struct Header {
 
 #[derive(Clone, Copy)]
 pub(super) struct Zero { pub(super) sh_size: u64, pub(super) sh_link: u32, pub(super) sh_info: u32 }
-
-const SECTION_WIDTH: usize = 64;
 
 /// Errors observable at the editor boundary. Object's private diagnostics
 /// are discarded by the native cache adapter, while positioned failures keep their cause.
@@ -81,14 +56,47 @@ pub(super) open spec fn available<R: ImageData>(data: R, at: u64, len: u64) -> b
     at + len <= data.size()
 }
 
-pub(super) open spec fn zero(image: Seq<u8>, offset: u64) -> Zero {
-    let row = image.subrange(offset as int, offset + 64);
-    section_zero!(wire_value, row)
+pub(super) closed spec fn zero_fields(row:Seq<u8>) -> Zero {
+    Zero {
+        sh_size: wire_value!(row,32,u64),
+        sh_link: wire_value!(row,40,u32),
+        sh_info: wire_value!(row,44,u32),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum NumberField { Sections, Names, Programs }
+
+pub(super) enum Number { Direct(u32), SectionZero(u64) }
+
+pub(super) closed spec fn extended_value(field:NumberField, zero:Zero) -> Option<u32> {
+    match field {
+        NumberField::Sections => if zero.sh_size <= u32::MAX { Some(zero.sh_size as u32) } else { None },
+        NumberField::Names => Some(zero.sh_link),
+        NumberField::Programs => Some(zero.sh_info),
+    }
+}
+
+pub(super) closed spec fn numbering(header:Header, field:NumberField) -> Result<Number,Error> {
+    let direct = match field {
+        NumberField::Sections => if header.e_shnum != 0 || header.e_shoff == 0 { Some(header.e_shnum as u32) } else { None },
+        NumberField::Names => if 0 < header.e_shstrndx < 0xff00 { Some(header.e_shstrndx as u32) } else { None },
+        NumberField::Programs => if header.e_phnum != 0xffff { Some(header.e_phnum as u32) } else { None },
+    };
+    let extended = match field {
+        NumberField::Sections => header.e_shnum == 0,
+        NumberField::Names => header.e_shstrndx == 0xffff,
+        NumberField::Programs => header.e_phnum == 0xffff,
+    };
+    if let Some(value) = direct { Ok(Number::Direct(value)) }
+    else if extended && header.e_shoff != 0 && header.e_shentsize == 64 {
+        Ok(Number::SectionZero(header.e_shoff))
+    } else { Err(Error::Malformed) }
 }
 
 // Partition the table independently of how it was read.
-closed spec fn rows(bytes:Seq<u8>, count:usize) -> Seq<WireRow> {
-    Seq::new(count as nat, |i:int| WireRow(choose|a:[u8;64]| a@ == elf_wire_rows::row_at(bytes,0,i)))
+closed spec fn rows<C>(bytes:Seq<u8>, count:usize) -> Seq<WireRow<C>> {
+    Seq::new(count as nat, |i:int| WireRow(choose|a:[u8;64]| a@ == elf_wire_rows::row_at(bytes,0,i), std::marker::PhantomData))
 }
 
 // Every byte string of the row width has a fixed-size representation.
@@ -108,46 +116,61 @@ proof fn array(bytes:Seq<u8>) -> (a:[u8;64])
     a
 }
 
-pub(super) closed spec fn contiguous(bytes:Seq<u8>, count:usize, table:Seq<WireRow>) -> bool {
+pub(super) closed spec fn contiguous<C>(bytes:Seq<u8>, count:usize, table:Seq<WireRow<C>>) -> bool {
     &&& table.len() == count
     &&& forall|i:int| 0 <= i < count ==>
         (#[trigger] table[i]).0@ == bytes.subrange(64*i,64*(i+1))
 }
 
 // This holds before admission, even for a table that can never be accepted.
-proof fn partition(bytes:Seq<u8>, count:usize)
+proof fn partition<C>(bytes:Seq<u8>, count:usize)
     requires bytes.len() == 64 * count,
-    ensures contiguous(bytes,count,rows(bytes,count)),
+    ensures contiguous(bytes,count,rows::<C>(bytes,count)),
 {
     assert forall|i:int| 0 <= i < count implies
-        (#[trigger] rows(bytes,count)[i]).0@ == bytes.subrange(64*i,64*(i+1)) by {
+        (#[trigger] rows::<C>(bytes,count)[i]).0@ == bytes.subrange(64*i,64*(i+1)) by {
         let raw = elf_wire_rows::row_at(bytes,0,i);
         let word = array(raw);
         assert(word@ == raw);
     }
 }
 
-pub(super) trait Views<'a>: MemoryViews<'a> {
+pub(super) trait Views<'a>: MemoryViews<'a> + HeaderRead + RowRead + Sized {
+    // The pinned count methods either return directly or request section zero.
+    fn numbering(header:Header, field:NumberField) -> (r:Result<Number,Error>)
+        ensures r == numbering(header,field);
+    fn extended(field:NumberField, bytes:&[u8]) -> (r:Result<u32,Error>)
+        requires bytes.len() == 64,
+        ensures r == structural(extended_value(field,zero_fields(bytes@)));
+
+
+    fn section_bytes(header:Header, count:u32) -> (r:Result<Option<u64>,Error>)
+        ensures r == section_bytes(header,count);
+
     // The native POD cast preserves the contiguous initialized bytes.
-    fn cast_rows(table: Borrow<'a,64>) -> (r: &'a [WireRow])
-        requires table.bytes@.len() == 64 * table.count,
-        ensures contiguous(table.bytes@,table.count,r@);
+    fn cast_rows(bytes:Slice<'a>, count:usize) -> (r:&'a [WireRow<Self>])
+        requires bytes@.len() == 64 * count,
+        ensures contiguous(bytes@,count,r@);
 }
 
-fn section_rows<'a,V:Views<'a>>(table:Borrow<'a,64>) -> (r:&'a [WireRow])
-    requires table.bytes@.len() == 64 * table.count,
-    ensures r@ == rows(table.bytes@,table.count),
+fn section_rows<'a,V:Views<'a>>(bytes:Slice<'a>, count:usize) -> (r:&'a [WireRow<V>])
+    requires bytes@.len() == 64 * count,
+    ensures r@ == rows::<V>(bytes@,count),
 {
-    let slice = V::cast_rows(table);
+    let slice = V::cast_rows(bytes,count);
     proof {
-        let expected = rows(table.bytes@,table.count);
-        partition(table.bytes@,table.count);
-        assert forall|i:int| 0 <= i < table.count implies #[trigger] slice@[i] == expected[i] by {
+        let expected = rows::<V>(bytes@,count);
+        partition::<V>(bytes@,count);
+        assert forall|i:int| 0 <= i < count implies #[trigger] slice@[i] == expected[i] by {
             assert(slice@[i].0 =~= expected[i].0);
         }
         assert(slice@ =~= expected);
     }
     slice
+}
+
+pub(super) open spec fn byte_reply<R:ImageData>(data:R, at:u64, len:u64) -> Result<Seq<u8>,Error> {
+    if available(data,at,len) { Ok(data.image().subrange(at as int,at+len)) } else { Err(Error::Malformed) }
 }
 
 pub(super) trait Slices<'a>: ImageData {
@@ -160,8 +183,8 @@ pub(super) trait Slices<'a>: ImageData {
         requires self.ready(old(state)), old(state).terminal() is None,
         ensures self.ready(final(state)),
             final(state).calls() == old(state).calls().push((at,len)),
-            elf_typed_reads::single(byte_reply(self,at,len), (at,len),
-                map_ok(r, |bytes:Slice| bytes@), final(state)),
+            table_driver::refines((byte_reply(self,at,len),seq![(at,len)]),
+                map_ok(r, |bytes:Slice| bytes@),seq![(at,len)],final(state).terminal(),|e| read_failure(e)),
             final(state).terminal() is Some ==> len > 0 && available(self,at,len),
             r matches Ok(bytes) ==> self.image().len() <= u64::MAX &&
                 bytes@.len() == len && located(self.image(), at as int, bytes@)
@@ -171,10 +194,6 @@ pub(super) trait Slices<'a>: ImageData {
 
 spec fn maybe(key: Option<Request>) -> Seq<Request> {
     match key { Some(q) => seq![q], None => Seq::empty() }
-}
-
-spec fn on(enabled: bool, at: u64, len: u64) -> Seq<Request> {
-    if enabled { seq![(at, len)] } else { Seq::empty() }
 }
 
 broadcast proof fn append_assoc(a: Seq<Request>, b: Seq<Request>, c: Seq<Request>)
@@ -207,184 +226,77 @@ spec fn finished<'a,R: Slices<'a>,T>(
         before, after, |e| read_failure(e))
 }
 
-trait TypedSlices<'a>: Slices<'a> {
-    fn read_at(&self, at: u64, state: &mut Self::State) -> (r: Result<Zero, Error>)
-        requires old(state).terminal() is None, Slices::ready(*self,old(state)),
-        ensures finished(self, if available(*self, at, 64) { Some(zero(ImageData::image(*self), at)) } else { None },
-            r, seq![(at,64u64)], old(state), final(state)),
-    {
-        broadcast use append_one;
-        let reader = Positioned::<Self,64>(*self);
-        let view = reader.read_at(at, state)?;
-        proof { assert(view.bytes@.len() == 64); }
-        Ok(section_zero!(native_value, view.bytes.bytes()))
-    }
-
-    fn read_slice_at<const WIDTH: usize>(&self, at: u64, count: usize, state: &mut Self::State)
-        -> (r: Result<Option<Borrow<'a, WIDTH>>, Error>)
-        requires old(state).terminal() is None, Slices::ready(*self,old(state)),
-            count * WIDTH <= u64::MAX,
-        ensures finished(self, if count * WIDTH <= usize::MAX && available(*self, at, (count * WIDTH) as u64)
-            { Some(Some(count)) } else { None },
-            map_ok(r, |w| count_of(w)), on(count * WIDTH <= usize::MAX, at, (count * WIDTH) as u64), old(state), final(state)),
-            r matches Ok(Some(w)) ==> w.count == count && w.bytes@.len() == count * WIDTH &&
-                located(ImageData::image(*self),at as int,w.bytes@) &&
-                self.borrowed(final(state),at,(count * WIDTH) as u64,w.bytes.pointer()),
-    {
-        broadcast use append_empty, append_one;
-        let reader = Positioned::<Self,WIDTH>(*self);
-        Ok(Some(reader.read_slice_at(at, count, state)?))
-    }
-
-}
-
-impl<'a,R: Slices<'a>> TypedSlices<'a> for R {}
-
 impl Header {
-    spec fn first<R: ImageData>(self, data: R) -> Option<Option<Zero>> {
-        if self.e_shoff == 0 { Some(None) }
-        else if self.e_shentsize == 64 && available(data, self.e_shoff, 64) {
-            Some(Some(zero(data.image(), self.e_shoff)))
-        } else { None }
-    }
-
-    spec fn program_count<R: ImageData>(self, data: R) -> Option<u32> {
-        if self.e_phnum == 0xffff {
-            match self.first(data) { Some(Some(row)) => Some(row.sh_info), _ => None }
-        } else { Some(self.e_phnum as u32) }
-    }
-
-    spec fn section_count<R: ImageData>(self, data: R) -> Option<u32> {
-        if self.e_shnum != 0 || self.e_shoff == 0 { Some(self.e_shnum as u32) }
-        else { match self.first(data) {
-            Some(Some(row)) if row.sh_size <= u32::MAX => Some(row.sh_size as u32),
-            _ => None,
-        } }
-    }
-
-    spec fn name_index<R: ImageData>(self, data: R) -> Option<u32> {
-        match self.e_shstrndx {
-            1..=0xfeff => Some(self.e_shstrndx as u32),
-            0xffff => match self.first(data) { Some(Some(row)) => Some(row.sh_link), _ => None },
-            _ => None,
+    spec fn number<R:ImageData>(self, data:R, field:NumberField) -> (Option<u32>,Seq<Request>) {
+        match numbering(self,field) {
+            Ok(Number::Direct(value)) => (Some(value),Seq::empty()),
+            Ok(Number::SectionZero(at)) => (
+                if available(data,at,64) { extended_value(field,zero_fields(data.image().subrange(at as int,at+64))) }
+                else { None },
+                seq![(at,64u64)]
+            ),
+            Err(_) => (None,Seq::empty()),
         }
     }
 
-    spec fn zero_read(self, extended: bool) -> Seq<Request> {
-        on(extended && self.e_shoff != 0 && self.e_shentsize == 64, self.e_shoff, 64)
-    }
+    spec fn section_count<R:ImageData>(self, data:R) -> Option<u32> { self.number(data,NumberField::Sections).0 }
+    spec fn name_index<R:ImageData>(self, data:R) -> Option<u32> { self.number(data,NumberField::Names).0 }
+    spec fn program_count<R:ImageData>(self, data:R) -> Option<u32> { self.number(data,NumberField::Programs).0 }
 
     spec fn section_table<R:ImageData>(self, data:R) -> (Option<Option<usize>>,Seq<Request>) {
-        table::<R,SECTION_WIDTH>(data,self.e_shoff,self.section_count(data),self.e_shentsize,self.zero_read(self.e_shnum == 0))
-    }
-
-    fn section_0<'a, R: Slices<'a>>(&self, data: &R, state: &mut R::State)
-        -> (r: Result<Option<Zero>, Error>)
-        requires old(state).terminal() is None, Slices::ready(*data,old(state)),
-        ensures finished(data, self.first(*data), r, self.zero_read(true), old(state), final(state)),
-    {
-        broadcast use append_empty;
-        if self.e_shoff == 0 {
-            return Ok(None);
-        }
-        if usize::from(self.e_shentsize) != SECTION_WIDTH {
-            return Err(Error::Malformed);
-        }
-        Ok(Some(data.read_at(self.e_shoff, state)?))
-    }
-
-    fn phnum<'a, R: Slices<'a>>(&self, data: &R, state: &mut R::State)
-        -> (r: Result<u32, Error>)
-        requires old(state).terminal() is None, Slices::ready(*data,old(state)),
-        ensures finished(data, self.program_count(*data), r, self.zero_read(self.e_phnum == 0xffff),
-            old(state), final(state)),
-    {
-        broadcast use append_empty;
-        if self.e_phnum != u16::MAX {
-            return Ok(u32::from(self.e_phnum));
-        }
-        let first = self.section_0(data, state)?.ok_or(Error::Malformed)?;
-        Ok(first.sh_info)
-    }
-
-    fn shnum<'a, R: Slices<'a>>(&self, data: &R, state: &mut R::State)
-        -> (r: Result<u32, Error>)
-        requires old(state).terminal() is None, Slices::ready(*data,old(state)),
-        ensures finished(data, self.section_count(*data), r, self.zero_read(self.e_shnum == 0),
-            old(state), final(state)),
-    {
-        broadcast use append_empty;
-        if self.e_shnum != 0 {
-            return Ok(u32::from(self.e_shnum));
-        }
-        match self.section_0(data, state)? {
-            Some(first) if first.sh_size <= u64::from(u32::MAX) => Ok(first.sh_size as u32),
-            Some(_) => Err(Error::Malformed),
-            None => Ok(0),
-        }
-    }
-
-    fn shstrndx<'a, R: Slices<'a>>(&self, data: &R, state: &mut R::State)
-        -> (r: Result<u32, Error>)
-        requires old(state).terminal() is None, Slices::ready(*data,old(state)),
-        ensures finished(data, self.name_index(*data), r, self.zero_read(self.e_shstrndx == 0xffff),
-            old(state), final(state)),
-    {
-        broadcast use append_empty;
-        match self.e_shstrndx {
-            1..=0xfeff => Ok(u32::from(self.e_shstrndx)),
-            u16::MAX => {
-                let first = self.section_0(data, state)?.ok_or(Error::Malformed)?;
-                Ok(first.sh_link)
+        let (count,prefix) = self.number(data,NumberField::Sections);
+        match count {
+            Some(n) => match section_bytes(self,n) {
+                Ok(None) => (Some(None),prefix),
+                Ok(Some(len)) => (
+                    if available(data,self.e_shoff,len) { Some(Some(n as usize)) } else { None },
+                    prefix.push((self.e_shoff,len))
+                ),
+                Err(_) => (None,prefix),
             },
-            _ => Err(Error::Malformed),
+            None => (None,prefix),
         }
     }
 
-    fn section_headers<'a, R: Slices<'a>>(&self, data: &R, state: &mut R::State)
-        -> (r: Result<Option<Borrow<'a, 64>>, Error>)
-        requires old(state).terminal() is None, Slices::ready(*data,old(state)),
-        ensures finished(data,self.section_table(*data).0,map_ok(r, |w| count_of(w)),self.section_table(*data).1,old(state),final(state)),
-            r matches Ok(Some(w)) ==> w.bytes@.len() == 64 * w.count &&
-                located(ImageData::image(*data),self.e_shoff as int,w.bytes@) &&
-                data.borrowed(final(state),self.e_shoff,(64*w.count) as u64,w.bytes.pointer()),
+    fn count<'a,R:Slices<'a>>(&self, data:&R, field:NumberField, state:&mut R::State)
+        -> (r:Result<u32,Error>)
+        requires old(state).terminal() is None, data.ready(old(state)),
+        ensures finished(data,self.number(*data,field).0,r,self.number(*data,field).1,old(state),final(state)),
     {
-        broadcast use append_assoc, append_empty;
-        if self.e_shoff == 0 {
-            return Ok(None);
+        broadcast use append_empty, append_one;
+        match R::View::numbering(*self,field)? {
+            Number::Direct(value) => Ok(value),
+            Number::SectionZero(at) => {
+                let bytes = data.read_bytes_at(at,64,state)?;
+                R::View::extended(field,bytes.bytes())
+            },
         }
-        let count = self.shnum(data, state)?;
-        if count == 0 {
-            return Ok(None);
-        }
-        if usize::from(self.e_shentsize) != SECTION_WIDTH {
-            return Err(Error::Malformed);
-        }
-        data.read_slice_at(self.e_shoff, count as usize, state)
+    }
+
+    fn section_headers<'a,R:Slices<'a>>(&self, data:&R, state:&mut R::State)
+        -> (r:Result<Option<(Slice<'a>,usize)>,Error>)
+        requires old(state).terminal() is None, data.ready(old(state)),
+        ensures finished(data,self.section_table(*data).0,map_ok(r, |w:Option<(Slice,usize)>| match w { Some((_,count)) => Some(count), None => None }),
+            self.section_table(*data).1,old(state),final(state)),
+            r matches Ok(Some((bytes,count))) ==> bytes@.len() == 64 * count &&
+                located(data.image(),self.e_shoff as int,bytes@) &&
+                data.borrowed(final(state),self.e_shoff,(64*count) as u64,bytes.pointer()),
+    {
+        broadcast use append_assoc, append_empty, append_one;
+        let count = self.count(data,NumberField::Sections,state)?;
+        let Some(len) = R::View::section_bytes(*self,count)? else { return Ok(None); };
+        let bytes = data.read_bytes_at(self.e_shoff,len,state)?;
+        Ok(Some((bytes,count as usize)))
     }
 }
 
-spec fn count_of<const WIDTH:usize>(borrowed: Option<Borrow<'_,WIDTH>>) -> Option<usize> {
-    match borrowed { Some(w) => Some(w.count), None => None }
-}
-
-// An absent table issues nothing. Otherwise resolve its count first, then
-// request the nonempty table at the validated wire stride and byte length.
-spec fn table<R:ImageData,const WIDTH:usize>(data:R, at:u64, count:Option<u32>, stride:u16, prefix:Seq<Request>)
-    -> (Option<Option<usize>>,Seq<Request>)
-{
-    if at == 0 { (Some(None),Seq::empty()) }
-    else { match count {
-        Some(0) => (Some(None),prefix),
-        Some(n) if stride == WIDTH && n * WIDTH <= usize::MAX && n * WIDTH <= u64::MAX => {
-            let len = (n * WIDTH) as u64;
-            let found = if available(data,at,len) {
-                Some(Some(n as usize))
-            } else { None };
-            (found,prefix + seq![(at,len)])
-        },
-        _ => (None,prefix),
-    } }
+// The pinned section table call validates its width before asking ReadRef
+// for bytes. The positioned reader checks that the request fits the image.
+pub(super) closed spec fn section_bytes(header:Header, count:u32) -> Result<Option<u64>,Error> {
+    if header.e_shoff == 0 || count == 0 { Ok(None) }
+    else if header.e_shentsize == 64 && count * 64 <= usize::MAX && count * 64 <= u64::MAX {
+        Ok(Some((count*64) as u64))
+    } else { Err(Error::Malformed) }
 }
 
 pub(super) struct WireTables<R> { pub(super) header: Header, pub(super) data: R }
@@ -409,37 +321,19 @@ pub(super) proof fn request_bound<'a, R: Slices<'a>>(source: &WireTables<R>)
     ensures requests(source).len() <= 4, requests(source).contains((0u64,64u64)),
 {}
 
-impl WireRow {
-    fn data<'a, R: Slices<'a>>(&self, endian: elf_wire_rows::LittleEndian, data: &R, state: &mut R::State)
-        -> (r: Result<&'a [u8], Error>)
-        requires old(state).terminal() is None, Slices::ready(*data,old(state)),
-        ensures finished(data, match elf_wire_rows::file_range(self.0@) {
-            None => { let nothing:&[u8] = &[]; Some(nothing@) },
-            Some((at, len)) => byte_reply(*data,at,len).ok(),
-        }, map_ok(r, |bytes:&[u8]| bytes@), maybe(elf_wire_rows::file_range(self.0@)), old(state), final(state)),
-    {
-        broadcast use append_empty;
-        broadcast use append_one;
-        match self.file_range(endian) {
-            Some((offset, size)) => Ok(data.read_bytes_at(offset, size, state)?.bytes()),
-            None => Ok(&[]),
-        }
-    }
-}
-
 impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
     type Error = Error;
-    type Raw = WireRow;
+    type Raw = WireRow<R::View>;
     type State = R::State;
 
     open spec fn ready(&self, state: &Self::State) -> bool {
         Slices::ready(self.data,state)
     }
 
-    closed spec fn section_rows(&self) -> Observation<Seq<WireRow>,Error> {
+    closed spec fn section_rows(&self) -> Observation<Seq<Self::Raw>,Error> {
         let (table,reads) = self.header.section_table(self.data);
         let rows = match table {
-            Some(None) => { let no_rows:&[WireRow] = &[]; Ok(no_rows@) },
+            Some(None) => { let no_rows:&[Self::Raw] = &[]; Ok(no_rows@) },
             Some(Some(n)) => Ok(rows(self.data.image().subrange(self.header.e_shoff as int,self.header.e_shoff + 64 * n), n)),
             None => structural(None),
         };
@@ -449,15 +343,14 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
     closed spec fn index(&self) -> Observation<usize,Error> {
         let index = self.header.name_index(self.data);
         (structural(match index { Some(i) => Some(i as usize), None => None }),
-            self.header.zero_read(self.header.e_shstrndx == 0xffff))
+            self.header.number(self.data,NumberField::Names).1)
     }
 
-    closed spec fn row_kind(&self, row: WireRow) -> RowKind {
-        RowKind {kind:spec_u32_from_le_bytes(row.0@.subrange(4, 8)),
-            compressed: spec_u64_from_le_bytes(row.0@.subrange(8, 16)) & 0x800 != 0}
+    closed spec fn row_kind(&self, row:Self::Raw) -> RowKind {
+        elf_wire_rows::row_kind(row.0@)
     }
 
-    closed spec fn string_bytes(&self, row: WireRow) -> Observation<Seq<u8>,Error> {
+    closed spec fn string_bytes(&self, row:Self::Raw) -> Observation<Seq<u8>,Error> {
         let region = elf_wire_rows::file_range(row.0@);
         let bytes = match region {
             None => { let nothing:&[u8] = &[]; Ok(nothing@) },
@@ -468,35 +361,37 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
 
     closed spec fn resolved_program_count(&self) -> Observation<u32,Error> {
         let header = self.header;
-        (structural(header.program_count(self.data)), header.zero_read(header.e_phnum == 0xffff))
+        (structural(header.program_count(self.data)), header.number(self.data,NumberField::Programs).1)
     }
 
     open spec fn read_failure(error: Error) -> Option<ReadFailure> { read_failure(error) }
     closed spec fn format_error() -> Error { Error::Malformed }
     closed spec fn compressed_names_error() -> Error { Error::CompressedNames }
 
-    fn sections(&self, state: &mut Self::State) -> Result<&'a [WireRow], Error> {
-        section_slice!(R,self.header.section_headers(&self.data,state))
-    }
-
-    fn name_index(&self, state: &mut Self::State) -> Result<usize, Error> {
-        let index = self.header.shstrndx(&self.data,state)?;
-        Ok(index as usize)
-    }
-
-    fn kind(&self, row: &WireRow) -> RowKind {
-        RowKind {
-            kind: row.sh_type(LittleEndian),
-            compressed: row.sh_flags(LittleEndian) & 0x800 != 0,
+    fn sections(&self, state: &mut Self::State) -> Result<&'a [Self::Raw], Error> {
+        match self.header.section_headers(&self.data,state)? {
+            Some((bytes,count)) => Ok(section_rows::<R::View>(bytes,count)),
+            None => Ok(&[]),
         }
     }
 
-    fn strings(&self, row: &WireRow, state: &mut Self::State) -> Result<&'a [u8], Error> {
-        row.data(LittleEndian,&self.data,state)
+    fn name_index(&self, state: &mut Self::State) -> Result<usize, Error> {
+        let index = self.header.count(&self.data,NumberField::Names,state)?;
+        Ok(index as usize)
+    }
+
+    fn kind(&self, row:&Self::Raw) -> RowKind { R::View::kind(&row.0) }
+
+    fn strings(&self, row:&Self::Raw, state:&mut Self::State) -> Result<&'a [u8],Error> {
+        broadcast use append_empty, append_one;
+        match R::View::range(&row.0) {
+            Some((at,len)) => Ok(self.data.read_bytes_at(at,len,state)?.bytes()),
+            None => Ok(&[]),
+        }
     }
 
     fn program_count(&self, state: &mut Self::State) -> Result<u32, Error> {
-        self.header.phnum(&self.data,state)
+        self.header.count(&self.data,NumberField::Programs,state)
     }
 
     fn malformed(&self) -> Error {
@@ -553,7 +448,7 @@ pub(super) proof fn structural_trace<'a,R:Slices<'a>>(s: &WireTables<R>, h: Decl
 
 // The physical shape accepted by the metadata reader. Counts and indices
 // use object's extended numbering. Payload isolation belongs to the planner.
-pub(super) closed spec fn layout(h:Header, data:&Seq<u8>, header_size:u64) -> Result<TableValues<WireRow>,Error> {
+pub(super) closed spec fn layout<C>(h:Header, data:&Seq<u8>, header_size:u64) -> Result<TableValues<WireRow<C>>,Error> {
     let image = data.image();
     let n = h.section_count(data)->Some_0;
     let i = h.name_index(data)->Some_0;
@@ -588,17 +483,17 @@ pub(super) closed spec fn layout(h:Header, data:&Seq<u8>, header_size:u64) -> Re
     }
 }
 
-proof fn row_offsets(image:Seq<u8>, at:u64, n:usize)
+proof fn row_offsets<C>(image:Seq<u8>, at:u64, n:usize)
     requires at + 64*n <= image.len(),
     ensures ({
-        let rs = rows(image.subrange(at as int,at + 64*n),n);
+        let rs = rows::<C>(image.subrange(at as int,at + 64*n),n);
         &&& rs.len() == n
         &&& forall|i:int| 0 <= i < n ==> (#[trigger] rs[i]).0@ == elf_wire_rows::row_at(image,at,i)
     }),
 {
     let section = image.subrange(at as int,at + 64*n);
-    let rs = rows(section,n);
-    partition(section,n);
+    let rs = rows::<C>(section,n);
+    partition::<C>(section,n);
     assert forall|i:int| 0 <= i < n implies
         (#[trigger] rs[i]).0@ == elf_wire_rows::row_at(image,at,i) by {
         crate::file_bytes::subregion(image,at as int,section,64*i,rs[i].0@);
@@ -613,11 +508,11 @@ pub(super) proof fn inspection_law<'a,R:Slices<'a>>(s:&WireTables<R>, shape:Decl
         == layout(s.header,&s.data.image(),shape.header_size),
 {
     if let Some(Some(n)) = s.header.section_table(s.data).0 {
-        row_offsets(s.data.image(),s.header.e_shoff,n);
+        row_offsets::<R::View>(s.data.image(),s.header.e_shoff,n);
     }
 }
 
-proof fn admitted_name(image: Seq<u8>, header: Header, t: TableValues<WireRow>, i: int)
+proof fn admitted_name<C>(image: Seq<u8>, header: Header, t: TableValues<WireRow<C>>, i: int)
     requires layout(header,&image,t.headers.header_size) == Ok(t), 0 <= i < t.rows.len(),
     ensures ({
         let index = header.name_index(&image)->Some_0 as int;
@@ -629,7 +524,7 @@ proof fn admitted_name(image: Seq<u8>, header: Header, t: TableValues<WireRow>, 
         }
     }),
 {
-    row_offsets(image,header.e_shoff,header.section_count(&image)->Some_0 as usize);
+    row_offsets::<C>(image,header.e_shoff,header.section_count(&image)->Some_0 as usize);
     let index = header.name_index(&image)->Some_0 as int;
     let table_at = elf_wire_rows::file_range(t.rows[index].0@)->Some_0.0;
     elf_wire_rows::name_origin(image, header.e_shoff, i, table_at, t.names);

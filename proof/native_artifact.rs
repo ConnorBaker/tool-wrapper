@@ -2,8 +2,7 @@
 
 use crate::artifact_admission::{self as admission, Inspection as _};
 use crate::artifact_exact_write::{self as write, pwrite};
-use crate::elf_exact_read::pread;
-use crate::elf_exact_read::{self as read, Reader as _};
+use crate::elf_exact_read as read;
 use crate::file_bytes::positioned_write;
 use crate::rewrite;
 use crate::staged::{OpenFile, same_descriptor};
@@ -124,26 +123,25 @@ pub(crate) enum Control {
 // A positioned operation can extend its own transfer history. The live
 // descriptor's control and opposite transfer observations survive it.
 type ReadFrame = (bool,u32,Seq<Control>,Seq<pwrite::RawCall>,nat);
-type WriteFrame = (u32,Seq<Control>,Seq<pread::Call>,nat);
+type WriteFrame = (u32,Seq<Control>,Seq<read::Call>,nat);
 
-pub(crate) open spec fn transfers_unchanged<K:pread::Kernel+pwrite::Kernel>(before:&K,after:&K) -> bool {
-    &&& pread::Kernel::calls(before) == pread::Kernel::calls(after)
+pub(crate) open spec fn transfers_unchanged<K:read::Reader+pwrite::Kernel>(before:&K,after:&K) -> bool {
+    &&& read::Reader::calls(before) == read::Reader::calls(after)
     &&& pwrite::Kernel::calls(before) == pwrite::Kernel::calls(after)
-    &&& pread::Kernel::errno_reads(before) == pread::Kernel::errno_reads(after)
+    &&& read::Reader::errno_reads(before) == read::Reader::errno_reads(after)
     &&& pwrite::Kernel::errno_reads(before) == pwrite::Kernel::errno_reads(after)
 }
 
-pub(crate) trait Kernel: pread::Kernel<ReadFrame=ReadFrame> + pwrite::Kernel<WriteFrame=WriteFrame> + Copy {
+pub(crate) trait Kernel: read::Reader<ReadFrame=ReadFrame> + pwrite::Kernel<WriteFrame=WriteFrame> + Copy {
     spec fn control(&self) -> Seq<Control>;
     spec fn flags(&self) -> u32;
     spec fn resize_interruptions(&self, fd: u32, size: i64) -> nat;
 
-    // A descriptor at any phase can provide its permitted-positioned-call state.
+    // A live descriptor exposes the control state framed by each transfer.
     proof fn live(&self)
-        ensures pread::Scoped(*self).permitted_calls().contains(pread::Scoped(*self).calls()),
-            self.read_frame() == (self.buffered(),self.flags(),self.control(),
+        ensures self.read_frame() == (self.buffered(),self.flags(),self.control(),
                 pwrite::Kernel::calls(self),pwrite::Kernel::errno_reads(self)),
-            self.write_frame() == (self.flags(),self.control(),pread::Kernel::calls(self),pread::Kernel::errno_reads(self)),
+            self.write_frame() == (self.flags(),self.control(),read::Reader::calls(self),read::Reader::errno_reads(self)),
             self.fd() as int == self.slot();
 
     fn fstat(&mut self, fd: u32) -> (r: Result<Metadata,Error>)
@@ -180,9 +178,9 @@ pub(crate) trait Kernel: pread::Kernel<ReadFrame=ReadFrame> + pwrite::Kernel<Wri
 pub(crate) open spec fn retains<K:Kernel>(before:&K, after:&K) -> bool {
     &&& before.flags() == after.flags()
     &&& before.control().is_prefix_of(after.control())
-    &&& pread::Kernel::calls(before).is_prefix_of(pread::Kernel::calls(after))
+    &&& read::Reader::calls(before).is_prefix_of(read::Reader::calls(after))
     &&& pwrite::Kernel::calls(before).is_prefix_of(pwrite::Kernel::calls(after))
-    &&& pread::Kernel::errno_reads(before) <= pread::Kernel::errno_reads(after)
+    &&& read::Reader::errno_reads(before) <= read::Reader::errno_reads(after)
     &&& pwrite::Kernel::errno_reads(before) <= pwrite::Kernel::errno_reads(after)
 }
 
@@ -373,9 +371,9 @@ spec fn read_status(result:Result<(),Error>) -> Result<(),read::Error> {
 // a later read fails. The terminal errno or zero count selects the error.
 pub(crate) closed spec fn read_attempt<K:Kernel>(before:K, after:K, offset:u64, bytes:Seq<u8>,
     result:Result<(),Error>) -> bool {
-    let prior = pread::Scoped(before).calls();
-    let calls = pread::Scoped(after).calls();
-    &&& pread::Scoped(after).follows(&pread::Scoped(before))
+    let prior = read::Reader::calls(&before);
+    let calls = read::Reader::calls(&after);
+    &&& read::observed(&before,&after)
     &&& before.read_frame() == after.read_frame()
     &&& prior.is_prefix_of(calls)
     &&& result matches Err(e) ==> e is Os || e == Error::UnexpectedEof
@@ -390,14 +388,14 @@ pub(crate) closed spec fn write_attempt<K:Kernel>(before:K, after:K, offset:u64,
         #[trigger] pwrite::writing(&pwrite::Scoped(checked),&pwrite::Scoped(after),offset,bytes,raw) &&
             flag_event(before,checked,Ok(())) && pwrite::Scoped(after).follows(&pwrite::Scoped(checked))
             && checked.control() == after.control()
-            && checked.flags() == after.flags() && pread::Kernel::calls(&checked) == pread::Kernel::calls(&after)
-            && pread::Kernel::errno_reads(&checked) == pread::Kernel::errno_reads(&after) && result == write_result(raw)
+            && checked.flags() == after.flags() && read::Reader::calls(&checked) == read::Reader::calls(&after)
+            && read::Reader::errno_reads(&checked) == read::Reader::errno_reads(&after) && result == write_result(raw)
 }
 
 // Conditions on individual replies, including when there were no calls.
 // No result, logical operation or number of transfers is assumed.
 pub(crate) open spec fn readable<K:Kernel>(a:K,b:K) -> bool {
-    advancing(pread::Kernel::calls(&a).len(),pread::Kernel::calls(&b))
+    advancing(read::Reader::calls(&a).len(),read::Reader::calls(&b))
 }
 
 pub(crate) open spec fn writable<K:Kernel>(a:K,b:K) -> bool {
@@ -419,7 +417,7 @@ pub(crate) broadcast proof fn read_progress<K:Kernel>(a:K,b:K,at:u64,bytes:Seq<u
     requires #[trigger] read_attempt(a,b,at,bytes,r), readable(a,b),
     ensures r is Ok,
 {
-    pread::progress(&pread::Scoped(a),&pread::Scoped(b),at as int,at+bytes.len(),read_status(r));
+    read::progress(read::Reader::calls(&a).len(),read::Reader::calls(&b),at as int,at+bytes.len(),read_status(r));
 }
 
 pub(crate) broadcast proof fn mode_progress<K:Kernel>(a:K,b:K,r:Result<(),Error>)
@@ -444,15 +442,16 @@ pub(crate) broadcast proof fn write_progress<K:Kernel>(a:K,b:K,at:u64,bytes:Seq<
 }
 
 pub(crate) proof fn snapshot_progress<K:Kernel,A:read::Allocator>(
-    a:(pread::Scoped<K>,A), b:(pread::Scoped<K>,A), request:(u64,u64), r:Result<Vec<u8>,read::Error>,
+    a:(K,A), b:(K,A), request:(u64,u64), r:Result<Vec<u8>,read::Error>,
 )
-    requires read::exact_effect(a,b,request,r), readable(a.0.0,b.0.0), reserved(a.1,b.1),
+    requires read::exact_effect(a,b,request,r), readable(a.0,b.0), reserved(a.1,b.1),
     ensures r matches Err(e) ==> request.1 > usize::MAX && e == read::Error::AddressRange,
 {
     if let Err(e) = r {
         if request.1 <= usize::MAX {
             assert(b.1.reservations().last() == b.1.reservations()[a.1.reservations().len() as int]);
-            pread::progress(&a.0,&b.0,request.0 as int,request.0+request.1,Err(e));
+            read::progress(read::Reader::calls(&a.0).len(),read::Reader::calls(&b.0),
+                request.0 as int,request.0+request.1,Err(e));
         }
     }
 }
@@ -490,24 +489,22 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
             same_descriptor(&old(self).kernel,&final(self).kernel),
             final(self).kernel.buffered() == old(self).kernel.buffered(),
             exists|exact_result: Result<Vec<u8>,read::Error>|
-                #[trigger] read::exact_effect((pread::Scoped(old(self).kernel),old(self).allocator),
-                    (pread::Scoped(final(self).kernel),final(self).allocator),(offset,count),exact_result)
+                #[trigger] read::exact_effect((old(self).kernel,old(self).allocator),
+                    (final(self).kernel,final(self).allocator),(offset,count),exact_result)
                 && r == read_result(exact_result),
             count <= usize::MAX && readable(old(self).kernel,final(self).kernel) &&
                 reserved(old(self).allocator,final(self).allocator) ==> r is Ok,
             r matches Ok(bytes) ==> bytes@ == old(self).kernel.bytes().subrange(offset as int,offset+count),
     {
-        let mut reader = pread::Scoped(self.kernel);
-        proof { reader.0.live(); }
-        let result = read::read_file(&mut reader, &mut self.allocator, offset, count);
-        self.kernel = reader.0;
+        proof { self.kernel.live(); }
+        let result = read::read_file(&mut self.kernel, &mut self.allocator, offset, count);
         proof { old(self).kernel.live(); self.kernel.live(); }
         let projected = result.map_err(transfer);
         proof {
             assert(projected == read_result(result));
             if count <= usize::MAX && readable(old(self).kernel,self.kernel) && reserved(old(self).allocator,self.allocator) {
-                snapshot_progress((pread::Scoped(old(self).kernel),old(self).allocator),
-                    (pread::Scoped(self.kernel),self.allocator),(offset,count),result);
+                snapshot_progress((old(self).kernel,old(self).allocator),
+                    (self.kernel,self.allocator),(offset,count),result);
             }
         }
         projected
@@ -528,10 +525,8 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
             r is Ok ==> final(into)@ == old(self).kernel.bytes().subrange(offset as int,offset+old(into).len()),
             r matches Err(e) ==> e is Os || e == Error::UnexpectedEof,
     {
-        let mut reader = pread::Scoped(self.kernel);
-        proof { reader.0.live(); }
-        let result = read::exact(&mut reader, into, offset);
-        self.kernel = reader.0;
+        proof { self.kernel.live(); }
+        let result = self.kernel.read_exact_at(into, offset);
         proof { old(self).kernel.live(); self.kernel.live(); }
         let r = result.map_err(transfer);
         proof {
@@ -647,8 +642,8 @@ impl<K: Kernel,A: read::Allocator> rewrite::Backing for Backing<K,A> {
         self.operations = Ghost(self.operations@.push(observation));
         proof {
             let raw = choose|raw:Result<Vec<u8>,read::Error>|
-                #[trigger] read::exact_effect((pread::Scoped(old(self).kernel),old(self).allocator),
-                    (pread::Scoped(self.kernel),self.allocator),(0,size),raw) && result == read_result(raw);
+                #[trigger] read::exact_effect((old(self).kernel,old(self).allocator),
+                    (self.kernel,self.allocator),(0,size),raw) && result == read_result(raw);
             assert(observation == rewrite::Operation::Read(size,match read_result(raw) { Ok(_) => Ok(()), Err(e) => Err(e) }));
             old(self).extend(self,observation);
         }
@@ -720,8 +715,8 @@ impl<K: Kernel,A: read::Allocator> crate::artifact_storage::PositionedRead for B
         &&& r matches Ok(bytes) ==> bytes@ == a.kernel.bytes().subrange(at as int,at+count)
         &&& count <= usize::MAX && readable(a.kernel,b.kernel) && reserved(a.allocator,b.allocator) ==> r is Ok
         &&& exists|raw:Result<Vec<u8>,read::Error>|
-            #[trigger] read::exact_effect((pread::Scoped(a.kernel),a.allocator),
-                (pread::Scoped(b.kernel),b.allocator),(at,count),raw) && r == read_result(raw)
+            #[trigger] read::exact_effect((a.kernel,a.allocator),
+                (b.kernel,b.allocator),(at,count),raw) && r == read_result(raw)
     }
 
     fn reserve(allocator: &mut Option<A>, count: usize) -> Result<Vec<u8>,Error> {
@@ -775,8 +770,8 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     spec fn observes(&self, after:&Self, op:rewrite::Operation<Error>) -> bool {
         match op {
             rewrite::Operation::Read(size,r) => exists|raw:Result<Vec<u8>,read::Error>|
-                #[trigger] read::exact_effect((pread::Scoped(self.kernel),self.allocator),
-                    (pread::Scoped(after.kernel),after.allocator),(0,size),raw) &&
+                #[trigger] read::exact_effect((self.kernel,self.allocator),
+                    (after.kernel,after.allocator),(0,size),raw) &&
                 r == match read_result(raw) { Ok(_) => Ok(()), Err(e) => Err(e) },
             rewrite::Operation::Resize(size,r) => {
                 &&& self.allocator == after.allocator
@@ -835,11 +830,11 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         match op {
             rewrite::Operation::Read(n,r) if n <= usize::MAX => {
                 let raw = choose|raw:Result<Vec<u8>,read::Error>|
-                    #[trigger] read::exact_effect((pread::Scoped(prev.kernel),prev.allocator),
-                        (pread::Scoped(end.kernel),end.allocator),(0,n),raw) &&
+                    #[trigger] read::exact_effect((prev.kernel,prev.allocator),
+                        (end.kernel,end.allocator),(0,n),raw) &&
                     r == match read_result(raw) { Ok(_) => Ok(()), Err(e) => Err(e) };
-                snapshot_progress((pread::Scoped(prev.kernel),prev.allocator),
-                    (pread::Scoped(end.kernel),end.allocator),(0,n),raw);
+                snapshot_progress((prev.kernel,prev.allocator),
+                    (end.kernel,end.allocator),(0,n),raw);
             },
             rewrite::Operation::Resize(n,r) if n <= i64::MAX => {
                 if r is Err && flag_event(prev.kernel,end.kernel,r) {

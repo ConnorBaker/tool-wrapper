@@ -46,17 +46,30 @@
             inherit pkgs;
             inherit (pkgs.extend inputs.rust-overlay.overlays.default) rust-bin;
           };
+          cargoSources =
+            extra:
+            lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions (
+                [
+                  ./Cargo.lock
+                  ./Cargo.toml
+                  ./examples
+                  ./src
+                ]
+                ++ extra
+              );
+            };
+          probeSrc = cargoSources [
+            ./verification/tests/contracts.rs
+            ./verification/tests/descriptor_hooks.rs
+            ./verification/tests/launcher-entry.rs
+            ./verification/tests/linked-startup.rs
+            ./proof/initializer_table.rs
+          ];
           cargoArgs = {
             version = (lib.importTOML ./Cargo.toml).package.version;
-            src = lib.fileset.toSource {
-              root = ./.;
-              fileset = lib.fileset.unions [
-                ./Cargo.lock
-                ./Cargo.toml
-                ./examples
-                ./src
-              ];
-            };
+            src = cargoSources [ ];
             cargoLock.lockFile = ./Cargo.lock;
             buildFeatures = [ "wrapper" ];
           };
@@ -76,6 +89,7 @@
               cargoArgs
               // {
                 pname = "tool-wrapper-rust-check";
+                src = probeSrc;
                 checkType = "debug";
                 nativeCheckInputs = [
                   pkgs.clippy
@@ -121,19 +135,12 @@
                     cargoArgs
                     // {
                       pname = "tool-wrapper-supervisor-test";
+                      src = probeSrc;
                       buildFeatures = [ "publish" ];
                       cargoBuildFlags = lib.concatMap (example: [
                         "--example"
                         example
                       ]) selected;
-                      postPatch = ''
-                        cp ${./verification/tests/contracts.rs} examples/contracts.rs
-                        cp ${./verification/tests/launcher-entry.rs} examples/launcher-entry.rs
-                        cp ${./verification/tests/linked-startup.rs} examples/linked-startup.rs
-                        mkdir -p examples/contracts proof
-                        cp ${./proof/initializer_table.rs} proof/initializer_table.rs
-                        cp ${./verification/tests/descriptor_hooks.rs} examples/contracts/descriptor_hooks.rs
-                      '';
                       doCheck = false;
                       postBuild = checkRustixBackend;
                       installPhase = ''

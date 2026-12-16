@@ -197,8 +197,9 @@ route and the [open list](#open-connections) tracks the remaining composition cl
 and repeated captures. [Reference counts](../proof/native_arc.rs) and
 [destruction](../proof/command_drop.rs) derive that a slot remains live until
 its last strong owner drops under the [Rust drop contract](io-model.md#strong-owner-occurrences).
-[Child setup](../proof/child_setup.rs) carries the selected streams and
-enabled files to exec. The [hook harness](../proof/kani.rs) exercises actual
+[Child admission](../proof/launch_channel.rs) derives the installed streams and
+enabled files from the [returning preparation receipt](../proof/child_setup.rs)
+and the executed hook trace. The [hook harness](../proof/kani.rs) exercises actual
 Rust drops. A [native test](../src/process/tests.rs) drops the tool and a
 sibling command before launching the remaining command twice and checks
 that the slot is retired on its final drop. Later hooks must preserve any
@@ -302,9 +303,11 @@ show that unlink does not undo earlier writes. These guarantees require
 Rust's drop semantics and completing cleanup.
 
 The MIR check establishes selected calls and cleanup edges in this crate.
-For example, it checks whether supervision unwinds through the signal
-guard's destructor call. Restoration inside that destructor requires its
-own evidence, as does the effect of dropping a standard-library file.
+It checks that supervision unwinds through the signal guard's destructor.
+The [native signal regression](../src/process/linux/tests.rs) raises a panic
+after the real guard is armed and checks the restored thread mask and
+`SIGCHLD` disposition. Dropping a standard-library file relies on the
+[descriptor contracts](io-model.md#file-descriptors-and-ownership).
 
 The [generated-file core](../src/files/generated_state.rs) preserves the
 original name, the sampled version and the primary edit error. Native
@@ -448,23 +451,31 @@ bodies rely on compiler correctness.
 
 ### Proof consolidation
 
-- Express `Command::spawn` at the [launch boundary](../proof/native_pipes.rs)
-  as a child or error with its ownership and effect receipt. The parent
-  proof already consumes this contract. The [native traces](../verification/tests/process_lifecycle.py)
-  exercise the pinned implementation's private channel and reaping. The
-  [child model](../proof/launch_channel.rs) supplies an installation witness
-  for the response replay proof and a separate paired-channel theorem.
-  A smaller model needs to preserve those connections, including hook order,
-  descriptor effects, and the failure report.
-- Use pinned `object` calls under the [ELF contracts](production-connections.md#elf-adapter-contracts)
-  for row and table observations. The [wire equations](../proof/elf_wire_admission.rs)
-  remain the independent check of byte ranges, lengths, allocation identity,
-  and edit order. The [native adapter harnesses](../proof/object_elf.rs)
-  exercise that connection within their bounds.
-- Share the production transitions for [response traversal](../src/response.rs)
-  and [publication](../src/output.rs). Derive the report and trace from the
-  same history so the proofs can check ownership, first failure, and partial
-  effects without reconstructing them in separate adapter models.
+- The [launch proofs](../proof/launch_channel.rs) use the returning
+  [child preparation receipt](../proof/child_setup.rs) and pinned error
+  packet contract. They derive the installed image for response replay and
+  relate the child's error or packetless exit to the parent report.
+  [Native traces](../verification/tests/process_lifecycle.py) exercise the
+  private channel and reaping. The [parent handoff](../proof/native_parent.rs)
+  assumes that a successful spawn's child and live parent endpoints belong to
+  the same fork receipt as the restored calling-thread mask and owed or
+  pending `SIGCHLD`. Connect that receipt to the actual child passed to
+  supervision's first wait.
+- The [ELF proofs](../proof/elf_wire_admission.rs) take pinned `object`
+  observations under the [ELF contracts](production-connections.md#elf-adapter-contracts).
+  The wrapper still checks ranges, borrows, and edit order against the
+  independent byte equations. [Kani](../proof/object_elf.rs) compares the
+  actual `object` observations with the underlying bytes within its bounds.
+- The [publication journal](../proof/native_publication_io.rs) records the
+  driver's events with their native syscall and descriptor evidence. The
+  same journal supports the caller report and subsequent cleanup.
+- The [response recursion](../src/response/replay.rs) is shared. Connect the
+  Unix adapter's [edit and owner handoff](../src/response.rs) directly to
+  that proof, including disposal after a rejected edit and the final owner
+  transfer. The [adapter proof](../proof/response_walker.rs) derives final
+  delivery or retirement of a private stage given that proposal owners
+  stay live and cannot capture its slot. Establish that
+  premise from the public ownership API and the native descriptor contract.
 
 ### Obligations by owner
 
@@ -547,7 +558,7 @@ These contracts apply on `aarch64-linux` and `x86_64-linux`.
   paths. The returning callback laws assume the callback returns. Native
   delivery and retry progress depend on the [scheduler and reply conditions](io-model.md#wait-and-delivery-effects).
 
-- **Dependencies.** Rust supplies live pointers. A [typed borrow](../proof/elf_typed_reads.rs)
+- **Dependencies.** Rust supplies live pointers. A [typed borrow](../proof/elf_wire_tables.rs)
   needs the pinned POD layout and contiguous initialized bytes.
   The [object ELF contract](io-model.md#artifact-source-offsets) supplies
   header and table requests, typed row casts and the name observation.
@@ -587,8 +598,10 @@ comparison covers the tested inputs and versions.
   calls. A passing run establishes those cases only.
 
 The default `nix develop` supplies the pinned tools, including `cargo kani`.
-Ordinary Rust tests use Cargo. The package process gate supplies the shipped
-shim, its pre-strip symbol image, GNU and musl probes and the external utilities.
+Ordinary Rust tests use Cargo. The native Rust probes are Cargo example
+targets backed by the files in `verification/tests`. The package process gate
+supplies the shipped shim, its pre-strip symbol image, GNU and musl probes
+and the external utilities.
 Its Python fixtures drive child processes, terminal sessions and injected
 Linux syscall failures. The installer fixture exercises the actual Bash hook.
 

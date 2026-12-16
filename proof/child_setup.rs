@@ -1,9 +1,8 @@
-//! Refine Rust's fork-child setup through the prepared descriptor and command fields.
+//! Returning preparation receipt for the child from the pinned `Command::spawn`.
 
 use crate::inheritance::{DescriptorTable, after_exec};
 use crate::stdio_guard::prepared as guarded;
 use crate::{command_setup, native_group, native_pipes, supervised_command};
-use supervised_command::child_cwd;
 use vstd::prelude::*;
 
 verus! {
@@ -80,47 +79,20 @@ pub(super) open spec fn admissible(
     &&& (input.command.pgroup matches Some(pgid) && pgid >= 0)
 }
 
-pub(super) fn prepare<
-    C: native_pipes::ForkChild + supervised_command::Child,
-    I: command_setup::Linux,
-    G: native_group::Child,
->(
-    input: Inputs, child: &mut C, ids: &mut I, group: &mut G,
-) -> (r: Result<(),i32>)
-    requires admissible(input,old(child).table()), old(group).pid() > 0,
-    ensures native_pipes::same_high(old(child).table(),final(child).table()),
-        final(child).pid() == old(child).pid(),
-        final(group).pid() == old(group).pid(),
-        prepared(input,old(child),final(child),old(ids),final(ids),old(group),final(group),r),
-        r is Ok ==> forall|fd:u32| fd < 3 ==>
-            native_pipes::assigned(input.config.child.sources(),fd,input.config.original@,old(child).table(),
-                #[trigger] after_exec(fd,final(child).table())),
-{
-    let ghost mut replies: Seq<Result<(),i32>> = Seq::empty();
-    macro_rules! phase {
-        ($call:expr) => {{
-            proof_decl! { let ghost prior = *child; }
-            let reply = $call;
-            proof! {
-                replies = replies.push(reply);
-                if replies.len() == 3 {
-                    native_pipes::preserves_remap(&prior,child);
-                    assert(supervised_command::directory_change(old(child),child,input.command.cwd_bytes(),reply));
-                }
-                if reply is Err || replies.len() == 4 {
-                    assert(child_prefix(replies,reply));
-                    assert(effects(input,old(child),child,old(ids),ids,old(group),group,replies));
-                    assert(prepared(input,old(child),child,old(ids),ids,old(group),group,reply));
-                }
-            }
-            reply
-        }};
-    }
-    phase!(native_pipes::guarded_remap(child,input.command,input.config.ours,input.config.child,input.config.original))?;
-    phase!(input.command.credentials.apply(ids))?;
-    phase!(child_cwd(child,input.command.get_cwd()))?;
-    phase!(native_group::child_configure(group,input.command))?;
-    Ok(())
+pub(super) trait Prepare: Sized + native_pipes::ForkChild + supervised_command::Child {
+    // This receipt covers the dependency's returning prefix before SIGPIPE
+    // reset and hooks. The same child's identity and launch writer survive.
+    fn prepare<I: command_setup::Linux, G: native_group::Child>(
+        &mut self, input: Inputs, ids: &mut I, group: &mut G,
+    ) -> (r: Result<(),i32>)
+        requires admissible(input,old(self).table()), old(group).pid() > 0,
+        ensures native_pipes::same_high(old(self).table(),final(self).table()),
+            final(self).pid() == old(self).pid(),
+            final(group).pid() == old(group).pid(),
+            prepared(input,old(self),final(self),old(ids),final(ids),old(group),final(group),r),
+            r is Ok ==> forall|fd:u32| fd < 3 ==>
+                native_pipes::assigned(input.config.child.sources(),fd,input.config.original@,old(self).table(),
+                    #[trigger] after_exec(fd,final(self).table()));
 }
 
 }

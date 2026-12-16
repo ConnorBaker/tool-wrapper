@@ -39,6 +39,21 @@ name = "tool-wrapper"
 required-features = ["wrapper"]
 
 [[example]]
+name = "contracts"
+path = "verification/tests/contracts.rs"
+required-features = ["publish"]
+
+[[example]]
+name = "launcher-entry"
+path = "verification/tests/launcher-entry.rs"
+required-features = ["wrapper"]
+
+[[example]]
+name = "linked-startup"
+path = "verification/tests/linked-startup.rs"
+required-features = ["wrapper"]
+
+[[example]]
 name = "normalize-ar"
 required-features = ["wrapper"]
 

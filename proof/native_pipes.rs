@@ -232,7 +232,7 @@ impl HookTarget for Command {
         let ghost entry = CommandHook::Lease(hook);
         let ghost prior = self.hooks@;
         let ghost owners = hook.owners();
-        crate::pre_exec::register(&mut self.hooks, CommandHook::Lease(hook));
+        self.hooks.push(CommandHook::Lease(hook));
         proof {
             assert(self.hooks@.drop_last() =~= prior);
             prior.lemma_filter_push(entry,|h: CommandHook| h is Lease);
@@ -1966,48 +1966,6 @@ pub(super) open spec fn assigned(sources: Seq<Option<i32>>, slot: u32, original:
     }
 }
 
-// The child inherits the guarded slots before remapping. Its prepared peer
-// handles remain live above slot 2 and cannot be overwritten by those moves.
-proof fn exec_projection(
-    sources: Seq<Option<i32>>, original: DescriptorTable, before: Snapshot, after: Snapshot, slot: u32,
-)
-    requires sources.len() == 3, slot < 3, guarded(original,before.table),
-        routes(sources,before,after,Ok(())),
-        sources[slot as int] matches Some(fd) ==> fd >= 3,
-    ensures assigned(sources,slot,original,before.table,after_exec(slot,after.table)),
-{
-    let (states,results) = choose|states: Seq<Snapshot>, results: Seq<Result<(),i32>>|
-        route_prefix(sources,before,after,Ok(()),states,results);
-    let i = slot as int;
-    assert(results[i] is Ok) by {
-        if i == 2 { assert(results[i] == results.last()); }
-    }
-    assert(bound(sources[i],slot as i32,states[i],states[i+1],results[i]));
-    preserved(sources,states,results,i+1,3,slot);
-    match sources[i] {
-        None => {
-            preserved(sources,states,results,0,i,slot);
-            assert(states[i+1] == states[i]);
-            assert(before.table.contains_key(slot));
-            assert(after.table.contains_key(slot));
-            assert(after.table[slot] == before.table[slot]);
-            if original.contains_key(slot) {
-                assert(before.table[slot] == original[slot]);
-            } else {
-                assert(before.table[slot].close_on_exec);
-            }
-        },
-        Some(fd) => {
-            preserved(sources,states,results,0,i,fd as u32);
-            assert(states[i].table.contains_key(fd as u32));
-            assert(states[i+1].table.contains_key(slot));
-            assert(after.table.contains_key(slot));
-            assert(states[i+1].table[slot] == Descriptor {
-                description: before.table[fd as u32].description, close_on_exec: false,
-            });
-        },
-    }
-}
 
 }
 
@@ -2027,49 +1985,4 @@ pub(super) open spec fn same_high(before: DescriptorTable, after: DescriptorTabl
     forall|fd:u32| 3 <= fd ==> (#[trigger] after.contains_key(fd)) == before.contains_key(fd)
         && (before.contains_key(fd) ==> after[fd] == before[fd])
 }
-}
-
-#[verus_spec(r =>
-    requires prepared_fork(command,ours@,*child),
-        guarded(original@,old(io).table()),
-    ensures preserves_launch_context(old(io),final(io)),
-        routes(child.sources(),recorded(old(io)),recorded(final(io)),r),
-        same_high(old(io).table(),final(io).table()),
-        forall|slot:u32| slot >= 3 ==> #[trigger] after_exec(slot,final(io).table()) == after_exec(slot,old(io).table()),
-        r == Ok(()) ==> forall|slot:u32| slot < 3 ==>
-            assigned(child.sources(),slot,original@,old(io).table(),#[trigger] after_exec(slot,final(io).table())),
-)]
-pub(super) fn guarded_remap<K: ForkChild>(
-    io: &mut K,
-    command: &Command,
-    ours: Ghost<StdioPipes>,
-    child: &ChildPipes,
-    original: Ghost<DescriptorTable>,
-) -> Result<(), i32> {
-    proof_decl! { let ghost before = recorded(io); }
-    let result = remap(io, child);
-    proof! {
-        reveal(prepared_fork);
-        let after = recorded(io);
-        let (states,results) = choose|states: Seq<Snapshot>, results: Seq<Result<(),i32>>|
-            route_prefix(child.sources(),before,after,result,states,results);
-        assert(same_high(before.table,after.table)) by {
-            assert forall|fd:u32| 3 <= fd implies (#[trigger] after.table.contains_key(fd)) == before.table.contains_key(fd)
-                && (before.table.contains_key(fd) ==> after.table[fd] == before.table[fd])
-            by { preserved(child.sources(),states,results,0,results.len() as int,fd); }
-        }
-        assert(same_high(old(io).table(),io.table()));
-        assert forall|slot:u32| slot >= 3 implies #[trigger] after_exec(slot,io.table()) == after_exec(slot,before.table) by {
-            assert(io.table().contains_key(slot) == before.table.contains_key(slot));
-        }
-
-        if result == Ok(()) {
-            assert forall|slot:u32| slot < 3 implies
-                assigned(child.sources(),slot,original@,before.table,#[trigger] after_exec(slot,io.table()))
-            by {
-                exec_projection(child.sources(),original@,before,recorded(io),slot);
-            }
-        }
-    }
-    result
 }

@@ -7,7 +7,11 @@ use object::{LittleEndian, Object, ObjectSection, ObjectSymbol, SymbolKind};
 use std::collections::BTreeMap;
 use std::mem::size_of;
 
-#[path = "../proof/initializer_table.rs"]
+#[path = "../../proof/initializer_table.rs"]
+#[allow(
+    clippy::manual_is_multiple_of,
+    reason = "The shared Verus refinement uses modulo arithmetic for the alignment law."
+)]
 mod initializer_table;
 use initializer_table::WORD;
 
@@ -621,8 +625,11 @@ impl<'b> Code<'_, 'b> {
             self.a64_words(execvp + 12, &[0x910003fd, 0xa8c17bfd, 0xf9400042]); // load x2
             self.a64_branch(execvp + 24, 0x14000000, execvpe);
             let signal_sites: Vec<_> = code
-                .chunks_exact(4)
-                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
                 .collect::<Vec<_>>()
                 .windows(2)
                 .enumerate()
@@ -813,8 +820,10 @@ impl<'b> Code<'_, 'b> {
         let bytes = self.at(main.address(), main.size() as usize);
         let status = main.address()
             + 4 * bytes
-                .chunks_exact(4)
-                .position(|word| word == 0x12001c13u32.to_le_bytes())
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .position(|word| *word == 0x12001c13u32.to_le_bytes())
                 .unwrap() as u64;
         // main passes the shim in x0. The helper calls x0 once and returns
         // the byte from forward_main, which the shim enters by tail call.

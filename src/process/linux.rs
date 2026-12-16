@@ -70,6 +70,8 @@ impl launch::Parent for LinuxLaunch {
 
     fn protect(&mut self, setup: launch::ChildSetup<Self::Mask, Self::Action>) {
         self.saved = Some(setup);
+        #[cfg(test)]
+        tests::unwind_after_protect();
     }
 
     fn select_group(&mut self) -> group::Group {

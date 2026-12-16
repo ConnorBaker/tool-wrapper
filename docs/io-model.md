@@ -243,9 +243,11 @@ write can change a prefix. Direct I/O can damage the final attempted interval.
 The proof takes the returning `FileExt::read_exact_at` and `write_all_at`
 effects as contracts on the pinned Rust and Linux combination. Each attempt
 uses the same descriptor and an absolute offset. An interrupted attempt
-keeps its offset and suffix. Under the pinned read contract, a later failure
-leaves the acknowledged prefix in the destination. Rust's public API leaves
-the failed destination unspecified. The [native EOF test](../src/artifact.rs)
+keeps its offset and suffix. Both proofs derive progress and the terminal
+result from the [same raw reply law](../proof/transfers.rs), including
+Rust's libc request cap and errno. Under the pinned read contract, a later
+failure leaves the acknowledged prefix in the destination. Rust's public API
+leaves the failed destination unspecified. The [native EOF test](../src/artifact.rs)
 exercises the pinned prefix. The [native ELF fixture](../verification/tests/producer_effects.py)
 checks positioned reads, offsets and interruptions. The
 [staging fixture](../verification/tests/response.py) checks interrupted
@@ -637,6 +639,12 @@ must also account for sibling processes.
    order and preserves the identities and cleanup reported by the parent
    fork receipt. The child remap contract assumes ordered `dup2` operations
    with `EINTR` retried for the same pair and other failures stopping remap.
+   The [child preparation receipt](../proof/child_setup.rs) also assumes the
+   returning effects of that prefix in the same child. It records remapping,
+   credentials, working directory, then process group, stopping at the first
+   error. On success the child's standard streams identify the requested
+   descriptions at exec, including closed inherited slots. The prefix
+   preserves the high descriptor bindings, including the launch writer.
    The [lifecycle](../verification/tests/process_lifecycle.py) and
    [supervision](../verification/tests/supervision.py) fixtures exercise the
    closed-slot launch, descriptor disposal, stdin EOF and returned output
@@ -674,7 +682,10 @@ The contract also assumes that Rust runs the child setup against the
 same snapshot it used to create the reported child or to send the error
 packet. The proof connects that observation to the shared hook and to the
 caller-visible result. Rust's private fork and transport implementation
-is a dependency assumption.
+is a dependency assumption. In particular, a returning child error attempt
+reports one big-endian errno with the `NOEX` footer on the existing writer.
+The proof checks the parent's interpretation of the observed bytes and
+successful wait separately from packet creation and delivery.
 
 ### Signal ABI and fork
 

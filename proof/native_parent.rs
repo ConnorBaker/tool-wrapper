@@ -217,7 +217,7 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     }
 
     fn install(&mut self, command: &mut Command, setup: ChildSetup<Mask,Action>) {
-        crate::pre_exec::register(&mut command.hooks, CommandHook::Supervisor(setup));
+        command.hooks.push(CommandHook::Supervisor(setup));
         proof {
             command.preserves_captures(old(command),CommandHook::Supervisor(setup));
             assert(command.hooks@.drop_last() =~= old(command).hooks@);

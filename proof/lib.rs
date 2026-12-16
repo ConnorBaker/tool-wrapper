@@ -164,8 +164,6 @@ mod artifact_read;
 #[verus_verify]
 mod elf_exact_read;
 #[verus_verify]
-mod elf_typed_reads;
-#[verus_verify]
 mod elf_wire_admission;
 #[verus_verify]
 mod elf_wire_rows;

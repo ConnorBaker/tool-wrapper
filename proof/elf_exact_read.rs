@@ -1,21 +1,20 @@
 //! Positioned read and reservation laws for the artifact cache.
-#[path = "elf_pread.rs"]
-pub(super) mod pread;
 use crate::metadata_cache::{self as cache, Placement};
 use crate::owned_read;
-use crate::transfers::{self, libc};
+use crate::staged::{OpenFile, same_descriptor};
+use crate::transfers;
 pub(super) use cache::history::ReadFailure as Error;
 use vstd::iset::ISet;
 use vstd::prelude::*;
 
 verus! {
 
-pub(super) type Call = transfers::Call<usize, Error>;
+pub(crate) type Call = transfers::Raw<usize>;
 
 pub(super) open spec fn read_cursor(start: int, end: int, prior: nat, trace: Seq<Call>, result: Result<(), Error>) -> Option<int> {
     transfers::cursor(start,prior,trace,
-        |len: usize,at: int| if at < end && len == end - at { Some(len) } else { None },
-        Error::Os(libc::EINTR),Error::UnexpectedEof,result)
+        |call: Call,at: int| if at < end && call.buf == end - at { Some(call.buf) } else { None },
+        |e| Error::Os(e),Error::UnexpectedEof,result)
 }
 
 pub(super) open spec fn ended(start: int, end: int, prior: nat, trace: Seq<Call>, result: Result<(), Error>) -> bool {
@@ -32,29 +31,32 @@ pub(super) open spec fn error_prefix(
     }
 }
 
-// FileExt returns either the requested stable range or an error. The trace
-// preserves the identity of each attempt and the prefix written before error.
-pub(super) trait Reader: transfers::History {
-    spec fn image(&self) -> Seq<u8>;
-    spec fn descriptor(&self) -> i32;
-    type Frame;
-    spec fn descriptor_frame(&self) -> Self::Frame;
+// The returning FileExt contract and its read law use the same physical history.
+pub(crate) trait Reader: OpenFile + Sized {
+    spec fn fd(&self) -> i32;
+    type ReadFrame;
+    spec fn read_frame(&self) -> Self::ReadFrame;
     spec fn calls(&self) -> Seq<Call>;
-    open spec fn permitted_calls(&self) -> ISet<Seq<Call>> { ISet::full() }
+    spec fn errno_reads(&self) -> nat;
 
     fn read_exact_at(&mut self, out:&mut [u8], start:u64) -> (r:Result<(),Error>)
-        requires old(self).permitted_calls().contains(old(self).calls()),
-            start + old(out).len() <= u64::MAX, start + old(out).len() <= old(self).image().len(),
-        ensures final(out).len()==old(out).len(), final(self).follows(old(self)),
-            final(self).descriptor()==old(self).descriptor(),
-            final(self).descriptor_frame()==old(self).descriptor_frame(),
-            final(self).permitted_calls()==old(self).permitted_calls(),
-            final(self).permitted_calls().contains(final(self).calls()),
-            final(self).image()==old(self).image(), old(self).calls().is_prefix_of(final(self).calls()),
-            read_receipt(start as int,old(self).calls().len(),final(self).calls(),old(self).image(),final(out)@,r);
+        requires start + old(out).len() <= u64::MAX, start + old(out).len() <= old(self).bytes().len(),
+        ensures final(out).len()==old(out).len(), final(self).fd()==old(self).fd(),
+            transfers::recorded((old(self).calls(),old(self).errno_reads()),(final(self).calls(),final(self).errno_reads()),
+                old(self).fd() as int,|count:usize| count as nat),
+            same_descriptor(old(self),final(self)),
+            final(self).read_frame()==old(self).read_frame(),
+            final(self).bytes()==old(self).bytes(),
+            read_receipt(start as int,old(self).calls().len(),final(self).calls(),old(self).bytes(),final(out)@,r);
 }
 
-pub(super) open spec fn read_receipt(start:int, prior:nat, trace:Seq<Call>, image:Seq<u8>,
+pub(crate) open spec fn observed<R:Reader>(before:&R, after:&R) -> bool {
+    &&& after.fd() == before.fd()
+    &&& transfers::recorded((before.calls(),before.errno_reads()),(after.calls(),after.errno_reads()),
+        before.fd() as int,|count:usize| count as nat)
+}
+
+pub(crate) open spec fn read_receipt(start:int, prior:nat, trace:Seq<Call>, image:Seq<u8>,
     out:Seq<u8>, r:Result<(),Error>) -> bool {
     let end=start+out.len();
     &&& ended(start,end,prior,trace,r)
@@ -63,22 +65,15 @@ pub(super) open spec fn read_receipt(start:int, prior:nat, trace:Seq<Call>, imag
     &&& r is Ok ==> out == image.subrange(start,end)
 }
 
-pub(super) fn exact<R: Reader>(reader:&mut R,out:&mut [u8],start:u64) -> (r:Result<(),Error>)
-    requires old(reader).permitted_calls().contains(old(reader).calls()),
-        start + old(out).len() <= u64::MAX, start + old(out).len() <= old(reader).image().len(),
-    ensures final(out).len()==old(out).len(), final(reader).follows(old(reader)),
-        final(reader).descriptor()==old(reader).descriptor(),
-        final(reader).descriptor_frame()==old(reader).descriptor_frame(),
-        final(reader).permitted_calls()==old(reader).permitted_calls(),
-        final(reader).permitted_calls().contains(final(reader).calls()),
-        r matches Err(e) ==> e is Os || e == Error::UnexpectedEof,
-        final(reader).image()==old(reader).image(), old(reader).calls().is_prefix_of(final(reader).calls()),
-        r is Err ==> error_prefix(start as int,start+old(out).len(),old(reader).calls().len(),
-            final(reader).calls(),old(reader).image(),final(out)@),
-        ended(start as int,start+old(out).len(),old(reader).calls().len(),final(reader).calls(),r),
-        r is Ok ==> final(out)@==old(reader).image().subrange(start as int,start+old(out).len()),
+pub(crate) proof fn progress(prior:nat, trace:Seq<Call>, start:int, end:int, r:Result<(),Error>)
+    requires ended(start,end,prior,trace,r), transfers::advancing(prior,trace),
+    ensures r is Ok,
 {
-    reader.read_exact_at(out,start)
+    if r is Err {
+        reveal_with_fuel(transfers::cursor,2);
+        assert(trace.len() > prior);
+        assert(trace.last() == trace[trace.len()-1]);
+    }
 }
 
 pub(super) type Reservation = (usize, Option<*const u8>);
@@ -131,11 +126,6 @@ pub(super) fn reserve_bytes<A: Allocator>(allocator: &mut A, count: usize) -> (r
     )
 }
 
-pub(super) open spec fn compatible<R: Reader, A: Allocator>(file:R, allocator:A) -> bool {
-    file.permitted_calls().contains(file.calls()) &&
-        allocator.permitted_reservations().contains(allocator.reservations())
-}
-
 pub(super) open spec fn exact_effect<R:Reader,A:Allocator>(
     entry:(R,A), exit:(R,A), request:(u64,u64), result:Result<Vec<u8>,Error>,
 ) -> bool {
@@ -143,13 +133,11 @@ pub(super) open spec fn exact_effect<R:Reader,A:Allocator>(
     let (after,final_alloc) = exit;
     let (at,n) = request;
     let error = match result { Ok(_) => None, Err(e) => Some(e) };
-    &&& after.image() == before.image()
-    &&& after.follows(&before)
-    &&& after.descriptor() == before.descriptor()
-    &&& after.descriptor_frame() == before.descriptor_frame()
-    &&& after.permitted_calls() == before.permitted_calls()
+    &&& after.bytes() == before.bytes()
+    &&& observed(&before,&after)
+    &&& same_descriptor(&before,&after) && after.read_frame() == before.read_frame()
     &&& final_alloc.permitted_reservations() == initial.permitted_reservations()
-    &&& compatible(after,final_alloc)
+    &&& final_alloc.permitted_reservations().contains(final_alloc.reservations())
     &&& (error == Some(Error::AddressRange)) == (n as int > usize::MAX)
     &&& before.calls().is_prefix_of(after.calls())
     &&& match error {
@@ -164,7 +152,7 @@ pub(super) open spec fn exact_effect<R:Reader,A:Allocator>(
         &&& event.0 == n
         &&& match result {
             Ok(bytes) => event.1 == Some(A::Placement::allocation(&bytes)) &&
-                bytes@ == before.image().subrange(at as int, at+n),
+                bytes@ == before.bytes().subrange(at as int, at+n),
             Err(e) => (event.1 is None) == (e == Error::Allocation),
         }
     }
@@ -172,17 +160,20 @@ pub(super) open spec fn exact_effect<R:Reader,A:Allocator>(
 
 pub(super) fn read_file<R: Reader, A: Allocator>(file: &mut R, allocator: &mut A, offset: u64, count: u64)
     -> (r: Result<Vec<u8>, Error>)
-    requires compatible(*old(file),*old(allocator)), offset + count <= u64::MAX, offset + count <= old(file).image().len(),
+    requires old(allocator).permitted_reservations().contains(old(allocator).reservations()),
+        offset + count <= u64::MAX, offset + count <= old(file).bytes().len(),
     ensures exact_effect((*old(file),*old(allocator)),(*final(file),*final(allocator)),(offset,count),r),
 {
-    proof { file.initial(); }
+    proof {
+        transfers::unchanged((file.calls(),file.errno_reads()),file.fd() as int,|count:usize| count as nat);
+    }
     owned_read::read_owned!(
         count,
         Error::AddressRange,
         |len| reserve_bytes(allocator,len),
         |bytes| {
             A::resize(&mut bytes,len);
-            exact(file,A::destination(&mut bytes),offset)
+            file.read_exact_at(A::destination(&mut bytes),offset)
         }
     )
 }

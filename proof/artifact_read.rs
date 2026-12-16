@@ -1,7 +1,7 @@
 //! Public reads, writes and rewrites share the admitted artifact's live state.
 
 use crate::artifact_storage::{FileStorage, PositionedRead, Storage};
-use crate::elf_exact_read::{self as exact, Allocator, pread::Scoped};
+use crate::elf_exact_read::{self as exact, Allocator};
 use crate::native_artifact::{self as artifact, Artifact, Error, Kernel};
 use vstd::prelude::*;
 
@@ -41,8 +41,8 @@ impl<K:Kernel,A:Allocator> Artifact<'_,K,A> {
                         &&& count <= usize::MAX && artifact::readable(before.file.kernel,after.file.kernel) &&
                             artifact::reserved(before.file.allocator,after.file.allocator) ==> r is Ok
                         &&& exists|raw:Result<Vec<u8>,exact::Error>|
-                            #[trigger] exact::exact_effect((Scoped(before.file.kernel),before.file.allocator),
-                                (Scoped(after.file.kernel),after.file.allocator),(offset,count),raw)
+                            #[trigger] exact::exact_effect((before.file.kernel,before.file.allocator),
+                                (after.file.kernel,after.file.allocator),(offset,count),raw)
                             && r == artifact::read_result(raw)
                     },
                     _ => false,

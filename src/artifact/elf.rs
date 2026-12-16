@@ -67,28 +67,22 @@ pub(super) struct Row<'a> {
     pub compressed: bool,
 }
 
-// Apply the pinned row accessors and the editor's empty-name rule together.
+// Apply the editor's row rules around the pinned object accessors.
 macro_rules! read_row {
-    ($row:expr, $names:expr) => {{
-        if $row.sh_type(LittleEndian) == abi::SHT_NULL {
+    ($names:expr, $is_null:expr, $name_index:expr, $lookup:expr, $range:expr, $compressed:expr $(,)?) => {{
+        if $is_null {
             return Ok(None);
         }
         // In an empty table index zero still denotes an unnamed section.
-        let name = if $names.is_empty() && $row.sh_name(LittleEndian) == 0 {
+        let name = if $names.is_empty() && $name_index == 0 {
             $names
         } else {
-            $row.name(
-                LittleEndian,
-                StringTable::lazy($names, 0, $names.len() as u64),
-            )
-            .map_err(|_| ())?
+            $lookup?
         };
-        let range = $row.file_range(LittleEndian);
-        let compressed = $row.sh_flags(LittleEndian).contains(abi::SHF_COMPRESSED);
         Ok(Some(elf::Row {
             name,
-            range,
-            compressed,
+            range: $range,
+            compressed: $compressed,
         }))
     }};
 }

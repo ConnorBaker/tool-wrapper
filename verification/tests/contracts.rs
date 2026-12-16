@@ -1,6 +1,5 @@
 //! Exercise process and file contracts in isolated wrapper processes.
 
-#[path = "contracts/descriptor_hooks.rs"]
 mod descriptor_hooks;
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -350,10 +349,8 @@ fn main() -> ExitCode {
                 // Reacquiring the parent's exclusive flock succeeds only on a
                 // descriptor sharing its open file description.
                 // SAFETY: this single-threaded fixture holds the inherited descriptor open.
-                assert_eq!(
-                    unsafe { libc::flock(*fd, libc::LOCK_EX | libc::LOCK_NB) },
-                    0
-                );
+                let reacquired = unsafe { libc::flock(*fd, libc::LOCK_EX | libc::LOCK_NB) };
+                assert_eq!(reacquired, 0);
                 Ok(0)
             }
             b"signal-state" => {
@@ -697,10 +694,9 @@ fn pending_signal_on_failed_spawn(fixture: &std::path::Path) -> io::Result<()> {
     // The launch-error path must restore the saved mask and preserve EIO.
     let outcome = Tool::run_command(command, None).outcome;
     // SAFETY: previous is the action saved above for this same signal.
-    assert_eq!(
-        unsafe { libc::sigaction(libc::SIGUSR2, &raw const previous, std::ptr::null_mut()) },
-        0
-    );
+    let restored =
+        unsafe { libc::sigaction(libc::SIGUSR2, &raw const previous, std::ptr::null_mut()) };
+    assert_eq!(restored, 0);
     let RunOutcome::LaunchFailed(error) = outcome else {
         panic!("expected injected pre-exec error");
     };

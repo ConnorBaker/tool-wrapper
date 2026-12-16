@@ -2,8 +2,6 @@
 
 #[path = "elf_pod.rs"]
 mod pod;
-#[path = "elf_wire_rows.rs"]
-mod wire_rows;
 
 use memchr::memchr as find_byte;
 use object::LittleEndian;
@@ -156,15 +154,13 @@ fn object_elf64_section_fields_match_wire_bytes() {
         .as_slice()
         .read_at::<SectionHeader64<LittleEndian>>(0)
         .unwrap();
-    let expected = wire_rows::WireRow(bytes);
-    let endian = wire_rows::LittleEndian;
-    let name = expected.sh_name(endian);
-    let kind = expected.sh_type(endian);
-    let flags = expected.sh_flags(endian);
-    let offset = expected.sh_offset(endian);
-    let size = expected.sh_size(endian);
-    let link = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
-    let info = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
+    let name = u32::from_le_bytes(word(&bytes, 0));
+    let kind = u32::from_le_bytes(word(&bytes, 4));
+    let flags = u64::from_le_bytes(word(&bytes, 8));
+    let offset = u64::from_le_bytes(word(&bytes, 24));
+    let size = u64::from_le_bytes(word(&bytes, 32));
+    let link = u32::from_le_bytes(word(&bytes, 40));
+    let info = u32::from_le_bytes(word(&bytes, 44));
     assert_eq!(row.sh_name(LittleEndian), name);
     assert_eq!(row.sh_type(LittleEndian).0, kind);
     assert_eq!(row.sh_flags(LittleEndian).0, flags);
@@ -172,6 +168,20 @@ fn object_elf64_section_fields_match_wire_bytes() {
     assert_eq!(row.sh_size(LittleEndian), size);
     assert_eq!(row.sh_link(LittleEndian), link);
     assert_eq!(row.sh_info(LittleEndian), info);
+
+    let file = super::Artifact::Bytes(&mut []);
+    let cache = super::Cache::new();
+    let decoded = super::Decoded {
+        header: bytes.as_slice().read_at::<super::Header>(0).unwrap(),
+        data: super::Metadata {
+            file: &file,
+            cache: &cache,
+        },
+    };
+    let native_kind = super::table_driver::Source::kind(&decoded, row);
+    assert_eq!(native_kind.kind, kind);
+    assert_eq!(native_kind.compressed, flags & 0x800 != 0);
+
     // SHT_NOBITS has no file data. file_range returns the encoded coordinates
     // for other types. Validating their bounds and editability is the caller's job.
     assert_eq!(
@@ -358,6 +368,7 @@ fn check_numbering<'a>(
 #[kani::unwind(7)]
 fn object_elf64_resolves_extended_numbering() {
     // Independent header observations include every overlapping-header image.
+    use super::table_driver::Source as _;
     let fields: [u8; 64] = kani::any();
     let file = arbitrary_image();
     let super::Artifact::Bytes(image) = &file else {
@@ -368,7 +379,19 @@ fn object_elf64_resolves_extended_numbering() {
         file: &file,
         cache: &cache,
     };
-    check_numbering(&fields, data, wire_section_zero(&fields, image), |_| {});
+    let zero = wire_section_zero(&fields, image);
+    check_numbering(&fields, data, zero, |_| {});
+    let header = fields
+        .as_slice()
+        .read_at::<FileHeader64<LittleEndian>>(0)
+        .unwrap();
+    let native = super::Decoded { header, data };
+    let expected = wire_numbering(&fields, zero);
+    assert_eq!(
+        native.name_index().ok(),
+        expected.strings.map(|i| i as usize)
+    );
+    assert_eq!(native.program_count().ok(), expected.programs);
 }
 
 #[kani::proof]
@@ -559,6 +582,7 @@ fn native_tables_and_rows_preserve_name_origin() {
 #[kani::proof]
 #[kani::unwind(7)]
 fn object_elf64_header_identification_and_fields() {
+    use super::table_driver::Start as _;
     use super::{Artifact, Cache, Metadata};
     let mut bytes: [u8; 64] = kani::any();
     let original = bytes;
@@ -628,6 +652,29 @@ fn object_elf64_header_identification_and_fields() {
         h.e_shstrndx(LittleEndian).0,
         u16::from_le_bytes(word(&original, 62))
     );
+
+    let native = super::Initial {
+        data,
+        policy: |_| false,
+    }
+    .header();
+    assert_eq!(native.is_ok(), ident && original[5] == 1);
+    if let Ok(identified) = native {
+        assert!(core::ptr::eq(identified.source.header, h));
+        assert_eq!(identified.version, policy_header);
+        assert_eq!(identified.declared.file_size, original.len() as u64);
+        assert_eq!(
+            identified.declared.header_size,
+            u64::from(h.e_ehsize(LittleEndian))
+        );
+        assert_eq!(identified.declared.section_offset, h.e_shoff(LittleEndian));
+        assert_eq!(identified.declared.direct_sections, h.e_shnum(LittleEndian));
+        assert_eq!(identified.declared.program_offset, h.e_phoff(LittleEndian));
+        assert_eq!(
+            identified.declared.program_stride,
+            h.e_phentsize(LittleEndian)
+        );
+    }
 }
 
 // The short-name harnesses execute the first-match law without CPU detection.
@@ -664,10 +711,8 @@ fn object_elf64_native_name_origin() {
         .unwrap();
     let table = kani::arbitrary::any_slice_ref_unbounded::<u8>();
     kani::assume(table.len() < (1usize << 47));
-    let raw = wire_rows::WireRow(record);
-    let endian = wire_rows::LittleEndian;
-    let index = raw.sh_name(endian) as usize;
-    let kind = raw.sh_type(endian);
+    let index = u32::from_le_bytes(word(&record, 0)) as usize;
+    let kind = u32::from_le_bytes(word(&record, 4));
     let window = table.get(index..);
     let remaining = window.map_or(0, <[u8]>::len);
     let end: usize = kani::any();
@@ -685,11 +730,11 @@ fn object_elf64_native_name_origin() {
         let observed = result.unwrap().unwrap();
         assert_eq!(observed.name.as_ptr(), table[index..].as_ptr());
         assert_eq!(observed.name.len(), end);
-        assert_eq!(
-            observed.range,
-            (kind != 8).then(|| (raw.sh_offset(endian), raw.sh_size(endian)))
-        );
-        assert_eq!(observed.compressed, raw.sh_flags(endian) & 0x800 != 0);
+        let offset = u64::from_le_bytes(word(&record, 24));
+        let size = u64::from_le_bytes(word(&record, 32));
+        let flags = u64::from_le_bytes(word(&record, 8));
+        assert_eq!(observed.range, (kind != 8).then_some((offset, size)));
+        assert_eq!(observed.compressed, flags & 0x800 != 0);
         kani::cover!(index > 65535, "name index above 65535");
     } else {
         assert!(result.is_err());
