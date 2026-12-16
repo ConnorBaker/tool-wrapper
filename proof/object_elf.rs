@@ -863,7 +863,10 @@ fn native_cache_maps_absolute_file_coordinates() {
     assert_eq!(got.is_ok(), wanted);
     if let Ok(part) = got {
         assert_eq!(part.len() as u64, n);
-        assert_eq!(part.as_ptr(), block[(at - start) as usize..].as_ptr());
+        assert_eq!(
+            part.as_ptr(),
+            block.as_ptr().wrapping_add((at - start) as usize)
+        );
         kani::cover!(at > i64::MAX as u64 && n > 0, "cache hit above i64::MAX");
     }
 }

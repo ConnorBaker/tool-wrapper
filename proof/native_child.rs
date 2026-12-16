@@ -1,4 +1,4 @@
-//! Run the shared supervision and cleanup protocol on one Linux child.
+//! Compose the shared supervision and cleanup protocol under Linux child contracts.
 
 use crate::child::{self, WaitStatus};
 use crate::group::Group;
@@ -17,13 +17,9 @@ use crate::supervision::{
 use crate::wake::{self, Notice, Observation, Schedule, Scheduled, Timeline};
 use vstd::prelude::*;
 
-include!(concat!(env!("NATIVE_CHILD"), "/constants.rs"));
-
-macro_rules! adapter {
-    ($method:literal) => {
-        include!(concat!(env!("NATIVE_CHILD"), "/", $method, ".rs"))
-    };
-}
+const ECHILD: i32 = 10;
+const ESRCH: i32 = 3;
+const SIGKILL: i32 = 9;
 
 verus! {
 
@@ -162,7 +158,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         let ghost start = self.state();
         let ghost prior = self.chronology();
         let pid = self.child.child_id();
-        let result = wait::native_wait(self.native.as_mut().unwrap(), pid as u32);
+        let result = wait::native_wait(self.native.as_mut().unwrap(), pid);
         let ghost next = supervision::after_poll(start,child::interpreted(pid,result));
         proof {
             let log = self.chronology();
@@ -191,7 +187,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     fn suspend(&mut self, signal: i32) -> Result<(),Error> {
         let native = self.native.take().unwrap();
-        let (result, stopped) = adapter!("suspend");
+        let (result, stopped) = run_stop(native, signal, &mut self.child.unrestored_stop);
         proof { crate::signals::stop_events(old(self).chronology(),stopped.native.chronology(),signal,stopped.phase()); }
         self.native = Some(stopped.native);
         proof { self.child.same_handle(&old(self).child); }
@@ -210,7 +206,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         let ghost prior = self.chronology();
         let native = self.native.as_mut().unwrap();
         let ghost target = native.target();
-        let receipt = adapter!("receive");
+        let receipt = receive_signal(native, &self.child.watched);
         proof { delivery::arrivals(prior,native.chronology(),delivery::request(target.abi(),self.child.watched),target,receipt); }
         let result = os_result(receipt);
         let ghost returned = result;
@@ -246,7 +242,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         let pid = self.child.child_id();
         let native = self.native.as_mut().unwrap();
         let ghost prior = native.chronology();
-        forward::native_forward(native,pid as u32,target,delivery.signal);
+        forward::native_forward(native,pid,target,delivery.signal);
         proof {
             let log = native.chronology();
             match target {
@@ -264,13 +260,13 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         }
     }
 
-    fn lost_child(error: &Error) -> bool { adapter!("lost_child") }
+    fn lost_child(error: &Error) -> bool { raw_os_error(*error) == Some(ECHILD) }
 
-    fn no_such_process(error: &Error) -> bool { adapter!("no_such_process") }
+    fn no_such_process(error: &Error) -> bool { raw_os_error(*error) == Some(ESRCH) }
 
     fn poll(&mut self, error: &Error) -> Result<Option<WaitStatus>,Error> {
         let pid = self.child.child_id();
-        let result = wait::cleanup_probe(self.native.as_mut().unwrap(),pid as u32);
+        let result = wait::cleanup_probe(self.native.as_mut().unwrap(),pid);
         self.phase = Ghost(match reap::probed(result) {
             Some(report) => Phase::Cleaned(*error,report),
             None => Phase::Terminate(*error),
@@ -286,7 +282,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         let id = self.child.child_id();
         let native = self.native.as_mut().unwrap();
         let ghost prior = native.chronology();
-        let result = adapter!("terminate");
+        let result = os_result(kill_process(native, id, SIGKILL));
         proof { assert(forward::attempted(native.chronology(),prior,id,9)); }
         self.phase = Ghost(match result {
             Err(error) if !Self::gone(error) => Phase::Cleaned(primary,ChildCleanup::KillFailed(error)),
@@ -301,7 +297,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     fn reap(&mut self) -> Result<WaitStatus,Error> {
         let pid = self.child.child_id();
-        let result = wait::cleanup_reap(self.native.as_mut().unwrap(),pid as u32);
+        let result = wait::cleanup_reap(self.native.as_mut().unwrap(),pid);
         self.phase = Ghost(Phase::Cleaned(self.phase@->FinalWait_0,reap::waited(result)));
         proof {
             supervision::retain_job_receipts(old(self).state(),old(self).chronology(),self.chronology());
@@ -340,7 +336,7 @@ pub(super) fn pipe_error_for<K: Kernel>() -> (r: Error)
 
 fn pipe_error() -> (r: Error)
     ensures r == Error::ImplicitPipes, r.os_errno() is None,
-{ adapter!("pipe-error") }
+{ Error::ImplicitPipes }
 
 pub(super) fn account<K: Kernel>(child: &mut LinuxChild<K>, shared: bool) -> (r: Completed<Error>)
     requires old(child).consistent(), supervision::ready(old(child).state(),old(child).chronology()),

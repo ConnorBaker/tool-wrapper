@@ -25,6 +25,11 @@ pub struct ElfHeaderVersion {
     pub version: u32,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures !r,))]
+pub(super) fn reject_extra_version(_: ElfHeaderVersion) -> bool {
+    false
+}
+
 pub(super) enum Rejection {
     Malformed,
     UnsupportedVersion,

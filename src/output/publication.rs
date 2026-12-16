@@ -84,6 +84,18 @@ pub enum PublishOutcome<Report> {
     ProducerReturned(Report),
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == match result { Ok(()) => Ok(PublishOutcome::PublishedDurably), Err(error) => Err(error) },
+))]
+pub(super) fn reported<Report, E>(
+    result: Result<(), PublicationError<E>>,
+) -> Result<PublishOutcome<Report>, PublicationError<E>> {
+    match result {
+        Ok(()) => Ok(PublishOutcome::PublishedDurably),
+        Err(error) => Err(error),
+    }
+}
+
 /// What happened when the operation closed its private staging directory.
 #[derive(Debug)]
 pub enum StagingCleanup<E> {
@@ -100,6 +112,29 @@ pub struct PublicationReport<T, E> {
     pub outcome: Result<T, PublicationError<E>>,
     /// The cleanup result for this operation's staging directory.
     pub cleanup: StagingCleanup<E>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.outcome == Err(error), r.cleanup == StagingCleanup::NoOwner,
+))]
+pub(super) fn unreserved<T, E>(error: PublicationError<E>) -> PublicationReport<T, E> {
+    PublicationReport {
+        outcome: Err(error),
+        cleanup: StagingCleanup::NoOwner,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.outcome == outcome, r.cleanup == StagingCleanup::Attempted(cleanup),
+))]
+pub(super) fn remove_attempt<T, E>(
+    outcome: Result<T, PublicationError<E>>,
+    cleanup: Result<(), E>,
+) -> PublicationReport<T, E> {
+    PublicationReport {
+        outcome,
+        cleanup: StagingCleanup::Attempted(cleanup),
+    }
 }
 
 use PublicationError::{NotPublished, PublicationUnknown, PublishedDurabilityUnknown};

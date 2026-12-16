@@ -6,6 +6,17 @@ use crate::file_bytes::positioned_write;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+// The mode check can fail before a plan or callback exists.
+macro_rules! edit_admitted {
+    ($editor:expr, |$io:ident| $prepare:block) => {{
+        let $io = $editor;
+        $io.check_edit_mode()?;
+        let plan = $prepare;
+        sections::edit($io, plan)
+    }};
+}
+pub(super) use edit_admitted;
+
 verus! {
     pub(super) struct Visit {
         pub offset: u64, pub before: Seq<u8>, pub after: Seq<u8>, pub selected: bool,

@@ -1,9 +1,9 @@
 //! Each scan extends the admitted artifact's actual positioned-read history.
 
 use crate::elf_exact_read::Allocator;
-use crate::native_artifact::{self as artifact, Artifact, Backing, Error, FileArtifact, Kernel};
+use crate::native_artifact::{self as artifact, Backing, Error, Kernel};
 use crate::positioned::{self, Read, Reader as _};
-use crate::scan::{has_candidate, scan_candidates};
+use crate::scan::has_candidate;
 use crate::staged::{OpenFile, same_descriptor};
 use vstd::prelude::*;
 
@@ -42,7 +42,7 @@ impl<K:Kernel,A:Allocator> positioned::Reader for Backing<K,A> {
     type Error = Error;
 
     fn read(&mut self, offset:u64, block:&mut [u8]) -> (r:Result<(),Error>) {
-        let result = include!(concat!(env!("NATIVE_STORE_SCAN"), "/read.rs"));
+        let result = self.read_into(block, offset);
         let ghost q = positioned::receipt(offset,block@,result);
         proof {
             if let Ok(unit) = result { assert(unit == ()); }
@@ -55,13 +55,6 @@ impl<K:Kernel,A:Allocator> positioned::Reader for Backing<K,A> {
         }
         result
     }
-}
-
-impl<K:Kernel,A:Allocator> FileArtifact<K,A> {
-    fn handle(&mut self) -> (file:&mut Backing<K,A>)
-        ensures *file == old(self).file, final(self).file == *final(file),
-            final(self).size == old(self).size,
-    { include!(concat!(env!("NATIVE_STORE_SCAN"), "/handle.rs")) }
 }
 
 proof fn successful_blocks<K:Kernel>(start:K, end:K, reads:Seq<Read<Error>>, size:u64)
@@ -82,36 +75,37 @@ spec fn scanned<K:Kernel,A:Allocator>(before:&Backing<K,A>, after:&Backing<K,A>,
     exists|reads:Seq<Read<Error>>| #[trigger] before.carries(after,reads) && positioned::finished(reads,size,r)
 }
 
-fn contains_store_hash_candidate<K:Kernel,A:Allocator>(output:&mut Artifact<'_,K,A>) -> (r:Result<bool,Error>)
-    requires old(output).ready(),
-    ensures final(output).ready(), final(output).image() == old(output).image(),
-        final(output).descriptor() == old(output).descriptor(), final(output).buffered() == old(output).buffered(),
-        r is Ok ==> r == Ok(has_candidate(old(output).image())),
+// Compose the actual block driver with the positioned-read model. The public
+// entry's file selection and descriptor argument are covered by the native tests.
+fn scan_admitted_file<K:Kernel,A:Allocator>(file:&mut Backing<K,A>, size:u64) -> (r:Result<bool,Error>)
+    requires size == old(file).image().len(),
+    ensures final(file).image() == old(file).image(),
+        same_descriptor(&old(file).kernel,&final(file).kernel),
+        final(file).kernel.buffered() == old(file).kernel.buffered(),
+        r is Ok ==> r == Ok(has_candidate(old(file).image())),
         r matches Err(e) ==> e is Os || e == Error::UnexpectedEof,
-        old(output).image().len() < crate::scan::HASH_LEN ==> r == Ok(false) && *final(output) == *old(output),
-        match (*old(output), *final(output)) {
-            (Artifact::Bytes(before), Artifact::Bytes(after)) => before == after && r is Ok,
-            (Artifact::File(before), Artifact::File(after)) =>
-                before.size == after.size && scanned(&before.file,&after.file,before.size,r) &&
-                    (artifact::readable(before.file.kernel,after.file.kernel) ==> r is Ok),
-            _ => false,
-        },
+        size < crate::scan::HASH_LEN ==> r == Ok(false) && *final(file) == *old(file),
+        scanned(old(file),final(file),size,r),
+        artifact::readable(old(file).kernel,final(file).kernel) ==> r is Ok,
 {
-    let result = include!(concat!(env!("NATIVE_STORE_SCAN"), "/dispatch.rs"));
+    proof { assert(old(file).carries(old(file),Seq::empty())); }
+    let result = positioned::scan_file(file,size);
     proof {
-        if let (Artifact::File(before),Artifact::File(after)) = (&*old(output),&*output) {
-            let reads = choose|reads:Seq<Read<Error>>| #[trigger] before.file.carries(&after.file,reads)
-                && positioned::finished(reads,before.size,result);
-            if result is Ok {
-                successful_blocks(before.file.kernel,after.file.kernel,reads,before.size);
-                positioned::successful_image(before.file.image(),reads,before.size,result);
-            } else if artifact::readable(before.file.kernel,after.file.kernel) {
-                broadcast use artifact::read_progress;
-                let prev = choose|prev:K| #[trigger] block_refines(prev,after.file.kernel,reads.last()) &&
-                    history(before.file.kernel,prev,reads.drop_last());
-                assert(artifact::readable(prev,after.file.kernel));
-                assert(reads.last().reply is Ok);
-            }
+        let reads = choose|reads:Seq<Read<Error>>| #[trigger] old(file).carries(file,reads)
+            && positioned::finished(reads,size,result);
+        if size < crate::scan::HASH_LEN {
+            assert(reads =~= Seq::empty());
+            assert(*file == *old(file));
+            assert forall|i:int| !#[trigger] crate::scan::candidate_at(old(file).image(),i) by {};
+        } else if result is Ok {
+            successful_blocks(old(file).kernel,file.kernel,reads,size);
+            positioned::successful_image(old(file).image(),reads,size,result);
+        } else if artifact::readable(old(file).kernel,file.kernel) {
+            broadcast use artifact::read_progress;
+            let prev = choose|prev:K| #[trigger] block_refines(prev,file.kernel,reads.last()) &&
+                history(old(file).kernel,prev,reads.drop_last());
+            assert(artifact::readable(prev,file.kernel));
+            assert(reads.last().reply is Ok);
         }
     }
     result

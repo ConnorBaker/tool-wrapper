@@ -130,12 +130,12 @@ def long_installed_path(shim, probe, directory):
     (nested / ".tool-wrapped").symlink_to(probe)
     trace = directory / "executable-lookups"
 
-    def run(*options):
+    def run(*options, stderr_target=subprocess.PIPE):
         result = subprocess.run(
             ["strace", "-qq", "-s", "1024", "-e",
              "trace=poll,ppoll,readlink,readlinkat,execve,rt_sigaction,write,writev,exit,exit_group",
              "-o", trace, *options, wrapper, "captured-state", "_"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_target, timeout=10,
         )
         lines = trace.read_text().splitlines()
         execs = [line for line in lines if line.startswith("execve(")]
@@ -144,7 +144,7 @@ def long_installed_path(shim, probe, directory):
         return result, reads, execs, lines
 
     result, reads, execs, lines = run()
-    assert result.returncode == 16 and len(reads) >= 2 and len(execs) == 2, lines
+    assert result.returncode == 16 and not result.stderr and len(reads) >= 2 and len(execs) == 2, lines
     assert reads[0].endswith(", 256) = 256"), reads
     assert str(wrapper) in reads[-1], reads
     assert str(nested / ".tool-wrapped") in execs[-1], execs
@@ -175,7 +175,41 @@ def long_installed_path(shim, probe, directory):
     guard = guard_index(lines, execs)
     assert lines[guard].endswith(" = 0") and b"(os error 2)" in result.stderr, lines
     stderr = ("write(2,", "writev(2,")
-    assert guard < next(i for i, line in enumerate(lines) if line.startswith(stderr)), lines
+    first_write = next(i for i, line in enumerate(lines) if line.startswith(stderr))
+    assert guard < first_write, lines
+    formatted = result.stderr
+    syscall = lines[first_write].split("(", 1)[0]
+    written = int(lines[first_write].rsplit(" = ", 1)[1])
+    assert 0 < written < len(formatted), lines
+    write_ordinal = sum(line.startswith(syscall + "(") for line in lines[:first_write + 1])
+
+    for error, expected in (
+        ("EINTR", formatted),
+        ("EBADF", formatted[written:]),
+        ("EIO", b""),
+    ):
+        fault = f"inject={syscall}:error={error}:when={write_ordinal}"
+        failed, _, _, failed_lines = run("-e", fault)
+        injected = [line for line in failed_lines if line.startswith(stderr) and "(INJECTED)" in line]
+        assert len(injected) == 1 and error in injected[0], failed_lines
+        assert (failed.returncode, failed.stderr) == (127, expected), failed_lines
+
+    second_write = next(i for i, line in enumerate(lines) if i > first_write and line.startswith(stderr))
+    syscall = lines[second_write].split("(", 1)[0]
+    write_ordinal = sum(line.startswith(syscall + "(") for line in lines[:second_write + 1])
+    failed, _, _, failed_lines = run("-e", f"inject={syscall}:error=EIO:when={write_ordinal}")
+    assert any(line.startswith(stderr) and "EIO" in line and "(INJECTED)" in line for line in failed_lines)
+    assert (failed.returncode, failed.stderr) == (127, formatted[:written]), failed_lines
+
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        broken, _, execs_with_broken_pipe, broken_lines = run(stderr_target=writer)
+    finally:
+        os.close(writer)
+    assert broken.returncode == 127 and len(execs_with_broken_pipe) == 2, broken_lines
+    assert any(line.startswith(stderr) and "EPIPE" in line for line in broken_lines), broken_lines
+
     count = sum(line.startswith("rt_sigaction(") for line in lines[:guard + 1])
     result, reads, execs, lines = run("-e", f"inject=rt_sigaction:error=EACCES:when={count}")
     assert result.returncode == 127 and len(execs) == 2 and "ENOENT" in execs[-1], lines

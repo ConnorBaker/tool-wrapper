@@ -1,21 +1,39 @@
-//! Connect the caller's positioned reader to the pinned archive parser.
-use super::{Archive, MAGIC_SIZE, THIN_MAGIC};
+//! Connect the caller's positioned reader to the archive reader contract.
+use super::read::{Archive, MAGIC_SIZE, table_length};
+use crate::header::THIN_MAGIC;
 use crate::index::{Indexed, Reader as _, Request, Table};
-use crate::thin::pinned_object as object;
+use crate::thin::Members as _;
 use crate::{header, index, layout, slice::MemoryViews, thin};
 use std::collections::HashSet;
-#[path = "archive_hash.rs"]
-mod keys;
-use keys::{Buckets, Key};
 use vstd::prelude::*;
 
 verus! {
 
-enum Error<E,F,L> { Read(E), Reserve(F), KeyReserve(keys::Failure<L>), Malformed }
+type Key = [u8; 16];
 
-fn size_error<E,F,L>(_:core::num::TryFromIntError) -> (r:Error<E,F,L>)
-    ensures r == Error::Malformed,
-{ Error::Malformed }
+enum Error<E,F,K> { Read(E), Reserve(F), KeyReserve(K), Malformed }
+
+// The dependency observes the sparse snapshot, then may lend a name for a
+// physical member offset. `Members` specifies each such observation.
+type Candidates = spec_fn(u64) -> Option<Seq<u8>>;
+
+trait ObjectReader {
+    type Parsed<'a>: thin::Members;
+
+    spec fn read_archive(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>)
+        -> Option<Candidates>;
+
+    fn parse<'a>(size:u64, headers:&'a [Indexed], table:&'a Table, image:Ghost<Seq<u8>>)
+        -> (r:Option<Self::Parsed<'a>>)
+        requires image@.len() == size, 8 <= size, image@.take(8) == THIN_MAGIC@,
+            index::ordered(headers@), index::headers_located(image@,headers@),
+            index::located(image@,table.start as int,table.bytes@),
+        ensures match (r,Self::read_archive(image@,size,headers@,table.start,table.bytes@)) {
+            (None,None) => true,
+            (Some(archive),Some(candidates)) => archive.candidates() == candidates,
+            _ => false,
+        };
+}
 
 fn read_error<E,F,L>(error:E) -> (r:Error<E,F,L>)
     ensures r == Error::Read(error),
@@ -25,13 +43,32 @@ fn reserve_error<E,F,L>(error:F) -> (r:Error<E,F,L>)
     ensures r == Error::Reserve(error),
 { Error::Reserve(error) }
 
-fn key_reserve_error<E,F,L>(error:keys::Failure<L>) -> (r:Error<E,F,L>)
+fn key_reserve_error<E,F,L>(error:L) -> (r:Error<E,F,L>)
     ensures r == Error::KeyReserve(error),
 { Error::KeyReserve(error) }
 
 // Vector allocation preserves initialized values and admits the following resize or push.
-trait Allocation: Buckets + index::NameStorage {
+trait Allocation: index::NameStorage {
     type Failure;
+    type KeyFailure;
+
+    spec fn keys_ready(&self, seen:&HashSet<Key>) -> bool;
+    spec fn key_room(&self, seen:&HashSet<Key>) -> nat;
+    spec fn key_limit(&self) -> nat;
+
+    fn new_keys(&self) -> (r:HashSet<Key>)
+        ensures self.keys_ready(&r), r@ == Set::<Key>::empty();
+
+    fn reserve_keys(&self, seen:&mut HashSet<Key>, additional:usize) -> (r:Result<(),Self::KeyFailure>)
+        requires self.keys_ready(old(seen)), additional <= 1,
+        ensures final(seen)@ == old(seen)@, self.keys_ready(final(seen)),
+            r is Ok ==> self.key_room(final(seen)) >= additional,
+            old(seen)@.len() + additional <= self.key_limit() ==> r is Ok;
+
+    fn insert_reserved(&self, seen:&mut HashSet<Key>, key:Key) -> (fresh:bool)
+        requires self.keys_ready(old(seen)), self.key_room(old(seen)) >= 1,
+        ensures self.keys_ready(final(seen)), final(seen)@ == old(seen)@.insert(key),
+            fresh == !old(seen)@.contains(key);
     spec fn vector_room<T>(&self, data:&Vec<T>) -> nat;
     spec fn vector_limit<T>(&self) -> nat;
     fn vector<T>(&self, data:&mut Vec<T>, additional:usize, exact:bool)
@@ -66,7 +103,7 @@ spec fn stable<R:FnMut(u64,&mut [u8])->Result<(),E>,E>(
 // its last, possibly failing call. An unissued request leaves it intact.
 #[verifier::prophetic]
 spec fn call<R:FnMut(u64,&mut [u8])->Result<(),E>,E,A:Allocation>(
-    before:R, after:R, image:Seq<u8>, at:u64, len:nat, reply:Result<(),Error<E,A::Failure,A::Layout>>, table:Option<Vec<u8>>,
+    before:R, after:R, image:Seq<u8>, at:u64, len:nat, reply:Result<(),Error<E,A::Failure,A::KeyFailure>>, table:Option<Vec<u8>>,
 ) -> bool {
     exists|cb:&mut R,buf:&mut[u8],raw:Result<(),E>| #[trigger] cb.ensures((at,buf),raw) &&
         *cb == before && *final(cb) == after && buf@ == Seq::new(len,|_| 0u8) &&
@@ -81,7 +118,7 @@ spec fn call<R:FnMut(u64,&mut [u8])->Result<(),E>,E,A:Allocation>(
 
 #[verifier::prophetic]
 spec fn step<R:FnMut(u64,&mut [u8])->Result<(),E>,E,A:Allocation>(
-    before:R, after:R, image:Seq<u8>, event:index::Read<Error<E,A::Failure,A::Layout>>,
+    before:R, after:R, image:Seq<u8>, event:index::Read<Error<E,A::Failure,A::KeyFailure>>,
 ) -> bool {
     match event {
         index::Read::Header(at,r) => call::<R,E,A>(before,after,image,at,header::LENGTH as nat,r,None),
@@ -96,7 +133,7 @@ spec fn step<R:FnMut(u64,&mut [u8])->Result<(),E>,E,A:Allocation>(
 
 #[verifier::prophetic]
 spec fn reader_calls<R:FnMut(u64,&mut [u8])->Result<(),E>,E,A:Allocation>(
-    initial:R, last:R, image:Seq<u8>, prior:Seq<index::Read<Error<E,A::Failure,A::Layout>>>, events:Seq<index::Read<Error<E,A::Failure,A::Layout>>>,
+    initial:R, last:R, image:Seq<u8>, prior:Seq<index::Read<Error<E,A::Failure,A::KeyFailure>>>, events:Seq<index::Read<Error<E,A::Failure,A::KeyFailure>>>,
 ) -> bool
     decreases events.len(),
 {
@@ -112,11 +149,11 @@ struct Thin<R,A:Allocation,E> {
     states:Ghost<ISet<R>>,
     snapshot:Ghost<Seq<u8>>,
     reliable:Ghost<bool>,
-    observed:Ghost<Seq<index::Read<Error<E,A::Failure,A::Layout>>>>,
+    observed:Ghost<Seq<index::Read<Error<E,A::Failure,A::KeyFailure>>>>,
 }
 
 impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
-    proof fn extend(&self, before:&Self, event:index::Read<Error<E,A::Failure,A::Layout>>)
+    proof fn extend(&self, before:&Self, event:index::Read<Error<E,A::Failure,A::KeyFailure>>)
         requires self.ready(), self.image()==before.image(),
             self.history() == before.history().push(event),
             step::<R,E,A>(before.archive.read,self.archive.read,self.image(),event),
@@ -156,18 +193,19 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
     }
 
     fn reserve_key(&mut self, seen:&mut HashSet<Key>, additional:usize)
-        -> (r:Result<(),keys::Failure<A::Layout>>)
-        requires old(self).ready(), keys::ready(&old(self).alloc,old(seen)), additional <= 1,
+        -> (r:Result<(),A::KeyFailure>)
+        requires old(self).ready(), old(self).alloc.keys_ready(old(seen)), additional <= 1,
         ensures old(self).alloc == final(self).alloc,
-            keys::reserved(&old(self).alloc,old(seen),final(seen),additional,r),
+            final(seen)@ == old(seen)@, final(self).alloc.keys_ready(final(seen)),
+            r is Ok ==> final(self).alloc.key_room(final(seen)) >= additional,
+            old(seen)@.len() + additional <= old(self).alloc.key_limit() ==> r is Ok,
             index::reservation(old(self),final(self),Request::Key,
                 match r {Ok(()) => Ok(()), Err(e) => Err(Error::KeyReserve(e))}),
     {
-        let mut refusal = Ghost(None);
-        let result = keys::try_reserve(&self.alloc,seen,&mut refusal,additional);
+        let result = self.alloc.reserve_keys(seen,additional);
         proof {
-            if let Some(e) = refusal@ {
-                let event = index::Read::Unissued(Request::Key,Error::KeyReserve(e));
+            if let Err(e) = &result {
+                let event = index::Read::Unissued(Request::Key,Error::KeyReserve(*e));
                 index::observed(self.history(),event);
                 self.observed = Ghost(self.observed@.push(event));
                 self.extend(old(self),event);
@@ -211,7 +249,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
         result
     }
 
-    fn read_table(&mut self, start:u64, size:u64) -> (r:Result<Vec<u8>,Error<E,A::Failure,A::Layout>>)
+    fn read_table(&mut self, start:u64, size:u64) -> (r:Result<Vec<u8>,Error<E,A::Failure,A::KeyFailure>>)
         requires old(self).ready(), 8 <= start,
         ensures index::retained(old(self),final(self)),
             match r {
@@ -225,20 +263,36 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
             },
             r matches Ok(bytes) ==> bytes.len() == size && index::located(old(self).image(), start as int, bytes@),
             old(self).resources_available() && size <= usize::MAX && start as int + size <= old(self).image().len() ==> r is Ok,
-    { native!("table") }
+    {
+        let Some(len) = table_length(self.archive.size,start,size) else { return Err(Error::Malformed); };
+        let mut bytes = Vec::new();
+        self.vector(&mut bytes,len,true).map_err(reserve_error)?;
+        self.alloc.resize(&mut bytes,len,0);
+        if len > 0 {
+            self.table_bytes(start,&mut bytes).map_err(read_error)?;
+        } else {
+            assert(self.image().subrange(start as int,start as int) =~= bytes@);
+        }
+        Ok(bytes)
+    }
+}
 
-    fn visit<V:FnMut(index::Name<'_>)>(&mut self, visit:&mut V) -> (r:Result<(),Error<E,A::Failure,A::Layout>>)
+impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation + ObjectReader,E> Thin<R,A,E> {
+    fn visit<V:FnMut(index::Name<'_>)>(&mut self, visit:&mut V) -> (r:Result<(),Error<E,A::Failure,A::KeyFailure>>)
         requires old(self).archive.size >= 8,
             old(self).archive.thin ==> old(self).ready() && old(self).image().take(8) == THIN_MAGIC@,
             old(self).archive.thin ==> thin::accepts_paths::<V>(),
         ensures final(self).archive.size == old(self).archive.size, final(self).archive.thin == old(self).archive.thin,
             thin::outcome(old(self),final(self),8,old(self).archive.size,old(self).archive.thin,*old(visit),*final(visit),r),
             old(self).archive.thin ==> final(self).follows(old(self)),
-    { proof { assert(self.follows(old(self))); } native!("thin") }
+    {
+        proof { assert(self.follows(old(self))); }
+        thin::visit(self,MAGIC_SIZE,self.archive.size,self.archive.thin,visit)
+    }
 }
 
 impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> index::Reader for Thin<R,A,E> {
-    type Error = Error<E,A::Failure,A::Layout>;
+    type Error = Error<E,A::Failure,A::KeyFailure>;
 
     #[verifier::prophetic]
     closed spec fn follows(&self, prior:&Self) -> bool {
@@ -283,37 +337,43 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> index::TableIo for Thi
     }
 }
 
-impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> thin::Source for Thin<R,A,E> {
-    type Object<'a> = object::Parsed<'a>;
+impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation + ObjectReader,E> thin::Source for Thin<R,A,E> {
+    type Object<'a> = A::Parsed<'a>;
     closed spec fn thin_magic() -> Seq<u8> { THIN_MAGIC@ }
     closed spec fn malformed_error() -> Self::Error { Error::Malformed }
     closed spec fn header_room(&self, vec:&Vec<Indexed>) -> nat { self.alloc.vector_room(vec) }
-    closed spec fn keys_ready(&self, seen:&HashSet<Key>) -> bool { keys::ready(&self.alloc,seen) }
+    closed spec fn keys_ready(&self, seen:&HashSet<Key>) -> bool { self.alloc.keys_ready(seen) }
 
     closed spec fn candidates(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> spec_fn(u64)->Option<Seq<u8>> {
-        object::names_at(image,size,headers,start,table)
+        match A::read_archive(image,size,headers,start,table) {
+            Some(candidates) => candidates,
+            None => |_:u64| None,
+        }
     }
     closed spec fn object_accepts(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> bool {
-        object::accepts(image,size,headers,start,table)
+        A::read_archive(image,size,headers,start,table) is Some
     }
 
     fn parse<'a>(&self,size:u64,headers:&'a [Indexed],table:&'a Table) -> (r:Option<Self::Object<'a>>) {
-        native!("parse")
+        A::parse(size,headers,table,self.snapshot)
     }
 
-    fn new_seen(&self) -> (r:HashSet<Key>) { native!("new_seen") }
+    fn new_seen(&self) -> (r:HashSet<Key>) { self.alloc.new_keys() }
 
     fn remember(&mut self, seen:&mut HashSet<Key>, key:Key) -> (r:Result<bool,Self::Error>) {
-        native!("remember")
+        self.reserve_key(seen,1).map_err(key_reserve_error)?;
+        let fresh = self.alloc.insert_reserved(seen,key);
+        proof { assert forall|k:Key| k@ == key@ implies #[trigger] seen@.contains(k) by { assert(k =~= key); } }
+        Ok(fresh)
     }
 
     fn reserve(&mut self, headers:&mut Vec<Indexed>) -> (r:Result<(),Self::Error>) {
-        native!("reserve")
+        self.vector(headers,1,false).map_err(reserve_error)
     }
 
     fn read_header(&mut self, offset:u64) -> (r:Result<header::Raw,Self::Error>) {
         let ghost initial = self.archive.read;
-        let result = native!("read_header");
+        let result = layout::read_header(&mut self.archive.read,offset);
         proof {
             let (cb,buf,reply) = choose|cb:&mut R,buf:&mut[u8],reply:Result<(),E>|
                 #[trigger] cb.ensures((offset,buf),reply) && *cb == initial && *final(cb) == self.archive.read
@@ -339,6 +399,6 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> thin::Source for Thin<
 
     }
 
-    fn malformed(&self) -> (r:Self::Error) { native!("malformed") }
+    fn malformed(&self) -> (r:Self::Error) { Error::Malformed }
 }
 }

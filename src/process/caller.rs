@@ -66,9 +66,47 @@ pub(super) fn needs_restore(state: CallerState) -> bool {
     state.sigpipe_ignored || stdin || stdout || stderr
 }
 
-// The native adapter checks this against the target's Linux ABI at compile time.
+pub(super) use abi::EINTR as INTERRUPTED;
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(super) const INTERRUPTED: i32 = 4;
+pub(super) const INITIAL_INVOCATION: u8 = 0;
+
+// Linux ABI values used by caller capture, restoration and the libc contract.
+pub(super) mod abi {
+    #[cfg(verus_keep_ghost)]
+    use vstd::prelude::*;
+
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const SIG_DFL: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const SIG_IGN: usize = 1;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const SIG_ERR: usize = usize::MAX;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const SIGPIPE: i32 = 13;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const F_GETFD: i32 = 1;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const F_SETFD: i32 = 2;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const FD_CLOEXEC: i32 = 1;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const EBADF: i32 = 9;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const EPIPE: i32 = 32;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const EINTR: i32 = 4;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(word => ensures word == value as u32 as usize,))]
+pub(super) fn fcntl_word(value: i32) -> usize {
+    value as u32 as usize
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(absent => ensures absent == (errno == Some(abi::EBADF)),))]
+pub(super) fn closed_slot(errno: Option<i32>) -> bool {
+    matches!(errno, Some(abi::EBADF))
+}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

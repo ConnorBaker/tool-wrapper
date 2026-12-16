@@ -216,11 +216,22 @@ impl<'b> Code<'_, 'b> {
     }
 
     fn a64_page(&self, ip: u64, register: u32) -> u64 {
+        self.a64_page_at(ip, register).unwrap_or_else(|| {
+            panic!(
+                "expected ADRP x{register} at {ip:#x}, got {:#010x}",
+                self.a64(ip)
+            )
+        })
+    }
+
+    fn a64_page_at(&self, ip: u64, register: u32) -> Option<u64> {
         let inst = self.a64(ip);
-        assert_eq!(inst & 0x9f00001f, 0x90000000 | register);
+        if inst & 0x9f00001f != 0x90000000 | register {
+            return None;
+        }
         let disp = ((inst >> 5) & 0x7ffff) << 2 | ((inst >> 29) & 3);
         let delta = ((disp << 11) as i32 as i64) << 1;
-        (ip & !0xfff).checked_add_signed(delta).unwrap()
+        (ip & !0xfff).checked_add_signed(delta)
     }
 
     fn a64_imm12(&self, ip: u64, opcode: u32) -> u64 {
@@ -350,14 +361,27 @@ impl<'b> Code<'_, 'b> {
         let capture = self.capture();
         let cell = self.saved_byte();
         // ADRP followed by STRB w8,[x9,...] in capture and LDRB w22,[x8,...] in forward_main.
-        for (function, offset, register, opcode) in [
-            (capture, 0xd8, 9, 0x39000128),
-            (forward, 0x4a0, 8, 0x39400116),
-        ] {
-            assert!(offset + 8 <= function.size());
-            let ip = function.address() + offset;
-            let page = self.a64_page(ip, register);
-            assert_eq!(page + self.a64_imm12(ip + 4, opcode), cell);
+        for (function, register, opcode) in [(capture, 9, 0x39000128), (forward, 8, 0x39400116)] {
+            let words = function.size() / 4;
+            let matches = (0..words.saturating_sub(1))
+                .filter(|i| {
+                    let ip = function.address() + 4 * i;
+                    let access = self.a64(ip + 4);
+                    if access & 0xffc003ff != opcode {
+                        return false;
+                    }
+                    let offset = u64::from((access >> 10) & 0xfff);
+                    self.a64_page_at(ip, register)
+                        .and_then(|page| page.checked_add(offset))
+                        == Some(cell)
+                })
+                .count();
+            assert_eq!(
+                matches,
+                1,
+                "saved byte access in {}",
+                function.name().unwrap()
+            );
         }
     }
 

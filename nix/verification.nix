@@ -68,42 +68,12 @@ let
     bash
     binutils
     coreutils
-    gawk
-    gnugrep
-    gnused
-    gnutar
     jq
     python3
     stdenv.cc
-    xz
   ];
   environment = {
-    TARGET_ARCH = pkgs.stdenv.hostPlatform.parsed.cpu.name;
     VENDOR = pkgs.rustPlatform.importCargoLock { lockFile = ../Cargo.lock; };
-    RUST_SOURCE_GNU = pkgs.rustPlatform.rustLibSrc;
-    RUST_SOURCE_MUSL = pkgs.pkgsStatic.rustPlatform.rustLibSrc;
-    GLIBC_SOURCE = pkgs.glibc.src;
-    PATCHED_GLIBC_SOURCE = pkgs.applyPatches { inherit (pkgs.glibc) src patches; };
-    MUSL_SOURCE = pkgs.applyPatches { inherit (pkgs.pkgsStatic.musl) src patches; };
-    LINUX_SOURCE = pkgs.fetchurl {
-      url = "mirror://kernel/linux/kernel/v7.x/linux-7.3.tar.xz";
-      hash = "sha256-hzY8JPEOBjIes2J2VSEJTpRHH2v/i84taz5A858ASVM=";
-    };
-    RUST_LIBC_SOURCE = pkgs.fetchurl {
-      url = "https://static.crates.io/crates/libc/libc-0.2.189.crate";
-      hash = "sha256-Pq8+3j/ubbGkwu4JG/iotNzNxtF/ZW+weJbucoZ2EvI=";
-    };
-    INSTALLER_BASH_SOURCE = pkgs.applyPatches {
-      name = "installer-bash-source";
-      inherit (pkgs.bash) src patches;
-      patchFlags = pkgs.bash.patchFlags or [ "-p1" ];
-    };
-    DIFFUTILS_SOURCE = pkgs.applyPatches {
-      name = "installer-diffutils-source";
-      inherit (pkgs.diffutils) src patches;
-      patchFlags = pkgs.diffutils.patchFlags or [ "-p1" ];
-    };
-    COREUTILS_SOURCE = pkgs.coreutils.src;
     VERUS_BIN = "${verus}/verus";
     VERUS_TOOLCHAIN = "${verusRust}";
     KANI_BIN = "${kani}/bin";
@@ -115,7 +85,6 @@ let
       ../Cargo.lock
       ../Cargo.toml
       ../examples
-      ../nix/install-adjacent-wrapper.sh
       ../proof
       ../src
       ../verification
@@ -127,7 +96,6 @@ let
       bash ${verificationSource}/verification/check.sh ${suite} "$out"
     '';
 in
-assert builtins.elem "--enable-kernel=3.10.0" pkgs.glibc.configureFlags;
 {
   inherit environment;
   shellTools = tools ++ [

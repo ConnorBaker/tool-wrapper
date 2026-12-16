@@ -22,12 +22,6 @@ use crate::reservation::Reserved;
 use crate::supervised_command::safe_string;
 use vstd::prelude::*;
 
-macro_rules! pinned {
-    ($file:literal) => {
-        include!(concat!(env!("NATIVE_COMMIT"), "/", $file))
-    };
-}
-
 verus! {
 pub(super) type History = Seq<(Call,Reply)>;
 
@@ -42,7 +36,11 @@ spec fn looked_up<T>(result:Result<T,i32>) -> Lookup<T,i32> {
 fn lookup<T>(result:Result<T,i32>) -> (r:Lookup<T,i32>)
     ensures r == looked_up(result),
 {
-    pinned!("publication-lookup-value.rs")
+    match result {
+        Ok(value) => Lookup::Present(value),
+        Err(2) => Lookup::Missing(2),
+        Err(error) => Lookup::Failed(error),
+    }
 }
 
 spec fn regular(raw:Reply) -> Result<bool,i32> {
@@ -62,7 +60,8 @@ fn regular_at<I:PathIo>(io:&mut I,abi:Abi,parent:i32,path:&[u8]) -> (r:Result<bo
         unchanged_slots(old(io),final(io)),
 {
     let nofollow = match abi { Abi::Arm => arm::AT_SYMLINK_NOFOLLOW, Abi::X86 => x86::AT_SYMLINK_NOFOLLOW };
-    pinned!("publication-regular-at.rs")
+    let stat = statat(io,abi,parent,path,nofollow)?;
+    Ok(regular_mode(stat.mode))
 }
 
 spec fn examined(abi:Abi,fd:i32,name:Seq<u8>,seen:Lookup<bool,i32>,before:History,after:History) -> bool {
@@ -82,13 +81,18 @@ pub(super) closed spec fn initial_observation(path:Seq<u8>,after:History) -> Loo
     if path.contains(0) { Lookup::Failed(22) } else { looked_up(regular(after.last().1)) }
 }
 
+pub(super) proof fn invalid_initial_path(path:Seq<u8>,after:History)
+    requires path.contains(0u8),
+    ensures initial_observation(path,after) == Lookup::Failed(22),
+{}
+
 pub(super) fn initial<I:PathIo>(io:&mut I,abi:Abi,path:&[u8]) -> (r:Lookup<bool,i32>)
     ensures initially_examined(abi,path@,old(io).history(),final(io).history()),
         r == initial_observation(path@,final(io).history()), path@.contains(0) ==> r == Lookup::Failed(22),
 {
     if !safe_string(path) { return lookup(Err(22)); }
     let cwd = match abi { Abi::Arm => arm::AT_FDCWD, Abi::X86 => x86::AT_FDCWD };
-    pinned!("publication-initial.rs")
+    lookup(regular_at(io,abi,cwd,path))
 }
 
 fn destination<I:PathIo>(io:&mut I,abi:Abi,parent:&File,name:&[u8]) -> (r:Lookup<bool,i32>)
@@ -96,7 +100,7 @@ fn destination<I:PathIo>(io:&mut I,abi:Abi,parent:&File,name:&[u8]) -> (r:Lookup
     ensures examined(abi,parent.descriptor,name@,r,old(io).history(),final(io).history()),
         unchanged_slots(old(io),final(io)),
 {
-    pinned!("publication-destination.rs")
+    lookup(regular_at(io,abi,parent.descriptor,name))
 }
 
 fn staged_open<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<File,i32>)
@@ -113,7 +117,7 @@ fn staged_open<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<File,i32>)
         | (if arm { 0o400000u32 } else { 0o100000u32 })) == 0o2504402) by (bit_vector)
         requires rdwr == 2, noctty == 0o400,
             nofollow == (if arm { 0o100000u32 } else { 0o400000u32 });
-    pinned!("publication-staged-open.rs")
+    open_nonblocking(io,abi,path,rdwr | nofollow | noctty)
 }
 
 spec fn file_reply(r:Result<File,i32>) -> Reply {
@@ -130,7 +134,7 @@ fn staged_stat<I:PathIo>(io:&mut I,abi:Abi,file:&File) -> (r:Result<Entry,i32>)
         sampled::<I>(current_slots(old(io)),final(io).history().last()),
         unchanged_slots(old(io),final(io)),
 {
-    pinned!("publication-staged-stat.rs")
+    entry_from_file(io,abi,file)
 }
 
 fn staged_lookup<I:PathIo>(io:&mut I,abi:Abi,path:&[u8]) -> (r:Lookup<Entry,i32>)
@@ -141,7 +145,7 @@ fn staged_lookup<I:PathIo>(io:&mut I,abi:Abi,path:&[u8]) -> (r:Lookup<Entry,i32>
         r == looked_up(entry(final(io).history().last().1)),
         unchanged_slots(old(io),final(io)),
 {
-    pinned!("publication-staged-entry.rs")
+    lookup(entry_at(io,abi,path))
 }
 
 }
@@ -307,7 +311,7 @@ fn status_flags<I:NativeIo>(io:&mut I, abi:Abi, file:&File) -> (r:Result<u32,Err
 {
     let opcode = if matches!(abi,Abi::Arm) { arm::__NR_FCNTL } else { x86::__NR_FCNTL };
     let raw = io.status_flags(opcode,file,F_GETFL);
-    pinned!("decode-status-flags.rs")
+    if raw < 0 { Err(Error::Os(errno(raw))) } else { Ok(raw as u32) }
 }
 
 spec fn metadata(reply:Reply) -> Result<(bool,u64),Error> {
@@ -434,7 +438,10 @@ impl<I:NativeIo> admission::Inspection<File,Error> for Inspect<I> {
             inspection_appends(self.abi,before,self.kernel.history(),cut);
             inspection_slots(&baseline,&self.kernel,cut);
         }
-        pinned!("publication-artifact-metadata.rs")
+        match stat {
+            Ok(info) => Ok((regular_mode(info.mode),info.size)),
+            Err(e) => Err(e),
+        }
     }
 
     fn appends(&mut self, file:&File) -> (r:Result<bool,Error>) {
@@ -443,7 +450,10 @@ impl<I:NativeIo> admission::Inspection<File,Error> for Inspect<I> {
         let ghost cut = bounded_cut(self.begin@,before.len());
         proof { self.begin = Ghost(cut); }
         let (io,abi) = (&mut self.kernel,self.abi);
-        let result = pinned!("publication-artifact-appends.rs");
+        let result = match status_flags(io,abi,file) {
+            Ok(bits) => Ok(bits & APPEND != 0),
+            Err(error) => Err(error),
+        };
         proof {
             inspection_appends(self.abi,before,self.kernel.history(),cut);
             inspection_slots(&baseline,&self.kernel,cut);
@@ -501,7 +511,12 @@ fn checked_edit<I:NativeIo,C:Editor<Io=I>>(
 {
     let ghost baseline = io.kernel;
     let verified = Ghost((abi,baseline));
-    pinned!("publication-checked-edit.rs")
+    let size = admit_native(io,abi,file,expected).map_err(admission_error)?;
+    let ghost prepared = io.kernel;
+    *called = Ghost(Some(prepared));
+    let reply = editor.invoke(&mut io.kernel,file,size,verified);
+    proof { retained_after_preparation(&baseline,&prepared,&io.kernel,file.descriptor); }
+    Ok(reply)
 }
 
 pub(super) fn checked_on_actor<I:NativeIo,C:Editor<Io=I>>(
@@ -1492,7 +1507,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Nat
         observe_call!(self, answer = {
             let abi = self.io.abi;
             let io = &mut self.io;
-            pinned!("publication-edit.rs")
+            checked_edit(io,abi,file,size,edit,&mut called)
         }, Lift::Edit(*file,size,edit,called.view(),answer))
     }
 

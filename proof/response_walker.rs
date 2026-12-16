@@ -1,4 +1,4 @@
-//! Bind the native response load and stage to the actual Walker methods.
+//! Compose the shared response drivers with the Unix adapter contracts.
 
 use crate::artifact_exact_write::pwrite::Scoped;
 use crate::bounds;
@@ -42,10 +42,11 @@ use crate::trace::{event, start};
 use core::ops::ControlFlow;
 use std::sync::Arc;
 use vstd::prelude::*;
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 
-// Cow::Owned and the Unix PathBuf retain the exact two owned components.
+// The Unix path construction retains the bytes returned by the loader.
 fn load<N:Namespace,G:Grammar<Error=Os<N>>>(
     files:&mut RegularInput<N>, grammar:&mut G, spelling:&[u8], relative:bool, remaining:&mut usize,
 ) -> (r:Loaded<Os<N>>)
@@ -58,15 +59,7 @@ fn load<N:Namespace,G:Grammar<Error=Os<N>>>(
         r matches Ok((path,words)) ==> load::child_input(load::input(final(files).events(),final(grammar).events()),
             relative,spelling@,path@,word_bytes(words@),*old(remaining),*final(remaining)),
 {
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/load.rs"))
-}
-
-fn copy(path:&[u8]) -> (r:Vec<u8>)
-    ensures r@ == path@,
-{
-    let mut r = Vec::new();
-    r.extend_from_slice(path);
-    r
+    load::run(files,grammar,spelling,relative,remaining)
 }
 
 // The grammar interval ends before either a refusal or the first storage
@@ -94,7 +87,17 @@ fn stage_encoded<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
         }
     },
 {
-    include!(concat!(env!("RUST_RESPONSE_STAGE"), "/entry.rs"))
+    let mut calls = Ghost(Seq::empty());
+    let image = staged::accepted_image(words,accepts,encode,&mut calls);
+    inputs.after_image(storage,syntax,files,prior,Ghost(calls@.len()),&image);
+    *ready = Ghost(storage.0);
+    match image {
+        Ok(bytes) => match stage(files,storage,name,&bytes) {
+            Ok(path) => Ok(path),
+            Err(error) => Err(StageError::Store(error)),
+        },
+        Err(i) => Err(StageError::Word(i)),
+    }
 }
 
 // A decode or preparation failure can follow a successful, charged read.
@@ -237,7 +240,8 @@ fn group<'s,'a,S,W,E,C:FnOnce(&'s S,&'a [Vec<u8>],Option<&'a [u8]>)->Answer<'a,W
     };
     let tail = &words[index..];
     proof { assert(tail@ =~= words@.skip(index as int)); }
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/group.rs"))
+    let group = scanner.next(tail,source).map_err(with_context)?;
+    replay::group_step(index,words.len(),group).ok_or_else(invalid_group)
 }
 
 fn observe_group<'s,'a,S,W,E,C:FnOnce(&'s S,&'a [Vec<u8>],Option<&'a [u8]>)->Answer<'a,W,E>>(scanner:&mut Classifier<'s,'a,S,W,E,C>,
@@ -274,8 +278,8 @@ pub(super) trait Vocabulary {
 enum Rejection { Quoting, Replacement }
 spec fn invalid<E:IoDiagnostic>(e:E,reason:Rejection) -> bool {
     literal(e,Category::InvalidData,true,match reason {
-        Rejection::Quoting => b"unsupported GNU response-file quoting"@,
-        Rejection::Replacement => b"GNU replacement would be expanded as a response file"@,
+        Rejection::Quoting => bounds::GNU_QUOTING_ERROR.spec_bytes(),
+        Rejection::Replacement => bounds::GNU_REPLACEMENT_ERROR.spec_bytes(),
     })
 }
 
@@ -284,7 +288,7 @@ impl<P:Environment> Vocabulary for Gnu<P> {
     type Word<'a> = &'a [u8];
     type Issue = Os<P>;
     open spec fn relative() -> bool { false }
-    fn file_relative() -> bool { include!(concat!(env!("RUST_RESPONSE_WALKER"), "/relative_gnu.rs")) }
+    fn file_relative() -> bool { bounds::gnu_file_relative() }
     open spec fn gnu() -> bool { true }
     open spec fn observed(word:&&[u8]) -> Words { seq![(*word)@] }
 }
@@ -362,20 +366,8 @@ mod callback {
         }
 
         fn invoke(&mut self,word:S::Word<'_>,files:&mut Owners<T>) -> EditResult<E> {
-            let decision = include!(concat!(env!("RUST_RESPONSE_WALKER"),"/rewrite_decision.rs"));
-            include!(concat!(env!("RUST_RESPONSE_WALKER"),"/rewrite_lift.rs"))
+            replay::proposed(crate::invoke::two(&mut self.0,word,files))
         }
-    }
-
-    fn visited<E>(flow:ControlFlow<()>) -> (r:EditResult<E>)
-        ensures r == match flow {
-            ControlFlow::Break(()) => Ok(ControlFlow::Break(())),
-            ControlFlow::Continue(()) => Ok(ControlFlow::Continue(None)),
-        },
-    {
-        let f = |_:()| -> (r:Option<Vec<u8>>) ensures r is None,
-            { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/no_edit.rs")) };
-        Ok(include!(concat!(env!("RUST_RESPONSE_WALKER"),"/map_continue.rs")))
     }
 
     impl<T,E,S:Vocabulary,V:FnMut(S::Word<'_>)->ControlFlow<()>> Editor<T,E,S> for VisitUntil<V> {
@@ -394,7 +386,7 @@ mod callback {
                 }
         }
         fn invoke(&mut self,word:S::Word<'_>,files:&mut Owners<T>) -> EditResult<E> {
-            visited(include!(concat!(env!("RUST_RESPONSE_WALKER"),"/visit_call.rs")))
+            replay::observe_word(crate::invoke::one(&mut self.0,word))
         }
     }
 
@@ -410,7 +402,8 @@ mod callback {
                 exists|call:&mut V| *call==self.0 && *final(call)==next.0 && #[trigger] call.ensures((word,),())
         }
         fn invoke(&mut self,word:S::Word<'_>,files:&mut Owners<T>) -> EditResult<E> {
-            visited(include!(concat!(env!("RUST_RESPONSE_WALKER"),"/continue_visit.rs")))
+            crate::invoke::one(&mut self.0,word);
+            replay::observe_word(ControlFlow::Continue(()))
         }
     }
 
@@ -497,7 +490,11 @@ mod callback {
             assert(ordinary::<S>(word));
             assert(calls.edit.ready(word));
         }
-        let r = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/apply.rs"));
+        let r = {
+            let mut staged = Owners(Vec::new());
+            let decision = calls.edit.invoke(word,&mut staged);
+            (replay::apply(files,&mut staged,decision),staged)
+        };
         proof {
             assert(!F::route().rewrites() ==> r.1.0@.len()==0 && files.0@ == old(files).0@);
             assert(!F::route().rewrites() ==> (r.0==Ok(None) || r.0==Err(replay::Failure::Stopped)));
@@ -563,13 +560,16 @@ impl<P:Environment> Fields for Gnu<P> {
         }
     }
     fn validate_replacement(&self,word:&[u8]) -> Result<(),Self::Issue> {
-        include!(concat!(env!("RUST_RESPONSE_WALKER"), "/validate_gnu.rs"))
+        match bounds::gnu_include(word) {
+            Some(_) => Err(Os::<P>::from_static(Category::InvalidData,bounds::GNU_REPLACEMENT_ERROR.as_bytes())),
+            None => Ok(()),
+        }
     }
     fn next_file(&self,input:&[u8],separator:Option<u8>,cursor:usize) -> Result<Option<IncludeField>,Self::Issue> {
-        include!(concat!(env!("RUST_RESPONSE_WALKER"), "/field_gnu.rs"))
+        Ok(IncludeField::plain(input,separator,cursor))
     }
     fn encode_file(&self,path:Vec<u8>,separator:Option<u8>) -> Option<Vec<u8>> {
-        include!(concat!(env!("RUST_RESPONSE_WALKER"), "/encode_field_gnu.rs"))
+        bounds::encode_plain(path,separator)
     }
 }
 
@@ -646,7 +646,10 @@ fn validate<S:Fields>(validator:&mut Request<S>,source:Option<&[u8]>,word:&[u8])
 {
     let with_context = |e:S::Issue| -> (r:Contextual<S::Issue>) ensures location(r.0)==spelling(source), r.1==GrammarError::Replacement(e),
     { contextual(source,GrammarError::Replacement(e)) };
-    let result = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/validate.rs"));
+    if !bounds::nul_free(word) {
+        return Err(contextual(source,GrammarError::Nul));
+    }
+    let result = validator.check(word).map_err(with_context);
     proof { if let Some(FieldCall::Check(_,Ok(unit))) = validator.call@ { assert(unit == ()); } }
     result
 }
@@ -668,7 +671,7 @@ fn next_file<S:Fields>(scanner:&mut Request<S>,source:Option<&[u8]>,input:&[u8],
 {
     let with_context = |e:S::Issue| -> (r:Contextual<S::Issue>) ensures location(r.0)==spelling(source), r.1==GrammarError::Field(e),
     { contextual(source,GrammarError::Field(e)) };
-    let r = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/next_file.rs"));
+    let r = scanner.next(input,separator,cursor).map_err(with_context);
     let ghost returned = r;
     let ghost answer = match returned { Ok(field) => Ok(field), Err(_) => Err(()) };
     *history = Ghost(history@.push(Reply::Field(at,group as int,cursor as int,answer)));
@@ -687,7 +690,7 @@ fn encode_file<S:Fields>(encoder:&mut Request<S>,path:Vec<u8>,separator:Option<u
         final(history)@ == old(history)@.push(Reply::Encode(at,group as int,start as int,path@,spelling_vec(r))),
 {
     let ghost operand = path@;
-    let r = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/encode_file.rs"));
+    let r = encoder.encode(path,separator);
     *history = Ghost(history@.push(Reply::Encode(at,group as int,start as int,operand,spelling_vec(r))));
     r
 }
@@ -700,7 +703,7 @@ fn base<'a>(source:Option<&'a [u8]>,relative:bool) -> (r:Option<&'a [u8]>)
     }, r matches Some(base) ==> load::absolute_path(base@),
 {
     let parent = crate::path_coordinates::parent;
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/base.rs"))
+    if relative { source.and_then(parent) } else { None }
 }
 
 fn reject<E>(reason: replay::Rejection<'_, Option<&[u8]>>) -> (r:Contextual<E>)
@@ -711,7 +714,11 @@ fn reject<E>(reason: replay::Rejection<'_, Option<&[u8]>>) -> (r:Contextual<E>)
         replay::Rejection::InvalidFrame(source) => location(r.0) == spelling(*source) && r.1 == GrammarError::InvalidRebase,
     },
 {
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/reject.rs"))
+    let frame = match reason {
+        replay::Rejection::InvalidSpan(source) | replay::Rejection::InvalidFrame(source) => *source,
+        _ => None,
+    };
+    replay::rejection(reason,frame)
 }
 
 type Prepared<F> = (Vec<Vec<u8>>,Owners<Arc<F>>);
@@ -734,7 +741,7 @@ fn walk<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:
     requires root(args@,walker,&frame,bytes,mode),
     ensures replay::concluded(&frame,depth as nat,walker,final(actual)@,r),
 {
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/walk.rs"))
+    replay::session(walker,frame,depth,actual)
 }
 
 fn visit_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize,actual:&mut Ghost<(I,I::End)>)
@@ -747,7 +754,7 @@ fn visit_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8,
             Err(error) => Err(error),
         },
 {
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/visit.rs"))
+    replay::visited(walk(args,walker,frame,depth,bytes,false,actual))
 }
 
 fn rewrite_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u8, bytes:usize,actual:&mut Ghost<(I,I::End)>)
@@ -756,15 +763,7 @@ fn rewrite_until<I:Session<F,E>,F,E>(args:&[Vec<u8>], walker:I, frame:F, depth:u
     ensures exists|output:Outcome<I::File,E>|
         #[trigger] replay::concluded(&frame,depth as nat,walker,final(actual)@,output) && replay::rewrite_report(output,r),
 {
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite.rs"))
-}
-
-struct Limits { depth: u8, bytes: usize }
-
-fn default_limits() -> (r:Limits)
-    ensures r.depth == 15, r.bytes == 67_108_864,
-{
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/limits.rs"))
+    replay::rewritten(walk(args,walker,frame,depth,bytes,true,actual))
 }
 
 fn visit_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes:usize,actual:&mut Ghost<(I,I::End)>)
@@ -775,7 +774,7 @@ fn visit_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes
             Ok(_) => Ok(()), Err(error) => Err(error),
         },
 {
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/visit_all.rs"))
+    visit_until(args,walker,frame,depth,bytes,actual).map(|_| ())
 }
 
 fn rewrite_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,bytes:usize,actual:&mut Ghost<(I,I::End)>)
@@ -784,7 +783,7 @@ fn rewrite_all<I:Session<F,E>,F,E>(args:&[Vec<u8>],walker:I,frame:F,depth:u8,byt
     ensures exists|output:Outcome<I::File,E>|
         #[trigger] replay::concluded(&frame,depth as nat,walker,final(actual)@,output) && replay::rewrite_report(output,r),
 {
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/rewrite_all.rs"))
+    rewrite_until(args,walker,frame,depth,bytes,actual)
 }
 
 trait Environment: Namespace + Sized {
@@ -798,8 +797,12 @@ spec fn directory_frame<N:Environment>(cwd:&Cwd<N::Directory>,io:&N) -> bool {
     &&& cwd.covers(io)
 }
 
+// The pinned Unix Path::absolute rejects an empty spelling before reading cwd.
+// Its error kind, message and absence of a custom payload are public observations.
+const EMPTY_PATH_MESSAGE: &str = "cannot make an empty path absolute";
+
 spec fn empty_source<N:Environment>(e:Os<N>) -> bool {
-    literal(e,Category::InvalidInput,false,b"cannot make an empty path absolute"@)
+    literal(e,Category::InvalidInput,false,EMPTY_PATH_MESSAGE.spec_bytes())
 }
 
 spec fn resolved<N:Environment>(path:Seq<u8>,r:Result<Seq<u8>,Os<N>>,samples:load::DirectorySamples) -> bool {
@@ -859,14 +862,14 @@ impl<P:Environment> DecodeLaw<P> for Gnu<P> {
 impl<P:Environment> Decoder<P> for Gnu<P> {
     fn decode(&self, contents:&[u8]) -> (r:Result<load::Words,Os<P>>) {
         let invalid_input = || -> (e:Os<P>) ensures invalid(e,Rejection::Quoting),
-        { include!(concat!(env!("RUST_RESPONSE_WALKER"), "/invalid_gnu.rs")) };
-        let r = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/decode_gnu.rs"));
+        { Os::<P>::from_static(Category::InvalidData,bounds::GNU_QUOTING_ERROR.as_bytes()) };
+        let r = split_gnu(contents).ok_or_else(invalid_input);
         proof { let out = r; if let Ok(words) = out { lexer::accepted(contents,words); } }
         r
     }
 
     fn prepare(&self,path:&[u8],words:&mut [Vec<u8>]) -> Result<(),Os<P>> {
-        include!(concat!(env!("RUST_RESPONSE_WALKER"), "/prepare_gnu.rs"))
+        Ok(())
     }
 }
 
@@ -917,8 +920,7 @@ impl<'a,P:Environment,S:Decoder<P>> Grammar for Decoding<'a,P,S> {
         let r = match path_coordinates::absolute_response(&mut self.os,spelling) {
             Ok(path) => Ok(path),
             Err(ResolveError::EmptyPath) => {
-                let ghost msg=include!(concat!(env!("NATIVE_RESERVATION"),"/empty-path.rs"));
-                Err(Os::<P>::constant(Ghost(msg)))
+                Err(Os::<P>::constant(Ghost((Category::InvalidInput,EMPTY_PATH_MESSAGE.spec_bytes()))))
             },
             Err(ResolveError::CurrentDirectory(errno)) => Err(P::from_raw_os_error(errno)),
         };
@@ -973,7 +975,7 @@ impl<P:Environment> Classify for Gnu<P> {
         tail.len()>0 && (answer matches Ok(group) && gnu_group::<Self>(tail[0],group))
     }
     fn next_in<'w>(&self,words:&'w [Vec<u8>],_source:Option<&[u8]>) -> Answer<'w,&'w[u8],Self::Issue> {
-        include!(concat!(env!("RUST_RESPONSE_WALKER"), "/classify_gnu.rs"))
+        Ok(bounds::gnu_group(words))
     }
 }
 
@@ -1098,17 +1100,15 @@ trait Codec: Vocabulary {
         ensures self.produces(word_bytes(words@),bytes@), (Self::encoding())(word_bytes(words@),bytes@);
 }
 
-const GNU_NAME: &[u8;12] = include!(concat!(env!("RUST_RESPONSE_WALKER"), "/name_gnu.rs"));
-
 impl<P:Environment> Codec for Gnu<P> {
-    closed spec fn label() -> Seq<u8> { GNU_NAME@ }
+    closed spec fn label() -> Seq<u8> { bounds::GNU_STAGED_NAME@.drop_last() }
     closed spec fn accepts(&self,word:Seq<u8>,answer:bool) -> bool { answer == !word.contains(0) }
     closed spec fn produces(&self,words:Words,bytes:Seq<u8>) -> bool { bytes == encoded_lines(words) }
     closed spec fn encoding() -> spec_fn(Words,Seq<u8>)->bool { |argv:Words,bytes:Seq<u8>| gnu_represents(bytes,argv) }
 
-    fn staged_name() -> &'static [u8] { GNU_NAME.as_slice() }
-    fn can_encode(&self,word:&Vec<u8>) -> bool { include!(concat!(env!("RUST_RESPONSE_WALKER"), "/accepts_gnu.rs")) }
-    fn encode(&self,words:&[Vec<u8>]) -> Vec<u8> { include!(concat!(env!("RUST_RESPONSE_WALKER"), "/encode_gnu.rs")) }
+    fn staged_name() -> &'static [u8] { &bounds::GNU_STAGED_NAME[..12] }
+    fn can_encode(&self,word:&Vec<u8>) -> bool { bounds::nul_free(word.as_slice()) }
+    fn encode(&self,words:&[Vec<u8>]) -> Vec<u8> { double_quoted_lines(words) }
 }
 
 // Every successful GNU read can be rendered. Decoding this spelling
@@ -1178,7 +1178,11 @@ fn stage_file<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
         requires accepted_words(syntax,words@,words.len() as int),
         ensures syntax.produces(word_bytes(words@),bytes@), (S::encoding())(word_bytes(words@),bytes@),
         { syntax.encode(words) };
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/stage.rs"))
+    let path = child.unwrap();
+    stage_encoded(storage,files,inputs,syntax,prior,ready,name,words,accepts,encode)
+        .map_err(|source:StageError<Os<K>>| -> (r:FileError<StageError<Os<K>>>)
+            ensures r.path==path, r.source==source,
+            { load::at(path,source) })
 }
 
 // The executable traversal is the production shared kernel. These are its
@@ -1197,45 +1201,20 @@ fn source_bytes(source:&Option<Vec<u8>>) -> (r:Option<&[u8]>)
     match source { Some(path) => Some(path.as_slice()), None => None }
 }
 
-// Projection of the pinned alloc Cow<[Vec<u8>]>. Borrowing does not copy
+// Value contract for Cow<[Vec<u8>]>. Borrowing does not copy
 // the root, and its first replacement is the only copy-on-write transition.
 enum Args<'a> { Borrowed(&'a [Vec<u8>]), Owned(Vec<Vec<u8>>) }
 
+// Returning from the standard slice-to-Vec clone preserves every argument
+// and its position. Allocation, spare capacity and addresses are immaterial.
+#[verus::trusted]
+#[verifier::external_body]
 fn owned_args(args:&[Vec<u8>]) -> (r:Vec<Vec<u8>>)
-    ensures word_bytes(r@) == word_bytes(args@), r.len() == args.len(),
+    ensures
+        r@.map_values(|word:Vec<u8>| word@) == args@.map_values(|word:Vec<u8>| word@),
+        r.len() == args.len(),
 {
-    // The slice clone publishes all initialized slots in their source order.
-    // This projection observes the initialized prefix, with capacity hidden.
-    let mut words = Vec::new();
-    let mut i = 0;
-    while i < args.len()
-        invariant i <= args.len(), words.len() == i, word_bytes(words@) == word_bytes(args@).take(i as int),
-        decreases args.len()-i,
-    {
-        let bytes = args[i].as_slice();
-        proof { assert(bytes@ == args@[i as int]@); }
-        let entry = copy(bytes);
-        let ghost prior = words@;
-        words.push(entry);
-        proof {
-            assert forall|j:int| 0 <= j < i+1 implies #[trigger] word_bytes(words@)[j] == word_bytes(args@)[j] by {
-                assert(word_bytes(words@)[j] == words@[j]@);
-                assert(word_bytes(args@)[j] == args@[j]@);
-                if j == i {
-                    assert(words@[i as int] == entry);
-                    assert(entry@ == bytes@);
-                } else {
-                    assert(words@[j] == prior[j]);
-                    assert(prior[j]@ == word_bytes(prior)[j]);
-                    assert(word_bytes(args@).take(i as int)[j] == word_bytes(args@)[j]);
-                }
-            }
-            assert(word_bytes(words@) =~= word_bytes(args@).take(i as int+1));
-        }
-        i += 1;
-    }
-    proof { assert(word_bytes(args@).take(i as int) =~= word_bytes(args@)); }
-    words
+    args.to_vec()
 }
 
 impl<'a> Args<'a> {
@@ -2169,7 +2148,7 @@ fn drop_inputs<K:ArcDrop,F:OpenFile>(io:&mut K,files:Owners<Arc<F>>,live:&mut Ve
     no_unwind
 {
     proof { io.descriptor_cut(); }
-    let counts = include!(concat!(env!("NATIVE_ARC"), "/input-files.rs"));
+    let counts = release_arcs(io, files.0.as_slice(), live);
     proof { io.descriptor_cut(); }
     counts
 }

@@ -12,23 +12,13 @@ pub(super) struct Saved {
 }
 
 impl Saved {
-    fn store(&mut self, argc: isize, argv: usize)
-        ensures final(self).argc == argc, final(self).argv == argv,
-    { include!(concat!(env!("RUST_EXEC_TAIL"), "/store_coordinates.rs")) }
-
-    // The main runtime initializes these on both ABIs. GNU additionally
-    // supplies the same two operands to its .init_array.00099 function.
     pub(super) fn rust_init(&mut self, argc: isize, argv: usize)
         ensures final(self).argc == argc, final(self).argv == argv,
-    { include!(concat!(env!("RUST_EXEC_TAIL"), "/rust_coordinates.rs")) }
-
-    fn gnu_constructor(&mut self, argc: i32, argv: usize, _envp: usize)
-        ensures final(self).argc == argc, final(self).argv == argv,
-    { include!(concat!(env!("RUST_EXEC_TAIL"), "/gnu_coordinates.rs")) }
+    { *self = Saved { argc, argv }; }
 
     fn coordinates(&self) -> (r: (isize,usize))
         ensures r == (if self.argv == 0 { 0isize } else { self.argc },self.argv),
-    { include!(concat!(env!("RUST_EXEC_TAIL"), "/load_coordinates.rs")) }
+    { (if self.argv == 0 { 0 } else { self.argc }, self.argv) }
 
     pub(super) open spec fn count(self) -> int { if self.argv == 0 { 0 } else { self.argc as int } }
 }
@@ -52,18 +42,6 @@ pub(super) open spec fn first_nul(bytes: Seq<u8>, k: int) -> bool {
     0 <= k < bytes.len() && bytes[k] == 0 &&
         forall|j: int| 0 <= j < k ==> #[trigger] bytes[j] != 0
 }
-
-fn with_nul<M: Memory>(mem: &M, ptr: usize) -> (bytes: &[u8])
-    requires ptr != 0, mem.region(ptr).contains(0), mem.region(ptr).len() <= isize::MAX,
-    ensures bytes.len() > 0,
-        first_nul(mem.region(ptr),bytes.len() - 1),
-        bytes@ == mem.region(ptr).take(bytes.len() as int),
-{ include!(concat!(env!("RUST_EXEC_TAIL"), "/from_ptr.rs")) }
-
-fn without_nul(bytes: &[u8]) -> (body: &[u8])
-    requires bytes.len() > 0,
-    ensures body@ == bytes@.drop_last(),
-{ include!(concat!(env!("RUST_EXEC_TAIL"), "/without_nul.rs")) }
 
 pub(super) open spec fn slot<M: Memory>(mem: &M, argv: usize, i: int) -> usize {
     mem.slots()[(argv + SLOT * i) as usize]
@@ -171,7 +149,10 @@ pub(super) fn copy<M: Memory>(saved: &Saved, mem: &M) -> (words: Vec<Vec<u8>>)
             assert(argv + 8 * (i as int) <= usize::MAX);
             assert(mem.slots().contains_key(address));
         }
-        include!(concat!(env!("RUST_EXEC_TAIL"), "/native_argv_word.rs"));
+        let ptr = mem.pointer_at(argv + SLOT * i);
+        if ptr == 0 { return words; }
+        let n = mem.strlen(ptr);
+        words.push(crate::exec_runtime::copy_word(mem.slice(ptr,n)));
         proof {
             let region = mem.region(slot(mem,argv,i as int));
             assert(words@.drop_last() =~= prior);

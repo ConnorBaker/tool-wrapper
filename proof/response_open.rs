@@ -1,4 +1,4 @@
-//! Refine the regular-file path and descriptor checks to native observations.
+//! Refine the shared reader's file effects to the Linux adapter contract.
 
 use super::{File, Kernel};
 use crate::file_identity::{Entry, Version};
@@ -49,7 +49,7 @@ fn io_result<N:Namespace,T>(raw:Result<T,i32>) -> (r:Result<T,Os<N>>)
 {
     match raw {
         Ok(value) => Ok(value),
-        Err(errno) => Err(include!(concat!(env!("RUST_RESPONSE_OPEN"), "/io_error.rs"))),
+        Err(errno) => Err(N::from_raw_os_error(errno)),
     }
 }
 
@@ -59,11 +59,17 @@ spec fn status<N:Namespace,T>(raw:Result<Entry,i32>,result:Result<T,Os<N>>,proje
 
 fn path_result<N:Namespace>(raw:Result<Entry,i32>) -> (r:Result<bool,Os<N>>)
     ensures status::<N,_>(raw,r,|info:Entry|info.regular),
-{ include!(concat!(env!("RUST_RESPONSE_OPEN"), "/path_regular.rs")) }
+{
+    let entry = io_result::<N,_>(raw)?;
+    Ok(entry.regular)
+}
 
 fn opened_result<N:Namespace>(raw:Result<Entry,i32>) -> (r:Result<(Version,bool),Os<N>>)
     ensures status::<N,_>(raw,r,|info:Entry|(info.version,info.regular)),
-{ include!(concat!(env!("RUST_RESPONSE_OPEN"), "/regular_stat.rs")) }
+{
+    let entry = io_result::<N,_>(raw)?;
+    Ok((entry.version, entry.regular))
+}
 
 type Event<N> = FileEvent<Version,Os<N>>;
 
@@ -431,13 +437,13 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
             assert((flags::RDONLY | flags::NOCTTY) == 0o400u32) by (bit_vector);
             assert((0o400u32 | 0o2004000u32) == 0o2004400u32) by (bit_vector);
         }
-        let raw=include!(concat!(env!("RUST_RESPONSE_OPEN"), "/open_regular.rs"));
+        let raw=open_nonblocking(&mut self.native,self.abi,path, flags::RDONLY | flags::NOCTTY);
         let opened=io_result::<N,_>(raw);
         let ghost event=FileEvent::Open(path@,match &opened {Ok(f)=>Ok(f.descriptor as int),Err(e)=>Err(*e)});
         self.append(Ghost(*old(self)),Ghost(event));
         let owner=opened?;
         let inner=self.native.stream();
-        Ok(File {owner,initial:Ghost(inner),reservation_failed:Ghost(false),inner,observation:Ghost(ReadState::Open)})
+        Ok(File {owner,initial:Ghost(inner),inner,observation:Ghost(ReadState::Open)})
     }
 
     fn stat(&mut self, file: &Self::File) -> Result<(Self::Metadata,bool),Self::Error> {
@@ -451,7 +457,7 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
     fn close(&mut self,file:Self::File) {
         let ghost event=FileEvent::Closed(file.handle(),file.state());
         self.retired=Ghost(Some(file));
-        include!(concat!(env!("RUST_RESPONSE_OPEN"), "/regular_close.rs"));
+        drop_file(&mut self.native,self.abi,file.owner);
         self.append(Ghost(*old(self)),Ghost(event));
     }
 
@@ -469,7 +475,7 @@ pub(crate) fn read_regular<N: Namespace>(io: &mut RegularInput<N>, path: &[u8], 
         final(io).events(), path@, *old(remaining), *final(remaining),
         match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),
 {
-    let result=include!(concat!(env!("RUST_RESPONSE_OPEN"), "/regular_entry.rs"));
+    let result=read_budget::regular(io,path,remaining);
     proof {
         io.finish(path@,*old(remaining),*remaining,match &result { Ok(bytes)=>Ok(bytes@),Err(e)=>Err(*e) });
     }

@@ -144,6 +144,24 @@ def watched_mask(probe):
     assert pid_queries and pid_queries[0] < block < receive, trace
 
 
+def interrupted_receive(probe, *, musl):
+    run = subprocess.run(
+        ["strace", "--kill-on-exit", "-qq", "-X", "raw", "-e", "trace=wait4,rt_sigtimedwait",
+         "-e", "inject=wait4:retval=0:when=1", "-e", "inject=rt_sigtimedwait:error=EINTR:when=1",
+         probe, "supervise-child", sys.executable, "-IS", "-c", "pass"],
+        check=True, capture_output=True, text=True, timeout=TIMEOUT,
+    )
+    trace = run.stderr.splitlines()
+    interrupted, = [i for i, call in enumerate(trace)
+                    if call.startswith("rt_sigtimedwait(") and "EINTR" in call and "(INJECTED)" in call]
+    next_call = trace[interrupted + 1]
+    if musl:
+        expected_mask = trace[interrupted].split(",", 1)[0]
+        assert next_call.startswith(expected_mask + ",") and next_call.endswith("= 17 (SIGCHLD)"), trace
+    else:
+        assert next_call.startswith("wait4("), trace
+
+
 def interrupted_wait(probe):
     # Trace the supervisor only. The executed vendor reports its own PID.
     run = subprocess.run(
@@ -179,6 +197,22 @@ def pipe_admission(probe):
         assert normal_wait == (mode == "report"), (mode, run)
         if mode == "report":
             assert run.stdout.splitlines() == ["restored 0 0", f"wait {43 << 8}"], run
+
+    # A later allocation failure must retire the first pipe before returning.
+    run = subprocess.run(
+        ["strace", "--kill-on-exit", "-qq", "-e", "trace=pipe2,close,clone,clone3,fork,vfork",
+         "-e", "inject=pipe2:error=EMFILE:when=2", probe, "pipe-setup-failure", sys.executable],
+        check=True, capture_output=True, text=True, timeout=TIMEOUT,
+    )
+    trace = run.stderr.splitlines()
+    (opened, success), (failed, rejection) = [
+        (i, line) for i, line in enumerate(trace) if line.startswith("pipe2(")
+    ]
+    pair = re.fullmatch(r"pipe2\(\[(\d+), (\d+)\], O_CLOEXEC\)\s+= 0", success)
+    assert pair is not None and opened < failed and "EMFILE" in rejection, trace
+    assert not any(line.startswith(("clone(", "clone3(", "fork(", "vfork(")) for line in trace), trace
+    for fd in pair.groups():
+        assert int(fd) >= 3 and any(line.startswith(f"close({fd}) ") for line in trace[failed + 1:]), trace
 
 
 def scratch_callback_order(probe):
@@ -250,6 +284,39 @@ def launch_channel(probe):
     assert settled_recv < interrupted_wait < settled_wait < closed(report, start, incoming), report
 
 
+def fork_masks(probe, *, musl):
+    mask = "rt_sigprocmask"
+    calls = f"{mask},clone,fork"
+    birth_call = "fork(" if musl and os.uname().machine == "x86_64" else "clone("
+    for rejected in (False, True):
+        faults = ["-e", "inject=clone,fork:error=EAGAIN:when=1"] if rejected else []
+        run = subprocess.run(
+            ["strace", "--kill-on-exit", "-qq", "-e", f"trace={calls}", *faults,
+             probe, "spawn-closed-stdio", probe, "reject"],
+            check=True, capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        expected = errno.EAGAIN if rejected else errno.EACCES
+        assert run.stdout.splitlines() == [f"launch {expected}"], run
+        lines = run.stderr.splitlines()
+        (index, birth), = [(i, line) for i, line in enumerate(lines) if line.startswith(birth_call)]
+        save, restore = lines[index - 1], lines[index + 1]
+        assert save.startswith(f"{mask}(SIG_BLOCK, ~[], "), lines
+        assert save.endswith(", 8) = 0"), lines
+        saved = save.removeprefix(f"{mask}(SIG_BLOCK, ~[], ").removesuffix(", 8) = 0")
+        assert restore == f"{mask}(SIG_SETMASK, {saved}, NULL, 8) = 0", lines
+        if musl:
+            assert "flags=SIGCHLD" in birth or birth.startswith("fork()"), lines
+            outer = f"{mask}(SIG_BLOCK, ~[RTMIN RT_1 RT_2], "
+            assert lines[index - 2].startswith(outer), lines
+            assert lines[index - 2].endswith(", 8) = 0"), lines
+            saved = lines[index - 2].removeprefix(outer).removesuffix(", 8) = 0")
+            assert lines[index + 2] == f"{mask}(SIG_SETMASK, {saved}, NULL, 8) = 0", lines
+        else:
+            assert "flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD" in birth, lines
+        assert "CHLD" in saved, lines
+        assert ("= -1 EAGAIN" in birth) == rejected, lines
+
+
 def closed_stdio_spawn(probe):
     # The parent closes two slots after startup. A spawned child's library
     # hook must preserve the error channel while withholding those slots at exec.
@@ -265,6 +332,45 @@ def closed_stdio_spawn(probe):
             check=True, capture_output=True, text=True, timeout=TIMEOUT,
         )
         assert run.stdout.strip() == expected, run
+
+    command = [probe, "spawn-closed-stdio", probe, "reject"]
+
+    def trace(expected, fault=None):
+        inject = ["-e", f"inject={fault}"] if fault else []
+        run = subprocess.run(
+            ["strace", "--kill-on-exit", "-qq", "-e",
+             "trace=fcntl,open,openat,close,socketpair,clone,clone3,fork,vfork", *inject, *command],
+            check=True, capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        assert run.stdout.strip() == f"launch {expected}", run
+        return run.stderr.splitlines()
+
+    lines = trace(errno.EACCES)
+    placeholders = [(i, line) for i, line in enumerate(lines)
+                    if line.startswith(("open(", "openat(")) and '"/",' in line
+                    and "O_PATH" in line]
+    (first_index, first), (second_index, second) = placeholders
+    assert "O_CLOEXEC" in first and first.endswith(" = 0"), lines
+    assert "O_CLOEXEC" in second and second.endswith(" = 2"), lines
+    assert lines[first_index - 1].startswith("fcntl(0, F_GETFD)") and "EBADF" in lines[first_index - 1], lines
+    assert lines[second_index - 2].startswith("fcntl(1, F_GETFD)") and lines[second_index - 2].endswith(" = 0"), lines
+    assert lines[second_index - 1].startswith("fcntl(2, F_GETFD)") and "EBADF" in lines[second_index - 1], lines
+    (channel,) = [i for i, line in enumerate(lines) if line.startswith("socketpair(")]
+    assert second_index < channel, lines
+
+    def closed_placeholders(trace):
+        return [int(line.removeprefix("close(").split(")", 1)[0])
+                for line in trace if line.startswith(("close(0)", "close(2)"))]
+
+    assert closed_placeholders(lines[channel:]) == [2, 0], lines
+
+    for index in (second_index - 1, second_index):
+        call = lines[index].split("(", 1)[0]
+        ordinal = sum(line.startswith(f"{call}(") for line in lines[:index + 1])
+        failed = trace(errno.EIO, f"{call}:error=EIO:when={ordinal}")
+        assert "(INJECTED)" in failed[index] and "EIO" in failed[index], failed
+        assert closed_placeholders(failed[index + 1:]) == [0], failed
+        assert not any(line.startswith(("socketpair(", "clone", "fork", "vfork")) for line in failed), failed
 
 
 def cleanup_report(probe):
@@ -282,12 +388,23 @@ def cleanup_report(probe):
     (kill,) = [call for call in calls if call in ("kill", "pidfd_send_signal")]
     for call, nth, error, state in (
         (waits[0], 1, errno.ECHILD, "probe"),
+        (waits[0], 1, errno.EINTR, "probe"),
         (kill, 1, errno.EPERM, "kill"),
         (waits[1], 1 + (waits[0] == waits[1]), errno.EIO, "wait"),
     ):
         detail = run("cleanup-report", ["-e", f"inject={call}:error={errno.errorcode[error]}:when={nth}"])
         assert detail.stdout.splitlines() == ["accounted false", f"{state} {error}"], detail
         assert "(INJECTED)" in detail.stderr, detail
+
+    blocking = waits[1]
+    nth = 1 + (waits[0] == blocking)
+    interrupted = run("cleanup-report", ["-e", f"inject={blocking}:error=EINTR:when={nth}"])
+    assert interrupted.stdout == base.stdout, interrupted
+    attempts = [line for line in interrupted.stderr.splitlines() if line.startswith(f"{blocking}(")]
+    pid_call = attempts[nth - 1].split(",", 1)[0] + ","
+    failed, retried = [line for line in attempts[nth - 1:] if line.startswith(pid_call)]
+    assert "EINTR" in failed and failed.endswith("(INJECTED)"), interrupted
+    assert "EINTR" not in retried, interrupted
 
     lost = run("cleanup-lost", ["-e", "inject=wait4:error=ECHILD:when=1"])
     assert lost.stdout.splitlines() == ["accounted false", "lost"], lost
@@ -603,7 +720,11 @@ if __name__ == "__main__":
     cleanup_report(sys.argv[1])
     closed_stdio_spawn(sys.argv[1])
     launch_channel(sys.argv[1])
+    fork_masks(sys.argv[1], musl=False)
+    fork_masks(sys.argv[2], musl=True)
     watched_mask(sys.argv[1])
+    interrupted_receive(sys.argv[1], musl=False)
+    interrupted_receive(sys.argv[2], musl=True)
     interrupted_wait(sys.argv[1])
     pipe_admission(sys.argv[1])
     scratch_callback_order(sys.argv[1])

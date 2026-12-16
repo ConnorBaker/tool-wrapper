@@ -1,4 +1,7 @@
-use super::bounds::{gnu_group, gnu_include};
+use super::bounds::{
+    GNU_QUOTING_ERROR, GNU_REPLACEMENT_ERROR, GNU_STAGED_NAME, gnu_file_relative, gnu_group,
+    gnu_include,
+};
 use super::{Group, Syntax};
 use crate::process::{Argument, Arguments};
 use crate::quoting::{double_quoted_lines, split_gnu};
@@ -14,7 +17,12 @@ pub struct Gnu;
 impl Syntax for Gnu {
     type Word<'a> = &'a [u8];
 
-    const STAGED_NAME: &'static CStr = c"gnu-response";
+    const STAGED_NAME: &'static CStr = match CStr::from_bytes_with_nul(GNU_STAGED_NAME) {
+        Ok(name) => name,
+        Err(_) => panic!("invalid staging name"),
+    };
+
+    const FILE_RELATIVE: bool = gnu_file_relative();
 
     fn next<'a>(&self, words: &'a [Argument]) -> io::Result<Group<'a, Self::Word<'a>>> {
         Ok(gnu_group(words))
@@ -32,7 +40,7 @@ impl Syntax for Gnu {
         if gnu_include(word).is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "GNU replacement would be expanded as a response file",
+                GNU_REPLACEMENT_ERROR,
             ));
         }
         Ok(())
@@ -40,8 +48,5 @@ impl Syntax for Gnu {
 }
 
 fn invalid_input() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "unsupported GNU response-file quoting",
-    )
+    io::Error::new(io::ErrorKind::InvalidData, GNU_QUOTING_ERROR)
 }

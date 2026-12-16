@@ -46,7 +46,7 @@ impl<C:FnOnce()->Result<(),Error>> Invoke for C {
     open spec fn callable(self) -> bool { self.requires(()) }
     #[verifier::prophetic]
     open spec fn called(self,reply:Result<(),Error>) -> bool { self.ensures((),reply) }
-    fn invoke(self) -> Result<(),Error> { crate::public_producer::complete(self) }
+    fn invoke(self) -> Result<(),Error> { crate::producer::call_completion(self) }
 }
 
 pub(crate) struct EmptyCompletion;
@@ -57,8 +57,7 @@ impl Invoke for EmptyCompletion {
     #[verifier::prophetic]
     open spec fn called(self,reply:Result<(),Error>) -> bool { reply == Ok(()) }
     fn invoke(self) -> Result<(),Error> {
-        let callback = include!(concat!(env!("PUBLIC_PRODUCER"),"/supervise-callback.rs"));
-        crate::public_producer::complete(callback)
+        crate::producer::no_completion()
     }
 }
 

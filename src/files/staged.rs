@@ -328,6 +328,15 @@ pub(super) fn store<N, D: Storage<N>>(
 }
 
 verus! {
+    // The last receipt records a refusal. Equal words still have distinct indices.
+    pub(super) open spec fn searched(n:int, found:Option<usize>, calls:Seq<(int,bool)>) -> bool {
+        &&& match found {
+            Some(i) => i < n && calls.len() == i + 1,
+            None => calls.len() == n,
+        }
+        &&& forall|j:int| 0 <= j < calls.len() ==> #[trigger] calls[j] == (j,found == Some(j as usize))
+    }
+
     #[verifier::prophetic]
     pub(super) open spec fn accepted_prefix(words:&[Vec<u8>], test:impl Fn(&Vec<u8>)->bool, n:int) -> bool {
         forall|i:int| 0 <= i < n ==> test.ensures((&(#[trigger] words@[i]),), true)
@@ -355,9 +364,9 @@ pub enum StageError<E> {
     ensures match r {
         Err(i) => i < words.len() && accepted_prefix(words,accepts,i as int)
             && accepts.ensures((&words@[i as int],), false)
-            && crate::response_position::searched(words.len() as int, Some(i), final(calls)@),
+            && searched(words.len() as int, Some(i), final(calls)@),
         Ok(bytes) => accepted_prefix(words,accepts,words.len() as int) && encode.ensures((words,),bytes)
-            && crate::response_position::searched(words.len() as int, None, final(calls)@),
+            && searched(words.len() as int, None, final(calls)@),
     },
 ))]
 pub(super) fn accepted_image(
@@ -366,20 +375,26 @@ pub(super) fn accepted_image(
     encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
     #[cfg(verus_keep_ghost)] calls: &mut Ghost<Seq<(int, bool)>>,
 ) -> Result<Vec<u8>, usize> {
-    let rejects = {
-        #[cfg_attr(verus_keep_ghost, verus_spec(no: bool =>
-            requires (&accepts).requires((word,)),
-            ensures (&accepts).ensures((word,), !no),
-        ))]
-        |word: &Vec<u8>| !accepts(word)
-    };
-    #[cfg(not(verus_keep_ghost))]
-    let first = words.iter().position(rejects);
-    #[cfg(verus_keep_ghost)]
-    let first = crate::response_position::position(words, rejects, calls);
-    if let Some(i) = first {
-        proof! { assert(accepted_prefix(words,accepts,i as int)); }
-        return Err(i);
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= words.len(), accepted_prefix(words,accepts,i as int),
+            searched(i as int,None,calls@),
+            forall|j:int| 0 <= j < words.len() ==> accepts.requires((&(#[trigger] words@[j]),)),
+        decreases words.len() - i,
+    ))]
+    while i < words.len() {
+        let accepted = accepts(&words[i]);
+        proof! {
+            let prior = calls@;
+            *calls = Ghost(prior.push((i as int,!accepted)));
+            assert forall|j:int| 0 <= j < calls@.len() implies calls@[j] == (j,!accepted && j == i) by {
+                if j < i { assert(prior[j] == (j,false)); }
+            }
+        }
+        if !accepted {
+            return Err(i);
+        }
+        i += 1;
     }
     let bytes = encode(words);
     proof! { assert(encode.ensures((words,), bytes)); }

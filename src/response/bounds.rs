@@ -168,3 +168,11 @@ pub(super) fn gnu_group(words: &[Vec<u8>]) -> super::option::Group<'_, &[u8]> {
 pub(super) fn nul_free(word: &[u8]) -> bool {
     !word.contains(&0)
 }
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures !r,))]
+pub(super) const fn gnu_file_relative() -> bool {
+    false
+}
+pub(super) const GNU_STAGED_NAME: &[u8; 13] = b"gnu-response\0";
+pub(super) const GNU_QUOTING_ERROR: &str = "unsupported GNU response-file quoting";
+pub(super) const GNU_REPLACEMENT_ERROR: &str =
+    "GNU replacement would be expanded as a response file";

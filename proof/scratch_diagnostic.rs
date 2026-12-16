@@ -15,10 +15,8 @@ pub(crate) trait Formatter: quote::Unicode + FormatError<Error> + Sized {
     // These are the original formatter fragments from Rust's escaping and
     // io::Error Display implementations. Their byte concatenation is visible
     // even when the underlying stderr writer accepts only a prefix.
-    fn byte_fragments(&self, bytes:&[u8]) -> (parts:Vec<Vec<u8>>)
-        ensures diag::joined(parts@) == bytes@;
-    fn valid_fragments(&self, valid:&str) -> (parts:Vec<Vec<u8>>)
-        ensures diag::joined(parts@) == quote::escaped::<Self>(valid@);
+    fn path_fragments(&self, path:&[u8]) -> (parts:Vec<Vec<u8>>)
+        ensures diag::joined(parts@) == quote::spelling::<Self>(path@);
     fn error_fragments(&self, error:&Error) -> (parts:Vec<Vec<u8>>)
         ensures diag::joined(parts@) == Self::display(*error);
 }
@@ -41,26 +39,6 @@ fn append(parts:&mut Vec<Vec<u8>>, mut next:Vec<Vec<u8>>)
     parts.append(&mut next);
 }
 
-struct Fragments<'a,F> { formatter:&'a F, parts:Vec<Vec<u8>> }
-
-impl<F:Formatter> quote::Writer<F> for Fragments<'_,F> {
-    type Error = ();
-    closed spec fn accepted(&self) -> Seq<u8> { diag::joined(self.parts@) }
-    closed spec fn failure(&self) -> Option<()> { None }
-
-    fn bytes(&mut self, bytes:&[u8]) -> Result<(),()> {
-        let next = self.formatter.byte_fragments(bytes);
-        append(&mut self.parts,next);
-        Ok(())
-    }
-
-    fn valid(&mut self, valid:&str) -> Result<(),()> {
-        let next = self.formatter.valid_fragments(valid);
-        append(&mut self.parts,next);
-        Ok(())
-    }
-}
-
 pub(crate) open spec fn message<F:Formatter>(path:Seq<u8>, errno:i32) -> Seq<u8> {
     b"tool wrapper: cannot remove "@ + quote::spelling::<F>(path) + b": "@
         + F::display(Error::Os(errno)) + b"\n"@
@@ -72,19 +50,13 @@ fn write_warning<K:diag::Actor>(actor:&mut K, path:&[u8], errno:&i32) -> (r:Writ
         diag::actor_message(old(actor),final(actor),message::<K::Stderr>(path@,*errno),r),
 {
     let io = actor.stderr_mut();
-    let (prefix,suffix):(&[u8],&[u8]) = include!(concat!(env!("NATIVE_DIAGNOSTIC"),"/scratch-warning-text.rs"));
-    let mut writer = Fragments { formatter:&*io, parts:Vec::new() };
+    let mut parts = Vec::new();
     proof { diag::joined_empty(); }
-    push(&mut writer.parts,prefix);
-    assert(diag::joined(writer.parts@) =~= prefix@);
-    let result = quote::quoted_path(&mut writer,&*io,path);
-    assert(result is Ok);
-    assert(diag::joined(writer.parts@) == prefix@ + quote::spelling::<K::Stderr>(path@));
-    push(&mut writer.parts,suffix);
-    let parts = io.error_fragments(&Error::Os(*errno));
-    append(&mut writer.parts,parts);
-    push(&mut writer.parts,b"\n");
-    let Fragments { parts, .. } = writer;
+    push(&mut parts,b"tool wrapper: cannot remove ");
+    append(&mut parts,io.path_fragments(path));
+    push(&mut parts,b": ");
+    append(&mut parts,io.error_fragments(&Error::Os(*errno)));
+    push(&mut parts,b"\n");
     assert(diag::joined(parts@) =~= message::<K::Stderr>(path@,*errno));
     diag::write_fragments(io,parts.as_slice())
 }
@@ -106,6 +78,7 @@ pub(crate) fn after_cleanup<K:diag::Actor>(actor:&mut K,path:&[u8],report:&Optio
     where K::Stderr: Formatter,
     ensures warned(old(actor),final(actor),path@,*report,r),
 {
-    include!(concat!(env!("NATIVE_DIAGNOSTIC"),"/scratch-warning.rs"))
+    let errno = crate::cleanup::removal_error(report)?;
+    Some(write_warning(actor,path,errno))
 }
 }

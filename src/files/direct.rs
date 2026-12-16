@@ -295,17 +295,49 @@ where
     let seen = fs.lookup(path);
     proof! { assert(fs.events() =~= seq![Event::Lookup(*path, seen)]); }
     let before = observe(seen)?;
-    match producer::gate(
+    let admitted = producer::gate(
         io,
         resources,
         launch.0,
         launch.1,
         (path, before, editor),
         false,
-    ) {
+    );
+    let result = edit_admitted(fs, admitted);
+    proof! {
+        assert(fs.events().take(1)[0] == fs.events()[0]);
+    }
+    result
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(fs).active(),
+    ensures final(fs).active(), final(fs).scope() == old(fs).scope(),
+        final(fs).events().len() >= old(fs).events().len(),
+        final(fs).events().take(old(fs).events().len() as int) == old(fs).events(),
+        match admitted {
+            Ok((path, before, editor)) => {
+                let events = final(fs).events().skip(old(fs).events().len() as int);
+                match r {
+                    Ok(DirectEditOutcome::Edited) => finished(events, *path, before, editor, Ok(())),
+                    Err(error) => finished(events, *path, before, editor, Err(error)),
+                    _ => false,
+                }
+            },
+            Err((report, _)) => *final(fs) == *old(fs)
+                && r == Ok(DirectEditOutcome::ProducerReturned(report)),
+        },
+))]
+pub(super) fn edit_admitted<P, H, C, F, E, W, D>(
+    fs: &mut F,
+    admitted: producer::GateResult<(&P, Option<Version>, C), W, D>,
+) -> Result<DirectEditOutcome<producer::RunResult<W>>, DirectEditCause<E>>
+where
+    F: Output<P, H, C, E>,
+{
+    match admitted {
         Ok((path, before, editor)) => {
             let result = edit(fs, path, before, editor);
-            proof! { assert(fs.events().take(1)[0] == fs.events()[0]); }
             match result {
                 Ok(()) => Ok(DirectEditOutcome::Edited),
                 Err(e) => Err(e),

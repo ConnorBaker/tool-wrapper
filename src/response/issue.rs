@@ -2,6 +2,7 @@
 
 use super::load::{FileError, LoadError};
 use super::replay::Failure;
+use crate::read_budget::ReadError;
 use crate::staged::{StageError, StoreError};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -65,6 +66,17 @@ pub enum Cause<C, L, I, W> {
     Grammar(Contextual<I>),
 }
 
+pub(super) enum Reason<'a, E> {
+    Read(&'a ReadError<E>),
+    Io(&'a E),
+    Message(&'static str),
+    Index(usize),
+}
+
+pub(super) const INDEX_PREFIX: &str = "cannot represent the rewritten argument at index ";
+pub(super) const PATH_PREFIX: &str = "response file ";
+pub(super) const PATH_SUFFIX: &str = ": ";
+
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r.1 == error, match source {
         Some(path) => r.0 matches Some(bytes) && bytes@ == path@,
@@ -103,6 +115,59 @@ impl<E> Cause<E,E,E,E> {
 }
 
 impl<E> Cause<E, E, E, E> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == (self matches Self::Grammar((_, GrammarError::Depth | GrammarError::InvalidGroup))),
+    ))]
+    pub(super) fn is_structural_limit(&self) -> bool {
+        matches!(
+            self,
+            Self::Grammar((_, GrammarError::Depth | GrammarError::InvalidGroup))
+        )
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(reported_reason), open))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.reported_reason(),))]
+    pub(super) fn reason(&self) -> Reason<'_, E> {
+        match self {
+            Self::Load(FileError {
+                source: LoadError::Read(read),
+                ..
+            }) => Reason::Read(read),
+            Self::Stage(FileError {
+                source: StageError::Word(i),
+                ..
+            }) => Reason::Index(*i),
+            Self::Grammar((_, GrammarError::Nul)) => {
+                Reason::Message("replacement argument contains a NUL byte")
+            }
+            Self::Grammar((_, GrammarError::Depth)) => {
+                Reason::Message("options files are nested too deeply")
+            }
+            Self::Grammar((_, GrammarError::InvalidGroup)) => {
+                Reason::Message("invalid response-file argument group")
+            }
+            Self::Grammar((_, GrammarError::InvalidSpan)) => {
+                Reason::Message("invalid response-file field span")
+            }
+            Self::Grammar((_, GrammarError::InvalidPath | GrammarError::InvalidRebase)) => {
+                Reason::Message("cannot preserve the path of a response file")
+            }
+            Self::Callback(e)
+            | Self::Load(FileError {
+                source: LoadError::Resolve(e) | LoadError::Decode(e) | LoadError::Prepare(e),
+                ..
+            })
+            | Self::Stage(FileError {
+                source: StageError::Store(StoreError { source: e, .. }),
+                ..
+            })
+            | Self::Grammar((
+                _,
+                GrammarError::Group(e) | GrammarError::Field(e) | GrammarError::Replacement(e),
+            )) => Reason::Io(e),
+        }
+    }
+
     /// The original error, if the failing operation supplied one.
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.original(),))]
     pub fn io_error(&self) -> Option<&E> {
@@ -139,7 +204,7 @@ impl<E> Cause<E, E, E, E> {
 
 #[cfg(not(verus_keep_ghost))]
 mod diagnostic {
-    use super::{FileError, GrammarError, LoadError, StageError, StoreError};
+    use super::{INDEX_PREFIX, PATH_PREFIX, PATH_SUFFIX, Reason};
     use crate::files::quoted_path;
     use crate::response::Error;
     use std::ffi::OsStr;
@@ -160,18 +225,11 @@ mod diagnostic {
 
         /// Error category for consumers reporting an I/O diagnostic.
         pub fn kind(&self) -> io::ErrorKind {
-            match self {
-                Self::Load(FileError {
-                    source: LoadError::Read(read),
-                    ..
-                }) => read.kind(),
-                Self::Grammar((_, GrammarError::Depth | GrammarError::InvalidGroup)) => {
-                    io::ErrorKind::Other
-                }
-                _ => match self.io_error() {
-                    Some(error) => error.kind(),
-                    None => io::ErrorKind::InvalidData,
-                },
+            match self.reason() {
+                Reason::Read(read) => read.kind(),
+                Reason::Io(error) => error.kind(),
+                Reason::Message(_) if self.is_structural_limit() => io::ErrorKind::Other,
+                _ => io::ErrorKind::InvalidData,
             }
         }
     }
@@ -185,45 +243,13 @@ mod diagnostic {
     impl fmt::Display for Error {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             if let Some(path) = self.path() {
-                write!(f, "response file {}: ", quoted_path(path))?;
+                write!(f, "{PATH_PREFIX}{}{PATH_SUFFIX}", quoted_path(path))?;
             }
-            match self {
-                Self::Grammar((_, GrammarError::Nul)) => {
-                    f.write_str("replacement argument contains a NUL byte")
-                }
-                Self::Grammar((_, GrammarError::Depth)) => {
-                    f.write_str("options files are nested too deeply")
-                }
-                Self::Grammar((_, GrammarError::InvalidGroup)) => {
-                    f.write_str("invalid response-file argument group")
-                }
-                Self::Grammar((_, GrammarError::InvalidSpan)) => {
-                    f.write_str("invalid response-file field span")
-                }
-                Self::Grammar((_, GrammarError::InvalidPath | GrammarError::InvalidRebase)) => {
-                    f.write_str("cannot preserve the path of a response file")
-                }
-                Self::Stage(FileError {
-                    source: StageError::Word(i),
-                    ..
-                }) => write!(f, "cannot represent the rewritten argument at index {i}"),
-                Self::Load(FileError {
-                    source: LoadError::Read(read),
-                    ..
-                }) => read.fmt(f),
-                Self::Callback(e)
-                | Self::Load(FileError {
-                    source: LoadError::Resolve(e) | LoadError::Decode(e) | LoadError::Prepare(e),
-                    ..
-                })
-                | Self::Stage(FileError {
-                    source: StageError::Store(StoreError { source: e, .. }),
-                    ..
-                })
-                | Self::Grammar((
-                    _,
-                    GrammarError::Group(e) | GrammarError::Field(e) | GrammarError::Replacement(e),
-                )) => e.fmt(f),
+            match self.reason() {
+                Reason::Message(text) => f.write_str(text),
+                Reason::Index(i) => write!(f, "{INDEX_PREFIX}{i}"),
+                Reason::Read(read) => read.fmt(f),
+                Reason::Io(e) => e.fmt(f),
             }
         }
     }

@@ -1,14 +1,14 @@
 //! Bounded checks of the pinned object reader on GNU thin archives.
 
-use memchr::{memchr as pinned_byte, memchr2 as pinned_either};
+pub(super) use memchr::{memchr as pinned_byte, memchr2 as pinned_either};
 
 // Kani's GOTO backend cannot execute memchr's SIMD intrinsics. Only the
 // CPU-dispatched search is replaced, with memchr's own portable backend.
-fn find_byte(needle: u8, bytes: &[u8]) -> Option<usize> {
+pub(super) fn find_byte(needle: u8, bytes: &[u8]) -> Option<usize> {
     memchr::arch::all::memchr::One::new(needle).find(bytes)
 }
 
-fn find_either(a: u8, b: u8, bytes: &[u8]) -> Option<usize> {
+pub(super) fn find_either(a: u8, b: u8, bytes: &[u8]) -> Option<usize> {
     memchr::arch::all::memchr::Two::new(a, b).find(bytes)
 }
 

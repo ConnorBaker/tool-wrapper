@@ -197,7 +197,7 @@ proof_trait! {
                 match r {
                     Ok(fresh) => final(seen)@ == old(seen)@.insert(key) && fresh == !old(seen)@.contains(key)
                         && forall|k:[u8;16]| k@ == key@ ==> #[trigger] final(seen)@.contains(k),
-                    Err(_) => *final(seen) == *old(seen),
+                    Err(_) => final(seen)@ == old(seen)@,
                 },
         }
         fn read_header(&mut self, offset:u64) -> (r:Result<Raw,Self::Error>) {
@@ -455,20 +455,6 @@ pub(super) fn collect<S: Source>(
     }
     Ok((headers, range))
 }
-
-// ArchiveFile::member uses the active name table. Hand only external names
-// to the path validator, even if a table entry spells a stored member.
-macro_rules! external_name {
-    ($archive:expr, $offset:expr) => {{
-        let member = $archive.member(ArchiveOffset($offset)).ok()?;
-        if member.is_thin() {
-            Some(member.name())
-        } else {
-            None
-        }
-    }};
-}
-pub(super) use external_name;
 
 proof_trait! {
     trait Members {
@@ -764,8 +750,5 @@ pub(super) fn visit<S: Source, V: FnMut(Name<'_>)>(
 #[cfg(verus_keep_ghost)]
 #[path = "../../proof/thin_archive.rs"]
 mod witness;
-#[cfg(verus_keep_ghost)]
-#[cfg(pinned_archive)]
-pub(crate) use witness::admission as pinned_object;
 #[cfg(verus_keep_ghost)]
 use witness::{append_member, same_prefix};

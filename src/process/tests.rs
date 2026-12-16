@@ -125,29 +125,51 @@ fn supervised_launch_results() -> io::Result<()> {
             .env(OUTCOMES, "1")
             .output()?;
         assert!(output.status.success(), "{output:?}");
+        let error = io::Error::from_raw_os_error(libc::EACCES);
+        assert_eq!(
+            output.stderr,
+            format!("wrapper: error launching producer: {error}\n").as_bytes()
+        );
         return Ok(());
     }
     let mut fails = Command::new(env::current_exe()?);
     // SAFETY: constructing an OS error from a fixed errno is async-signal-safe.
     unsafe { fails.pre_exec(|| Err(io::Error::from_raw_os_error(libc::EACCES))) };
-    let RunOutcome::LaunchFailed(error) = Tool::run_command(fails, None).outcome else {
+    let failed = Tool::run_command(fails, None);
+    let RunOutcome::LaunchFailed(error) = &failed.outcome else {
         panic!("expected a pre-exec failure")
     };
     assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+    assert_eq!(failed.into_cli_status()?, 127);
     let mut child = Command::new(env::current_exe()?);
     child
         .args(["--exact", "process::tests::returns_127"])
         .env("TOOL_WRAPPER_TEST_EXIT_127", "1");
-    let RunOutcome::Exited(status) = Tool::run_command(child, None).outcome else {
+    let exited = Tool::run_command(child, None);
+    let RunOutcome::Exited(status) = &exited.outcome else {
         panic!("expected a process exit")
     };
     assert_eq!(status.into_exit_status().code(), Some(127));
+    assert_eq!(exited.into_cli_status()?, 127);
     let code = wrapper_main(
         Invocation::Standalone(Some("producer")),
         check_output_producers,
     );
     assert_eq!(code, std::process::ExitCode::SUCCESS);
     Ok(())
+}
+
+#[test]
+fn wait_status_and_cleanup_diagnostic_use_the_complete_wait_word() {
+    for raw in [0, 127 << 8, libc::SIGABRT, libc::SIGABRT | 0x80] {
+        let status = WaitStatus(raw).into_exit_status();
+        assert_eq!(status.into_raw(), raw);
+        assert_eq!(WaitStatus::from_exit_status(status).0, raw);
+        assert_eq!(
+            ChildCleanup::<io::Error>::Reaped(WaitStatus(raw)).to_string(),
+            format!("direct child reaped with {status}"),
+        );
+    }
 }
 
 // The calling test has its own process for signal supervision.

@@ -4,7 +4,7 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(crate) const READ_LIMIT: usize = include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/read_limit.rs"));
+pub(crate) const READ_LIMIT: usize = i64::MAX as usize;
 pub(crate) mod libc { pub(crate) const EINTR: i32 = 4; }
 
 pub(crate) struct Call<B,E> {
@@ -58,24 +58,6 @@ pub(crate) proof fn unchanged<B>(state:(Seq<Raw<B>>,nat), fd:int, offered:spec_f
 {
     assert(state.0.skip(state.0.len() as int) =~= Seq::empty());
 }
-
-pub(crate) proof fn append<B>(
-    start:(Seq<Raw<B>>,nat), before:(Seq<Raw<B>>,nat), end:(Seq<Raw<B>>,nat), fd:int, offered:spec_fn(B)->nat,
-)
-    requires recorded(start,before,fd,offered), end.0 == before.0.push(end.0.last()),
-        admitted(end.0.last(),fd,offered),
-        end.1 == before.1 + if end.0.last().raw == -1 { 1int } else { 0int },
-    ensures recorded(start,end,fd,offered),
-{
-    let suffix = before.0.skip(start.0.len() as int);
-    let c = end.0.last();
-    assert(end.0.skip(start.0.len() as int) =~= suffix.push(c));
-    suffix.lemma_filter_push(c, |x:Raw<B>| x.raw == -1);
-}
-
-pub(crate) fn narrow(n: i64) -> (out: usize)
-    requires 0 <= n <= usize::MAX, ensures out == n,
-{ n as usize }
 
 /// A valid request supplies the still-unfinished suffix and witnesses its attempted length.
 pub(crate) open spec fn cursor<B,E>(start: int, prior: nat, trace: Seq<Call<B,E>>,

@@ -172,10 +172,19 @@ class Body:
         return resume, actual[1]
 
     def staging_report(self, block, reply):
-        assert any(
-            re.fullmatch(rf"_\d+ = StagingCleanup::<.*>::Attempted\((?:copy|move) {reply}\);", line)
-            for line in self.blocks[block][1]
-        ), (self.name, "retirement report discarded", block, reply)
+        # Report constructors are checked in the shared publication driver.
+        # Follow the result of retiring the directory into that constructor.
+        for _ in range(len(self.blocks)):
+            cleanup, (*statements, call) = self.blocks[block]
+            assert not cleanup, (self.name, block)
+            for line in statements:
+                if move := re.fullmatch(rf"(_\d+) = (?:move|copy) {reply};", line):
+                    reply = move[1]
+            if re.fullmatch(rf"_\d+ = remove_attempt::<.*>\({PLACE}, (?:copy|move) {reply}\) -> .*", call):
+                return
+            assert re.fullmatch(rf"_\d+ = reported::<.*>\({PLACE}\) -> .*", call), (self.name, block, call)
+            block = re.search(RETURN, call)[1]
+        raise AssertionError((self.name, "retirement report discarded", block, reply))
 
 
 def reservation_drops(owner):
@@ -211,11 +220,11 @@ def supervised_parent(mir, abort):
     # escaping panic during supervision crosses the guard before the command.
     for signature, command in (
         (r"::run_command\(_1: Command,", "_1"),
-        (r"::supervise\(_1: &mut &Tool, _2: Command,", "_2"),
+        (r"::supervise\(_1: &mut &.*\bTool(?:<.*>)?, _2: Command,", "_2"),
     ):
         caller = Body(mir, signature)
-        handoff = caller.call(r"Tool::run_command_report\(")
-        argument = re.search(r"Tool::run_command_report\((?:copy|move) (_\d+),", caller.blocks[handoff][1][-1])[1]
+        handoff = caller.call(r"::run_command_report\(")
+        argument = re.search(r"::run_command_report\((?:copy|move) (_\d+),", caller.blocks[handoff][1][-1])[1]
         assert argument == command or f"{argument} = move {command};" in caller.blocks["bb0"][1]
         caller.check_unwind(handoff, abort, ())
 
@@ -290,7 +299,7 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
             (
                 name
                 for name in re.findall(r"debug reserved => (_\d+);", body.body)
-                if any(f" = &({name}." in line for line in statements)
+                if any(re.search(rf" = &(?:\({name}\.|{name};)", line) for line in statements)
             ),
             (body.name, "publication reservation"),
         )
@@ -431,25 +440,24 @@ def reservation_failure(body, reserve, returned, abort):
     tag = re.fullmatch(rf"(_\d+) = discriminant\({supplied}\);", discriminant)[1]
     failed = re.fullmatch(rf"switchInt\((?:copy|move) {tag}\) -> \[0: bb\d+, 1: (bb\d+), .+\];", select)[1]
 
-    # Follow the original Err payload and the NoOwner value into the return place.
-    _, (*statements, jump) = body.blocks[failed]
-    assert len(statements) == 4, (body.name, "reservation failure has additional effects", statements, jump)
-    payload, error, cleanup, pair = statements
+    # The verified constructor turns the original reservation error into a
+    # NoOwner report before the unused builder, scratch and editor are dropped.
+    _, (payload, construct) = body.blocks[failed]
     source = re.fullmatch(rf"(_\d+) = move \(\({supplied} as Err\)\.0: .*PublicationError<.*>\);", payload)
     assert source, (body.name, "original reservation error discarded", payload)
-    outcome = re.fullmatch(rf"(_\d+) = Result::<.*>::Err\((?:copy|move) {source[1]}\);", error)
-    assert outcome, (body.name, "reservation error replaced", error)
-    reason = re.fullmatch(r"(_\d+) = StagingCleanup::<.*>::NoOwner;", cleanup)
-    assert reason, (body.name, "reservation failure had no staging owner", cleanup)
-    packed = re.fullmatch(rf"(_\d+) = \(move {outcome[1]}, move {reason[1]}\);", pair)[1]
-    join = re.fullmatch(r"goto -> (bb\d+);", jump)[1]
-    _, (take_outcome, take_cleanup, report, exit) = body.blocks[join]
-    bindings = tuple(re.fullmatch(rf"(_\d+) = move \({packed}\.{i}: .*\);", line)[1]
-                     for i, line in enumerate((take_outcome, take_cleanup)))
-    assert re.fullmatch(
-        rf"_0 = PublicationReport::<.*> {{ outcome: (?:copy|move) {bindings[0]}, cleanup: (?:copy|move) {bindings[1]} }};",
-        report,
-    ), (body.name, "reservation report changed", report)
+    made = re.fullmatch(rf"(_\d+) = unreserved::<.*>\((?:copy|move) {source[1]}\) -> .*", construct)
+    assert made, (body.name, "reservation error replaced", construct)
+    body.check_unwind_edge(construct, flags, abort, owners)
+    join = re.search(RETURN, construct)[1]
+    seen = set()
+    while len(body.blocks[join][1]) == 1:
+        assert join not in seen, (body.name, "cycle before the reservation report", join)
+        seen.add(join)
+        cleaning, (jump,) = body.blocks[join]
+        assert not cleaning, (body.name, join)
+        join = re.fullmatch(r"goto -> (bb\d+);", jump)[1]
+    _, (report, exit) = body.blocks[join]
+    assert re.fullmatch(rf"_0 = (?:move|copy) {made[1]};", report), (body.name, "reservation report changed", report)
     assert exit.startswith(("switchInt(", "goto -> ")), (body.name, exit)
 
     def walk(block, flags, remaining, seen=frozenset()):
@@ -474,7 +482,7 @@ def reservation_failure(body, reserve, returned, abort):
 
 
 def reservation_forwarding(mir):
-    public = Body(mir, r"::publish_output\(_1: &Tool,")
+    public = Body(mir, r"::publish_output\(_1: &.*\bTool(?:<.*>)?,")
     call = public.call(r"output::produce::<")
     _, (delegate,) = public.blocks[call]
     assert call == "bb0" and re.fullmatch(
@@ -498,17 +506,18 @@ def reservation_forwarding(mir):
 
 
 def terminal_retirement(mir, abort):
-    choice = Body(mir, r"^choose\(_1: &T\) -> process::group::Group$")
-    owner = unique(re.findall(r"debug tty => (_\d+);", choice.body), "terminal owner")
+    choice = Body(mir, r"^choose\(_1: &mut T\) -> process::group::Group$")
+    owner = unique(re.findall(r"(_\d+) = move \(\(_\d+ as Some\)\.0: <T as .*Terminal>::Handle\);",
+                              choice.body), "terminal owner")
+    assert f"debug tty => {owner};" in choice.body, choice.name
     group = choice.call(r"<T as Terminal>::process_group\(")
-    retire = choice.call(rf"^drop\({owner}\)")
+    retire = choice.call(r"<T as Terminal>::release_tty\(")
     observe = choice.call(r"<T as Terminal>::foreground_group\(")
-    _, (*moves, call) = choice.blocks[observe]
-    moved = unique(
-        (move[1] for line in moves if (move := re.fullmatch(rf"(_\d+) = move {owner};", line))),
-        "terminal owner passed by value",
-    )
-    assert re.search(rf"::foreground_group\(copy _1, move {moved}\) ->", call), call
+    for target, method in ((observe, "foreground_group"), (retire, "release_tty")):
+        _, (*moves, call) = choice.blocks[target]
+        taken = re.search(rf"::{method}\(copy _1, {PLACE}\) ->", call)[1]
+        assert taken == owner or f"{taken} = move {owner};" in moves, call
+        choice.check_unwind(target, abort, ())
     call = choice.blocks[group][1][-1]
     pgid = re.fullmatch(r"(_\d+) = <T as Terminal>::process_group\(copy _1\) -> .*", call)
     assert pgid, call
@@ -516,18 +525,19 @@ def terminal_retirement(mir, abort):
     _, (compare, branch) = choice.blocks[decision]
     positive = re.fullmatch(rf"(_\d+) = Le\(copy {pgid[1]}, const 0_i32\);", compare)
     assert positive and branch == f"switchInt(move {positive[1]}) -> [0: {observe}, otherwise: {retire}];"
-    assert choice.blocks[retire][1][0] == "_0 = process::group::Group::ChildLed;"
+    call = choice.blocks[retire][1][-1]
+    assert choice.blocks[re.search(RETURN, call)[1]][1][0] == "_0 = process::group::Group::ChildLed;"
     choice.check_unwind(group, abort, (owner,))
-    choice.check_unwind(observe, abort, ())
-    streams = [block for block, (cleanup, lines) in choice.blocks.items()
-               if not cleanup and "::terminal_stream(" in lines[-1]]
-    assert len(streams) == 3
-    for stream in streams:
-        assert list(choice.at(stream, ("::foreground_group(",), (f"drop({owner})",)))
+    streams = choice.call(r"probe_standard::<T>\(")
+    choice.check_unwind(streams, abort, (), before=("::foreground_group(",),
+                        forbidden=("::release_tty(", f"drop({owner})"))
+
+    release = Body(mir, r"::release_tty\(_1: &mut LinuxLaunch, _2: std::fs::File\)")
+    release.call(r"std::mem::drop::<std::fs::File>\((?:move|copy) _2\)")
 
     # The pinned wrapper consumes the File in rustix, before converting the
     # result to an Option. rustix borrows only inside that owning callee.
-    foreground = Body(mir, r"::foreground_group\(_1: &LinuxLaunch, _2: std::fs::File\)")
+    foreground = Body(mir, r"::foreground_group\(_1: &mut LinuxLaunch, _2: std::fs::File\)")
     tcgetpgrp = foreground.call(r"rustix::termios::tcgetpgrp::<std::fs::File>")
     assert re.search(r"tcgetpgrp::<std::fs::File>\((?:move|copy) _2\)", foreground.blocks[tcgetpgrp][1][-1])
     option = foreground.call(r"Result::<rustix::process::Pid, Errno>::ok\(")
@@ -610,7 +620,7 @@ def check(path, abort):
     terminal_retirement(mir, abort)
     supervised_parent(mir, abort)
 
-    build = reservation.call(r"Builder<<A as Reservation>::Path>>::command\(")
+    build = reservation.call(r"Builder<<A as (?:reservation::)?Reservation>::Path>>::command\(")
     _, (*statements, call) = reservation.blocks[build]
     borrow, owner = unique(
         ((ref[1], ref[2]) for line in statements
@@ -700,27 +710,31 @@ def check(path, abort):
         (r"^output::produce::\{closure#0\}\(", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"^direct::edit\(", r"\bOutput<P, H, C, E>>::update\(", ("file",)),
         (r"^publish_in_scope\(_1: &mut I", r"\bPublication<P, H, C, E>>::edit\(", ("file",)),
-        (r"::edit\(_1: GeneratedFile,", r"\bdirect::edit::<PathBuf, std::fs::File,", ("(_1.0: std::path::PathBuf)",)),
+        (r"::edit\(_1: GeneratedFile,", r"\bTracked::<PathBuf>::edit::<std::fs::File,", ()),
+        (r"::edit\(_1: Tracked<P>,", r"\bdirect::edit::<P, H, C,", ("(_1.0: P)",)),
         (r"::rewrite_text\(_1: GeneratedFile,", r"\bGeneratedFile::edit::<", ()),
-        (r"::rewrite_text::\{closure#0\}\(", r"\bArtifact::<'_>::rewrite::<", ()),
-        (r"::rewrite\(_1: &mut Artifact", r"= file::<&std::fs::File,", ()),
-        (r"::rewrite\(_1: &mut Artifact", r"= rewrite::borrowed::<", ()),
+        (r"::rewrite_text::\{closure#0\}\(", r"::rewrite::<", ()),
+        (r"::rewrite\(_1: &mut storage::Storage", r"::rewrite_storage::<", ()),
+        (r"::rewrite_storage\(_1: &mut storage::Storage", r"= file::<F, C>", ()),
+        (r"::rewrite_storage\(_1: &mut storage::Storage", r"= rewrite::borrowed::<", ()),
         (r"^file\(_1: &mut F,", r"\brewrite::call::<", ("_10",)),
         (r"^rewrite::borrowed\(", r"\brewrite::call::<", ()),
         (r"^rewrite::call\(_1: C, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
-        (r"::update\(_1: &mut DirectOutput,", r"\bArtifact::<'_>::edit_checked::<", ()),
-        (r"::edit\(_1: &mut Filesystem, _2: &std::fs::File", r"\bArtifact::<'_>::edit_checked::<", ()),
+        (r"::update\(_1: &mut DirectOutput,", r"::edit_checked::<", ()),
+        (r"::edit\(_1: &mut Filesystem, _2: &std::fs::File", r"::edit_checked::<", ()),
         (r"::edit_checked\(_1: &std::fs::File", r"= edit_checked::<std::fs::File,", ()),
         (r"^edit_checked\(_1: &mut I,", r"\bEditing<H, E, C, R>>::invoke\(", ()),
         (r"::invoke\(_1: &mut FileInspection,", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::edit_checked::\{closure#0\}\(", r"\bFnOnce<.*>>::call_once\(", ()),
-        (r"::publish\(_1: PendingOutput,", r"= publish::<PathBuf, std::fs::File,", ("pending",)),
-        (r"^reservation::produce\(", r"= publish::<<A as Reservation>::Path, H,", ("reserved",)),
+        (r"::publish\(_1: PendingOutput,", r"\bReserved::<PathBuf, TempDir>::publish::<", ("pending",)),
+        (r"^reservation::produce\(", r"\bReserved::<<A as reservation::Reservation>::Path, .*>::publish::<", ("reserved",)),
+        (r"::publish\(_1: &Reserved<P, D>,", r"= publish::<P, H, C,", ()),
         (r"^output::produce\(", r"\breservation::produce::<Filesystem, Filesystem, .*std::fs::File>\(", ()),
-        (r"::publish_output\(_1: &Tool,", r"\boutput::produce::<", ()),
-        (r"^direct::produce\(", r"\bdirect::edit::<P, H, C,", ()),
+        (r"::publish_output\(_1: &.*\bTool(?:<.*>)?,", r"\boutput::produce::<", ()),
+        (r"^direct::produce\(", r"\bedit_admitted::<P, H, C,", ()),
+        (r"^edit_admitted\(", r"\bdirect::edit::<P, H, C,", ()),
         (r"^edit_after\(", r"\bdirect::produce::<'_, PathBuf, std::fs::File,", ("_3",)),
-        (r"::edit_output\(_1: &Tool,", r"\bedit_after::<", ()),
+        (r"::edit_output\(_1: &.*\bTool(?:<.*>)?,", r"\bedit_after::<", ()),
     ):
         boundary(mir, abort, signature, call, drops, file=drops == ("file",))
     publication_retirement(mir)
@@ -796,8 +810,8 @@ def direct_preflight_retirement(mir):
     command = produce.call(r"^drop\(_4\)")
     edit = "drop(_6)"
     launch = "drop(_4)"
-    forbidden = ("gate::<", "direct::edit::<")
-    failures = list(produce.at(rejected, before=("::lookup(", " = observe::"),
+    forbidden = ("gate::<", "edit_admitted::<")
+    failures = list(produce.at(rejected, before=("::lookup(", " = direct::observe::"),
                                forbidden=(*forbidden, edit, launch)))
     assert failures, (produce.name, "unreachable preflight rejection")
     for flags in failures:

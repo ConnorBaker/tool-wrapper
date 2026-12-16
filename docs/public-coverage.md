@@ -3,7 +3,7 @@
 Find an entry point below, then follow its evidence. The [inventory](verification.md#work-status-and-next-steps)
 records the laws and [outstanding obligations](verification.md#remaining-proof-obligations).
 The [production map](production-connections.md) links each route to the actual
-build gates and source projections. The [Linux model](io-model.md) explains
+build gates and adapter contracts. The [Linux model](io-model.md) explains
 what an OS reply, callback or successful sync lets a caller infer.
 Result types, trait implementations and drop behavior are listed with the
 operations that expose them. Proof-only `cfg(kani)` entry points are listed
@@ -53,7 +53,7 @@ in the [harness manifest](../verification/kani-cases.json).
 | API | What to check |
 | --- | --- |
 | `wrap_tool!`, `save_invocation`, `caller_state`, `CallerState::restore` | [Startup capture](../proof/native_invocation.rs) and [command hooks](../proof/pre_exec.rs) |
-| `set_descriptor_flags` (hidden export) | [Argument and result projection](../proof/native_fcntl.rs) and [source binding](../verification/projections/native-invocation.sh) |
+| `set_descriptor_flags` (hidden export) | [Shared descriptor operand](../src/process/caller.rs), [libc result contract](../proof/native_fcntl.rs) and [native descriptor traces](../verification/tests/descriptor_effects.py) |
 | `Invocation`, `forward_main`, `wrapper_main`, [shim](../src/bin/tool-wrapper.rs) | [Launch arguments](../proof/library_entry.rs), [static forwarding](../proof/exec_runtime.rs) and [exit](../proof/static_exit.rs) |
 | `Tool` name, launcher options, installed path, argv0 and vendor accessors | [Byte-preserving values and overrides](../proof/tool_values.rs) |
 | `Argument`, `Arguments`, `PreparedArgs::new`, `Tool::{with_prepared_args,command,command_from}` | [Captured inputs](../proof/command_materialization.rs) and [owner release](../proof/command_drop.rs) |
@@ -62,7 +62,7 @@ in the [harness manifest](../verification/kani-cases.json).
 | `RunReport::{restoration_error,into_cli_status}`, `RunOutcome`, `ChildCleanup` | [Launch result](../src/process/launch.rs) and [CLI projection](../proof/report_cli.rs) |
 | `SignalRestoration::{error,into_result}`, `UnrestoredStop` | [Restoration errors](../src/process/signals.rs) and [stopped child](../src/process/supervision.rs) |
 | `WaitStatus` conversions and `exit_status` | [Wait word](../src/process/child.rs) and [signal propagation](../proof/native_exit_signal.rs) |
-| `Tool::edit_output`, `DirectEditOutcome`, `DirectEditError` | [Producer report, edit and failure priority](../proof/public_producer_direct.rs) and [error formatting and source](../proof/generated_file.rs) |
+| `Tool::edit_output`, `DirectEditOutcome`, `DirectEditError` | [Producer report, edit and failure priority](../proof/public_producer_direct.rs), [primary error selection](../src/files/generated_state.rs) and native [error formatting tests](../src/files/generated.rs) |
 
 ## Publish feature
 

@@ -1,18 +1,11 @@
 //! Returning sigaction on the supported Linux signal numbers.
-use crate::native_commit::{Abi, musl_return};
+use crate::native_commit::Abi;
 use crate::native_delivery::Mask;
 use crate::native_fcntl::Target;
-use crate::native_pipes::gnu_return;
 use crate::raw_signals::{self, MaskKernel, changed};
 pub(crate) use crate::signals::{KernelAction, Restorer};
 use crate::wake::{self, Observation, PendingSample, Scheduled};
 use vstd::{iset::ISet, prelude::*};
-
-macro_rules! pinned {
-    ($name:literal) => {
-        include!(concat!(env!("RAW_SIGNALS"), "/", $name, ".rs"))
-    };
-}
 
 verus! {
 
@@ -96,76 +89,12 @@ pub(crate) proof fn restore_round_trip(target:Target,input:Action,storage:Restor
     }
 }
 
-fn gnu_action(a:Action,abi:Abi) -> (raw:KernelAction)
-    ensures raw == installed(Target::Gnu(abi),a),
-    no_unwind
-{
-    let mut raw = pinned!("gnu-action-fields");
-    match abi {
-        Abi::Arm => pinned!("gnu-arm-restorer"),
-        Abi::X86 => pinned!("gnu-x86-restorer"),
-    }
-    raw
-}
-
-fn musl_flags(value:u32) -> (flags:u64)
-    ensures flags == ((value as i32) as i64) as u64,
-    no_unwind
-{
-    let signed = #[verifier::truncate] (value as i32);
-    #[verifier::truncate] ((signed as i64) as u64)
-}
-
-fn musl_action(a:Action,abi:Abi) -> (raw:KernelAction)
-    ensures raw == installed(Target::Musl(abi),a),
-    no_unwind
-{
-    pinned!("musl-action-fields")
-}
-
-fn kernel_flags(flags:u64) -> (r:u64)
-    ensures r == flags & 0xdc000807u64, r <= 0xffffffffu64,
-    no_unwind
-{
-    assert(pinned!("kernel-action-flags") == 0xdc000807u64) by(bit_vector);
-    let r = flags & pinned!("kernel-action-flags");
-    assert((flags & 0xdc000807u64) <= 0xffffffffu64) by(bit_vector);
-    r
-}
-
-fn receive(target:Target, raw:KernelAction, out:Action) -> (prior:Action)
-    ensures prior == observed_action(target,raw,out.sa_restorer),
-    no_unwind
-{
-    let flags = kernel_flags(raw.flags) as u32;
-    match target {
-        Target::Gnu(_) => pinned!("gnu-action-saved"),
-        Target::Musl(_) => pinned!("musl-action-saved"),
-    }
-}
-
 pub(crate) open spec fn admitted(sig:i32) -> bool { 1 <= sig <= 64 }
 pub(crate) open spec fn default_ignores(sig:i32) -> bool { matches!(sig, 17 | 18 | 23 | 28) }
 pub(crate) open spec fn immutable(sig:i32) -> bool { matches!(sig, 9 | 19) }
 
 pub(crate) open spec fn purged(sig:i32,handler:usize,pending:ISet<i32>) -> ISet<i32> {
     if handler == 1 || handler == 0 && default_ignores(sig) { pending.remove(sig) } else { pending }
-}
-
-fn purge_on_install(sig:i32,handler:usize) -> (purge:bool)
-    ensures purge == (handler == 1 || handler == 0 && default_ignores(sig)),
-    no_unwind
-{
-    let default_ignored = pinned!("kernel-default-ignored");
-    pinned!("kernel-ignored-action")
-}
-
-fn action_installation_error(sig:i32) -> (error:Option<i32>)
-    ensures error == if !admitted(sig) || immutable(sig) { Some(-22i32) } else { None },
-    no_unwind
-{
-    let kernel_only = pinned!("kernel-only-action");
-    pinned!("kernel-invalid-action")
 }
 
 pub(crate) struct ActionCall {
@@ -183,51 +112,41 @@ pub(crate) open spec fn action_call(target:Target,sig:i32,a:Action,collect:bool)
     }
 }
 
-pub(crate) struct RawReply {
-    pub(crate) word:i64,
-    pub(crate) previous:Option<KernelAction>,
-    pub(crate) pending:Ghost<PendingSample>,
-}
-
 pub(crate) trait Kernel: MaskKernel {
     spec fn first_unmask(&self) -> bool;
 
-    // Returning raw operations are the scheduling boundary. The calling
-    // thread owns its signal configuration, and no other receiver drains its
-    // blocked SIGCHLD while the live wait guard remains in place.
-    // musl's bookkeeping of caught handlers and its initial unmask flag.
-    fn caught_handler(&mut self,sig:i32) -> (unmask:bool)
-        ensures unmask == old(self).first_unmask(),
-            final(self).blocked() == old(self).blocked(), final(self).pending() == old(self).pending(),
-            final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
-            forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
-            final(self).schedule() == old(self).schedule(),
-        no_unwind;
-
-    fn mark_unmasked(&mut self,sig:i32)
-        ensures !final(self).first_unmask(), final(self).blocked() == old(self).blocked(),
-            final(self).owner() == old(self).owner(), final(self).chronology() == old(self).chronology(),
-            forall|n:i32| #[trigger] final(self).disposition(n) == old(self).disposition(n),
-            final(self).schedule() == old(self).schedule(),
-        no_unwind;
-
-    fn rt_sigaction(&mut self,number:u32,signal:i32,input:KernelAction,collect:bool,bytes:usize)
-        -> (r:RawReply)
-        requires admitted(signal),
-        ensures -4095 <= r.word <= 0, bytes != 8 || immutable(signal) ==> r.word == -22,
-            final(self).first_unmask() == old(self).first_unmask(),
-            final(self).blocked() == old(self).blocked(),
-            final(self).chronology() == old(self).chronology().push(
-                Observation::Action(ActionCall { number,signal,input,collect,bytes },r.word,r.pending@)),
-            r.previous == if r.word == 0 && collect { Some(old(self).disposition(signal)) } else { None },
-            final(self).disposition(signal) == if r.word == 0 {
-                accepted(input)
-            } else { old(self).disposition(signal) },
-            final(self).owner() == old(self).owner(),
-            forall|n:i32| n != signal ==> #[trigger] final(self).disposition(n) == old(self).disposition(n),
-            wake::pending_effect(old(self).schedule(),final(self).schedule(),r.pending@,
-                if r.word == 0 { purged(signal,input.handler,r.pending@.signals) } else { r.pending@.signals },
-                wake::guarded(old(self)),wake::guarded(final(self))),
+    // A returning libc call publishes the installed disposition and receipt
+    // together. Musl may first unblock its private thread signals.
+    fn sigaction(&mut self,target:Target,sig:i32,input:Action,out:Option<Action>)
+        -> (r:(Result<Option<Action>,i32>,Ghost<PendingSample>))
+        requires admitted(sig),
+        ensures ({
+            let log = final(self).chronology();
+            let step = log.last();
+            let word = step->Action_1;
+            let installed = action_call(target,sig,input,out is Some);
+            &&& step == Observation::Action(installed,word,r.1@)
+            &&& -4095 <= word <= 0
+            &&& immutable(sig) ==> word == -22
+            &&& r.0 == projected(target,word,old(self).disposition(sig),out)
+            &&& final(self).disposition(sig) == if r.0 is Ok { accepted(installed.input) } else { old(self).disposition(sig) }
+            &&& final(self).owner() == old(self).owner()
+            &&& wake::prefix(old(self).chronology(),log)
+            &&& (sig != 17 ==> final(self).disposition(17) == old(self).disposition(17))
+            &&& (sig == 17 && wake::guarded(old(self)) ==> wake::at_action(old(self).schedule(),step))
+            &&& (sig != 17 && wake::guarded(old(self)) ==> wake::undisturbed(old(self),final(self)))
+            &&& ((target is Musl && input.sa_sigaction > 1 && old(self).first_unmask()) ==> {
+                let unmask = raw_signals::mask_call(target,1,Mask { word:0x300000000 },false);
+                let call = log[old(self).chronology().len() as int];
+                let reply = call->Mask_1;
+                &&& call matches Observation::Mask(request,_,_) && request == unmask
+                &&& log == old(self).chronology().push(call).push(step)
+                &&& final(self).blocked() == if reply == 0 { changed(old(self).blocked(),1,unmask.input) } else { old(self).blocked() }
+                &&& !final(self).first_unmask()
+            })
+            &&& ((target is Gnu || input.sa_sigaction <= 1 || !old(self).first_unmask()) ==>
+                final(self).blocked() == old(self).blocked() && log == old(self).chronology().push(step))
+        }),
         no_unwind;
 }
 
@@ -237,100 +156,6 @@ pub(crate) open spec fn projected(target:Target,raw:i64,previous:KernelAction,ou
     if raw == 0 {
         Ok(match out { Some(old) => Some(observed_action(target,previous,old.sa_restorer)), None => None })
     } else { Err((-(raw as int)) as i32) }
-}
-
-proof fn preserves_child_bit(before:Mask,after:Mask,raw:i64)
-    requires after == if raw == 0 { changed(before,1,Mask { word:0x300000000 }) } else { before },
-    ensures before.members().contains(17) == after.members().contains(17),
-{
-    let prior = before.word;
-    let next = after.word;
-    assert((1u64 << 16u32) == 0x10000u64) by(bit_vector);
-    assert(before.members().contains(17) == (prior & 0x10000u64 != 0));
-    assert(after.members().contains(17) == (next & 0x10000u64 != 0));
-    if raw == 0 {
-        assert((prior & 0x10000u64 != 0) == (next & 0x10000u64 != 0)) by(bit_vector)
-            requires next == prior & !(0x300000000u64 & !0x40100u64);
-    }
-}
-
-pub(crate) fn change_action<K:Kernel>(io:&mut K,target:Target,sig:i32,input:Action,out:Option<Action>)
-    -> (r:(Result<Option<Action>,i32>,Ghost<PendingSample>))
-    requires admitted(sig),
-    ensures ({
-        let log = final(io).chronology();
-        let step = log.last();
-        let word = step->Action_1;
-        let installed = action_call(target,sig,input,out is Some);
-        &&& step == Observation::Action(installed,word,r.1@)
-        &&& -4095 <= word <= 0
-        &&& immutable(sig) ==> word == -22
-        &&& r.0 == projected(target,word,old(io).disposition(sig),out)
-        &&& final(io).disposition(sig) == if r.0 is Ok { accepted(installed.input) } else { old(io).disposition(sig) }
-        &&& final(io).owner() == old(io).owner()
-        &&& wake::prefix(old(io).chronology(),log)
-        &&& (sig != 17 ==> final(io).disposition(17) == old(io).disposition(17))
-        &&& (sig == 17 && wake::guarded(old(io)) ==> wake::at_action(old(io).schedule(),step))
-        &&& (sig != 17 && wake::guarded(old(io)) ==> wake::undisturbed(old(io),final(io)))
-        &&& ((target is Musl && input.sa_sigaction > 1 && old(io).first_unmask()) ==> {
-            let unmask = raw_signals::mask_call(target,1,Mask { word:0x300000000 },false);
-            let call = log[old(io).chronology().len() as int];
-            let reply = call->Mask_1;
-            &&& call matches Observation::Mask(request,_,_) && request == unmask
-            &&& log == old(io).chronology().push(call).push(step)
-            &&& final(io).blocked() == if reply == 0 { changed(old(io).blocked(),1,unmask.input) } else { old(io).blocked() }
-            &&& !final(io).first_unmask()
-        })
-        &&& ((target is Gnu || input.sa_sigaction <= 1 || !old(io).first_unmask()) ==>
-            final(io).blocked() == old(io).blocked() && log == old(io).chronology().push(step))
-    }),
-    no_unwind
-{
-    let ghost start = *io;
-    let abi = target.architecture();
-    let collect = out.is_some();
-    let number = match abi { Abi::Arm => pinned!("arm-action-number"), Abi::X86 => pinned!("x86-action-number") };
-    let arg = match target {
-        Target::Gnu(_) => gnu_action(input,abi),
-        Target::Musl(_) => {
-            let mask_number = match abi { Abi::Arm => pinned!("arm-mask-number"), Abi::X86 => pinned!("x86-mask-number") };
-            pinned!("musl-action-initial");
-            musl_action(input,abi)
-        },
-    };
-    let ghost prepared = *io;
-    let raw = match target {
-        Target::Gnu(_) => pinned!("gnu-action-call"),
-        Target::Musl(_) => pinned!("musl-action-call"),
-    };
-    proof {
-        wake::prefix_push(prepared.chronology(),io.chronology().last());
-        if target is Musl && input.sa_sigaction > 1 && start.first_unmask() {
-            wake::prefix_push(start.chronology(),prepared.chronology().last());
-        }
-        wake::prefix_transitive(start.chronology(),prepared.chronology(),io.chronology());
-        if wake::guarded(&start) {
-            assert(wake::undisturbed(&start,&prepared));
-            assert(wake::guarded(&prepared));
-            wake::undrained_chain(start.schedule(),prepared.schedule(),
-                wake::at_effect(prepared.schedule(),raw.pending@.at,raw.pending@.signals));
-        }
-        if sig != 17 && wake::guarded(&start) {
-            assert(wake::guarded(io));
-            let remaining = if raw.word == 0 {
-                purged(sig,arg.handler,raw.pending@.signals)
-            } else { raw.pending@.signals };
-            assert(remaining.contains(17) == raw.pending@.signals.contains(17));
-            wake::unpurged(prepared.schedule(),io.schedule(),raw.pending@,remaining);
-            wake::undrained_chain(start.schedule(),prepared.schedule(),io.schedule());
-        }
-    }
-    let (value,errno) = match target { Target::Gnu(_) => gnu_return(raw.word), Target::Musl(_) => musl_return(raw.word) };
-    if value != 0 { return (Err(errno),raw.pending); }
-    (Ok(match (raw.previous,out) {
-        (Some(old),Some(storage)) => Some(receive(target,old,storage)),
-        _ => None,
-    }),raw.pending)
 }
 
 }

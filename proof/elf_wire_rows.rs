@@ -4,7 +4,6 @@
 use crate::{
     bytes, elf,
     file_bytes::{located, subregion},
-    memchr,
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -14,7 +13,28 @@ pub(crate) struct WireRow(pub(crate) [u8; 64]);
 pub(crate) struct LittleEndian;
 
 #[cfg(verus_keep_ghost)]
-include!(concat!(env!("OBJECT_ELF_FIELDS"), "/layout.rs"));
+#[path = "../src/artifact/object_layout.rs"]
+mod object_layout;
+
+#[cfg(verus_keep_ghost)]
+#[allow(non_upper_case_globals)]
+pub(super) mod layout {
+    use super::object_layout;
+    use vstd::prelude::*;
+
+    macro_rules! offsets {
+        ($record:ty, $($field:ident: $at:literal,)+) => {
+            verus! { $(pub const $field: usize = $at;)+ }
+        };
+    }
+    macro_rules! codes {
+        ($($name:ident = $value:literal),+) => {
+            verus! { $(pub const $name: u8 = $value;)+ }
+        };
+    }
+    object_layout::fields!(offsets, (), (), ());
+    object_layout::identification!(codes);
+}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires at as int + N <= bytes.len(), ensures r@ == bytes@.subrange(at as int, at + N),
@@ -60,13 +80,13 @@ macro_rules! read_value {
         $bytes[$at]
     };
     ($bytes:expr, $at:expr, u16) => {
-        crate::elf_wire_rows::LittleEndian.get_u16(crate::elf_wire_rows::word($bytes, $at))
+        u16::from_le_bytes(crate::elf_wire_rows::word($bytes, $at))
     };
     ($bytes:expr, $at:expr, u32) => {
-        crate::elf_wire_rows::LittleEndian.get_u32(crate::elf_wire_rows::word($bytes, $at))
+        u32::from_le_bytes(crate::elf_wire_rows::word($bytes, $at))
     };
     ($bytes:expr, $at:expr, u64) => {
-        crate::elf_wire_rows::LittleEndian.get_u64(crate::elf_wire_rows::word($bytes, $at))
+        u64::from_le_bytes(crate::elf_wire_rows::word($bytes, $at))
     };
 }
 #[cfg(verus_keep_ghost)]
@@ -81,28 +101,23 @@ macro_rules! native_value {
 #[cfg(verus_keep_ghost)]
 pub(super) use native_value;
 
-#[cfg(verus_keep_ghost)]
-include!(concat!(env!("OBJECT_ELF_FIELDS"), "/scalars.rs"));
-#[cfg(verus_keep_ghost)]
-include!(concat!(env!("OBJECT_ELF_FIELDS"), "/row_fields.rs"));
-
-// Kani independently compares the wire oracle with native object.
-#[cfg(not(verus_keep_ghost))]
 macro_rules! field {
-    ($name:ident, $width:ident, $at:literal) => {
+    ($name:ident, $width:ident, $at:literal, $len:literal, $decode:ident) => {
+        #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+            ensures r == vstd::bytes::$decode(self.0@.subrange($at as int, $at as int + $len as int)),
+        ))]
         pub(crate) fn $name(&self, _endian: LittleEndian) -> $width {
             $width::from_le_bytes(word(&self.0, $at))
         }
     };
 }
 
-#[cfg(not(verus_keep_ghost))]
 impl WireRow {
-    field!(sh_name, u32, 0);
-    field!(sh_type, u32, 4);
-    field!(sh_flags, u64, 8);
-    field!(sh_offset, u64, 24);
-    field!(sh_size, u64, 32);
+    field!(sh_name, u32, 0, 4, spec_u32_from_le_bytes);
+    field!(sh_type, u32, 4, 4, spec_u32_from_le_bytes);
+    field!(sh_flags, u64, 8, 8, spec_u64_from_le_bytes);
+    field!(sh_offset, u64, 24, 8, spec_u64_from_le_bytes);
+    field!(sh_size, u64, 32, 8, spec_u64_from_le_bytes);
 }
 
 #[cfg(verus_keep_ghost)]
@@ -116,16 +131,6 @@ mod abi {
 }
 
 verus! {
-impl LittleEndian {
-    pub(super) fn from_big_endian(big_endian: bool) -> (endian: Option<Self>)
-        ensures endian.is_some() == !big_endian,
-    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/little_endian.rs")) }
-
-    fn is_big_endian(self) -> (r: bool)
-        ensures !r,
-    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/little_endian_is_big.rs")) }
-}
-
 pub(crate) type Observation = Result<Option<(Seq<u8>, Option<(u64, u64)>, bool)>, ()>;
 
 pub(crate) open spec fn row_at(image: Seq<u8>, shoff: u64, i: int) -> Seq<u8> {
@@ -201,6 +206,8 @@ pub(crate) proof fn name_origin(image: Seq<u8>, shoff: u64, i: int, names_at: u6
     }
 }
 
+// The object reader's slice contract selects the prefix at the first
+// delimiter. The model uses the existing verified byte-search law.
 fn read_slice_until(data:&[u8], range:core::ops::Range<u64>, delimiter:u8) -> (r:Result<&[u8],()>)
     requires delimiter == 0,
     ensures match r {
@@ -208,14 +215,18 @@ fn read_slice_until(data:&[u8], range:core::ops::Range<u64>, delimiter:u8) -> (r
         Err(()) => name_in(data@, range.start as int, range.end as int) is None,
     },
 {
-    proof {
-        assert(data@.len() == data.len());
-        assert(data@.len() <= usize::MAX);
-        if range.start <= range.end <= data.len() {
-            data@.subrange(range.start as int,range.end as int).index_of_first_ensures(0);
-        }
+    assert(data@.len() == data.len());
+    assert(data@.len() <= usize::MAX);
+    let start: usize = range.start.try_into().map_err(|_| ())?;
+    let end: usize = range.end.try_into().map_err(|_| ())?;
+    let window = data.get(start..end).ok_or(())?;
+    let len = bytes::first(window, delimiter);
+    proof { window@.index_of_first_ensures(delimiter); }
+    if len < window.len() {
+        window.get(..len).ok_or(())
+    } else {
+        Err(())
     }
-    include!(concat!(env!("OBJECT_ELF_FIELDS"), "/slice_read_until.rs"))
 }
 
 struct StringTable<'a> { data: &'a [u8], start: u64, end: u64 }
@@ -223,7 +234,7 @@ struct StringTable<'a> { data: &'a [u8], start: u64, end: u64 }
 impl<'a> StringTable<'a> {
     fn lazy(data: &'a [u8], start: u64, end: u64) -> (r: Self)
         ensures r.data == data && r.start == start && r.end == end,
-    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/string_table_lazy.rs")) }
+    { Self { data, start, end } }
 
     fn get(self, offset: u32) -> (r: Result<&'a [u8], ()>)
         ensures match r {
@@ -231,18 +242,9 @@ impl<'a> StringTable<'a> {
             Err(()) => name_in(self.data@, self.start + offset, self.end as int) is None,
         },
     {
-        let Self { data, start, end } = self;
-        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/lazy_name.rs"))
+        let start = self.start.checked_add(u64::from(offset)).ok_or(())?;
+        read_slice_until(self.data, start..self.end, 0)
     }
-}
-
-// The adapter discards the reader's annotation on an invalid name.
-trait ReadError<'a> {
-    fn read_error(self, message: &'static str) -> Result<&'a [u8], ()>;
-}
-
-impl<'a> ReadError<'a> for Result<&'a [u8], ()> {
-    fn read_error(self, _message: &'static str) -> (r: Self) ensures r == self { self }
 }
 
 trait Contains { fn contains(self, bits: u64) -> bool; }
@@ -254,8 +256,11 @@ impl WireRow {
     pub(super) fn file_range(&self, endian: LittleEndian) -> (r: Option<(u64, u64)>)
         ensures r == file_range(self.0@),
     {
-        use self::abi as elf;
-        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/row_file_range.rs"))
+        if self.sh_type(endian) == abi::SHT_NOBITS {
+            None
+        } else {
+            Some((self.sh_offset(endian), self.sh_size(endian)))
+        }
     }
 
     fn name<'a>(&self, endian: LittleEndian, strings: StringTable<'a>) -> (r: Result<&'a [u8], ()>)
@@ -263,7 +268,7 @@ impl WireRow {
             Ok(s) => name_in(strings.data@, strings.start + name_index(self.0@), strings.end as int) == Some(s@),
             Err(()) => name_in(strings.data@, strings.start + name_index(self.0@), strings.end as int) is None,
         },
-    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/row_name.rs")) }
+    { strings.get(self.sh_name(endian)) }
 }
 
 impl elf::ObjectRow for WireRow {
@@ -273,7 +278,7 @@ impl elf::ObjectRow for WireRow {
         let ghost flags = vstd::bytes::spec_u64_from_le_bytes(self.0@.subrange(8, 16));
         assert((flags & 0x800 != 0) == (flags & 0x800 == 0x800)) by(bit_vector);
         assert(names@.len() == 0 ==> names@ =~= Seq::<u8>::empty());
-        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/read_row.rs"))
+        elf::read_row!(self,names)
     }
 }
 }

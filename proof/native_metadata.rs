@@ -53,7 +53,7 @@ pub(crate) open spec fn regular(meta: &Stat) -> bool {
 pub(crate) fn file_identity(info: &Stat) -> (id: FileIdentity)
     ensures id == (info.dev,info.ino),
 {
-    include!(concat!(env!("RUST_SCRATCH"),"/identity.rs"))
+    (info.dev, info.ino)
 }
 
 } // verus!

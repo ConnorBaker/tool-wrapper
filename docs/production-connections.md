@@ -6,91 +6,115 @@ for its laws and distinguishing checks. This map records how the maintained
 gates get from production code to that evidence. It covers the base library,
 `wrapper`, `publish`, the shipped static shim and the adjacent installer.
 
-**Source** means the proof includes Rust from the production tree or uses a
-projection from the named extractor. A projection can replace operations
-with their contracts. Its presence means the gate runs it. Whole-body
-correspondence across each projection is an [open audit](#audit).
-**Native**, **MIR**, **linked image** and **bounded** describe evidence for
-the exercised cases or inspected artifacts. The [external contracts](verification.md#obligations-by-owner)
-apply throughout.
+Verus checks the shared production logic under named external contracts.
+Native fixtures, compiler MIR, linked-image inspections, and bounded harnesses
+establish the exercised cases or inspected artifact properties. The
+[external contracts](verification.md#obligations-by-owner) apply throughout.
 
 ## Base library
 
 | Production route | Maintained connection |
 | --- | --- |
-| Archive open, physical headers, members, thin paths and metadata normalization | Source through [reader and hashing](../verification/projections/archive-api.sh), [metadata writes](../verification/projections/archive-metadata.sh) and [pinned object branches](../verification/projections/archive-fields.sh). Bounded [archive fields](../proof/archive_fields.rs) and [borrow origins](../proof/kani_object.rs). |
-| Artifact admission, length, positioned reads and writes, byte rewrites and ELF probing | Source through [read](../verification/projections/artifact-read.sh), [complete rewrite adapters](../verification/projections/artifact-mutation.sh) and [exact transfer](../verification/projections/exact-read.sh). Bounded [positioned I/O](../proof/positioned_io.rs). |
-| ELF admission, object headers, row positions, slice and cache identity, ordered callbacks and writes | Source through [editor](../verification/projections/elf-editor.sh), [object fields](../verification/projections/elf-fields.sh) and [OnceCell](../verification/projections/once-cell.sh), and the artifact transfer route above. Bounded [allocation](../proof/elf_allocation.rs) and [object offsets](../proof/object_elf.rs). |
-| Byte edits, quoting, Nix store recognition and replacement, prefix maps and environment snapshots | Source in [splicing](../src/byte_edits.rs), [quoting](../src/quoting.rs) and [blanking](../src/nix_store/blank.rs), through [public values](../verification/projections/public-values.sh) and [positioned scanning](../verification/projections/store-scan.sh). |
-| Shared byte search and CPU feature selection | Source through [portable and selected SIMD paths](../verification/projections/memchr-search.sh), under the [CPU contract](io-model.md#startup). |
+| Archive opening, physical headers, thin paths, and metadata normalization | Shared [opening and header dispatch](../src/archive/read.rs), [thin traversal](../src/archive/thin.rs), and [metadata plan and writes](../src/artifact/metadata.rs). The [native read adapter](../src/archive.rs) calls object through a sparse snapshot. The [proof adapter](../proof/archive_thin_api.rs) assumes object and standard set behavior. Bounded checks exercise [the pinned reader’s fields](../proof/archive_fields.rs) and [borrow origins](../proof/kani_object.rs). |
+| Artifact admission, length, positioned reads and writes, byte rewrites and ELF probing | The shared [admission](../src/artifact/admission.rs) and [storage operations](../src/artifact/storage.rs) run in production and Verus. The [effect model](../proof/native_artifact.rs) accounts for descriptor metadata and flags, positioned transfer prefixes, and completed resizes. The [native adapters](../src/artifact.rs) use the [FileExt and Linux contracts](io-model.md#artifact-source-offsets) and are exercised by [bounded positioned I/O](../proof/positioned_io.rs), the [native ELF fixture](../verification/tests/producer_effects.py), and [staged writes](../verification/tests/response.py). |
+| ELF admission, object headers, row positions, slice and cache identity, ordered callbacks and writes | [The production driver](../src/artifact/table_driver.rs) arbitrates format errors and the version policy, then [the planner](../src/artifact/elf.rs) validates section ranges. The [entry and edit sequence](../src/artifact/sections.rs) also runs in [the Verus proof](../proof/elf_wire_admission.rs). [The native object adapter](../src/artifact/object_elf.rs) instantiates the positioned-read, typed-field and table observations. The [bounded object harnesses](../proof/object_elf.rs) compare actual object and cache calls, including byte origins and retained errno. The [reservation harnesses](../proof/elf_allocation.rs) exercise allocation failure and a withheld callback. [ELF adapter contracts](#elf-adapter-contracts) list the dependencies of this connection. |
+| Byte edits, quoting, Nix store recognition and replacement, prefix maps and environment snapshots | Direct checking of [splicing](../src/byte_edits.rs), [quoting](../src/quoting.rs), [blanking](../src/nix_store/blank.rs), [store hash recognition](../src/nix_store.rs), [prefix parsing and remapping](../src/path_prefix_map.rs), and [the block driver](../src/nix_store/positioned.rs) with [positioned read effects](../proof/store_scan.rs). Native tests exercise [Unix component spelling and seek preservation](../src/nix_store.rs) and [environment decoding](../src/path_prefix_map.rs). [Environment and component contracts](io-model.md#working-directory-aliases). |
+| Vendor byte search | [ELF name offsets](../proof/elf_wire_rows.rs) use the [first-index law](../src/bytes.rs) under the [vendor slice contract](io-model.md#artifact-source-offsets). Native [public ELF edits](../src/tests.rs) and [archive parsing](../src/archive/object_cases.rs) exercise the pinned libraries. |
 
 ## Wrapper files and response arguments
 
 | Production route | Maintained connection |
 | --- | --- |
-| Paths, cwd mapping, metadata identity, procfs names and anonymous files | Source through [public files](../verification/projections/public-files.sh), [regular file adapter](../verification/projections/response-open.sh) and [native path status](../verification/projections/native-path-status.sh). Native [descriptor effects](../verification/tests/descriptor_effects.py). |
-| Input staging, duplicate and retained owners, attached hooks and final release | Source through [staging](../verification/projections/response-stage.sh), [public exec](../verification/projections/public-exec.sh), [runtime](../verification/projections/process-runtime.sh) and [Arc](../verification/projections/native-arc.sh). Bounded [hooks and drops](../proof/kani.rs). |
-| Regular reads, size and budget, response visit and rewrite, GNU replay, option and error reports | Source through [open](../verification/projections/response-open.sh), [stream reads](../verification/projections/response-stream.sh), [walker and grammar](../verification/projections/response-walker.sh) and [diagnostics](../proof/response_diagnostic.rs). Native [GNU](../verification/tests/response.py) and [Clang](../verification/tests/clang_config.py) fixtures. |
-| Scratch ID, acquisition, marker, locking, directory walk, release and drop | Source in [ID framing](../src/scratch/stable_id.rs) and through [scratch lease](../verification/projections/scratch-lease.sh), [directory stream](../verification/projections/native-dirstream.sh), [fdopendir](../verification/projections/native-fdopendir.sh), [native path status](../verification/projections/native-path-status.sh) and [unlink](../verification/projections/native-unlink.sh). [MIR and native unwind](../nix/directory-unwind.nix). |
+| Paths, cwd mapping, metadata identity, procfs names and anonymous files | [Alias selection](../src/path_prefix_map/remap.rs) and [native composition](../proof/public_files.rs) assume the [returning cwd call](io-model.md#working-directory-aliases). Native [cwd alias tests](../src/path_prefix_map.rs) and [descriptor effects](../verification/tests/descriptor_effects.py). |
+| Path resolution and coordinates used by publication, scratch, response files and the shim | [The coordinate proof](../proof/path_coordinates.rs) uses contracts for the [standard Unix path operations](io-model.md#unix-path-coordinates). The native [coordinate fixture](../verification/tests/contracts.rs) exercises these APIs on GNU and musl. |
+| Input staging, duplicate and retained owners, attached hooks and final release | [Shared staging](../src/files/staged.rs), [staging effect refinement](../proof/response_stage.rs) and the [anonymous input contracts](io-model.md#anonymous-input-failures). Native [descriptor effects](../verification/tests/descriptor_effects.py) exercise creation, duplication and flag updates. [Count and retirement composition](../proof/command_drop.rs) uses the [Rust drop contract](io-model.md#strong-owner-occurrences). |
+| Regular reads, size and budget, response visit and rewrite, GNU replay, option and error reports | The [shared admission and read drivers](../src/files/read_budget.rs) and [response walk](../src/response/replay.rs) use the [file](io-model.md#file-reads) and [response adapter contracts](io-model.md#response-files). [Open](../proof/response_open.rs) proves observation order and ownership. [Stream receipts](../proof/response_take.rs) establish capped reads and stable-image results. [Traversal composition](../proof/response_walker.rs) checks callback history and GNU replay. Native [GNU](../verification/tests/response.py) and [Clang](../verification/tests/clang_config.py) fixtures. |
+| Scratch ID, acquisition, marker, locking, directory walk, release and drop | Direct checks of [ID framing](../src/scratch/stable_id.rs), [admission](../src/scratch/acquire.rs), [preparation](../src/scratch/prepare.rs) and [release](../src/scratch/cleanup.rs). The [adapter model](../proof/scratch_lease.rs) composes ownership and locking under the [Rust and Linux contracts](io-model.md#scratch-directory-contents). Native [leases and recovery](../src/scratch.rs), [MIR and native unwind](../nix/directory-unwind.nix). |
 
 ## Commands and the static executable
 
 | Production route | Maintained connection |
 | --- | --- |
-| Library macro, launcher and standalone entry, original arguments and startup errors | Source and complete macro comparison through [library entry](../verification/projections/library-entry.sh), [argument and executable path](../verification/projections/process-runtime.sh) and [native diagnostic](../verification/projections/native-diagnostic.sh). Native [startup hooks](../verification/tests/startup_hooks.py). |
-| Static shim, startup capture and caller-state restoration | Source through [runtime](../verification/projections/process-runtime.sh), [musl startup](../verification/projections/musl-startup.sh), [invocation](../verification/projections/native-invocation.sh), [raw signals](../verification/projections/raw-signals.sh) and [static exit](../verification/projections/static-exit.sh). [Linked image](../verification/tests/linked-startup.rs) uses unstripped symbols from the same link. Bounded [caller state](../proof/caller_state.rs). [Descriptor adapter check](verification.md#checked-adapter-bodies). |
-| Tool construction, prepared arguments, direct `forward` and `exec`, and returning failure | Source through [public exec](../verification/projections/public-exec.sh), [runtime and std command](../verification/projections/process-runtime.sh), [execvp](../verification/projections/execvp.sh) and [diagnostics](../verification/projections/native-diagnostic.sh). Native [inherited environment and lookup](../verification/tests/inherited-environment.py). |
-| Supervised spawn, process group, stdio protection, ordered child hooks and private error channel | Source through [parent](../verification/projections/native-parent.sh), [group](../verification/projections/native-group.sh), [getpgrp](../verification/projections/native-getpgrp.sh), [pipes](../verification/projections/native-pipes.sh), [pre-exec and launch channel](../verification/projections/pre-exec.sh) and [fork mask](../verification/projections/fork-mask.sh). Native [supervision](../verification/tests/supervision.py) and [credentials](../verification/tests/credential_setup.py). [Group adapter checks](verification.md#checked-adapter-bodies). |
-| Signal setup and restoration, receive, forwarding, stop, wait and cleanup | Source through [signals](../verification/projections/native-signals.sh), [raw signal ABI](../verification/projections/raw-signals.sh), [child](../verification/projections/native-child.sh), [delivery](../verification/projections/native-delivery.sh), [forwarding](../verification/projections/native-forward.sh), [stop](../verification/projections/native-stop.sh) and [wait](../verification/projections/native-wait.sh). Bounded [signal restore](../proof/signal_restore.rs) and [receipt](../proof/sigwaitinfo.rs). Native [lifecycle](../verification/tests/process_lifecycle.py). |
-| Run reports, exit status, failure diagnostics and producer authorization | Source through [CLI report](../verification/projections/report-cli.sh), [producer](../verification/projections/public-producer.sh), [signal exit](../proof/native_exit_signal.rs) and [diagnostics](../verification/projections/native-diagnostic.sh). Bounded [exit status](../proof/exit_status.rs) and [callback eligibility](../proof/completion_kani.rs). |
+| Library macro, launcher and standalone entry, original arguments and startup errors | Direct [mode and path selection](../src/process/command_words.rs) and [entry dispatch](../src/process/entry.rs) under the [library entry contract](io-model.md#library-entry). Native [launcher macro](../verification/tests/launcher-entry.rs), [startup hooks](../verification/tests/startup_hooks.py), and [process report assertions](../verification/tests/supervision.py). |
+| Static shim, startup capture and caller-state restoration | The [entry proof](../proof/exec_runtime.rs) uses the [startup handoff contract](io-model.md#startup) for successful executable relocation and libc and Rust initialization. The [linked image check](../verification/tests/linked-startup.rs) uses unstripped symbols from the same link to validate initializer targets and selected startup instructions. The [constructor table proof](../proof/initializer_table.rs) validates the shared table checker. Bounded [caller state](../proof/caller_state.rs). [Descriptor adapter check](verification.md#checked-adapter-bodies). |
+| Tool construction, prepared arguments, direct `forward` and `exec`, and returning failure | Shared [prepared arguments](../src/process/tool.rs), [command builder](../src/process/command_words.rs) and [failure driver](../src/process/entry.rs). The [effect refinement](../proof/public_exec.rs) composes the [Unix command](../proof/command_runtime.rs), [returning overlay](io-model.md#in-place-command-admission), [libc lookup](io-model.md#program-lookup-and-image-replacement) and [stderr](../proof/native_diagnostic.rs) contracts. Native [lookup](../verification/tests/exec-lookup.py), [descriptor effects](../verification/tests/descriptor_effects.py) and [wrapper tests](../src/process/tests.rs). |
+| Supervised spawn, process group, stdio protection, ordered child hooks and private error channel | The shared [parent and child launch drivers](../src/process/launch.rs), [group selection](../src/process/group.rs) and [stdio protection](../src/process/stdio.rs) use [Command spawn and stdio](../proof/native_pipes.rs), [fork and channel](../proof/launch_channel.rs), and [fork mask](../proof/fork_mask.rs) contracts. Native [supervision](../verification/tests/supervision.py), [lifecycle](../verification/tests/process_lifecycle.py) and [credentials](../verification/tests/credential_setup.py) tests exercise the compiled adapter. |
+| Signal setup and restoration, receive, forwarding, stop, wait and cleanup | The [shared signal drivers](../src/process/signals.rs) compose [returning native effects](../proof/native_signals.rs) under the [signal ABI contract](io-model.md#signal-abi-and-fork). Source through [child composition](../proof/native_child.rs) and the [shared receipt decoder](../src/process/wake.rs) with [native receive contracts](../proof/native_delivery.rs). Verus checks the shared [forwarding](../src/process/forwarding.rs), [stop](../src/process/signals.rs) and [reaping](../src/process/waiting.rs) drivers using [named adapter contracts](io-model.md#wait-and-delivery-effects). Bounded [signal restore](../proof/signal_restore.rs) and [receipt](../proof/sigwaitinfo.rs). Native [lifecycle](../verification/tests/process_lifecycle.py). |
+| Run reports, exit status, failure diagnostics and producer authorization | Verus checks the [shared CLI report dispatch](../src/process/completion.rs) and [terminal composition](../proof/report_cli.rs). The [shared producer driver](../src/process/producer.rs) chooses completion or exit propagation, using [native completion](../proof/public_producer.rs), [signal exit](../proof/native_exit_signal.rs) and the [stderr contract](../proof/native_diagnostic.rs). Bounded [exit status](../proof/exit_status.rs) and [callback eligibility](../proof/completion_kani.rs). The [native report fixture](../src/process/tests.rs) distinguishes launch failure from child exit 127 and observes the complete wait word through std. |
 
 ## Output editing and publication
 
 | Production route | Maintained connection |
 | --- | --- |
-| Direct output edits, generated files, descriptor close and failure cleanup | Source through [producer](../verification/projections/public-producer.sh), [public values and error formatting](../verification/projections/public-values.sh), [publication adapters](../verification/projections/public-publication.sh), [path status](../verification/projections/native-path-status.sh) and [unlink](../verification/projections/native-unlink.sh). Bounded [direct close](../proof/direct_close.rs), [MIR](../verification/tests/editor-unwind.py) and native [producer effects](../verification/tests/producer_effects.py). |
-| Staged output reservation, edit, sync, rename, reports and cleanup | Source through [publication](../verification/projections/public-publication.sh), [reservation](../verification/projections/native-reservation.sh), [commit](../verification/projections/native-commit.sh), [path status](../verification/projections/native-path-status.sh) and [unlink](../verification/projections/native-unlink.sh). Bounded [publication](../proof/native_publication.rs), [MIR](../verification/tests/editor-unwind.py) and native [producer effects](../verification/tests/producer_effects.py). |
+| Direct output edits, generated files, descriptor close and failure cleanup | Shared [initial observation, edit and primary error selection](../src/files/generated_state.rs) with [native edit composition](../proof/public_producer_direct.rs). The [shared direct output driver](../src/files/direct.rs) admits either an editor or the original producer report. Bounded [direct close](../proof/direct_close.rs), [MIR](../verification/tests/editor-unwind.py) and native [producer effects](../verification/tests/producer_effects.py). [Generated-file tests](../src/files/generated.rs) exercise diagnostic text and typed primary and cleanup errors. |
+| Staged output reservation, editing, publication, reports and cleanup | Shared [reservation and producer driver](../src/output/reservation.rs) and [publication driver and reports](../src/output/publication.rs). The [native composition](../proof/public_publication.rs) uses [Tempfile and Linux contracts](io-model.md#staged-output). Bounded [publication](../proof/native_publication.rs), native [producer effects](../verification/tests/producer_effects.py) and [public API and error tests](../src/output/tests.rs) check the adapter. [Compiler MIR](../verification/tests/editor-unwind.py) checks destructor order and unwind. |
 
 ## Adjacent installer
 
 The [installed hook](../nix/install-adjacent-wrapper.sh) is packaged by
-[the flake](../flake.nix). The process gate compares the installed hook
-against the proof input, checks the loaded function and utility bindings,
-and feeds that hook to the shell model. [The comparison extractor](../verification/tests/installer-compare.py)
-connects its use of `cmp` to [Verus](../proof/installer_compare.rs).
-[The Kani runner](../verification/check-kani.sh) runs CBMC on selected Bash and coreutils
-branches for admission, staging, copy, linking, sync, exchange and cleanup.
+[the flake](../flake.nix). The process gate checks the loaded function and
+utility bindings and reads the installed hook as the input to the shell
+model.
 [A finite shell model](../verification/tests/installer-proof.py) checks name bindings
-and replies. The [native fixture](../verification/tests/install-adjacent-wrapper.sh)
-exercises the packaged hook. The universal shell and utility composition
-is [open](verification.md#open-connections).
-
-At the locked Nixpkgs revision, the interactive and noninteractive Bash
-packages use the same source and patches. Coreutils' package patch touches
-`env` and `printenv`. Recheck package transforms when the lock changes.
+and replies under the [Bash and utility contracts](io-model.md#installer-effects).
+The [native fixture](../verification/tests/install-adjacent-wrapper.sh)
+exercises the packaged hook and utilities, including the comparison of
+the source shim and a same-length corrupted copy. The shell interpretation
+and utility effects are trusted at that boundary.
 
 ## Build selection
 
 | Build | Connection to the proof or check |
 | --- | --- |
 | Base, `wrapper`, and `publish` library configurations | [Cargo features](../Cargo.toml) select the library modules. The flake's [Rust gate](../flake.nix) tests the base and all-feature configurations and lints all three. |
-| Verus proof crate | [The Verus runner](../verification/check.sh) prepares the [source projections](../verification/verus-inputs) and enables the pinned archive, ELF and response paths in [the proof crate](../proof/lib.rs). The extractors include the shell scripts they call. |
-| Rust and vendor sources | The proof build compares the [manifested Rust files](../verification/rust-sources.sha256) across the GNU and static musl toolchains. [Cargo.lock](../Cargo.lock) and the extractors pin the dependency inputs. Review must establish that the selected branches match the production features, target and ABI. |
+| Verus proof crate | [The Verus runner](../verification/check.sh) checks [the proof crate](../proof/lib.rs) with `--no-cheating`. The crate imports the production Rust directly. |
+| Rust and dependencies | The [Cargo](../Cargo.lock) and [Nix](../flake.lock) pins select the tested libraries and toolchains. The model uses their named APIs under the repository's production features and ABI contracts. |
 | Rustix syscall backend | [The builds](../flake.nix) check Cargo's Rustix configuration for the static shim, the native process fixtures and the library gate. These builds select `linux_raw`, the backend used by the descriptor and process proofs. |
 | Kani harnesses | [The Kani runner](../verification/check-kani.sh) selects the standalone harnesses, the `publish` library and the wrapper ABI harnesses. The [manifest](../verification/kani-cases.json) records the required harnesses and covers. |
 | Native process fixtures | The [process gate](../flake.nix) builds the GNU examples and static musl contracts with `publish`. It also runs the packaged shim. |
-| Adjacent installer setup hook | The [process gate](../verification/check-process.sh) checks the packaged shell source and the coreutils and diffutils programs selected by Bash. The [Nix environment](../nix/verification.nix) supplies the corresponding package sources. |
+| Adjacent installer setup hook | The [process gate](../verification/check-process.sh) checks the packaged shell source and the coreutils and diffutils programs selected by Bash. |
 | Shipped static executable | The [package](../flake.nix) builds the shim with `wrapper` and static musl. The [linked-image check](../verification/tests/linked-startup.rs) checks initializer and selected startup instructions on both architectures, with additional AArch64 wrapper probes. Rust body correspondence relies on compiler correctness. |
+
+## ELF adapter contracts
+
+- An ELF cache starts with vacant slots and an empty pending error. `OnceCell::get`
+  observes the installed block and `get_or_init` installs the supplied block in a
+  vacant slot. The shared borrow remains valid across visits to other slots.
+  `Cell::take` and `Cell::set` move the pending error through a returning,
+  non-reentrant read. The [shared cache driver](../src/artifact/metadata_cache.rs)
+  and [permission witness](../proof/once/index.rs) establish the prefix and
+  first-containing-block laws. The [native cache harnesses](../proof/object_elf.rs)
+  exercise cold initialization, allocation identity and preservation of errno.
+- `Vec::as_slice` borrows the owner's bytes. A valid shared range of those bytes
+  or the input image preserves lifetime and allocation provenance. Its start is
+  displaced by the requested offset, including for an empty range. Verus proves
+  the [checked window arithmetic](../src/file_bytes.rs) and uses the
+  [borrow contract](../proof/slice.rs) for identity. Kani compares actual native
+  pointers with allocation base plus file displacement.
+- [Owned positioned reads](../src/artifact/owned_read.rs) convert the requested
+  length, reserve an empty buffer, and read through its initialized slice.
+  Successful `Vec::try_reserve_exact` supplies sufficient capacity. The pinned
+  `Vec::resize` preserves the reserved allocation when the length fits, and the
+  mutable slice exposes its storage. Verus follows the allocation through the
+  exact read into the cache. The [allocation probe](../proof/elf_allocation.rs)
+  checks that a rejected reservation reports insufficient memory before a
+  positioned read.
+- The [native object adapter](../src/artifact/object_elf.rs) maps pinned ELF64
+  observations to the shared driver's header, row, table and error inputs.
+  The proof composes the [object request and borrow contract](io-model.md#artifact-source-offsets)
+  with the wrapper's checked offset and retained-slice laws. It uses
+  normalized error variants. The mapping to `io::Error` kinds and
+  display messages is a trusted boundary. [Native regressions](../src/tests.rs)
+  check malformed-output diagnostics. The [object harnesses](../proof/object_elf.rs)
+  check admission before table I/O, typed row origins, extended counts and
+  propagation of a positioned read error.
 
 ## Audit
 
-For each route above, follow the production entry to the checked function
-through feature selection, dispatch, projected calls and cleanup. Check that
-the proof preserves the actual branches, conditions, operands, return and
-error conversion, and effect order. A source pin fixes the version used for
-review. A projection still needs a correspondence argument for what it omits
-or replaces. Record the proof or full-code check and a distinguishing case
-for each obligation in the [inventory](verification.md#work-status-and-next-steps).
+For each route above, follow the production entry through feature selection,
+dispatch and cleanup. At each external adapter, account for its operands, replies,
+error conversion and effect order under the named contract. Record the proof
+and a distinguishing case in the [inventory](verification.md#work-status-and-next-steps).
 
 The [checked bodies](verification.md#checked-adapter-bodies) record changes
 that the previous gate accepted, and the [open list](verification.md#open-connections)

@@ -8,10 +8,41 @@ use super::{
 #[cfg(verus_keep_ghost)]
 use vstd::{iset::ISet, prelude::*};
 
+use super::supervision::{Delivery, WatchedSignals};
+
 pub(super) enum Notice<D> {
     ChildChanged,
     Retry,
     Signal(D),
+}
+
+// Linux signal numbers shared by the blocked set and receipt decoder.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) const WATCHED: WatchedSignals = WatchedSignals {
+    child: 17,
+    cont: 18,
+    stop: [20, 21, 22],
+    interrupt_quit: [2, 3],
+    ordinary: [1, 15, 10, 12],
+};
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) const INTERRUPTED: i32 = 4;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == match sample {
+    Ok(Some((number, signal, from_kernel))) => Ok(WATCHED.classified(number,signal,from_kernel)),
+    Ok(None) | Err(INTERRUPTED) => Ok(Notice::Retry),
+    Err(error) => Err(error),
+},))]
+pub(super) fn received<S>(
+    sample: Result<Option<(i32, S, bool)>, i32>,
+) -> Result<Notice<Delivery<S>>, i32> {
+    match sample {
+        Ok(Some((number, signal, from_kernel))) => {
+            Ok(WATCHED.classify(number, signal, from_kernel))
+        }
+        Ok(None) | Err(INTERRUPTED) => Ok(Notice::Retry),
+        Err(error) => Err(error),
+    }
 }
 
 verus! {

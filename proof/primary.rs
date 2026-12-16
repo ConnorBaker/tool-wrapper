@@ -431,7 +431,6 @@ proof fn only_waits(a:Admission,r:reap::Completed<wait::Error>,log:Log,end:wake:
 
 // At the public boundary there is a unique position for each reported
 // terminal word. It precedes restoration, including on cleanup.
-#[cfg(pinned_response)]
 pub(super) proof fn caller<S:Linux,K:crate::native_pipes::native_parent::ForkTimeline>(
     before:&K, command:&crate::native_pipes::Command, leased:bool, prior:&LinuxSignalIo<S>,
     release:&crate::native_pipes::native_parent::ParentRelease<LinuxSignalIo<S>,K>,

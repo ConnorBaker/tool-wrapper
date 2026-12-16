@@ -8,7 +8,7 @@ Give facts one semantic representation. Derive each required view from it. When 
 
 When a law or its scope changes, update the [verification inventory](docs/verification.md#work-status-and-next-steps). Link its production refinement and the check that distinguishes an incorrect implementation. Record unresolved obligations and external assumptions there so future work starts from the current contract.
 
-Keep formal verification out of the production build. Put proof preparation and verification commands in `verification/`. Nix supplies pinned tools and dependencies in the default development shell and exposes optional verification results through package `passthru.tests`.
+Keep formal verification out of the production build. Verification commands in `verification/` use the production source and explicit contracts for dependency and platform behavior. Do not generate proof inputs by rewriting or extracting executable code. Use the actual APIs or compiled artifacts as evidence for named external contracts. Nix supplies pinned tools and dependencies in the default development shell and exposes the suites through package `passthru.tests`.
 
 ## Local workspace housekeeping
 

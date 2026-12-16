@@ -1,4 +1,4 @@
-//! Resolve the stable /proc/self/exe entry through the pinned Unix readlink loop.
+//! Resolve the stable /proc/self/exe entry through the Unix readlink contract.
 
 use crate::command_runtime::nul_free;
 use crate::command_words::{self, Location};
@@ -13,7 +13,7 @@ verus! {
         read.2 matches Ok(bytes) && bytes@.len() == read.1
     }
 
-    spec fn ordered<E>(log: Seq<Lookup<E>>, path: Seq<u8>, target:Seq<u8>) -> bool {
+    pub(super) closed spec fn ordered<E>(log: Seq<Lookup<E>>, path: Seq<u8>, target:Seq<u8>) -> bool {
         &&& (log.len() > 0 ==> log[0].1 >= 256)
         &&& forall|i: int| 0 <= i < log.len() ==> (#[trigger] log[i]).0 == path
         &&& forall|i: int| 0 <= i < log.len() ==> match (#[trigger] log[i]).2 {
@@ -24,7 +24,7 @@ verus! {
             filled(#[trigger] log[i]) && log[i].1 < log[i + 1].1
     }
 
-    pub(super) closed spec fn resolution<E>(log: Seq<Lookup<E>>, path: Seq<u8>, target: Seq<u8>, result: Result<Vec<u8>, E>) -> bool {
+    pub(super) open spec fn resolution<E>(log: Seq<Lookup<E>>, path: Seq<u8>, target: Seq<u8>, result: Result<Vec<u8>, E>) -> bool {
         &&& log.len() > 0 && ordered(log,path,target)
         &&& log.last().2 == result
         &&& match result {
@@ -46,65 +46,13 @@ proof_trait! {
             spec fn observed_error(&self, error: Self::Error) -> bool;
         }
         type Error;
-        // On return, Vec provides a capacity at least as large as requested.
-        fn capacity(&self, min: usize) -> (capacity: usize) {
-            requires min <= isize::MAX,
-            ensures min <= capacity <= isize::MAX,
-        }
-        fn grow(&self, capacity: usize, more: usize) -> (next: usize) {
-            requires more > 0, capacity + more <= isize::MAX,
-            ensures capacity + more <= next <= isize::MAX,
-        }
-        fn read_link(&mut self, path: &[u8], capacity: usize) -> (reply: Result<Vec<u8>, Self::Error>) {
-            requires 0 < capacity <= isize::MAX, path@ == old(self).address(), old(self).ready(),
-            ensures final(self).target() == old(self).target(),
-                final(self).ready(),
-                final(self).address() == old(self).address(),
-                final(self).frame() == old(self).frame(),
-                final(self).log() == old(self).log().push((path@, capacity, reply)),
+        fn read_link(&mut self, path: &[u8]) -> (reply: Result<Vec<u8>, Self::Error>) {
+            requires path@ == old(self).address(), old(self).ready(), old(self).log().len() == 0,
+                old(self).target().len() < isize::MAX,
+            ensures final(self).ready(), final(self).frame() == old(self).frame(),
+                resolution(final(self).log(),path@,old(self).target(),reply),
                 reply matches Err(e) ==> final(self).observed_error(e),
-                reply matches Ok(bytes) ==> bytes@ == old(self).target().take(
-                    if capacity <= old(self).target().len() { capacity as int } else { old(self).target().len() as int }
-                ),
         }
-    }
-}
-
-#[verus_spec(result =>
-    requires old(io).log().len() == 0, p@ == old(io).address(), old(io).ready(), old(io).target().len() < isize::MAX,
-    ensures resolution(final(io).log(), p@, old(io).target(), result), final(io).frame() == old(io).frame(),
-        final(io).ready(), result matches Err(e) ==> final(io).observed_error(e),
-)]
-fn read_link<I: Link>(io: &mut I, p: &[u8]) -> Result<Vec<u8>, I::Error> {
-    let mut capacity = include!(concat!(env!("RUST_EXEC_TAIL"), "/link_capacity.rs"));
-    #[verus_spec(
-        invariant io.target() == old(io).target(), io.frame() == old(io).frame(), io.address() == p@, io.ready(),
-            256 <= capacity <= isize::MAX, io.target().len() < isize::MAX, ordered(io.log(),p@,io.target()),
-            io.log().len() > 0 ==> filled(io.log().last()) && io.log().last().1 < capacity,
-        decreases if capacity <= io.target().len() { io.target().len() + 1 - capacity } else { 0 },
-    )]
-    loop {
-        proof_decl! { let ghost before = io.log(); }
-        let reply = include!(concat!(env!("RUST_EXEC_TAIL"), "/link_read.rs"));
-        proof! {
-            assert(io.log().drop_last() =~= before);
-            assert forall|i: int| 0 <= i < io.log().len() - 1 implies
-                filled(#[trigger] io.log()[i]) && io.log()[i].1 < io.log()[i + 1].1 by {
-                if i + 1 < before.len() {
-                    assert(io.log()[i] == before[i] && io.log()[i+1] == before[i+1]);
-                } else {
-                    assert(io.log()[i] == before.last() && io.log()[i+1] == io.log().last());
-                }
-            }
-        }
-        let buf = reply?;
-        let buf_read = buf.len();
-        if include!(concat!(env!("RUST_EXEC_TAIL"), "/link_complete.rs")) {
-            proof! { assert(buf@ =~= io.target()); }
-            include!(concat!(env!("RUST_EXEC_TAIL"), "/link_return.rs"));
-        }
-        proof! { assert(capacity <= io.target().len()); }
-        capacity = include!(concat!(env!("RUST_EXEC_TAIL"), "/link_grow.rs"));
     }
 }
 
@@ -117,10 +65,7 @@ fn read_link<I: Link>(io: &mut I, p: &[u8]) -> Result<Vec<u8>, I::Error> {
         final(io).ready(), result matches Err(e) ==> final(io).observed_error(e),
 )]
 pub(super) fn installed_executable<I: Link>(io: &mut I) -> Result<Vec<u8>, I::Error> {
-    read_link(
-        io,
-        include!(concat!(env!("RUST_EXEC_TAIL"), "/self_exe.rs")),
-    )
+    io.read_link(b"/proc/self/exe")
 }
 
 verus! {

@@ -12,6 +12,7 @@ mod proof_macros;
 mod trace;
 
 #[verus_verify]
+#[path = "../src/files/generated_state.rs"]
 mod generated_file;
 #[verus_verify]
 mod public_producer;
@@ -19,8 +20,6 @@ mod public_producer;
 mod public_values;
 
 mod native_fd_status;
-#[verus_verify]
-mod native_listing;
 #[verus_verify]
 mod native_metadata;
 mod native_mkdir;
@@ -33,13 +32,7 @@ mod native_arc;
 #[verus_verify]
 mod native_directory;
 #[verus_verify]
-mod native_directory_stat;
-#[verus_verify]
 mod native_dirstream;
-#[verus_verify]
-mod native_fdopendir;
-#[verus_verify]
-mod native_readdir;
 
 #[verus_verify]
 mod command_drop;
@@ -75,7 +68,6 @@ mod native_reservation;
 mod path_coordinates;
 #[verus_verify]
 mod public_publication;
-mod reservation_names;
 
 #[verus_verify]
 mod native_commit;
@@ -88,6 +80,8 @@ mod native_direct_output;
 #[verus_verify]
 mod native_publication_io;
 
+#[path = "../src/process/forwarding.rs"]
+mod forwarding;
 #[verus_verify]
 mod job;
 #[verus_verify]
@@ -114,12 +108,8 @@ mod native_diagnostic;
 
 #[verus_verify]
 mod quoted_path;
-
-#[cfg(pinned_response)]
 #[verus_verify]
 mod response_diagnostic;
-
-#[cfg(pinned_response)]
 #[verus_verify]
 mod scratch_diagnostic;
 
@@ -135,6 +125,8 @@ mod static_exit;
 mod native_child;
 #[verus_verify]
 mod native_wait;
+#[path = "../src/process/waiting.rs"]
+mod waiting;
 
 #[verus_verify]
 mod native_delivery;
@@ -145,7 +137,6 @@ mod native_stop;
 #[verus_verify]
 mod report_cli;
 
-mod native_getpgrp;
 #[verus_verify]
 mod native_group;
 
@@ -160,72 +151,48 @@ mod native_stdio_guard;
 mod stdio_guard;
 
 #[verus_verify]
-mod scratch_lease;
-
-#[cfg(pinned_archive)]
-#[verus_verify]
 mod archive_api;
-#[cfg(all(pinned_archive, pinned_elf))]
 #[verus_verify]
 mod archive_metadata;
-#[cfg(pinned_elf)]
 #[verus_verify]
 mod artifact_exact_write;
-#[cfg(pinned_elf)]
 #[verus_verify]
 mod artifact_read;
-#[cfg(pinned_elf)]
 #[verus_verify]
 mod elf_exact_read;
-#[cfg(pinned_elf)]
 #[verus_verify]
 mod elf_typed_reads;
-#[cfg(pinned_elf)]
 #[verus_verify]
 mod elf_wire_admission;
-#[cfg(pinned_elf)]
 #[verus_verify]
 mod elf_wire_rows;
-#[cfg(pinned_elf)]
 #[verus_verify]
 mod elf_wire_tables;
 #[verus_verify]
 mod exec_runtime;
 mod execvp;
-#[cfg(any(pinned_archive, pinned_elf))]
-#[path = "archive_search.rs"]
-#[verus_verify]
-mod memchr;
 #[verus_verify]
 mod native_arguments;
-#[cfg(pinned_elf)]
 #[verus_verify]
 mod native_artifact;
-#[cfg(pinned_response)]
+#[path = "../src/artifact/owned_read.rs"]
+mod owned_read;
 #[verus_verify]
 mod public_files;
-#[cfg(pinned_response)]
 #[verus_verify]
 mod response_input;
-#[cfg(pinned_response)]
-#[verus_verify]
-mod response_position;
-#[cfg(pinned_response)]
 #[verus_verify]
 mod response_stage;
-#[cfg(pinned_response)]
 #[verus_verify]
 mod response_take;
-#[cfg(pinned_response)]
 #[verus_verify]
 mod response_walker;
-#[cfg(any(pinned_archive, pinned_elf))]
+#[verus_verify]
+mod scratch_lease;
 #[verus_verify]
 mod slice;
-#[cfg(pinned_elf)]
 #[verus_verify]
 mod store_scan;
-#[cfg(pinned_elf)]
 #[verus_verify]
 mod transfers;
 
@@ -241,6 +208,7 @@ macro_rules! verified_modules {
 verified_modules! {
     acquire => "../src/scratch/acquire.rs",
     artifact_admission => "../src/artifact/admission.rs",
+    artifact_storage => "../src/artifact/storage.rs",
     blank => "../src/nix_store/blank.rs",
     bounds => "../src/response/bounds.rs",
     byte_edits => "../src/byte_edits.rs",
@@ -267,6 +235,7 @@ verified_modules! {
     launch => "../src/process/launch.rs",
     layout => "../src/archive/layout.rs",
     lexical => "../src/nix_store/lexical.rs",
+    nix_store => "../src/nix_store.rs",
     load => "../src/response/load.rs",
     metadata => "../src/artifact/metadata.rs",
     metadata_cache => "../src/artifact/metadata_cache.rs",
@@ -276,6 +245,7 @@ verified_modules! {
     option => "../src/response/option.rs",
     paths => "../src/response/paths.rs",
     positioned => "../src/nix_store/positioned.rs",
+    path_prefix_map => "../src/path_prefix_map.rs",
     prefix_map_parse => "../src/path_prefix_map/parse.rs",
     prepare => "../src/scratch/prepare.rs",
     producer => "../src/process/producer.rs",
@@ -296,6 +266,7 @@ verified_modules! {
     staged => "../src/files/staged.rs",
     supervision => "../src/process/supervision.rs",
     table_driver => "../src/artifact/table_driver.rs",
+    tool => "../src/process/tool.rs",
     thin => "../src/archive/thin.rs",
     unix_path => "../src/unix_path.rs",
     wake => "../src/process/wake.rs",

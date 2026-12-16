@@ -1,6 +1,6 @@
 use super::{Arguments, CallerState, Tool, caller, command_words, exec::LinuxExec};
 use crate::files::InputFiles;
-use command_words::LauncherArgs;
+use command_words::{LaunchError, LaunchSource, LauncherArgs};
 use libc::SIGPIPE;
 use std::borrow::Cow;
 use std::env;
@@ -14,7 +14,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-static INVOCATION: AtomicU8 = AtomicU8::new(0);
+static INVOCATION: AtomicU8 = AtomicU8::new(caller::INITIAL_INVOCATION);
+
+const _: () = {
+    use caller::abi;
+
+    assert!(libc::EINTR == abi::EINTR);
+    assert!(libc::EBADF == abi::EBADF);
+    assert!(libc::EPIPE == abi::EPIPE);
+    assert!(libc::F_GETFD == abi::F_GETFD);
+    assert!(libc::F_SETFD == abi::F_SETFD);
+    assert!(libc::FD_CLOEXEC == abi::FD_CLOEXEC);
+    assert!(libc::SIGPIPE == abi::SIGPIPE);
+    assert!(libc::SIG_DFL == abi::SIG_DFL);
+    assert!(libc::SIG_IGN == abi::SIG_IGN);
+    assert!(libc::SIG_ERR == abi::SIG_ERR);
+};
 
 #[doc(hidden)]
 pub extern "C" fn save_invocation() {
@@ -25,9 +40,6 @@ struct StartupQueries;
 
 impl caller::Capture for StartupQueries {
     fn query(&mut self, probe: caller::Probe) -> caller::Reading {
-        const {
-            assert!(libc::EINTR == caller::INTERRUPTED);
-        }
         let mut handler = 0;
         let result = match probe {
             caller::Probe::Flags(fd) => descriptor_flags(fd),
@@ -94,9 +106,9 @@ pub(super) fn descriptor_flags(fd: i32) -> i32 {
 fn descriptor_control(fd: i32, command: i32, value: i32) -> i32 {
     // The pinned libcs read one variadic word even for F_GETFD.
     #[cfg(target_env = "gnu")]
-    let argument = value as u32 as usize as *mut libc::c_void;
+    let argument = caller::fcntl_word(value) as *mut libc::c_void;
     #[cfg(not(target_env = "gnu"))]
-    let argument = value as u32 as libc::c_ulong;
+    let argument = caller::fcntl_word(value) as libc::c_ulong;
     // SAFETY: F_GETFD and F_SETFD accept raw slots, including closed ones.
     // Their third word is never dereferenced.
     unsafe { libc::fcntl(fd, command, argument) }
@@ -119,7 +131,7 @@ impl caller::RestoreIo for Restore {
         }
         // EBADF already satisfies the requested exec state.
         let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EBADF) {
+        if caller::closed_slot(error.raw_os_error()) {
             Ok(())
         } else {
             Err(error)
@@ -167,11 +179,7 @@ impl Tool {
 }
 
 #[doc(hidden)]
-#[derive(Clone, Copy)]
-pub enum Invocation {
-    Standalone(Option<&'static str>),
-    Launcher,
-}
+pub type Invocation = command_words::Mode<&'static str>;
 
 #[doc(hidden)]
 pub fn wrapper_main(
@@ -191,22 +199,31 @@ pub fn wrapper_main(
 pub fn forward_main() -> ExitCode {
     let words = command_words::capture(original_arguments());
     let path = executable();
-    let plan = match command_words::prepare_standalone(words, path) {
+    let plan = match command_words::forward_plan(words, path, &mut ForwardDiagnostic) {
         Ok(plan) => plan,
-        Err(error) => {
-            report_startup(OsStr::new("tool"), &error.unwrap_or_else(invalid_name));
-            return ExitCode::from(1);
-        }
+        Err(code) => return ExitCode::from(code),
     };
+    let (program, argv0, arguments) = plan.command_arguments();
     let image = command_words::command_slice(
-        &plan.vendor,
-        &plan.argv0,
+        program,
+        argv0,
         caller_state(),
         &InputFiles::default(),
-        &plan.arguments,
+        arguments,
     );
     let mut io = LinuxExec(Cow::Owned(OsString::from_vec(plan.name)));
     ExitCode::from(super::entry::overlay(&mut io, image) as u8)
+}
+
+struct ForwardDiagnostic;
+
+impl command_words::ForwardDiagnostic<io::Error> for ForwardDiagnostic {
+    type Failure = u8;
+
+    fn startup_failed(&mut self, error: Option<io::Error>) -> u8 {
+        report_startup(OsStr::new("tool"), &error.unwrap_or_else(invalid_name));
+        1
+    }
 }
 
 fn executable() -> io::Result<PathBuf> {
@@ -248,12 +265,18 @@ struct Startup {
     launcher: Option<PathBuf>,
 }
 
-impl Invocation {
-    fn name(self) -> Option<&'static str> {
-        match self {
-            Self::Standalone(name) => name,
-            Self::Launcher => None,
-        }
+struct ProcessExecutable;
+
+impl LaunchSource for ProcessExecutable {
+    type Path = PathBuf;
+    type Error = io::Error;
+
+    fn executable(&mut self) -> io::Result<PathBuf> {
+        executable()
+    }
+
+    fn path(word: Vec<u8>) -> PathBuf {
+        PathBuf::from(OsString::from_vec(word))
     }
 }
 
@@ -264,15 +287,7 @@ impl<C: FnOnce(Tool) -> io::Result<i32>> super::entry::Startup<C> for Startup {
 
     fn resolve(&mut self) -> io::Result<Self::Launch> {
         let (argv0, args) = command_words::capture(original_arguments());
-        let launch = match self.invocation {
-            Invocation::Standalone(_) => LauncherArgs {
-                path: executable()?,
-                options: Vec::new(),
-                arguments: args,
-            },
-            Invocation::Launcher => read_launcher(args)?,
-        };
-        Ok((argv0, launch))
+        resolve_launch(self.invocation, args).map(|launch| (argv0, launch))
     }
 
     fn prepare(&mut self, (argv0, launch): Self::Launch) -> io::Result<Tool> {
@@ -283,9 +298,7 @@ impl<C: FnOnce(Tool) -> io::Result<i32>> super::entry::Startup<C> for Startup {
             launch.options,
             launch.arguments,
         );
-        if matches!(self.invocation, Invocation::Launcher) {
-            self.launcher = Some(launch.path);
-        }
+        command_words::remember_launcher(self.invocation, &mut self.launcher, launch.path);
         tool
     }
 
@@ -294,16 +307,14 @@ impl<C: FnOnce(Tool) -> io::Result<i32>> super::entry::Startup<C> for Startup {
     }
 
     fn report(&mut self, error: io::Error) {
-        let launcher = match &self.launcher {
-            Some(path) => path.file_name(),
-            None => None,
+        let mode = match self.invocation {
+            Invocation::Standalone(name) => {
+                command_words::Mode::Standalone(name.map(str::as_bytes))
+            }
+            Invocation::Launcher => command_words::Mode::Launcher,
         };
-        let label = match (launcher, self.invocation.name()) {
-            (Some(name), _) => name,
-            (None, Some(name)) => OsStr::new(name),
-            (None, None) => OsStr::new("tool"),
-        };
-        report_startup(label, &error);
+        let label = command_words::diagnostic_label(mode, self.launcher.as_ref());
+        report_startup(OsStr::from_bytes(label), &error);
     }
 }
 
@@ -327,13 +338,10 @@ impl command_words::UnixName for PathBuf {
     }
 }
 
-fn read_launcher(args: Arguments) -> io::Result<LauncherArgs<PathBuf>> {
-    let parts = command_words::launcher::<PathBuf>(args)
-        .ok_or_else(|| io::Error::other("expected an absolute launcher path"))?;
-    Ok(LauncherArgs {
-        path: PathBuf::from(OsString::from_vec(parts.path)),
-        options: parts.options,
-        arguments: parts.arguments,
+fn resolve_launch(invocation: Invocation, args: Arguments) -> io::Result<LauncherArgs<PathBuf>> {
+    command_words::launch(invocation, args, &mut ProcessExecutable).map_err(|error| match error {
+        LaunchError::Executable(error) => error,
+        LaunchError::LauncherOperand => io::Error::other("expected an absolute launcher path"),
     })
 }
 
@@ -540,15 +548,21 @@ mod tests {
             b"/.//",
             b"/name//../",
         ] {
-            assert!(read_launcher(vec![b"--opt".to_vec(), path.to_vec()]).is_err());
+            assert!(
+                resolve_launch(Invocation::Launcher, vec![b"--opt".to_vec(), path.to_vec()])
+                    .is_err()
+            );
         }
         for path in [b"/non\xff".as_slice(), b"//bin///tool/./"] {
-            let found = read_launcher(vec![
-                b"--\xff".to_vec(),
-                path.to_vec(),
-                Vec::new(),
-                b"--\xfa".to_vec(),
-            ])
+            let found = resolve_launch(
+                Invocation::Launcher,
+                vec![
+                    b"--\xff".to_vec(),
+                    path.to_vec(),
+                    Vec::new(),
+                    b"--\xfa".to_vec(),
+                ],
+            )
             .unwrap();
             assert_eq!(found.path.as_os_str().as_bytes(), path);
             assert_eq!(found.options, [b"--\xff".to_vec()]);

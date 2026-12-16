@@ -17,7 +17,7 @@ pub(super) open spec fn received<K:Kernel>(
     let prefix=before.status_history();
     &&& status::unchanged(before,after)
     &&& prefix.is_prefix_of(after.status_history())
-    &&& status::observed(target,before.linked(),path,after.status_history().skip(prefix.len() as int),result)
+    &&& status::observed(target,path,after.status_history().skip(prefix.len() as int),result)
 }
 
 pub(super) open spec fn current_binding<K:Branch>(io:&K,path:Seq<u8>,info:Stat)->bool {
@@ -47,7 +47,7 @@ pub(super) proof fn admit_current<K:CurrentRoot>(
 {
     let cut=before.status_history().len() as int;
     let visit=after.status_history().skip(cut);
-    let i=status::named_source(target,before.linked(),path,visit,info);
+    let i=status::named_source(target,path,visit,info);
     assert(visit[i]==after.status_history()[cut+i]);
     before.read_root(after,target,path,cut+i,info);
     admit_named_root(after,path,after.frame().scope.root(path).unwrap().1);
@@ -56,9 +56,9 @@ pub(super) proof fn admit_current<K:CurrentRoot>(
 pub(super) fn probe<K:Kernel>(io:&mut K,target:Target,p:&[u8]) -> (r:Result<Stat,i32>)
     requires !p@.contains(0u8),
     ensures status::unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
-        status::observed(target,old(io).linked(),p@,final(io).status_history().skip(old(io).status_history().len() as int),r),
+        status::observed(target,p@,final(io).status_history().skip(old(io).status_history().len() as int),r),
 {
-    include!(concat!(env!("RUST_SCRATCH"),"/remove_root_probe.rs"))
+    status::lstat(io,target,p)
 }
 
 }

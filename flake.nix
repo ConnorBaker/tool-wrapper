@@ -109,6 +109,7 @@
                 examples = [
                   "supervise"
                   "contracts"
+                  "launcher-entry"
                   "rewrite-ar"
                   "rewrite-clang-config"
                   "normalize-ar"
@@ -128,6 +129,7 @@
                       ]) selected;
                       postPatch = ''
                         cp ${./verification/tests/contracts.rs} examples/contracts.rs
+                        cp ${./verification/tests/launcher-entry.rs} examples/launcher-entry.rs
                         cp ${./verification/tests/linked-startup.rs} examples/linked-startup.rs
                         mkdir -p examples/contracts proof
                         cp ${./proof/initializer_table.rs} proof/initializer_table.rs

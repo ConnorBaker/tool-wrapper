@@ -2,12 +2,6 @@
 
 use vstd::prelude::*;
 
-macro_rules! pinned {
-    ($name:literal) => {
-        include!(concat!(env!("RUST_EXEC_TAIL"), "/command-", $name, ".rs"))
-    };
-}
-
 const EPERM: i32 = 1;
 
 verus! {
@@ -16,20 +10,6 @@ verus! {
 pub(super) struct Credentials {
     pub(super) gid: Option<u32>,
     pub(super) uid: Option<u32>,
-}
-
-impl Credentials {
-    fn uid(&mut self, id: u32)
-        ensures final(self).uid == Some(id), final(self).gid == old(self).gid,
-    {
-        pinned!("set-uid");
-    }
-
-    fn gid(&mut self, id: u32)
-        ensures final(self).gid == Some(id), final(self).uid == old(self).uid,
-    {
-        pinned!("set-gid");
-    }
 }
 
 pub(super) enum Operation {
@@ -98,21 +78,13 @@ pub(super) trait Linux {
     spec fn credential_log(&self) -> Seq<Receipt>;
     spec fn credential_frame(&self) -> Self::Frame;
 
-    fn setgid(&mut self,id: u32) -> (r: Result<(),i32>)
+    fn apply_credentials(&mut self, credentials: &Credentials) -> (r: Result<(),i32>)
         ensures final(self).credential_frame() == old(self).credential_frame(),
-            final(self).credential_log() == old(self).credential_log().push((Operation::EffectiveGroup(id),r)),
-            final(self).credentials() == after(old(self).credentials(),(Operation::EffectiveGroup(id),r));
+            old(self).credential_log().is_prefix_of(final(self).credential_log()),
+            completed(*credentials,final(self).credential_log().skip(old(self).credential_log().len() as int),r),
+            final(self).credentials() == credentials_at(old(self).credentials(),
+                final(self).credential_log().skip(old(self).credential_log().len() as int));
 
-    fn setgroups(&mut self,count: usize,list: Option<usize>) -> (r: Result<(),i32>)
-        requires count == 0, list == None,
-        ensures final(self).credential_frame() == old(self).credential_frame(),
-            final(self).credential_log() == old(self).credential_log().push((Operation::Supplementary(count,list),r)),
-            final(self).credentials() == after(old(self).credentials(),(Operation::Supplementary(count,list),r));
-
-    fn setuid(&mut self,id: u32) -> (r: Result<(),i32>)
-        ensures final(self).credential_frame() == old(self).credential_frame(),
-            final(self).credential_log() == old(self).credential_log().push((Operation::EffectiveUser(id),r)),
-            final(self).credentials() == after(old(self).credentials(),(Operation::EffectiveUser(id),r));
 }
 
 impl Credentials {
@@ -123,8 +95,7 @@ impl Credentials {
             final(io).credentials() == credentials_at(old(io).credentials(),
                 final(io).credential_log().skip(old(io).credential_log().len() as int)),
     {
-        reveal_with_fuel(credentials_at,4);
-        pinned!("credentials")
+        io.apply_credentials(self)
     }
 }
 

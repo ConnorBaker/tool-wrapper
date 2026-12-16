@@ -75,6 +75,104 @@ pub(super) struct LauncherArgs<P = Vec<u8>> {
     pub arguments: Vec<Vec<u8>>,
 }
 
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum Mode<N> {
+    Standalone(Option<N>),
+    Launcher,
+}
+
+impl<N> Mode<N> {
+    verus! {
+        pub(super) open spec fn explicit(&self) -> Option<N> {
+            match self { Self::Standalone(name) => *name, Self::Launcher => None }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.explicit(),))]
+    pub(super) fn name(self) -> Option<N> {
+        match self {
+            Self::Standalone(name) => name,
+            Self::Launcher => None,
+        }
+    }
+}
+
+pub(super) enum LaunchError<E> {
+    Executable(E),
+    LauncherOperand,
+}
+
+proof_trait! {
+    trait LaunchSource {
+        spec {
+            spec fn spelling(path: Self::Path) -> Seq<u8>;
+            spec fn lookup_receipt(&self, after: &Self, observation: Result<Self::Path, Self::Error>) -> bool;
+        }
+        type Path: UnixName;
+        type Error;
+
+        fn executable(&mut self) -> (r: Result<Self::Path, Self::Error>) {
+            ensures old(self).lookup_receipt(final(self), r),
+        }
+
+        fn path(word: Vec<u8>) -> (path: Self::Path) {
+            ensures Self::spelling(path) == word@,
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match mode {
+        Mode::Standalone(_) => match r {
+            Ok(launch) => old(io).lookup_receipt(final(io), Ok(launch.path))
+                && launch.options.len() == 0 && launch.arguments == args,
+            Err(LaunchError::Executable(error)) => old(io).lookup_receipt(final(io), Err(error)),
+            _ => false,
+        },
+        Mode::Launcher => *final(io) == *old(io) && match r {
+            Ok(launch) => {
+                let path = S::spelling(launch.path);
+                &&& exists|word:Vec<u8>| #[trigger] word@ == path
+                    && args@ == launch.options@ + seq![word] + launch.arguments@
+                &&& path.len() > 0 && path[0] == b'/' && S::Path::named(path)
+                &&& forall|i:int| 0 <= i < launch.options.len()
+                    ==> launcher_option(#[trigger] launch.options@[i]@)
+            },
+            Err(LaunchError::LauncherOperand) => forall|i:int| #[trigger] first_operand(args@,i)
+                ==> args@[i].len() == 0 || args@[i]@[0] != b'/' || !S::Path::named(args@[i]@),
+            _ => false,
+        },
+    },
+))]
+pub(super) fn launch<N, S: LaunchSource>(
+    mode: Mode<N>,
+    args: Vec<Vec<u8>>,
+    io: &mut S,
+) -> Result<LauncherArgs<S::Path>, LaunchError<S::Error>> {
+    match mode {
+        Mode::Standalone(_) => match io.executable() {
+            Ok(path) => Ok(LauncherArgs {
+                path,
+                options: Vec::new(),
+                arguments: args,
+            }),
+            Err(error) => Err(LaunchError::Executable(error)),
+        },
+        Mode::Launcher => {
+            let Some(parts) = launcher::<S::Path>(args) else {
+                return Err(LaunchError::LauncherOperand);
+            };
+            let path = S::path(parts.path);
+            Ok(LauncherArgs {
+                path,
+                options: parts.options,
+                arguments: parts.arguments,
+            })
+        }
+    }
+}
+
 verus! {
     pub(super) open spec fn launcher_option(word: Seq<u8>) -> bool {
         word.len() >= 2 && word[0] == b'-' && word[1] == b'-'
@@ -292,6 +390,41 @@ pub(super) fn tool_names<'a, L: Location>(
     })
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == label(
+    mode.explicit(), match launcher { Some(p) => p.name(), None => None },
+),))]
+pub(super) fn diagnostic_label<'a, P: Location>(
+    mode: Mode<&'a [u8]>,
+    launcher: Option<&'a P>,
+) -> &'a [u8] {
+    let basename = match launcher {
+        Some(path) => path.basename(),
+        None => None,
+    };
+    match basename {
+        Some(name) => name,
+        None => mode.name().unwrap_or(b"tool"),
+    }
+}
+
+verus! {
+    pub(super) open spec fn label(name: Option<&[u8]>, basename: Option<Seq<u8>>) -> Seq<u8> {
+        match basename {
+            Some(name) => name,
+            None => match name { Some(name) => name@, None => b"tool"@ },
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures *final(slot) == if mode is Launcher { Some(path) } else { *old(slot) },
+))]
+pub(super) fn remember_launcher<N, P>(mode: Mode<N>, slot: &mut Option<P>, path: P) {
+    if matches!(mode, Mode::Launcher) {
+        *slot = Some(path);
+    }
+}
+
 verus! {
     pub(super) open spec fn vendor_path(directory: Seq<u8>, name: Seq<u8>) -> Seq<u8> {
         prefix(directory).push(b'.') + name + WRAPPED@
@@ -305,10 +438,24 @@ pub(super) struct StandalonePlan {
     pub name: Vec<u8>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl StandalonePlan {
+    #[cfg_attr(verus_keep_ghost, verus_spec(parts =>
+        ensures parts.0@ == self.vendor@, parts.1@ == self.argv0@, parts.2@ == self.arguments@,
+    ))]
+    pub(super) fn command_arguments(&self) -> (&[u8], &[u8], &[Vec<u8>]) {
+        (&self.vendor, &self.argv0, &self.arguments)
+    }
+}
+
 // Selection depends only on the captured words and the executable lookup.
 // A missing name is distinct from a failed lookup.
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures match executable {
+verus! {
+    pub(super) open spec fn standalone<L: Location, E>(
+        captured: (Option<Vec<u8>>, Vec<Vec<u8>>), executable: Result<L,E>,
+        result: Result<StandalonePlan,Option<E>>,
+    ) -> bool {
+        match executable {
         Err(error) => result == Err(Some(error)),
         Ok(path) => match path.name() {
             None => result == Err(None),
@@ -317,12 +464,18 @@ pub(super) struct StandalonePlan {
                 && plan.argv0@ == (match captured.0 {Some(w)=>w@, None=>name})
                 && plan.arguments == captured.1,
         },
-    },
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures standalone(captured,executable,result),
 ))]
-pub(super) fn prepare_standalone<L: Location, E>(
+fn prepare_standalone<L: Location, E>(
     captured: (Option<Vec<u8>>, Vec<Vec<u8>>),
     executable: Result<L, E>,
 ) -> Result<StandalonePlan, Option<E>> {
+    proof_decl! { let ghost observed = captured; }
     let path = match executable {
         Ok(path) => path,
         Err(error) => return Err(Some(error)),
@@ -332,10 +485,51 @@ pub(super) fn prepare_standalone<L: Location, E>(
     };
     let mut name = Vec::new();
     name.extend_from_slice(names.name);
-    Ok(StandalonePlan {
+    let plan = StandalonePlan {
         name,
         vendor: names.vendor,
         argv0: names.argv0,
         arguments: captured.1,
-    })
+    };
+    proof! {
+        assert(executable == Ok(path));
+        assert(path.name() == Some(names.name@));
+        assert(plan.name@ =~= names.name@);
+        assert(plan.argv0@ == match observed.0 { Some(w) => w@, None => names.name@ });
+    }
+    Ok(plan)
+}
+
+proof_trait! {
+    trait ForwardDiagnostic<E> {
+        spec {
+            spec fn ready(&self) -> bool;
+            spec fn reported(&self, after: &Self, error: Option<E>, failure: Self::Failure) -> bool;
+        }
+        type Failure;
+
+        fn startup_failed(&mut self, error: Option<E>) -> (failure: Self::Failure) {
+            requires old(self).ready(),
+            ensures old(self).reported(final(self),error,failure),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(plan =>
+    requires old(diagnostic).ready(),
+    ensures match plan {
+        Ok(p) => standalone(captured,executable,Ok(p)) && *final(diagnostic) == *old(diagnostic),
+        Err(failure) => exists|error:Option<E>| #[trigger] standalone(captured,executable,Err(error))
+            && old(diagnostic).reported(final(diagnostic),error,failure),
+    },
+))]
+pub(super) fn forward_plan<L: Location, E, D: ForwardDiagnostic<E>>(
+    captured: (Option<Vec<u8>>, Vec<Vec<u8>>),
+    executable: Result<L, E>,
+    diagnostic: &mut D,
+) -> Result<StandalonePlan, D::Failure> {
+    match prepare_standalone(captured, executable) {
+        Ok(plan) => Ok(plan),
+        Err(error) => Err(diagnostic.startup_failed(error)),
+    }
 }

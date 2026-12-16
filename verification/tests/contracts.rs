@@ -57,24 +57,6 @@ unsafe impl GlobalAlloc for FixtureAllocator {
 static ALLOCATOR: FixtureAllocator = FixtureAllocator;
 
 fn main() -> ExitCode {
-    if std::env::args_os()
-        .next()
-        .is_some_and(|arg| arg == "launcher-fixture")
-    {
-        return tool_wrapper::process::wrapper_main(
-            tool_wrapper::process::Invocation::Launcher,
-            |tool| {
-                assert_eq!(tool.argv0(), "launcher-fixture");
-                assert_eq!(tool.launcher_options(), [b"--private".to_vec()]);
-                match tool.args.as_slice() {
-                    [word] if word == b"error" => Err(io::Error::other("injected adapter error")),
-                    [word] if word == &[0xff] => Ok(-257),
-                    _ => panic!("unexpected launcher arguments"),
-                }
-            },
-        );
-    }
-
     wrap_tool!(None, |tool| {
         let mut args = std::env::args_os().skip(1);
         let Some(mode) = args.next() else {
@@ -131,6 +113,22 @@ fn main() -> ExitCode {
             }
             b"read-supervised-environment" => read_supervised_environment(&path),
             b"supervised-environment" => supervised_environment(&path, &args.next().unwrap()),
+            b"path-coordinates" => {
+                check_path_coordinates()?;
+                Ok(0)
+            }
+            b"supervised-lookup" => {
+                let mut command = Command::new(path);
+                command.current_dir(args.next().unwrap()).args(args);
+                match Tool::run_command(command, None).outcome {
+                    RunOutcome::LaunchFailed(error) => {
+                        println!("launch {}", error.raw_os_error().unwrap());
+                    }
+                    RunOutcome::Exited(status) => println!("wait {}", status.0),
+                    result => panic!("unexpected lookup result {result:?}"),
+                }
+                Ok(0)
+            }
             b"scratch-earlier-callback" | b"scratch-later-callback" => scratch_callback_order(
                 &tool,
                 path.into(),
@@ -460,7 +458,7 @@ fn main() -> ExitCode {
                         command.stdin(Stdio::piped());
                         Tool::run_command(command, None).into_cli_status()
                     }
-                    b"stdout" | b"stderr" | b"both" => {
+                    b"stdout" | b"stderr" | b"both" | b"pipe-setup-failure" => {
                         let pipe_descriptors = || {
                             std::fs::read_dir("/proc/self/fd")
                                 .unwrap()
@@ -482,18 +480,23 @@ fn main() -> ExitCode {
                         if mode != b"stdout" {
                             command.stderr(Stdio::piped());
                         }
-                        let RunOutcome::SupervisionFailed { error, cleanup, .. } =
-                            Tool::run_command(command, None).outcome
-                        else {
-                            panic!("expected rejection of an implicit output pipe");
-                        };
-                        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-                        assert_eq!(error.raw_os_error(), None);
-                        assert_eq!(
-                            error.to_string(),
-                            "supervision requires caller-owned stdout and stderr redirections"
-                        );
-                        assert!(matches!(cleanup, ChildCleanup::Reaped(_)));
+                        match Tool::run_command(command, None).outcome {
+                            RunOutcome::LaunchFailed(error) if mode == b"pipe-setup-failure" => {
+                                assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                            }
+                            RunOutcome::SupervisionFailed { error, cleanup, .. }
+                                if mode != b"pipe-setup-failure" =>
+                            {
+                                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                                assert_eq!(error.raw_os_error(), None);
+                                assert_eq!(
+                                    error.to_string(),
+                                    "supervision requires caller-owned stdout and stderr redirections"
+                                );
+                                assert!(matches!(cleanup, ChildCleanup::Reaped(_)));
+                            }
+                            outcome => panic!("unexpected pipe outcome: {outcome:?}"),
+                        }
                         assert_eq!(pipe_descriptors(), before);
                         use rustix::process::{WaitOptions, wait};
                         assert_eq!(
@@ -1009,4 +1012,48 @@ fn supervised_environment(directory: &OsStr, mode: &OsStr) -> io::Result<i32> {
         (_, result) => panic!("unexpected supervised environment result {result:?} for {mode:?}"),
     }
     Ok(0)
+}
+
+fn check_path_coordinates() -> io::Result<()> {
+    use std::path::{Path, absolute};
+
+    for (spelling, name, parent) in [
+        (
+            b"//tool".as_slice(),
+            Some(b"tool".as_slice()),
+            Some(b"/".as_slice()),
+        ),
+        (b"/one//./two/.", Some(b"two"), Some(b"/one")),
+        (b"./tool", Some(b"tool"), Some(b".")),
+        (b"/one/..", None, Some(b"/one")),
+        (b"/", None, None),
+        (b"/dir/\xff", Some(b"\xff"), Some(b"/dir")),
+    ] {
+        let path = Path::new(OsStr::from_bytes(spelling));
+        assert_eq!(path.file_name().map(OsStrExt::as_bytes), name);
+        assert_eq!(path.parent().map(|p| p.as_os_str().as_bytes()), parent);
+    }
+
+    for (spelling, expected) in [
+        (b"//one//./../two/".as_slice(), b"//one/../two/".as_slice()),
+        (b"///one/./\xff", b"/one/\xff"),
+    ] {
+        assert_eq!(
+            absolute(OsStr::from_bytes(spelling))?
+                .as_os_str()
+                .as_bytes(),
+            expected
+        );
+    }
+    let cwd = std::env::current_dir()?;
+    let relative = absolute("./one//../two/")?;
+    assert_eq!(
+        relative.as_os_str().as_bytes(),
+        cwd.join("one/../two/").as_os_str().as_bytes()
+    );
+    assert_eq!(
+        absolute("").unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    Ok(())
 }

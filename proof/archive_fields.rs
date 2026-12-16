@@ -1,46 +1,76 @@
-//! Check the pinned object reader on inline names, numeric fields and GNU/COFF name tables.
+//! Bounded checks of field semantics through object’s public archive reader.
 
-use memchr::{memchr as dispatched_search, memchr2 as dispatched_either};
-use object::read::ReadRef;
+use super::{Snapshot, header, index};
+use crate::{bytes, decimal};
+use object::archive::{TERMINATOR, THIN_MAGIC};
+use object::read::archive::{ArchiveFile, ArchiveMember, ArchiveOffset};
 
-#[macro_use]
-#[path = "../src/proof_macros.rs"]
-mod proof_macros;
-#[path = "../src/bytes.rs"]
-mod bytes;
-#[path = "../src/decimal.rs"]
-mod decimal;
+const HEADER: usize = header::LENGTH;
+const FIRST: u64 = THIN_MAGIC.len() as u64;
+const SECOND: u64 = FIRST + HEADER as u64;
+const TABLE_LEN: usize = 25;
+const AFTER_TABLE: u64 = SECOND + TABLE_LEN.next_multiple_of(2) as u64;
 
-fn portable_search(needle: u8, bytes: &[u8]) -> Option<usize> {
-    memchr::arch::all::memchr::One::new(needle).find(bytes)
+fn entry(offset: u64, name: &[u8], size: &[u8]) -> index::Indexed {
+    let mut raw = [b' '; HEADER];
+    raw[..name.len()].copy_from_slice(name);
+    raw[48..48 + size.len()].copy_from_slice(size);
+    raw[58..].copy_from_slice(&TERMINATOR);
+    index::Indexed {
+        offset,
+        raw,
+        visit: true,
+    }
+}
+
+fn member<'a>(
+    headers: &'a [index::Indexed; 2],
+    table: &'a index::Table,
+) -> Option<ArchiveMember<'a>> {
+    let at = headers[1].offset;
+    ArchiveFile::parse(Snapshot {
+        size: at + HEADER as u64,
+        headers,
+        table,
+    })
+    .unwrap()
+    .member(ArchiveOffset(at))
+    .ok()
+}
+
+fn empty_table() -> index::Table {
+    index::Table {
+        start: 0,
+        bytes: Vec::new(),
+    }
+}
+
+fn names(data: [u8; TABLE_LEN]) -> index::Table {
+    index::Table {
+        start: SECOND,
+        bytes: Vec::from(data),
+    }
 }
 
 #[kani::proof]
-#[kani::stub(self::dispatched_search, portable_search)]
+#[kani::stub(super::kani_object::pinned_byte, super::kani_object::find_byte)]
+#[kani::stub(super::kani_object::pinned_either, super::kani_object::find_either)]
 #[kani::unwind(17)]
 fn pinned_inline_name_borrows_the_first_delimited_prefix() {
-    let raw: [u8; 60] = kani::any();
-    let header = raw
-        .as_slice()
-        .read_at::<object::archive::Header>(0)
-        .unwrap();
-    let field = &header.name;
-    // ArchiveMember::parse has read a valid common header and selected its
-    // ordinary inline branch. The assertion covers even fields excluded there.
-    let name = include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/inline.rs"));
-    let n = name.len();
-    assert_eq!(name.as_ptr(), raw.as_ptr());
-    assert!(n <= field.len());
+    let field: [u8; 16] = kani::any();
+    kani::assume(field[0] != b'/' && !(&field[..3] == b"#1/" && field[3].is_ascii_digit()));
+    let entries = [entry(FIRST, b"first/", b"0"), entry(SECOND, &field, b"0")];
+    let table = empty_table();
+    let name = member(&entries, &table).unwrap().name();
+    let slash = bytes::first(&field, b'/');
+    let n = if slash < field.len() {
+        slash
+    } else {
+        bytes::first(&field, b' ')
+    };
+    assert_eq!(name.len(), n);
+    assert_eq!(name.as_ptr(), entries[1].raw.as_ptr());
 
-    let slash = bytes::first(field, b'/');
-    assert_eq!(
-        n,
-        if slash < field.len() {
-            slash
-        } else {
-            bytes::first(field, b' ')
-        }
-    );
     kani::cover!(n == 0, "empty inline name");
     kani::cover!(n == 16, "full sixteen-byte inline name");
     kani::cover!(
@@ -50,64 +80,72 @@ fn pinned_inline_name_borrows_the_first_delimited_prefix() {
     kani::cover!(n > 0 && field[0] == 0, "inline candidate contains NUL");
 }
 
-// Exactly the helper called on header.size and on the field after the GNU slash.
-include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/decimal.rs"));
-
 #[kani::proof]
-#[kani::unwind(16)]
-fn pinned_size_and_name_offset_decimal() {
-    let bytes: [u8; 15] = kani::any();
-    let len = usize::from(kani::any::<u8>() & 15);
-    let field = &bytes[..len];
-    let actual = parse_u64_digits(field, 10);
+#[kani::stub(super::kani_object::pinned_byte, super::kani_object::find_byte)]
+#[kani::stub(super::kani_object::pinned_either, super::kani_object::find_either)]
+#[kani::unwind(17)]
+fn pinned_member_size_decimal() {
+    let field: [u8; 10] = kani::any();
+    let entries = [
+        entry(FIRST, b"first/", b"0"),
+        entry(SECOND, b"next/", &field),
+    ];
+    let actual = member(&entries, &empty_table()).map(|member| member.size());
+    let expected = decimal::parse(&field[..bytes::first(&field, b' ')]);
+    assert_eq!(actual, expected);
 
-    let prefix = &field[..bytes::first(field, b' ')];
-    assert_eq!(
-        actual,
-        if field.is_empty() {
-            Some(0)
-        } else {
-            decimal::parse(prefix)
-        }
-    );
     kani::cover!(
-        actual.is_some_and(|value| value > 99_999_999_999_999),
-        "fifteen-digit offset"
+        actual == Some(9_999_999_999),
+        "ten-digit maximum member size"
     );
     kani::cover!(actual.is_none(), "invalid decimal field");
 }
 
-include!(concat!(env!("OBJECT_ARCHIVE_FIELDS"), "/extended_name.rs"));
-
-fn portable_either(a: u8, b: u8, bytes: &[u8]) -> Option<usize> {
-    memchr::arch::all::memchr::Two::new(a, b).find(bytes)
+#[kani::proof]
+#[kani::stub(super::kani_object::pinned_byte, super::kani_object::find_byte)]
+#[kani::stub(super::kani_object::pinned_either, super::kani_object::find_either)]
+#[kani::unwind(17)]
+fn pinned_name_offset_decimal() {
+    let mut encoded = *b"/000000000000000";
+    // Exercise both a full-width in-range spelling and an out-of-range
+    // fifteen-digit offset. The reader exposes only rejection of the latter.
+    encoded[1] = b'0' + kani::any::<u8>() % 10;
+    encoded[15] = b'0' + kani::any::<u8>() % 10;
+    let mut table = [b'x'; TABLE_LEN];
+    table[TABLE_LEN - 1] = 0;
+    let entries = [
+        entry(FIRST, b"//", b"25"),
+        entry(AFTER_TABLE, &encoded, b"0"),
+    ];
+    let table = names(table);
+    let got = member(&entries, &table).map(|member| member.name());
+    let within = encoded[1] == b'0';
+    let at = usize::from(encoded[15] - b'0');
+    assert_eq!(got.map(<[u8]>::len), within.then_some(TABLE_LEN - 1 - at));
+    if let Some(name) = got {
+        assert_eq!(name.as_ptr(), table.bytes[at..].as_ptr());
+    }
+    kani::cover!(within, "fifteen-digit in-range spelling");
+    kani::cover!(!within, "fifteen-digit out-of-range offset");
 }
 
 #[kani::proof]
-#[kani::stub(self::dispatched_either, portable_either)]
+#[kani::stub(super::kani_object::pinned_byte, super::kani_object::find_byte)]
+#[kani::stub(super::kani_object::pinned_either, super::kani_object::find_either)]
 #[kani::unwind(26)]
 fn pinned_sysv_name_obeys_first_terminator() {
-    #[repr(align(8))]
-    struct Table([u8; 25]);
-
-    // Offset 1 gives the portable search an unaligned first word, two aligned
-    // word probes after a miss, and a final byte outside those aligned words.
-    let table = Table(kani::any());
-    let data = &table.0[1..];
-    let mut end = None;
-    for i in (0..data.len()).rev() {
-        if matches!(data[i], 0 | b'\n') {
-            end = Some(i);
-        }
-    }
+    let entries = [entry(FIRST, b"//", b"25"), entry(AFTER_TABLE, b"/1", b"0")];
+    let table = names(kani::any());
+    let data = &table.bytes[1..];
+    let end = data.iter().position(|&byte| matches!(byte, 0 | b'\n'));
     let len = end.and_then(|i| match data[i] {
         0 => Some(i),
         _ if i > 0 && data[i - 1] == b'/' => Some(i - 1),
         _ => None,
     });
-    let found = parse_sysv_extended_name(b"1", &table.0);
-    assert_eq!(found.as_ref().ok().map(|s| s.len()), len);
-    if let Ok(name) = found {
+    let found = member(&entries, &table).map(|member| member.name());
+    assert_eq!(found.map(<[u8]>::len), len);
+    if let Some(name) = found {
         assert_eq!(name.as_ptr(), data.as_ptr());
     }
     kani::cover!(end.is_none(), "no name terminator");
@@ -124,5 +162,3 @@ fn pinned_sysv_name_obeys_first_terminator() {
         "earlier invalid newline beats later NUL"
     );
 }
-
-fn main() {}

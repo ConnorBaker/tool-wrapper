@@ -4,24 +4,12 @@ use crate::artifact_admission::{self as admission, Inspection as _};
 use crate::artifact_exact_write::{self as write, pwrite};
 use crate::elf_exact_read::pread;
 use crate::elf_exact_read::{self as read, Reader as _};
-use crate::file_bytes::{positioned_write, range_end, within, write_at};
+use crate::file_bytes::positioned_write;
 use crate::rewrite;
 use crate::staged::{OpenFile, same_descriptor};
 use crate::transfers::libc::EINTR;
 use crate::transfers::{History as _, advancing};
 use vstd::prelude::*;
-
-macro_rules! native {
-    ($name:literal) => {
-        include!(concat!(env!("NATIVE_ARTIFACT_MUTATION"), "/", $name, ".rs"))
-    };
-}
-
-macro_rules! read_body {
-    ($name:literal) => {
-        include!(concat!(env!("NATIVE_ARTIFACT_READ"), "/", $name, ".rs"))
-    };
-}
 
 verus! {
 
@@ -127,32 +115,6 @@ fn written_result(r: Result<(),write::Error>) -> (out: Result<(),Error>)
 
 pub(crate) struct Metadata { pub(crate) st_mode: u32, pub(crate) st_size: i64 }
 
-enum FileType { RegularFile, Other }
-
-impl FileType {
-    fn from_raw_mode(st_mode: u32) -> (ty: Self)
-        ensures (ty is RegularFile) == (st_mode & KIND == REGULAR),
-    {
-        native!("file_type")
-    }
-}
-
-struct OFlags(u32);
-
-impl OFlags {
-    const APPEND: Self = Self(APPEND);
-
-    fn contains(&self, other: Self) -> (r: bool)
-        ensures r == (self.0 & other.0 == other.0),
-            other.0 == APPEND ==> r == (self.0 & APPEND != 0),
-        no_unwind
-    {
-        let ghost bits = self.0;
-        assert((bits & APPEND == APPEND) == (bits & APPEND != 0)) by (bit_vector);
-        self.0 & other.0 == other.0
-    }
-}
-
 pub(crate) enum Control {
     Stat(u32, Result<Metadata,Error>),
     Flags(u32, u32, Result<u32,Error>),
@@ -254,7 +216,7 @@ fn appends<K: Kernel>(kernel: &mut K) -> (r: Result<bool,Error>)
 fn positioned<K: Kernel>(file: &mut K) -> (r: Result<(),Error>)
     ensures flag_event(*old(file), *final(file), r),
         r is Ok ==> final(file).flags() & APPEND == 0,
-{ native!("positioned") }
+{ admission::require_positioned(appends(file)).map_err(admission_error) }
 
 spec fn observation(c: Control) -> admission::Observation<u32,Error> {
     match c {
@@ -331,7 +293,8 @@ impl<K: Kernel> admission::Inspection<u32,Error> for FileInspection<K> {
             advance(before,*self);
             assert(self.events() =~= before.events().push(observation(self.native.control().last())));
         }
-        native!("metadata")
+        let metadata = stat?;
+        Ok((metadata.st_mode & KIND == REGULAR, #[verifier::truncate] (metadata.st_size as u64)))
     }
 
     fn appends(&mut self, file: &u32) -> (r: Result<bool,Error>) {
@@ -382,7 +345,13 @@ pub(crate) fn appends_at<K: Kernel>(kernel: &mut K, fd: u32) -> (r: Result<bool,
     final(kernel).flags() == old(kernel).flags(), final(kernel).buffered() == old(kernel).buffered(),
     r matches Err(e) ==> e is Os,
     no_unwind
-{ native!("appends") }
+{
+    let result = kernel.fcntl_getfl(fd,F_GETFL);
+    match result {
+        Ok(flags) => Ok(flags & APPEND != 0),
+        Err(error) => Err(error),
+    }
+}
 
 pub(crate) struct Backing<K: Kernel,A: read::Allocator> {
     pub(crate) kernel: K,
@@ -390,16 +359,8 @@ pub(crate) struct Backing<K: Kernel,A: read::Allocator> {
     pub(crate) operations: Ghost<Seq<rewrite::Operation<Error>>>,
 }
 
-pub(crate) struct FileArtifact<K: Kernel,A: read::Allocator> {
-    pub(crate) file: Backing<K,A>,
-    pub(crate) size: u64,
-}
-
-pub(crate) enum Artifact<'a,K:Kernel,A:read::Allocator> {
-    Bytes(&'a mut [u8]),
-    File(FileArtifact<K,A>),
-}
-
+pub(crate) type FileArtifact<K, A> = crate::artifact_storage::FileStorage<Backing<K, A>>;
+pub(crate) type Artifact<'a, K, A> = crate::artifact_storage::Storage<&'a mut [u8], Backing<K, A>>;
 
 spec fn read_status(result:Result<(),Error>) -> Result<(),read::Error> {
     match result {
@@ -572,8 +533,13 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         let result = read::exact(&mut reader, into, offset);
         self.kernel = reader.0;
         proof { old(self).kernel.live(); self.kernel.live(); }
-        broadcast use read_progress;
-        result.map_err(transfer)
+        let r = result.map_err(transfer);
+        proof {
+            if readable(old(self).kernel,self.kernel) {
+                read_progress(old(self).kernel,self.kernel,offset,into@,r);
+            }
+        }
+        r
     }
 
     fn write_positioned(&mut self, offset: u64, bytes: &[u8]) -> (r: Result<(),Error>)
@@ -585,6 +551,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
             positioned_write(old(self).kernel.bytes(),offset,bytes@,final(self).kernel.bytes(),
                 old(self).kernel.buffered(),r),
             write_attempt(old(self).kernel,final(self).kernel,offset,bytes@,r),
+            retains(&old(self).kernel,&final(self).kernel),
     {
         let gate = positioned(&mut self.kernel);
         let ghost checked = self.kernel;
@@ -622,7 +589,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
             truncate_effect(old(self).kernel,final(self).kernel,size,r),
     {
         let ghost wanted = size;
-        let size: i64 = native!("size");
+        let size: i64 = size.try_into().map_err(size_error)?;
         let kernel = &mut self.kernel;
         let fd = kernel.raw_slot();
         loop
@@ -635,7 +602,10 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
             decreases kernel.resize_interruptions(fd,size),
         {
             let ghost prior = kernel.control();
-            native!("truncate_step");
+            match kernel.ftruncate64(fd,size) {
+                Err(ref error) if interrupted(error) => {},
+                result => return result,
+            }
             proof {
                 assert forall|i:int| old(self).kernel.control().len() <= i < kernel.control().len()
                     implies #[trigger] kernel.control()[i] == Control::Resize(fd,size,Err(Error::Os(EINTR))) by {
@@ -669,7 +639,7 @@ impl<K: Kernel,A: read::Allocator> rewrite::Backing for Backing<K,A> {
     type Error = Error;
 
     fn snapshot(&mut self, size: u64) -> (r: Result<Vec<u8>,Error>) {
-        let result = native!("backup_read");
+        let result = self.read_file(0,size);
         let ghost observation = rewrite::Operation::Read(size,match result { Ok(_) => Ok(()), Err(e) => Err(e) });
         proof {
             if let Ok(bytes) = &result { assert(bytes@ =~= self.kernel.bytes().take(size as int)); }
@@ -693,10 +663,111 @@ impl<K: Kernel,A: read::Allocator> rewrite::Backing for Backing<K,A> {
     }
 
     fn write(&mut self, offset: u64, bytes: &[u8]) -> (r: Result<(),Error>) {
-        let result = native!("backup_write");
+        let result = self.write_positioned(offset,bytes);
         self.operations = Ghost(self.operations@.push(rewrite::Operation::Write(offset,bytes@,result)));
         proof { old(self).extend(self,rewrite::Operation::Write(offset,bytes@,result)); }
         result
+    }
+}
+
+impl<K: Kernel,A: read::Allocator> crate::artifact_storage::PositionedRead for Backing<K,A> {
+    type Error = Error;
+    type State = Backing<K,A>;
+    type Allocator = Option<A>;
+
+    open spec fn state(&self) -> Self::State { *self }
+    open spec fn extent(state: Self::State) -> nat { state.kernel.bytes().len() }
+    open spec fn snapshot_ready(state: Self::State) -> bool { state.ready() }
+    open spec fn outside_error() -> Error { Error::Outside }
+
+    open spec fn exact_read(a: Self::State, b: Self::State, at: u64, output: Seq<u8>,
+        r: Result<(),Error>) -> bool {
+        &&& a.ready() == b.ready()
+        &&& b.kernel.bytes() == a.kernel.bytes()
+        &&& a.allocator == b.allocator && a.operations == b.operations
+        &&& same_descriptor(&a.kernel,&b.kernel) && a.kernel.buffered() == b.kernel.buffered()
+        &&& retains(&a.kernel,&b.kernel) && read_attempt(a.kernel,b.kernel,at,output,r)
+        &&& readable(a.kernel,b.kernel) ==> r is Ok
+        &&& r is Ok ==> output == a.kernel.bytes().subrange(at as int,at+output.len())
+        &&& r matches Err(e) ==> e is Os || e == Error::UnexpectedEof
+    }
+
+    open spec fn memory_allocator_ready(allocator: &Option<A>) -> bool {
+        *allocator matches Some(a) && a.permitted_reservations().contains(a.reservations())
+    }
+
+    open spec fn memory_allocated(before: &Option<A>, after: &Option<A>, count: usize,
+        r: Result<Vec<u8>,Error>) -> bool {
+        let a = before.unwrap();
+        let b = after.unwrap();
+        let log = b.reservations();
+        let event = log.last();
+        &&& *after is Some
+        &&& b.permitted_reservations() == a.permitted_reservations()
+        &&& b.permitted_reservations().contains(log)
+        &&& log == a.reservations().push(event)
+        &&& event.0 == count
+        &&& if r is Ok { event.1 is Some } else { r == Err(Error::Allocation) && event.1 is None }
+    }
+
+    open spec fn range_read(a: Self::State, b: Self::State, at: u64, count: u64,
+        r: Result<Vec<u8>,Error>) -> bool {
+        &&& b.ready()
+        &&& a.operations == b.operations
+        &&& a.kernel.bytes() == b.kernel.bytes() && a.kernel.buffered() == b.kernel.buffered()
+        &&& retains(&a.kernel,&b.kernel) && same_descriptor(&a.kernel,&b.kernel)
+        &&& r != Err(Error::Outside)
+        &&& r matches Ok(bytes) ==> bytes@ == a.kernel.bytes().subrange(at as int,at+count)
+        &&& count <= usize::MAX && readable(a.kernel,b.kernel) && reserved(a.allocator,b.allocator) ==> r is Ok
+        &&& exists|raw:Result<Vec<u8>,read::Error>|
+            #[trigger] read::exact_effect((pread::Scoped(a.kernel),a.allocator),
+                (pread::Scoped(b.kernel),b.allocator),(at,count),raw) && r == read_result(raw)
+    }
+
+    fn reserve(allocator: &mut Option<A>, count: usize) -> Result<Vec<u8>,Error> {
+        read::reserve_bytes(allocator.as_mut().unwrap(),count).map_err(transfer)
+    }
+
+    fn read_owned(&mut self, offset: u64, count: u64) -> Result<Vec<u8>,Error> {
+        self.read_file(offset,count)
+    }
+
+    fn outside() -> Error { outside() }
+
+    fn read_into(&mut self, offset: u64, into: &mut [u8]) -> Result<(),Error> {
+        Backing::read_into(self,into,offset)
+    }
+}
+
+impl<K: Kernel,A: read::Allocator> crate::artifact_storage::Positioned for Backing<K,A> {
+    closed spec fn outside_error() -> Error { Error::Outside }
+
+    closed spec fn mode_checked(&self, end: &Self, r: Result<(), Error>) -> bool {
+        flag_event(self.kernel, end.kernel, r) && retains(&self.kernel, &end.kernel) &&
+            self.allocator == end.allocator && self.operations == end.operations
+    }
+
+    closed spec fn range_written(&self, end: &Self, offset: u64, bytes: Seq<u8>, r: Result<(), Error>) -> bool {
+        self.operations == end.operations && self.allocator == end.allocator &&
+            retains(&self.kernel, &end.kernel) && write_attempt(self.kernel,end.kernel,offset,bytes,r) &&
+            (writable(self.kernel,end.kernel) ==> r is Ok)
+    }
+
+    fn outside() -> Error { outside() }
+
+    fn check_mode(&mut self) -> Result<(), Error> {
+        positioned(&mut self.kernel)
+    }
+
+    fn write_range(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+        broadcast use write_progress;
+        let r = self.write_positioned(offset,bytes);
+        proof {
+            if writable(old(self).kernel,self.kernel) {
+                write_progress(old(self).kernel,self.kernel,offset,bytes@,r);
+            }
+        }
+        r
     }
 }
 
@@ -787,7 +858,10 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     fn resize_checked(&mut self, size:u64) -> (r:Result<(),Error>)
         ensures final(self).operations == old(self).operations,
             old(self).observes(final(self),rewrite::Operation::Resize(size,r)),
-    { native!("backup_resize") }
+    {
+        positioned(&mut self.kernel)?;
+        self.set_len(size)
+    }
 }
 
 // The mode gate and the snapshot are consecutive operations on one descriptor.
@@ -853,6 +927,16 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
         }
     }
 
+    pub(crate) fn admitted_size(&self) -> (len:u64)
+        requires self.ready(),
+        ensures len == self.image().len(),
+    {
+        proof {
+            if let Self::File(open) = self { open.stored_size_field(); }
+        }
+        self.size()
+    }
+
     fn file(inspection: &mut FileInspection<K>, file: &u32, allocator: &mut Option<A>)
         -> (r: Result<Self,Error>)
         requires *file == old(inspection).origin@.slot(),
@@ -873,14 +957,14 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
             r matches Ok(Self::File(open)) ==> open.file.allocator == old(allocator).unwrap(),
             r matches Ok(Self::File(open)) ==> open.file.operations@.len() == 0,
     {
-        native!("file")
+        let size = inspect(inspection,file,None).map_err(admission_error)?;
+        let file = Backing {
+            kernel: inspection.native,
+            allocator: allocator.take().unwrap(),
+            operations: Ghost(Seq::empty()),
+        };
+        Ok(Self::File(FileArtifact { file, size }))
     }
-
-    pub(crate) fn size(&self) -> (r:u64)
-        ensures self.ready() ==> r == self.image().len(),
-            r as nat == match self { Self::Bytes(bytes) => bytes@.len(), Self::File(open) => open.size as nat },
-
-    { read_body!("size") }
 
     pub(crate) fn check_edit_mode(&mut self) -> (r: Result<(),Error>)
         ensures final(self).image() == old(self).image(), final(self).ready() == old(self).ready(),
@@ -893,7 +977,7 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
                     && a.file.allocator == b.file.allocator && a.file.operations == b.file.operations,
                 _ => false,
             },
-    { native!("check_edit_mode") }
+    { self.check_storage_mode() }
 
     pub(crate) fn read_exact_at(&mut self, offset:u64, into:&mut [u8]) -> (r:Result<(),Error>)
         requires old(self).ready(),
@@ -914,7 +998,16 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
                     _ => true,
                 }
             } else { r == Err(Error::Outside) && final(into)@ == old(into)@ && *final(self) == *old(self) },
-    { native!("read_exact") }
+    {
+        let mut reader = match self {
+            Self::Bytes(bytes) => crate::artifact_storage::Storage::Bytes(&**bytes),
+            Self::File(open) => crate::artifact_storage::Storage::File(crate::artifact_storage::FileStorage {
+                file: &mut open.file,
+                size: open.size,
+            }),
+        };
+        reader.read_exact(offset,into)
+    }
 
     pub(crate) fn write(&mut self, offset:u64, bytes:&[u8]) -> (r:Result<(),Error>)
         requires old(self).ready(),
@@ -939,7 +1032,7 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
                     _ => true,
                 }
             },
-    { broadcast use write_progress; native!("write") }
+    { self.write_storage(offset,bytes) }
 
     pub(crate) fn rewrite<C: FnOnce(&[u8]) -> rewrite::Decision<Error>>(
         &mut self, edit:C, actual:&mut Ghost<rewrite::Actual<Error>>,
@@ -954,8 +1047,23 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
                 _ => false,
             },
     {
-        proof { assert(old(self).image().take(old(self).image().len() as int) =~= old(self).image()); }
-        native!("rewrite")
+        let r = self.rewrite_storage(edit,actual);
+        proof {
+            if let (Self::File(before),Self::File(after)) = (&*old(self),&*self) {
+                let (checked,gate) = choose|checked:Backing<K,A>,gate:Result<(),Error>|
+                    #[trigger] crate::artifact_storage::Positioned::mode_checked(&before.file,&checked,gate) &&
+                    match gate {
+                        Err(e) => r == Err(e) && after.file == checked && after.size == before.size && actual@ is None,
+                        Ok(()) => rewrite::Backing::witnessed(&checked,&after.file) &&
+                            before.file.operations@.is_prefix_of(after.file.operations@) &&
+                            rewrite::finished(edit,actual@,before.size,after.size,before.file.kernel.bytes(),
+                                after.file.kernel.bytes(),before.file.kernel.buffered(),
+                                after.file.operations@.skip(before.file.operations@.len() as int),r),
+                    };
+                assert(retains(&before.file.kernel,&after.file.kernel));
+            }
+        }
+        r
     }
 
     pub(crate) open spec fn descriptor(&self) -> Option<(u32,int,int,bool)> {

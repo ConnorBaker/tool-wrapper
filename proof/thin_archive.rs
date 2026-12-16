@@ -259,8 +259,3 @@ verus! {
         }
     }
 }
-
-// The dependency gate provides hash-checked source from the locked object crate.
-#[cfg(pinned_archive)]
-#[path = "archive_admission.rs"]
-pub(crate) mod admission;

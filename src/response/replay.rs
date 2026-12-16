@@ -8,7 +8,7 @@ use super::{
     render,
 };
 use super::{
-    issue::Cause,
+    issue::{Cause, Contextual, GrammarError, contextual},
     option::{Group, Kind},
     paths,
 };
@@ -31,11 +31,64 @@ pub enum Failure<E> {
 
 pub(super) type Halt<C, L, I, W> = Failure<Cause<C, L, I, W>>;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.0 == 15, r.1 == 67_108_864,))]
+pub(super) const fn default_limits() -> (u8, usize) {
+    (15, 64 * 1024 * 1024)
+}
+
 pub(super) enum Rejection<'a, F> {
     Depth(&'a [u8]),
     InvalidPath,
     InvalidSpan(&'a F),
     InvalidFrame(&'a F),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == match flow {
+        ControlFlow::Break(()) => Ok(ControlFlow::Break(())),
+        ControlFlow::Continue(()) => Ok(ControlFlow::Continue(None)),
+    },
+))]
+pub(super) fn observe_word<E, W>(flow: ControlFlow<()>) -> Result<ControlFlow<(), Option<W>>, E> {
+    Ok(match flow {
+        ControlFlow::Break(()) => ControlFlow::Break(()),
+        ControlFlow::Continue(()) => ControlFlow::Continue(None),
+    })
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == match change {
+        Ok(word) => Ok(ControlFlow::Continue(word)),
+        Err(cause) => Err(cause),
+    },
+))]
+pub(super) fn proposed<E, W>(
+    change: Result<Option<W>, E>,
+) -> Result<ControlFlow<(), Option<W>>, E> {
+    Ok(ControlFlow::Continue(change?))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match reason {
+        Rejection::Depth(path) => r.0 matches Some(bytes) && bytes@ == path@ && r.1 == GrammarError::Depth,
+        Rejection::InvalidPath => r == (None,GrammarError::InvalidPath),
+        Rejection::InvalidSpan(frame) => match source {
+            Some(path) => r.0 matches Some(bytes) && bytes@ == path@ && r.1 == GrammarError::InvalidSpan,
+            None => r == (None,GrammarError::InvalidSpan),
+        },
+        Rejection::InvalidFrame(frame) => match source {
+            Some(path) => r.0 matches Some(bytes) && bytes@ == path@ && r.1 == GrammarError::InvalidRebase,
+            None => r == (None,GrammarError::InvalidRebase),
+        },
+    },
+))]
+pub(super) fn rejection<E, F>(reason: Rejection<'_, F>, source: Option<&[u8]>) -> Contextual<E> {
+    match reason {
+        Rejection::Depth(path) => contextual(Some(path), GrammarError::Depth),
+        Rejection::InvalidPath => (None, GrammarError::InvalidPath),
+        Rejection::InvalidSpan(_) => contextual(source, GrammarError::InvalidSpan),
+        Rejection::InvalidFrame(_) => contextual(source, GrammarError::InvalidRebase),
+    }
 }
 
 verus! {

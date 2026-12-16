@@ -329,7 +329,6 @@ pub(super) proof fn supervised<S:Linux>(prior:&LinuxSignalIo<S>,after:&LinuxSign
 
 // Consume just the public session postcondition, including the actual
 // report, caller signal history and original admission for this attempt.
-#[cfg(pinned_response)]
 pub(super) proof fn caller<S:Linux,K:crate::native_pipes::native_parent::ForkTimeline>(
     before:&K, command:&crate::native_pipes::Command, leased:bool, prior:&LinuxSignalIo<S>,
     release:&crate::native_pipes::native_parent::ParentRelease<LinuxSignalIo<S>,K>, report:Report<wait::Error>, j:int)

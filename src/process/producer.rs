@@ -10,6 +10,38 @@ use vstd::prelude::*;
 pub(crate) type RunResult<E> = Report<E>;
 pub(crate) type GateResult<C, E, D> = Result<C, (RunResult<E>, D)>;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires callback.requires(()),
+    ensures callback.ensures((), result),
+))]
+pub(super) fn call_completion<E, C: FnOnce() -> Result<(), E>>(callback: C) -> Result<(), E> {
+    callback()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == Ok(()),))]
+pub(super) fn no_completion<E>() -> Result<(), E> {
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures selected == if enabled { Some(name) } else { None },))]
+pub(super) fn launch_diagnostic<T>(name: T, enabled: bool) -> Option<T> {
+    if enabled { Some(name) } else { None }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == match (name,&report.outcome) {
+    (Some(name), CommandResult::LaunchFailed(error)) => Some((name,error)),
+    _ => None,
+},))]
+pub(super) fn launch_diagnostic_error<T, E>(
+    name: Option<T>,
+    report: &Report<E>,
+) -> Option<(T, &E)> {
+    match (name, &report.outcome) {
+        (Some(name), CommandResult::LaunchFailed(error)) => Some((name, error)),
+        _ => None,
+    }
+}
+
 #[cfg(any(feature = "publish", verus_keep_ghost))]
 proof_trait! {
     pub(crate) trait Builder<Output>: Sized {
@@ -123,7 +155,7 @@ pub(crate) fn finish_gate<G: Resources<C, Error = E>, C, E>(
 pub(super) fn run<
     R: Runner,
     G: Completion<C, Scratch = R::Scratch, Error = R::Error>,
-    I: ExitIo,
+    I: ExitIo<Terminated = completion::Returned>,
     C,
 >(
     io: &mut R,
@@ -143,22 +175,65 @@ pub(super) fn run<
         completion::completed_exit(report.result(),old(exit),final(exit)),
         final(effects).origin() == old(effects).origin(),
 ))]
-pub(super) fn finish<G: Completion<C, Error = E>, I: ExitIo, C, E>(
+pub(super) fn finish<
+    G: Completion<C, Error = E>,
+    I: ExitIo<Terminated = completion::Returned>,
+    C,
+    E,
+>(
     effects: &mut G,
     exit: &mut I,
     report: RunResult<E>,
     scratch: G::Scratch,
     callback: C,
 ) -> Result<i32, E> {
+    proof! { assert(WaitStatus(0).cause() == super::child::Termination::Code(0)) by(compute_only); }
+    match complete_or_exit(effects, report, scratch, callback)? {
+        AfterCompletion::Completed => Ok(0),
+        AfterCompletion::Exited(status) => Ok(completion::propagate(exit, status)),
+        AfterCompletion::LaunchFailed => Ok(LAUNCH_FAILED),
+    }
+}
+
+pub(super) enum AfterCompletion {
+    Completed,
+    Exited(WaitStatus),
+    LaunchFailed,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(effects).state() is Pending, G::callable(callback),
+    ensures final(effects).origin() == old(effects).origin(),
+        match report.result() {
+            Err(error) => final(effects).state() == completion::CompletionState::ReleasedOnError(callback)
+                && r == Err(error),
+            Ok(Outcome::LaunchFailed(_)) => final(effects).state() == completion::CompletionState::Discarded(callback)
+                && r == Ok(AfterCompletion::LaunchFailed),
+            Ok(Outcome::Exited(status)) if status.0 != 0 =>
+                final(effects).state() == completion::CompletionState::Discarded(callback)
+                && r == Ok(AfterCompletion::Exited(status)),
+            Ok(Outcome::Exited(_)) => match r {
+                Ok(AfterCompletion::Completed) =>
+                    final(effects).state() == completion::CompletionState::Completed(callback, Ok(())),
+                Err(error) => final(effects).state() == completion::CompletionState::Completed(callback, Err(error)),
+                _ => false,
+            },
+        },
+))]
+pub(super) fn complete_or_exit<G: Completion<C, Error = E>, C, E>(
+    effects: &mut G,
+    report: RunResult<E>,
+    scratch: G::Scratch,
+    callback: C,
+) -> Result<AfterCompletion, E> {
     match finish_gate(effects, report, scratch, callback) {
         Ok(callback) => {
-            proof! { assert(WaitStatus(0).cause() == super::child::Termination::Code(0)) by(compute_only); }
             effects.complete(callback)?;
-            Ok(0)
+            Ok(AfterCompletion::Completed)
         }
         Err((report, _)) => match report.project()? {
-            Outcome::Exited(status) => Ok(completion::propagate(exit, status)),
-            Outcome::LaunchFailed(_) => Ok(LAUNCH_FAILED),
+            Outcome::Exited(status) => Ok(AfterCompletion::Exited(status)),
+            Outcome::LaunchFailed(_) => Ok(AfterCompletion::LaunchFailed),
         },
     }
 }

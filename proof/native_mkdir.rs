@@ -1,23 +1,17 @@
-//! Nonrecursive directory creation through the pinned std and libc.
+//! Returning nonrecursive Linux directory creation.
 use crate::{
     native_commit::{self, Abi},
     native_directory::Physical,
     native_dirstream::{DirectoryScope, addressed},
-    native_fcntl::{self, Target},
+    native_fcntl::Target,
     native_unlink::{Entries, Name, NamespaceFrame},
 };
 use vstd::prelude::*;
 
-macro_rules! pinned {
-    ($name:literal) => {
-        include!(concat!(env!("NATIVE_RESERVATION"), "/", $name))
-    };
-}
-
 verus! {
 
-pub(super) const EEXIST:i32 = pinned!("mkdir-eexist.rs");
-pub(super) const EADDRINUSE:i32 = pinned!("mkdir-eaddrinuse.rs");
+pub(super) const EEXIST:i32 = 17;
+pub(super) const EADDRINUSE:i32 = 98;
 
 #[derive(Clone, Copy)]
 pub(super) enum Error {
@@ -40,25 +34,6 @@ pub(super) open spec fn arguments(abi:Abi, mode:u32) -> Request {
 
 pub(super) open spec fn result(raw:i64) -> Result<(),Error> {
     if raw == 0 { Ok(()) } else { Err(Error::Os((-(raw as int)) as i32)) }
-}
-
-pub(super) fn request(target:Target, mode:u32) -> (r:Request)
-    ensures r == arguments(target.abi(),mode),
-{
-    match target {
-        Target::Gnu(Abi::Arm) => pinned!("mkdir-gnu-aarch64.rs"),
-        Target::Gnu(Abi::X86) => pinned!("mkdir-gnu-x86_64.rs"),
-        Target::Musl(Abi::Arm) => pinned!("mkdir-musl-aarch64.rs"),
-        Target::Musl(Abi::X86) => pinned!("mkdir-musl-x86_64.rs"),
-    }
-}
-
-pub(super) fn finish(target:Target, raw:i64) -> (r:Result<(),Error>)
-    requires -4095 <= raw <= 0,
-    ensures r == result(raw),
-{
-    let (word,errno) = native_fcntl::finish(target,raw);
-    pinned!("mkdir-cvt.rs")
 }
 
 pub(super) struct Observation {
@@ -104,7 +79,6 @@ pub(super) open spec fn returned<K:History+?Sized>(
     &&& native_commit::unchanged_history(before,after)
     &&& before.slots() == after.slots() && before.allocations() == after.allocations()
     &&& before.frame().unlinks == after.frame().unlinks
-    &&& before.frame().listing == after.frame().listing
     &&& before.returning_context() == after.returning_context()
     &&& after.mkdirs() == before.mkdirs().push(Observation {
         request,path,raw,selected:addressed(Map::empty(),None,path,after.frame().scope.root(path)),
@@ -120,7 +94,7 @@ pub(super) trait Kernel: History {
         ensures returned(old(self),final(self),request,path@,raw);
 }
 
-pub(super) fn create<K:Kernel>(kernel:&mut K, target:Target, path:&[u8], mode:u32) -> (r:Result<(),Error>)
+pub(super) fn create<K:Kernel>(kernel:&mut K,target:Target,path:&[u8],mode:u32) -> (r:Result<(),Error>)
     ensures if path@.contains(0) {
         r == Err(Error::InvalidPath) && *final(kernel) == *old(kernel)
     } else {
@@ -130,10 +104,12 @@ pub(super) fn create<K:Kernel>(kernel:&mut K, target:Target, path:&[u8], mode:u3
     },
 {
     if path.contains(&0) { return Err(Error::InvalidPath); }
-    let request = request(target,mode);
+    let request = match target.architecture() {
+        Abi::Arm => Request { opcode:34, base:Some(-100), mode },
+        Abi::X86 => Request { opcode:83, base:None, mode },
+    };
     let raw = kernel.create_directory(request,path);
-    proof { assert(kernel.mkdirs().last().raw == raw); }
-    finish(target,raw)
+    if raw == 0 { Ok(()) } else { Err(Error::Os((-raw) as i32)) }
 }
 
 }

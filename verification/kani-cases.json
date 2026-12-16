@@ -1,4 +1,14 @@
 {
+  "archive::archive_fields::pinned_inline_name_borrows_the_first_delimited_prefix": [
+    "empty inline name", "full sixteen-byte inline name", "slash preserves an embedded space",
+    "inline candidate contains NUL"
+  ],
+  "archive::archive_fields::pinned_member_size_decimal": ["ten-digit maximum member size", "invalid decimal field"],
+  "archive::archive_fields::pinned_name_offset_decimal": ["fifteen-digit in-range spelling", "fifteen-digit out-of-range offset"],
+  "archive::archive_fields::pinned_sysv_name_obeys_first_terminator": [
+    "no name terminator", "last-byte GNU terminator", "last-byte COFF terminator",
+    "earlier invalid newline beats later NUL"
+  ],
   "archive::kani_object::member_date_borrows_trimmed_field": [],
   "archive::kani_object::object_inline_thin_member_borrows_its_header_name": [],
   "archive::kani_object::object_thin_name_table_borrows_the_encoded_file_offset": [],
@@ -70,15 +80,6 @@
   "output::native_publication::native_rename_checks_source_directory_and_exclusivity": ["replacement uses renameat", "exclusive collision preserves EEXIST", "unavailable renameat2 preserves ENOSYS"],
   "output::native_publication::native_sync_passes_the_exact_descriptor_and_errno": ["sync error preserves EIO"],
   "physical_member_end_matches_widened_layout": [],
-  "pinned_inline_name_borrows_the_first_delimited_prefix": [
-    "empty inline name", "full sixteen-byte inline name", "slash preserves an embedded space",
-    "inline candidate contains NUL"
-  ],
-  "pinned_size_and_name_offset_decimal": ["fifteen-digit offset", "invalid decimal field"],
-  "pinned_sysv_name_obeys_first_terminator": [
-    "no name terminator", "last-byte GNU terminator", "last-byte COFF terminator",
-    "earlier invalid newline beats later NUL"
-  ],
   "process::linux::producer_runner::native_producer_returns_launch_result": [
     "zero exit blocked by restoration failure", "distinct cleanup wait word",
     "primary cleanup and restoration failures coexist", "job-control restoration retains its own signal and errno",

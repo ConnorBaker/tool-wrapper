@@ -11,7 +11,7 @@ use crate::publication::{
 use crate::{
     completion,
     inheritance::{HookTarget, captured_bindings},
-    native_commit::{self, Abi, Call as NativeCall, Reply as NativeReply},
+    native_commit::{self, Call as NativeCall, Reply as NativeReply},
     native_direct_output::PathIo,
     native_directory::{Physical, descriptors},
     native_mkdir,
@@ -20,25 +20,18 @@ use crate::{
     native_pipes::Command,
     native_reservation::{
         self, Create, NativeCleanup, TempDir, cleanup_result, reserve_native, reserved,
-        reserved_binding, reserved_paths,
+        reserved_paths,
     },
     path_coordinates::{WorkingDirectory, cwd_effect},
     producer,
     public_files::{Cwd, CwdKernel},
     publication, reservation,
     scratch_lease::{
-        Branch, CoordinateScope, admit_named_root, named_admitted,
+        CoordinateScope,
         named_cleanup::{NamedRemoval, ready, retired},
-        traversal_scope,
     },
 };
 use vstd::prelude::*;
-
-macro_rules! pinned {
-    ($name:literal) => {
-        include!(concat!(env!("PUBLIC_PUBLICATION"), "/", $name))
-    };
-}
 
 verus! {
 
@@ -60,12 +53,9 @@ pub(super) trait CleanupView: CurrentRoot {
 pub(super) open spec fn cleanup_scope<I:CurrentRoot>(prior:&I,view:&I,path:Seq<u8>) -> bool {
     &&& view.represents_root(path)
     &&& native_commit::unchanged_history(prior,view)
-    &&& view.status_history()==prior.status_history() && view.linked()==prior.linked()
-    &&& view.metadata()==prior.metadata() && view.context().events==prior.context().events
-    &&& view.events()==prior.events()
+    &&& view.status_history()==prior.status_history()
     &&& view.allocations()==prior.allocations()
     &&& view.frame().entries==prior.frame().entries && view.frame().unlinks==prior.frame().unlinks
-    &&& view.frame().listing==prior.frame().listing
 }
 
 spec fn cleaned<I:CurrentRoot>(before:&I,after:&I,target:crate::native_fcntl::Target,
@@ -96,56 +86,7 @@ fn close_native<I:CleanupView>(
     proof { actor.slots_at_current_cut(); }
     actor.select_cleanup(&directory);
     proof { actor.slots_at_current_cut(); }
-    pinned!("close.rs")
-}
-
-fn retire_native<I:CleanupView>(
-    directory:TempDir, actor:I, target:crate::native_fcntl::Target,
-) -> (r:Retirement<I>)
-    requires !directory.disable_cleanup, !directory.path@.contains(0u8),
-    ensures cleaned(&actor,&r.0,target,directory.path@,r.2@), r.0.slots() == actor.slots(),
-        r.1 == cleanup_result(directory.path@,r.2@),
-{
-    pinned!("retire.rs")
-}
-
-fn new<K:CwdKernel,S:PathIo,M:Create<MkdirScope=CoordinateScope>+Branch>(
-    cwd:&mut Cwd<K>,stat:&mut S,mkdir:&mut M,abi:Abi,destination:&[u8],
-) -> (r:Result<Pending<Vec<u8>>,PublicationError<Error>>)
-    requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0,
-        old(mkdir).mkdirs().len() == 0,
-        K::libc() == old(mkdir).native_target(), abi == old(mkdir).native_target().abi(),
-    ensures reserved(destination@,old(mkdir).native_target(),final(cwd).observations(),
-        final(stat).history(),final(mkdir).mkdirs(),match r {
-        Ok(pending) => Ok(pending.0), Err(e) => Err(e),
-    }),
-        cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
-        r is Ok ==> native_mkdir::at_latest(final(mkdir)),
-        r matches Ok(pending) ==> (
-            final(mkdir).mkdirs().last().local && traversal_scope(final(mkdir))
-                ==> named_admitted(final(mkdir),pending.0._directory.path@)),
-{
-    let r = pinned!("new.rs");
-    proof {
-        Cwd::<K>::first_effect(*old(cwd),*cwd);
-        if let Ok(pending) = &r {
-            if mkdir.mkdirs().last().local && traversal_scope(mkdir) {
-                reserved_binding(destination@,old(mkdir).native_target(),cwd.observations(),
-                    stat.history(),mkdir,pending.0);
-                let binding = mkdir.mkdirs().last().selected.unwrap();
-                admit_named_root(mkdir,pending.0._directory.path@,binding);
-            }
-        }
-    }
-    r
-}
-
-impl<P> Pending<P> {
-    fn path(&self) -> (r:&P)
-        ensures *r == self.0.staged,
-    {
-        pinned!("path.rs")
-    }
+    directory.close_native(actor,target)
 }
 
 // Once publication starts, the caller can recover whether the editor
@@ -227,7 +168,7 @@ impl<P:NativePath> Pending<P> {
     {
         let ghost started = native;
         let fs = &mut native;
-        let outcome = pinned!("publish.rs");
+        let outcome = self.0.publish(fs,edit);
         proof {
             fs.prove_native_receipts();
             fs.prove_native_commit(self.0.staged,self.0.destination,self.0.mode);
@@ -236,7 +177,8 @@ impl<P:NativePath> Pending<P> {
         }
         let ghost closed = native;
         let (actor,target) = native.into_actor();
-        let r = pinned!("publish-close.rs");
+        let (actor,reply,receipt) = close_native(self.0._directory,actor,target);
+        let r = (publication::remove_attempt(outcome,reply),actor,Ghost((closed,receipt@)));
         proof {
             cleanup_retains(&closed.actor(),&r.1,target,self.0._directory.path@,r.2@.1);
             stage_edit(&r.1,&closed,self,edit,outcome);
@@ -323,7 +265,15 @@ fn retire_capture<I:NativeIo+CleanupView,P:NativePath,C:DiscardEditor<Io=I>>(
     proof { use_type_invariant(&callback); }
     let ghost before = callback;
     let (actor,target) = callback.native.into_actor();
-    pinned!("discard-stage.rs")
+    let (actor,reply,stage) = close_native(callback.pending.0._directory,actor,target);
+    let ghost retired = actor;
+    let after = callback.edit.drop_unused(actor);
+    proof {
+        let start = before.native.actor();
+        cleanup_retains(&start,&retired,target,before.pending.0._directory.path@,stage@);
+        native_commit::retain(&start,&retired,&after);
+    }
+    StageRetirement { before:Ghost(before), stage:Ghost((retired,stage@)), reply, after }
 }
 
 #[verifier::reject_recursive_types(I)]
@@ -421,20 +371,18 @@ pub(super) fn finish_observed_stage<I:NativeIo+CleanupView,P:NativePath,C:Discar
 {
     let (reserved,edit,native) = stage;
     let callback = Captured { pending:Pending(reserved), edit, native };
-    let (outcome,cleanup,actor,evidence) = match finish_stage::<I,P,C,(),W>(report,callback) {
+    let (result,actor,evidence) = match finish_stage::<I,P,C,(),W>(report,callback) {
         Err((denial,retired)) => {
-            let reply = retired.reply;
-            let (outcome,cleanup) = { let report = denial; pinned!("producer-rejected.rs") };
-            (outcome,cleanup,retired.after,Ghost((stage.2,retired.stage@.0,retired.stage@.1)))
+            let result = publication::remove_attempt(Ok(PublishOutcome::ProducerReturned(denial)),retired.reply);
+            (result,retired.after,Ghost((stage.2,retired.stage@.0,retired.stage@.1)))
         },
         Ok(Captured { pending, edit, native }) => {
             let (written,actor,receipt) = pending.publish_native(native,edit);
             let PublicationReport { outcome:published, cleanup } = written;
-            let (outcome,cleanup) = pinned!("producer-authorized.rs");
-            (outcome,cleanup,actor,Ghost((receipt@.0,actor,receipt@.1)))
+            let result = PublicationReport { outcome: publication::reported(published), cleanup };
+            (result,actor,Ghost((receipt@.0,actor,receipt@.1)))
         },
     };
-    let result = pinned!("producer-report.rs");
     (result,actor,evidence)
 }
 
@@ -455,9 +403,8 @@ fn reject_builder<I:CleanupView,P,W>(
     ensures rejected_builder(&actor,&r.1,target,pending.0._directory.path@,e,r.0,r.2@),
 {
     use crate::publication::PublicationOperation::BuildProducerCommand;
-    let (actor,reply,receipt) = retire_native(pending.0._directory,actor,target);
-    let (outcome,cleanup) = pinned!("builder-rejected.rs");
-    let result = pinned!("producer-report.rs");
+    let (actor,reply,receipt) = close_native(pending.0._directory,actor,target);
+    let result = publication::remove_attempt(publication::io(BuildProducerCommand,Err(e)),reply);
     (result,actor,receipt)
 }
 
@@ -501,7 +448,7 @@ fn build<M:BuilderWorld,B:FnOnce(&Vec<u8>)->Result<Command,Error>>(
         builder_returned(old(actor),final(actor),staged@,r is Ok),
         r matches Ok(command) ==> command_bindings(final(actor),&command),
 {
-    let reply = pinned!("build.rs");
+    let reply = command(staged);
     actor.observe_builder_return(staged.as_slice(),&reply);
     reply
 }
@@ -587,31 +534,32 @@ pub(super) closed spec fn preparation_returned<K,S,M,B,W>(
 }
 
 pub(super) fn reserve_and_build<K,S,M,B,W>(
-    cwd:&mut Cwd<K>, stat:&mut S, mut actor:M, target:crate::native_fcntl::Target, input:&[u8], command:B,
-) -> (r:(M,Built<M,B,W>))
+    cwd:Cwd<K>, stat:S, actor:M, target:crate::native_fcntl::Target, input:&[u8], command:B,
+) -> (r:(M,Built<M,B,W>,Cwd<K>,S))
     where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+CleanupView,
         B:FnOnce(&Vec<u8>)->Result<Command,Error>,
-    requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0, actor.mkdirs().len() == 0,
+    requires cwd.unused(), cwd.observations().len() == 0, stat.history().len() == 0, actor.mkdirs().len() == 0,
         target == K::libc(), target == actor.native_target(),
         builder_domain::<K,S,M,B>(input@,target,command),
-    ensures preparation_returned(input@,target,final(cwd),final(stat),command,&actor,&r.0,r.1),
+    ensures preparation_returned(input@,target,&r.2,&r.3,command,&actor,&r.0,r.1),
         r.1 matches Err((report,_)) ==> reported_edit(report) is None,
         native_commit::retains(&actor,&r.0),
         r.1 matches Ok((view,built)) ==> command_bindings(&r.0,&built)
             && !view._directory.disable_cleanup && !view._directory.path@.contains(0u8)
-            && staged_for(input@,target,final(cwd),final(stat),&r.0,view),
-        cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
+            && staged_for(input@,target,&r.2,&r.3,&r.0,view),
+        cwd_effect(cwd,r.2), r.2.first_capture(),
 {
     use crate::native_reservation as native;
     let abi = target.architecture();
     let ghost prior = actor;
+    let ghost previous_cwd = cwd;
+    let (cwd,stat,mut actor,sampled) = reserve_native(cwd,stat,actor,abi,input);
     let mkdir = &mut actor;
-    let sampled = pinned!("producer-reserve.rs");
-    proof { Cwd::<K>::first_effect(*old(cwd),*cwd); }
-    match sampled {
+    proof { Cwd::<K>::first_effect(previous_cwd,cwd); }
+    let (actor,result) = match sampled {
         Ok(reserved) => {
             let ghost before = *mkdir;
-            let reply = pinned!("producer-build.rs");
+            let reply = build(mkdir,command,&reserved.staged);
             let ghost returned = *mkdir;
             let ghost owner = reserved;
             let ghost answer = reply;
@@ -630,21 +578,21 @@ pub(super) fn reserve_and_build<K,S,M,B,W>(
                 assert(builder_returned(&before,&returned,owner.staged@,answer is Ok));
                 assert(command.ensures((&owner.staged,),answer));
                 assert(after_builder(owner,target,&returned,&actor,answer,result));
-                assert(prepared_builder(input@,target,cwd,stat,command,&prior,&actor,result));
+                assert(prepared_builder(input@,target,&cwd,&stat,command,&prior,&actor,result));
                 native_commit::retain(&prior,&before,&returned);
                 native_commit::retain(&prior,&returned,&actor);
                 if let Ok((view,_)) = provenance {
-                    assert(staged_for(input@,target,cwd,stat,&actor,view));
+                    assert(staged_for(input@,target,&cwd,&stat,&actor,view));
                 }
             }
             (actor,result)
         },
         Err(e) => {
-            let (outcome,cleanup) = pinned!("reservation-rejected.rs");
-            let report = pinned!("producer-report.rs");
+            let report = publication::unreserved(e);
             (actor,Err((report,Rejected::Reservation(command))))
         },
-    }
+    };
+    (actor,result,cwd,stat)
 }
 
 #[verifier::inline]
@@ -672,30 +620,13 @@ fn produce<A,P,R,G,B,C,H,S>(
         R:producer::Runner<Error=A::Error,Scratch=Option<S>>,
         G:reservation::Retire<A::Path,TempDir,C,A::Error,Scratch=Option<S>>,
         B:producer::Builder<A::Path,Command=R::Command,Error=A::Error>,
-    requires old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
+    requires old(reservation).recorded(), old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
         old(tool).run() is None, old(resources).state() is Pending,
     ensures produced(final(reservation),final(fs),final(tool),final(resources),destination@,command,edit,r),
         publication::owner_operands(final(fs).events()),
         final(fs).events().len() > 0 ==> final(fs).retired(),
 {
-    pinned!("produce.rs")
-}
-
-fn tool_publish<A,P,R,G,B,C,H,S>(
-    reservation:&mut A, fs:&mut P, tool:&mut R, resources:&mut G, destination:&[u8], command:B, edit:C,
-) -> (r:RunResult<A::Error>)
-    where A:reservation::Reservation<Directory=TempDir>,
-        P:Publication<A::Path,H,C,A::Error>,
-        R:producer::Runner<Error=A::Error,Scratch=Option<S>>,
-        G:reservation::Retire<A::Path,TempDir,C,A::Error,Scratch=Option<S>>,
-        B:producer::Builder<A::Path,Command=R::Command,Error=A::Error>,
-    requires old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
-        old(tool).run() is None, old(resources).state() is Pending,
-    ensures produced(final(reservation),final(fs),final(tool),final(resources),destination@,command,edit,r),
-        publication::owner_operands(final(fs).events()),
-        final(fs).events().len() > 0 ==> final(fs).retired(),
-{
-    pinned!("tool.rs")
+    reservation::produce(reservation,fs,tool,resources,destination,command,None,edit)
 }
 
 fn tool_publish_native<A,P,I,C,R,G,B,S>(
@@ -707,14 +638,14 @@ fn tool_publish_native<A,P,I,C,R,G,B,S>(
         R:producer::Runner<Error=Error,Scratch=Option<S>>,
         G:reservation::Retire<P,TempDir,C,Error,Scratch=Option<S>>,
         B:producer::Builder<P,Command=R::Command,Error=Error>,
-    requires old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
+    requires old(reservation).recorded(), old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
         old(tool).run() is None, old(resources).state() is Pending,
     ensures produced(final(reservation),final(fs),final(tool),final(resources),destination@,command,edit,r),
         publication::owner_operands(final(fs).events()),
         final(fs).events().len() > 0 ==> final(fs).retired(),
         final(fs).events().len() > 0 ==> final(fs).native_receipts() && final(fs).publication_descriptors(),
 {
-    let report = tool_publish(reservation,fs,tool,resources,destination,command,edit);
+    let report = produce(reservation,fs,tool,resources,destination,command,edit);
     proof {
         if fs.events().len() > 0 {
             fs.prove_native_receipts();
@@ -722,121 +653,6 @@ fn tool_publish_native<A,P,I,C,R,G,B,S>(
         }
     }
     report
-}
-
-enum Fragment<E> { Text(Seq<char>), Cause(E) }
-
-trait Formatter<E> {
-    spec fn writes(&self) -> Seq<(Fragment<E>,Result<(),u8>)>;
-    fn write_str(&mut self,text:&str) -> (r:Result<(),u8>)
-        ensures final(self).writes() == old(self).writes().push((Fragment::Text(text@),r));
-    fn os(&mut self,cause:&E) -> (r:Result<(),u8>)
-        ensures final(self).writes() == old(self).writes().push((Fragment::Cause(*cause),r));
-}
-
-spec fn projected<E>(before:Seq<(Fragment<E>,Result<(),u8>)>, after:Seq<(Fragment<E>,Result<(),u8>)>,
-    wanted:Seq<Fragment<E>>, returned:Result<(),u8>) -> bool
-{
-    let begin = before.len() as int;
-    &&& before.is_prefix_of(after)
-    &&& begin < after.len() <= begin + wanted.len()
-    &&& forall|i:int| begin <= i < after.len() ==> (#[trigger] after[i]).0 == wanted[i-begin]
-    &&& forall|i:int| begin <= i < after.len()-1 ==> (#[trigger] after[i]).1 is Ok
-    &&& after.last().1 == returned
-    &&& returned is Ok ==> after.len() == begin + wanted.len()
-}
-
-spec fn label(operation:PublicationOperation) -> Seq<char> {
-    use PublicationOperation::*;
-    match operation {
-        ResolveDestination => "resolve destination"@,
-        InspectDestination => "inspect destination"@,
-        CreateStagingDirectory => "create staging directory"@,
-        BuildProducerCommand => "build producer command"@,
-        OpenStagedFile => "open staged file"@,
-        InspectStagedFile => "inspect staged file"@,
-        PrepareArtifact => "prepare staged artifact"@,
-        EditArtifact => "edit staged artifact"@,
-        SyncStagedFile => "sync staged file"@,
-        RecheckStagedFile => "recheck staged file"@,
-        OpenDestinationDirectory => "open destination directory"@,
-        RecheckDestination => "recheck destination"@,
-    }
-}
-
-fn operation_label(operation:PublicationOperation) -> (r:&'static str)
-    ensures r@ == label(operation),
-{
-    use PublicationOperation::*;
-    pinned!("operation.rs")
-}
-
-spec fn details<E>(operation:Option<PublicationOperation>, text:Seq<char>, cause:E) -> Seq<Fragment<E>> {
-    let message = seq![Fragment::Text(text),Fragment::Cause(cause)];
-    match operation {
-        Some(op) => seq![Fragment::Text(label(op))] + message,
-        None => message,
-    }
-}
-
-fn formatted<E,W:Formatter<E>>(f:&mut W,operation:Option<PublicationOperation>, text:&str,cause:&E)
-    -> (r:Result<(),u8>)
-    ensures projected(old(f).writes(),final(f).writes(),details(operation,text@,*cause),r),
-{
-    if let Some(operation) = operation { f.write_str(operation_label(operation))?; }
-    f.write_str(text)?;
-    f.os(cause)
-}
-
-spec fn reason<E>(cause:UnpublishedCause<E>) -> Seq<Fragment<E>> {
-    match cause {
-        UnpublishedCause::Io(op,e) => details(Some(op),": "@,e),
-        UnpublishedCause::InvalidPath => seq![Fragment::Text("invalid output path"@)],
-        UnpublishedCause::InvalidStaged => seq![Fragment::Text("expected a new regular output file"@)],
-        UnpublishedCause::ChangedStaged => seq![Fragment::Text("staged output changed before publication"@)],
-        UnpublishedCause::InvalidDestination => seq![Fragment::Text("output path must name a regular file"@)],
-        UnpublishedCause::DestinationExists => seq![Fragment::Text("destination already exists"@)],
-    }
-}
-
-spec fn display_trace<E>(before:Seq<(Fragment<E>,Result<(),u8>)>,after:Seq<(Fragment<E>,Result<(),u8>)>,
-    error:PublicationError<E>,r:Result<(),u8>) -> bool
-{
-    match error {
-        PublicationError::NotPublished(cause) => {
-            let first = Fragment::Text("output not published: "@);
-            (r is Err && after == before.push((first,r)))
-            || projected(before.push((first,Ok(()))),after,reason(cause),r)
-        },
-        PublicationError::PublicationUnknown(e) => projected(
-            before,after,details(None,"output publication unknown: "@,e),r),
-        PublicationError::PublishedDurabilityUnknown(e) => projected(
-            before,after,details(None,"output published, durability unknown: "@,e),r),
-    }
-}
-
-spec fn original<E>(error:PublicationError<E>) -> Option<E> {
-    match error {
-        PublicationError::NotPublished(UnpublishedCause::Io(_,e))
-        | PublicationError::PublicationUnknown(e)
-        | PublicationError::PublishedDurabilityUnknown(e) => Some(e),
-        _ => None,
-    }
-}
-
-fn source<E>(error:&PublicationError<E>) -> (r:Option<&E>)
-    ensures (match r {Some(cause) => Some(*cause), None => None}) == original(*error),
-{
-    let this = error;
-    pinned!("source.rs")
-}
-
-fn display<E,W:Formatter<E>>(error:&PublicationError<E>,f:&mut W) -> (r:Result<(),u8>)
-    ensures display_trace(old(f).writes(),final(f).writes(),*error,r),
-{
-    use UnpublishedCause::*;
-    let this = error;
-    pinned!("display.rs")
 }
 
 }

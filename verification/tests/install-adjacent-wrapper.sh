@@ -122,7 +122,7 @@
         mkdir -- "$fault"
         cd -- "$fault"
         ln -s -- "$vendor_executable" program
-        export fault
+        export fault wrapper
         mktemp() {
             if [[ $fault == failed-allocation-output ]]; then command mktemp "$@" >/dev/full; return; fi
             if [[ $fault == short-allocation ]]; then
@@ -138,6 +138,7 @@
             if [[ $fault == copy ]]; then return 9; fi
             command install "$@" || return
             if [[ $fault == corrupt ]]; then
+                printf '%s\n' "${!#}" > corrupt-stage
                 printf '\0' | dd of="${!#}" conv=notrunc status=none
             fi
             if [[ $fault == kill-copy ]]; then kill -KILL "$BASHPID"; fi
@@ -157,6 +158,14 @@
             after_call reserve ln "$@"
         }
         cmp() {
+            if [[ $fault == corrupt && $1 == -s ]]; then
+                [[ $# == 4 && $2 == -- && $3 == "$wrapper" && $4 == "$(cat corrupt-stage)" ]] || return 99
+                test "$(stat -c %s -- "$3")" = "$(stat -c %s -- "$4")" || return 99
+                local result=0
+                command cmp "$@" || result=$?
+                printf '%s' "$result" > compare-status
+                return "$result"
+            fi
             if [[ $fault == compare-* && $1 == -s ]]; then
                 local op=${fault#compare-} result=0
                 strace -qq -o comparison -P "$3" -e trace="$op" -e inject="$op":error=EIO \
@@ -197,7 +206,9 @@
             *) test "$status" -eq 1 ;;
         esac
 
-        if [[ $fault == compare-* ]]; then
+        if [[ $fault == corrupt ]]; then
+            test "$(cat compare-status)" = 1
+        elif [[ $fault == compare-* ]]; then
             test "$(cat compare-status)" = 2
             grep -q 'INJECTED' comparison
         fi

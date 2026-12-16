@@ -24,6 +24,28 @@ pub enum ScratchFailure<E = std::io::Error> {
     Io(E),
 }
 
+impl<E> ScratchFailure<E> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures match (self, r) {
+        (Self::InvalidMarkerName, Ok(text)) => text@ == "invalid marker name"@,
+        (Self::InvalidDirectoryPath, Ok(text)) => text@ == "scratch path must name a directory entry"@,
+        (Self::UnsafeDirectory, Ok(text)) => text@ == "not a private directory owned by the caller"@,
+        (Self::InvalidMarker, Ok(text)) => text@ == "invalid scratch marker"@,
+        (Self::UnmarkedContents, Ok(text)) => text@ == "contains files but has no scratch marker"@,
+        (Self::Io(cause), Err(error)) => *cause == *error,
+        _ => false,
+    },))]
+    pub(super) fn presentation(&self) -> Result<&'static str, &E> {
+        Ok(match self {
+            Self::InvalidMarkerName => "invalid marker name",
+            Self::InvalidDirectoryPath => "scratch path must name a directory entry",
+            Self::UnsafeDirectory => "not a private directory owned by the caller",
+            Self::InvalidMarker => "invalid scratch marker",
+            Self::UnmarkedContents => "contains files but has no scratch marker",
+            Self::Io(error) => return Err(error),
+        })
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<E> From<E> for ScratchFailure<E> {
     fn from(error: E) -> Self {

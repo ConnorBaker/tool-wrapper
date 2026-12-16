@@ -116,7 +116,11 @@ pub(super) fn prepare<
             reply
         }};
     }
-    include!(concat!(env!("RUST_EXEC_TAIL"), "/child-setup.rs"))
+    phase!(native_pipes::guarded_remap(child,input.command,input.config.ours,input.config.child,input.config.original))?;
+    phase!(input.command.credentials.apply(ids))?;
+    phase!(child_cwd(child,input.command.get_cwd()))?;
+    phase!(native_group::child_configure(group,input.command))?;
+    Ok(())
 }
 
 }

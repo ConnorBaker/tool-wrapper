@@ -2,19 +2,14 @@
 
 use crate::elf_exact_read::Allocator as ReadAllocator;
 use crate::native_artifact::{self as artifact, Artifact, Error as NativeError, Kernel};
-use crate::{header, metadata};
-use metadata::{ArchiveInput, ArchiveWrites};
+use crate::{
+    header::{self, MAGIC, THIN_MAGIC},
+    metadata,
+};
+use metadata::{ArchiveEdit, ArchiveInput, ArchiveWrites};
 use vstd::{assert_seqs_equal, prelude::*};
 
-macro_rules! native {
-    ($file:literal) => {
-        include!(concat!(env!("NATIVE_ARCHIVE_METADATA"), "/", $file, ".rs"))
-    };
-}
-
 verus! {
-
-include! { concat!(env!("NATIVE_ARCHIVE_METADATA"), "/constants.rs") }
 
 #[derive(Clone, Copy)]
 enum Error<F: Copy> { Native(NativeError), Reserve(F), Malformed }
@@ -93,13 +88,7 @@ impl<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator> Archive<'a,K,R,A> {
     fn size(&self) -> (s:u64)
         requires self.ready(),
         ensures s == self.bytes().len(),
-    { self.output.size() }
-
-    // The native positioned read reports an errno, UnexpectedEof, or the
-    // rejected-range Other error. None has ErrorKind::InvalidData.
-    fn invalid_data(&self,_e:&ArchiveError<A>) -> (r:bool)
-        ensures !r,
-    { false }
+    { self.output.admitted_size() }
 
     fn read_exact_at(&mut self, offset:u64, into:&mut [u8]) -> (r:ArchiveResult<A,()>)
         requires old(self).ready(), old(self).fault() is None,
@@ -179,7 +168,7 @@ impl<K:Kernel,R:ReadAllocator,A:OffsetAllocator> ArchiveWrites for Archive<'_,K,
     closed spec fn invalid() -> Self::Error { Error::Malformed }
 
     fn write(&mut self, offset:u64, value:&[u8]) -> (r:Result<(),Self::Error>) {
-        let r = native!("write");
+        let r = self.output.write(offset,value).map_err(native_error);
         proof {
             self.writes = Ghost(self.writes@.push((offset,value@,r)));
             old(self).extend(self);
@@ -187,22 +176,26 @@ impl<K:Kernel,R:ReadAllocator,A:OffsetAllocator> ArchiveWrites for Archive<'_,K,
         r
     }
 
-    fn malformed(&self) -> Self::Error { native!("malformed") }
+    fn malformed(&self) -> Self::Error { Error::Malformed }
 }
 
 impl<K:Kernel,R:ReadAllocator,A:OffsetAllocator> ArchiveInput for Archive<'_,K,R,A> {
     closed spec fn capacity(offsets:&Vec<u64>) -> usize { A::capacity(offsets) }
 
     fn magic(&mut self) -> (r:Result<[u8;8],Self::Error>) {
-        native!("magic")
+        let mut bytes = [0; 8];
+        self.read_exact_at(0,&mut bytes)?;
+        Ok(bytes)
     }
 
     fn read_header(&mut self, offset:u64) -> (r:Result<header::Raw,Self::Error>) {
-        native!("header")
+        let mut bytes = [0; header::LENGTH];
+        self.read_exact_at(offset,&mut bytes)?;
+        Ok(bytes)
     }
 
     fn reserve(&mut self, offsets:&mut Vec<u64>) -> (r:Result<(),Self::Error>) {
-        let r = native!("reserve");
+        let r = self.allocation.try_reserve(offsets,1).map_err(reservation_error);
         proof {
             self.fault = Ghost(match r { Err(e) => Some(e), _ => None });
             old(self).extend(self);
@@ -219,8 +212,12 @@ impl<K:Kernel,R:ReadAllocator,A:OffsetAllocator> ArchiveInput for Archive<'_,K,R
     }
 }
 
-spec fn zeros() -> Seq<u8> {
-    Seq::new(24, |i:int| if i == 0 || i == 12 || i == 18 { b'0' } else { b' ' })
+impl<K:Kernel,R:ReadAllocator,A:OffsetAllocator> ArchiveEdit for Archive<'_,K,R,A> {
+    closed spec fn gate(&self, end:&Self, r:ArchiveResult<A,()>) -> bool { self.gate(end,r) }
+
+    fn check_mode(&mut self) -> (r:ArchiveResult<A,()>) { self.check_edit_mode() }
+
+    fn extent(&self) -> (s:u64) { self.size() }
 }
 
 // A native failure ends the scan at a read or the edit phase at a write.
@@ -229,12 +226,12 @@ broadcast proof fn progress<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator>(
     begin:&Archive<'a,K,R,A>,checked:&Archive<'a,K,R,A>,end:&Archive<'a,K,R,A>,
 )
     requires begin.fault() is None, begin.reserves().len() == 0, begin.available(end), #[trigger] begin.gate(checked,Ok(())),
-        #[trigger] metadata::effects(checked,end,MAGIC@,THIN_MAGIC@,zeros()),
+        #[trigger] metadata::effects(checked,end,MAGIC@,THIN_MAGIC@,metadata::ZERO_FIELDS@),
     ensures if end.writes().len() == 0 { end.fault() is None }
         else { end.writes().last().2 is Ok },
 {
     broadcast use artifact::read_progress, artifact::write_progress;
-    let scan = choose|scan:&Archive<'a,K,R,A>| #[trigger] metadata::scanned(checked,scan,MAGIC@,THIN_MAGIC@,zeros()) &&
+    let scan = choose|scan:&Archive<'a,K,R,A>| #[trigger] metadata::scanned(checked,scan,MAGIC@,THIN_MAGIC@,metadata::ZERO_FIELDS@) &&
         metadata::edits(scan,end);
     assert(begin.frame(scan));
     if end.writes().len() > 0 {
@@ -253,8 +250,8 @@ broadcast proof fn progress<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator>(
             assert(checked.available(end));
         } else {
             let (prev,at,thin) = choose|prev:&Archive<'a,K,R,A>,at:u64,thin:bool|
-                #[trigger] metadata::through(checked,prev,at,thin,zeros()) &&
-                metadata::member(prev,end,at,None,thin,zeros());
+                #[trigger] metadata::through(checked,prev,at,thin,metadata::ZERO_FIELDS@) &&
+                metadata::member(prev,end,at,None,thin,metadata::ZERO_FIELDS@);
             assert(begin.frame(prev));
             assert(prev.read_step(end,at,header::LENGTH as nat,r));
             assert(prev.available(end));
@@ -269,33 +266,33 @@ fn normalize<K:Kernel,R:ReadAllocator,A:OffsetAllocator>(output:&mut Archive<'_,
         old(output).frame(final(output)), final(output).ready(), final(output).descriptor() == old(output).descriptor(),
         r matches Err(Error::Native(_)) ==> !old(output).memory(),
         old(output).available(final(output)) ==> r ==
-            if metadata::plan(old(output).bytes(),old(output).bytes().len() as u64,MAGIC@,THIN_MAGIC@,zeros()) is Some {
+            if metadata::plan(old(output).bytes(),old(output).bytes().len() as u64,MAGIC@,THIN_MAGIC@,metadata::ZERO_FIELDS@) is Some {
                 Ok(())
             } else { Err(Error::Malformed) },
         r == Err(Error::Malformed) ==> final(output).fault() is None &&
-            metadata::plan(old(output).bytes(),old(output).bytes().len() as u64,MAGIC@,THIN_MAGIC@,zeros()) is None,
+            metadata::plan(old(output).bytes(),old(output).bytes().len() as u64,MAGIC@,THIN_MAGIC@,metadata::ZERO_FIELDS@) is None,
         r matches Err(Error::Reserve(e)) ==> final(output).reserves().len() > 0 &&
             final(output).reserves().last().1 == Err(Error::Reserve(e)),
         old(output).memory() && metadata::plan(old(output).bytes(),old(output).bytes().len() as u64,
-            MAGIC@,THIN_MAGIC@,zeros()) == Some(Seq::empty()) ==> r is Ok,
+            MAGIC@,THIN_MAGIC@,metadata::ZERO_FIELDS@) == Some(Seq::empty()) ==> r is Ok,
         (r is Err && old(output).gate(final(output),r)) ||
             (metadata::allocation_phase(final(output).reserves(),r)
                 && (exists|checked:&Archive<'_,K,R,A>| old(output).gate(checked,Ok(()))
-                    && #[trigger] metadata::effects(checked,final(output),MAGIC@,THIN_MAGIC@,zeros()))
+                    && #[trigger] metadata::effects(checked,final(output),MAGIC@,THIN_MAGIC@,metadata::ZERO_FIELDS@))
                 && match metadata::plan(old(output).bytes(),old(output).bytes().len() as u64,
-                    MAGIC@,THIN_MAGIC@,zeros()) {
+                    MAGIC@,THIN_MAGIC@,metadata::ZERO_FIELDS@) {
                     Some(edits) => final(output).reserves().len() <= edits.len()
                         && (final(output).fault() is None ==> metadata::reserved(final(output).reserves(),edits.len())),
                     None => true,
                 }
                 && metadata::applied(old(output).bytes(),old(output).bytes().len() as u64,
-                MAGIC@,THIN_MAGIC@,zeros(),final(output).fault(),final(output).writes(),final(output).bytes(),
+                MAGIC@,THIN_MAGIC@,metadata::ZERO_FIELDS@,final(output).fault(),final(output).writes(),final(output).bytes(),
                 old(output).buffered(),old(output).memory(),Error::Malformed,r)
                 && (r is Ok ==> metadata::plan(final(output).bytes(),old(output).bytes().len() as u64,
-                    MAGIC@,THIN_MAGIC@,zeros()) == Some(Seq::empty()))),
+                    MAGIC@,THIN_MAGIC@,metadata::ZERO_FIELDS@) == Some(Seq::empty()))),
 {
     broadcast use artifact::mode_progress, progress;
-    let result = native!("public");
+    let result = metadata::normalize_checked(output);
     proof { if let Ok(unit) = result { assert(unit == ()); } }
     result
 }

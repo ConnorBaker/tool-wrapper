@@ -39,16 +39,6 @@ macro_rules! section_slice {
 
 verus! {
 
-mod elf {
-    use super::*;
-    pub(super) const PN_XNUM: u16 = 0xffff;
-    pub(super) const SHN_UNDEF: u16 = 0;
-    pub(super) const SHN_XINDEX: u16 = 0xffff;
-    pub(super) const SHN_LORESERVE: u16 = 0xff00;
-    pub(super) const SHN_HIRESERVE: u16 = 0xffff;
-}
-use elf::{SHN_UNDEF, SHN_LORESERVE, SHN_HIRESERVE};
-
 #[derive(Clone, Copy)]
 pub(super) struct Header {
     pub(super) e_shoff: u64,
@@ -71,52 +61,9 @@ const SECTION_WIDTH: usize = 64;
 pub(super) enum Error { Malformed, Identification, UnsupportedVersion, CompressedNames, Io(ReadFailure),
     CompressedSection, Reserve, Native(crate::native_artifact::Error) }
 
-// Only the corresponding Rust io::Error constructor is lowered to each tag.
-pub(super) fn diagnostic(tag: Error, message: &[u8]) -> (r: Error)
-    requires match tag {
-        Error::Malformed => message@ == b"the output is a malformed ELF file"@,
-        Error::Identification => message@ == b"the output isn't a 64-bit little-endian ELF file"@,
-        Error::UnsupportedVersion => message@ == b"unsupported ELF object-file version"@,
-        Error::CompressedNames => message@ == b"cannot read compressed ELF section names"@,
-        Error::CompressedSection => message@ == b"cannot edit a compressed ELF section in place"@,
-        _ => false,
-    },
-    ensures r == tag,
-{ tag }
-
-pub(super) fn malformed_elf() -> (r: Error) ensures r == Error::Malformed,
-{ include!(concat!(env!("NATIVE_ELF_EDITOR"), "/malformed_elf.rs")) }
-
-#[allow(non_snake_case)]
-pub(super) fn Error(_message: &'static str) -> (r: Error) ensures r == Error::Malformed { Error::Malformed }
-
 pub(super) open spec fn read_failure(error: Error) -> Option<ReadFailure> {
     match error { Error::Io(e) => Some(e), _ => None }
 }
-
-pub(super) trait ReadError<T>: Sized {
-    spec fn outcome(self) -> Result<T,Error>;
-    fn read_error(self, message: &'static str) -> (r: Result<T,Error>)
-        ensures r == self.outcome();
-}
-
-impl<T> ReadError<T> for Option<T> {
-    open spec fn outcome(self) -> Result<T,Error> { structural(self) }
-    fn read_error(self, _message: &'static str) -> Result<T,Error> {
-        assert(self.outcome() == structural(self));
-        self.ok_or(Error::Malformed)
-    }
-}
-
-impl<T> ReadError<T> for Result<T, Error> {
-    open spec fn outcome(self) -> Result<T,Error> { self }
-    fn read_error(self, _message: &'static str) -> Result<T,Error> {
-        assert(self.outcome() == self);
-        self
-    }
-}
-
-fn some<T>(value: T) -> (r: Option<T>) ensures r == Some(value) { Some(value) }
 
 // The native POD bridge supplies typed values at these exact wire offsets.
 // The logical file length is supplied independently of the header.
@@ -293,44 +240,6 @@ trait TypedSlices<'a>: Slices<'a> {
 
 impl<'a,R: Slices<'a>> TypedSlices<'a> for R {}
 
-struct SectionIndex(usize);
-fn to_section_index(index: u32) -> (r: SectionIndex) ensures r == SectionIndex(index as usize) { SectionIndex(index as usize) }
-
-trait SectionIndexExt {
-    spec fn number(self) -> u16;
-
-    fn index(self) -> (r: Option<u16>)
-        ensures r == if 1 <= self.number() < 0xff00 { Some(self.number()) } else { None };
-
-    fn is_special(self) -> (r: bool)
-        ensures r == (self.number() == 0 || self.number() >= 0xff00);
-
-    fn is_reserved(self) -> (r: bool)
-        ensures r == (self.number() >= 0xff00);
-}
-
-impl SectionIndexExt for u16 {
-    spec fn number(self) -> u16 { self }
-
-    fn index(self) -> Option<u16>
-    {
-        assert(self.number() == self);
-        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/direct_index.rs"))
-    }
-
-    fn is_special(self) -> bool
-    {
-        assert(self.number() == self);
-        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/special_index.rs"))
-    }
-
-    fn is_reserved(self) -> bool
-    {
-        assert(self.number() == self);
-        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/reserved_index.rs"))
-    }
-}
-
 impl Header {
     spec fn first<R: ImageData>(self, data: R) -> Option<Option<Zero>> {
         if self.e_shoff == 0 { Some(None) }
@@ -369,53 +278,70 @@ impl Header {
         table::<R,SECTION_WIDTH>(data,self.e_shoff,self.section_count(data),self.e_shentsize,self.zero_read(self.e_shnum == 0))
     }
 
-    fn section_0<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &R, state: &mut R::State)
+    fn section_0<'a, R: Slices<'a>>(&self, data: &R, state: &mut R::State)
         -> (r: Result<Option<Zero>, Error>)
         requires old(state).terminal() is None, Slices::ready(*data,old(state)),
         ensures finished(data, self.first(*data), r, self.zero_read(true), old(state), final(state)),
     {
         broadcast use append_empty;
-        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_zero.rs"))
+        if self.e_shoff == 0 {
+            return Ok(None);
+        }
+        if usize::from(self.e_shentsize) != SECTION_WIDTH {
+            return Err(Error::Malformed);
+        }
+        Ok(Some(data.read_at(self.e_shoff, state)?))
     }
 
-    fn phnum<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &R, state: &mut R::State)
+    fn phnum<'a, R: Slices<'a>>(&self, data: &R, state: &mut R::State)
         -> (r: Result<u32, Error>)
         requires old(state).terminal() is None, Slices::ready(*data,old(state)),
         ensures finished(data, self.program_count(*data), r, self.zero_read(self.e_phnum == 0xffff),
             old(state), final(state)),
     {
         broadcast use append_empty;
-        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/program_count.rs"))
+        if self.e_phnum != u16::MAX {
+            return Ok(u32::from(self.e_phnum));
+        }
+        let first = self.section_0(data, state)?.ok_or(Error::Malformed)?;
+        Ok(first.sh_info)
     }
 
-    fn shnum<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &R, state: &mut R::State)
+    fn shnum<'a, R: Slices<'a>>(&self, data: &R, state: &mut R::State)
         -> (r: Result<u32, Error>)
         requires old(state).terminal() is None, Slices::ready(*data,old(state)),
         ensures finished(data, self.section_count(*data), r, self.zero_read(self.e_shnum == 0),
             old(state), final(state)),
     {
         broadcast use append_empty;
-        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_count.rs"))
+        if self.e_shnum != 0 {
+            return Ok(u32::from(self.e_shnum));
+        }
+        match self.section_0(data, state)? {
+            Some(first) if first.sh_size <= u64::from(u32::MAX) => Ok(first.sh_size as u32),
+            Some(_) => Err(Error::Malformed),
+            None => Ok(0),
+        }
     }
 
-    fn shstrndx<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &R, state: &mut R::State)
+    fn shstrndx<'a, R: Slices<'a>>(&self, data: &R, state: &mut R::State)
         -> (r: Result<u32, Error>)
         requires old(state).terminal() is None, Slices::ready(*data,old(state)),
         ensures finished(data, self.name_index(*data), r, self.zero_read(self.e_shstrndx == 0xffff),
             old(state), final(state)),
     {
         broadcast use append_empty;
-        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/name_index.rs"))
+        match self.e_shstrndx {
+            1..=0xfeff => Ok(u32::from(self.e_shstrndx)),
+            u16::MAX => {
+                let first = self.section_0(data, state)?.ok_or(Error::Malformed)?;
+                Ok(first.sh_link)
+            },
+            _ => Err(Error::Malformed),
+        }
     }
 
-    fn section_strings_index<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &R, state: &mut R::State)
-        -> (r: Result<SectionIndex, Error>)
-        requires old(state).terminal() is None, Slices::ready(*data,old(state)),
-        ensures finished(data, match self.name_index(*data) { Some(i) => Some(SectionIndex(i as usize)), None => None },
-            r, self.zero_read(self.e_shstrndx == 0xffff), old(state), final(state)),
-    { include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_strings_index.rs")) }
-
-    fn section_headers<'a, R: Slices<'a>>(&self, endian: LittleEndian, data: &R, state: &mut R::State)
+    fn section_headers<'a, R: Slices<'a>>(&self, data: &R, state: &mut R::State)
         -> (r: Result<Option<Borrow<'a, 64>>, Error>)
         requires old(state).terminal() is None, Slices::ready(*data,old(state)),
         ensures finished(data,self.section_table(*data).0,map_ok(r, |w| count_of(w)),self.section_table(*data).1,old(state),final(state)),
@@ -424,7 +350,17 @@ impl Header {
                 data.borrowed(final(state),self.e_shoff,(64*w.count) as u64,w.bytes.pointer()),
     {
         broadcast use append_assoc, append_empty;
-        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/section_table.rs"))
+        if self.e_shoff == 0 {
+            return Ok(None);
+        }
+        let count = self.shnum(data, state)?;
+        if count == 0 {
+            return Ok(None);
+        }
+        if usize::from(self.e_shentsize) != SECTION_WIDTH {
+            return Err(Error::Malformed);
+        }
+        data.read_slice_at(self.e_shoff, count as usize, state)
     }
 }
 
@@ -484,7 +420,10 @@ impl WireRow {
     {
         broadcast use append_empty;
         broadcast use append_one;
-        include!(concat!(env!("OBJECT_ELF_FIELDS"), "/row_data.rs"))
+        match self.file_range(endian) {
+            Some((offset, size)) => Ok(data.read_bytes_at(offset, size, state)?.bytes()),
+            None => Ok(&[]),
+        }
     }
 }
 
@@ -537,30 +476,34 @@ impl<'a, R: Slices<'a>> table_driver::Source<'a> for WireTables<R> {
     closed spec fn compressed_names_error() -> Error { Error::CompressedNames }
 
     fn sections(&self, state: &mut Self::State) -> Result<&'a [WireRow], Error> {
-        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/sections.rs"))
+        section_slice!(R,self.header.section_headers(&self.data,state))
     }
 
     fn name_index(&self, state: &mut Self::State) -> Result<usize, Error> {
-        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/name_index.rs"))
+        let index = self.header.shstrndx(&self.data,state)?;
+        Ok(index as usize)
     }
 
     fn kind(&self, row: &WireRow) -> RowKind {
-        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/kind.rs"))
+        RowKind {
+            kind: row.sh_type(LittleEndian),
+            compressed: row.sh_flags(LittleEndian) & 0x800 != 0,
+        }
     }
 
     fn strings(&self, row: &WireRow, state: &mut Self::State) -> Result<&'a [u8], Error> {
-        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/strings.rs"))
+        row.data(LittleEndian,&self.data,state)
     }
 
     fn program_count(&self, state: &mut Self::State) -> Result<u32, Error> {
-        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/program_count.rs"))
+        self.header.phnum(&self.data,state)
     }
 
     fn malformed(&self) -> Error {
-        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/malformed.rs"))
+        Error::Malformed
     }
     fn compressed_names(&self) -> Error {
-        include!(concat!(env!("NATIVE_ELF_EDITOR"), "/compressed_names.rs"))
+        Error::CompressedNames
     }
 }
 
@@ -693,5 +636,3 @@ proof fn admitted_name(image: Seq<u8>, header: Header, t: TableValues<WireRow>, 
 }
 
 }
-
-include!(concat!(env!("OBJECT_ELF_FIELDS"), "/table_fields.rs"));

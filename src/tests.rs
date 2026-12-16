@@ -332,10 +332,12 @@ fn elf_empty_name_table_allows_only_zero_name_indices() {
 
 #[test]
 fn elf_long_byte_name_edits_the_same_payload_in_memory_and_on_disk() -> io::Result<()> {
-    let mut strings = vec![0xff; 8194];
+    const TERMINATOR: usize = 8193;
+    let mut strings = vec![0xff; TERMINATOR + 1];
     strings[0] = 0;
-    *strings.last_mut().unwrap() = 0;
-    let name = &strings[1..strings.len() - 1];
+    strings[TERMINATOR] = 0;
+    strings.extend_from_slice(b"xy\0");
+    let name = &strings[1..TERMINATOR];
     let image = elf_layout_fixture(3, 2, false, &strings);
     let mut expected = image.clone();
     expected[64 + 3 * 64] = 1; // The payload follows the header and three section headers.

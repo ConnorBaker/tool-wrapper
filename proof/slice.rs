@@ -20,13 +20,19 @@ pub(super) trait MemoryViews<'a> {
     fn input(bytes:&'a &mut [u8]) -> (r:Slice<'a>)
         ensures r@ == old(*bytes)@, r.pointer() == Self::destination(old(*bytes));
 
-    // The shared slice-to-pointer cast loses length but retains the live data pointer.
+    // A valid shared byte range, including an empty range at the end,
+    // is a reborrow with the source lifetime and allocation.
+    fn subslice(bytes: Slice<'a>, range: Range<usize>) -> (r: Slice<'a>)
+        requires range.start <= range.end <= bytes@.len(),
+        ensures r@ == bytes@.subrange(range.start as int,range.end as int),
+            displaced(r.pointer(),bytes.pointer(),range.start as int);
+
+    // A shared slice-to-pointer cast retains the data pointer.
     fn thin(bytes: Slice<'a>) -> (p: *const u8)
         ensures p == bytes.pointer(), p@.addr != 0,
             bytes@.len() <= isize::MAX, p@.addr + bytes@.len() <= usize::MAX;
 
-    // Rust's offset intrinsic for u8, with an in-allocation displacement
-    // that may point one past the last byte.
+    // Pointer addition within the allocation can reach one past its last byte.
     fn advance(bytes: Slice<'a>, p: *const u8, offset: usize) -> (r: *const u8)
         requires p == bytes.pointer(), offset <= bytes@.len(),
             offset <= isize::MAX, p@.addr + offset <= usize::MAX,
@@ -44,26 +50,5 @@ pub(super) trait MemoryViews<'a> {
                 p@.addr - bytes.pointer()@.addr + len),
             r.pointer() == p;
 }
-
-fn offset_len<'a,V:MemoryViews<'a>>(slice: Slice<'a>, offset: usize, len: usize)
-    -> (r: (*const u8, usize))
-    requires offset + len <= slice@.len(),
-    ensures r.0@.addr == slice.pointer()@.addr + offset,
-        r.0@.provenance == slice.pointer()@.provenance, r.1 == len,
-        slice.pointer()@.addr > 0, slice@.len() <= isize::MAX,
-        slice.pointer()@.addr + slice@.len() <= usize::MAX,
-{ include!(concat!(env!("NATIVE_ELF_EDITOR"),"/rust_offset_len.rs")) }
-
-fn slice_index_fail<'a>(_start: usize, _end: usize, _len: usize) -> Option<Slice<'a>>
-    requires false,
-{ None }
-
-pub(super) fn slice_index<'a,V:MemoryViews<'a>>(slice: Slice<'a>, range: Range<usize>)
-    -> (r: Option<Slice<'a>>)
-    requires range.start <= range.end <= slice@.len(),
-    ensures r matches Some(bytes) ==> bytes@ == slice@.subrange(range.start as int,range.end as int)
-            && displaced(bytes.pointer(),slice.pointer(),range.start as int),
-        r is Some,
-{ include!(concat!(env!("NATIVE_ELF_EDITOR"),"/rust_slice_index.rs")) }
 
 }

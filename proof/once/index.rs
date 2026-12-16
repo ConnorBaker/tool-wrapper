@@ -1,26 +1,62 @@
-//! The pinned OnceCell initialization logic over typed UnsafeCell permissions.
-include!("once.rs");
+//! A permission witness for the cache slot contract.
+//!
+//! A native OnceCell starts vacant, borrows its retained block, and installs
+//! into a vacant slot exactly once. The cache depends only on that interface.
 
 use super::{
     CacheState, CacheView, Placement, SLOTS, Slice, Slot, bound, bytes_at, covers, needs_load, owns,
 };
 use crate::{
     file_bytes::located,
-    slice::{MemoryViews, VecViews, slice_index},
+    slice::{MemoryViews, VecViews},
 };
 use std::{marker::PhantomData, ops::Range};
-use vstd::cell::CellId;
+use vstd::{
+    cell::{
+        CellId,
+        pcell::{PCell, PointsTo},
+    },
+    modes::tracked_static_ref,
+    prelude::*,
+};
 
 verus! {
 
+type Block = (u64, Vec<u8>);
+type Contents = PointsTo<Option<Block>>;
+
+pub(super) tracked enum State {
+    Vacant(Contents),
+    Retained(&'static Contents),
+}
+
+impl State {
+    spec fn permission(self) -> Contents {
+        match self { Self::Vacant(p) => p, Self::Retained(p) => *p }
+    }
+
+    proof fn borrow(tracked &self) -> (tracked p: &Contents)
+        ensures *p == self.permission(),
+    {
+        match self { Self::Vacant(p) => p, Self::Retained(p) => *p }
+    }
+
+    proof fn installed(tracked &self) -> (tracked p: &'static Contents)
+        requires self is Retained,
+        ensures *p == self.permission(),
+    {
+        match self { Self::Retained(p) => *p, Self::Vacant(_) => proof_from_false() }
+    }
+}
+
 pub(crate) struct Indexed<C> {
-    cell: Once,
+    cell: PCell<Option<Block>>,
     index: Ghost<int>,
     primitive: PhantomData<C>,
 }
 
 spec fn reports(old: CacheView, i: int, state: State) -> bool {
-    match value(state) {
+    match *state.permission().value() {
         Some(block) => 0 <= i < old.blocks.len() && old.blocks[i] == block && located(old.image,block.0 as int,block.1@),
         None => old.blocks.len() <= i,
     }
@@ -34,9 +70,9 @@ spec fn consistent(self) -> bool {
     &&& self.inner.blocks.len() <= self.inner.owner.len()
     &&& forall|i:int| 0 <= i < self.inner.owner.len() ==> {
         let cap = #[trigger] self.caps[i];
-        &&& self.caps.dom().contains(i) && cap is Some
-        &&& cap.unwrap().token().id() == self.inner.owner[i]
-        &&& value(cap).is_some() == (cap.unwrap() is Full)
+        &&& self.caps.dom().contains(i)
+        &&& cap.permission().id() == self.inner.owner[i]
+        &&& cap.permission().value().is_some() == (cap is Retained)
         &&& reports(self.inner,i,cap)
     }
 }
@@ -52,18 +88,23 @@ proof fn empty_state(image: Seq<u8>) -> (tracked state: CacheState)
 }
 
 impl<C:VecViews> Slot for Indexed<C> {
-    closed spec fn address(&self) -> (CellId,int) { (self.cell.inner.id(), self.index@) }
+    closed spec fn address(&self) -> (CellId,int) { (self.cell.id(), self.index@) }
     type Placement = C;
     fn empty<'a>() -> Slice<'a> {
-        include!(concat!(env!("NATIVE_ELF_EDITOR"),"/cache_empty.rs"))
+        C::observe(&[])
     }
     fn slice<'a>(block: &'a Block, range: Range<usize>) -> Slice<'a> {
-        include!(concat!(env!("NATIVE_ELF_EDITOR"),"/cache_slice.rs"))
+        C::subslice(C::shared_vec(&block.1),range)
     }
     fn block<'a>(&'a self, state: &Tracked<CacheState>) -> (r: Option<&'a Block>) {
         proof { use_type_invariant(state.borrow()); }
         let tracked cap = state.borrow().caps.tracked_borrow(self.index@);
-        block(&self.cell.inner,Tracked(cap.tracked_borrow()))
+        if self.cell.borrow(Tracked(cap.borrow())).is_some() {
+            let tracked permission = cap.installed();
+            self.cell.borrow(Tracked(permission)).as_ref()
+        } else {
+            None
+        }
     }
     fn store<'a>(&'a self, b: Block, state: &mut Tracked<CacheState>) -> &'a Block {
         proof { use_type_invariant(state.borrow()); }
@@ -71,11 +112,15 @@ impl<C:VecViews> Slot for Indexed<C> {
         let tracked mut detached = empty_state(state@@.image);
         proof { vstd::modes::tracked_swap(state.borrow_mut(), &mut detached); }
         let tracked CacheState { inner, mut caps } = detached;
-        let mut cap = Tracked(caps.tracked_remove(i));
-        let ghost input = b;
-        let r = self.cell.get_or_init(|| -> (v:Block) ensures v == input { b }, Ghost(input), &mut cap);
+        let tracked mut permission = match caps.tracked_remove(i) {
+            State::Vacant(p) => p,
+            State::Retained(_) => proof_from_false(),
+        };
+        let _ = self.cell.borrow_mut(Tracked(&mut permission)).insert(b);
+        let tracked permission = tracked_static_ref(permission);
+        let r = self.cell.borrow(Tracked(permission)).as_ref().unwrap();
         proof {
-            caps.tracked_insert(i,cap.get());
+            caps.tracked_insert(i,State::Retained(permission));
             let blocks = inner.blocks.push(*r);
             let next = CacheView { blocks, ..inner };
             assert forall|j:int| 0 <= j < next.owner.len() implies reports(next,j,#[trigger] caps[j]) by {
@@ -90,11 +135,11 @@ impl<C:VecViews> Slot for Indexed<C> {
 }
 
 fn fresh_index<C:VecViews>(i: Ghost<int>) -> (r:(Indexed<C>,Tracked<State>))
-    ensures r.0.address().1 == i@, r.1@ is Some, r.1@.unwrap().token().id() == r.0.address().0,
-        value(r.1@) == None, r.1@.unwrap() is Empty,
+    ensures r.0.address().1 == i@, r.1@.permission().id() == r.0.address().0,
+        *r.1@.permission().value() == None, r.1@ is Vacant,
 {
-    let (cell, cap) = Once::empty();
-    (Indexed { cell, index:i, primitive:PhantomData },cap)
+    let (cell, Tracked(permission)) = PCell::new(None);
+    (Indexed { cell, index:i, primitive:PhantomData },Tracked(State::Vacant(permission)))
 }
 
 
@@ -102,8 +147,10 @@ pub(crate) fn empty<C:VecViews>(Ghost(image): Ghost<Seq<u8>>)
     -> (r: ([Indexed<C>; SLOTS],Tracked<CacheState>))
     ensures owns(r.0@,r.1@@), r.1@@.image == image, r.1@@.blocks.len() == 0,
 {
-    let [(a,Tracked(pa)), (b,Tracked(pb)), (c,Tracked(pc)), (d,Tracked(pd))] =
-        include!(concat!(env!("RUST_ONCE_CELL"), "/fresh_array.inc"));
+    let (a,Tracked(pa)) = fresh_index::<C>(Ghost(0));
+    let (b,Tracked(pb)) = fresh_index::<C>(Ghost(1));
+    let (c,Tracked(pc)) = fresh_index::<C>(Ghost(2));
+    let (d,Tracked(pd)) = fresh_index::<C>(Ghost(3));
     let slots = [a,b,c,d];
     let ghost owner = Seq::new(SLOTS as nat, |i:int| slots@[i].address().0);
     let tracked mut caps = Map::tracked_empty();
@@ -168,16 +215,16 @@ proof fn foreign_cell(tracked fresh:&mut CacheState, tracked live:&CacheState, i
 {
     use_type_invariant(&*fresh);
     use_type_invariant(live);
-    assert(live.caps[j] is Some && live.caps.dom().contains(j));
-    assert(fresh.caps[i] is Some && fresh.caps.dom().contains(i));
+    assert(live.caps[j].permission().id() == live@.owner[j] && live.caps.dom().contains(j));
+    assert(fresh.caps[i].permission().id() == fresh@.owner[i] && fresh.caps.dom().contains(i));
     let ghost original = fresh.caps;
     let tracked mut detached = empty_state(fresh@.image);
     vstd::modes::tracked_swap(fresh,&mut detached);
     let tracked CacheState { inner, mut caps } = detached;
-    let tracked cap = caps.tracked_remove(i).tracked_unwrap();
-    let tracked mut perm = match cap { Cap::Empty(p) => p, Cap::Full(_) => proof_from_false() };
-    perm.is_exclusive(live.caps.tracked_borrow(j).tracked_borrow().permission());
-    caps.tracked_insert(i,Some(Cap::Empty(perm)));
+    let tracked cap = caps.tracked_remove(i);
+    let tracked mut perm = match cap { State::Vacant(p) => p, State::Retained(_) => proof_from_false() };
+    perm.is_exclusive(live.caps.tracked_borrow(j).borrow());
+    caps.tracked_insert(i,State::Vacant(perm));
     assert(caps =~= original);
     *fresh = CacheState { inner, caps };
 }

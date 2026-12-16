@@ -113,10 +113,9 @@ verus! {
     }
 }
 
-// Each get reads the cell identified by (array, index). A successful
-// get_or_init appends exactly its input; the positioned reader cannot reenter
-// this private cache. Both operations borrow from the actual OnceCell.
-// Indexing a retained Vec borrows its storage at the requested byte address.
+// Each slot starts vacant. Reading it preserves state and borrows the installed
+// block. Installing into the next vacant slot moves in the supplied block once.
+// The positioned reader cannot reenter this private cache.
 proof_trait! {
     pub(crate) trait Slot {
         spec {
@@ -160,7 +159,7 @@ impl Slot for std::cell::OnceCell<(u64, Vec<u8>)> {
         Slice::native(&[])
     }
     fn slice(block: &(u64, Vec<u8>), range: Range<usize>) -> Slice<'_> {
-        Slice::native(&block.1[range])
+        Slice::native(&block.1.as_slice()[range])
     }
     fn block(&self) -> Option<&(u64, Vec<u8>)> {
         self.get()

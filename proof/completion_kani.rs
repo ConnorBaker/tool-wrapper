@@ -80,15 +80,19 @@ impl<'a> completion::Completion<Callback<'a>> for &Trace<'_> {
 }
 
 impl completion::ExitIo for &Trace<'_> {
-    fn reset(&mut self, signal: i32) {
+    type Terminated = completion::Returned;
+
+    fn reset(&mut self, signal: i32) -> Result<(), Self::Terminated> {
         self(Event::Reset(signal));
+        Ok(())
     }
-    fn unblock(&mut self, signal: i32) -> bool {
+    fn unblock(&mut self, signal: i32) -> Result<bool, Self::Terminated> {
         self(Event::Unblock(signal));
-        true
+        Ok(true)
     }
-    fn raise(&mut self, signal: i32) {
+    fn raise(&mut self, signal: i32) -> Result<(), Self::Terminated> {
         self(Event::Raise(signal));
+        Ok(())
     }
 }
 

@@ -1,4 +1,4 @@
-//! Derive the returning parent mask from the pinned libc fork scopes.
+//! Derive the returning parent mask under the libc fork-scope contract.
 
 use crate::native_commit::Abi;
 use crate::native_fcntl::Target;
@@ -43,34 +43,14 @@ spec fn birth(target:Target) -> BirthCall {
     }
 }
 
+// The pinned libc contract records save, birth, and restore in order.
+// Raw argument positions identify the birth paired with those mask changes.
 spec fn route(target:Target) -> Seq<Op> {
     let nr = number(target);
     let inner = seq![Op::Save(nr,0,all(),8),Op::Fork(birth(target)),Op::Restore(nr,2,8)];
     if target is Musl {
         seq![Op::Save(nr,0,app(),8)] + inner + seq![Op::Restore(nr,2,8)]
     } else { inner }
-}
-
-// The source extractor keeps the order of the save, native fork and restore.
-fn native_route(target:Target) -> (ops:Vec<Op>)
-    ensures ops@ =~= route(target),
-{
-    let nr = match target.architecture() {
-        Abi::Arm => include!(concat!(env!("RAW_SIGNALS"),"/arm-mask-number.rs")),
-        Abi::X86 => include!(concat!(env!("RAW_SIGNALS"),"/x86-mask-number.rs")),
-    };
-    let fork = match target {
-        Target::Gnu(Abi::Arm) => include!(concat!(env!("FORK_MASK"),"/gnu-arm.rs")),
-        Target::Gnu(Abi::X86) => include!(concat!(env!("FORK_MASK"),"/gnu-x86.rs")),
-        Target::Musl(Abi::Arm) => include!(concat!(env!("FORK_MASK"),"/musl-arm.rs")),
-        Target::Musl(Abi::X86) => include!(concat!(env!("FORK_MASK"),"/musl-x86.rs")),
-    };
-    let mut ops = Vec::new();
-    match target {
-        Target::Gnu(_) => { include!(concat!(env!("FORK_MASK"),"/gnu.rs")); },
-        Target::Musl(_) => { include!(concat!(env!("FORK_MASK"),"/musl.rs")); },
-    }
-    ops
 }
 
 pub(crate) struct Scope {

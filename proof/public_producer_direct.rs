@@ -4,7 +4,9 @@ use super::{Signals, coordinate};
 use crate::completion::{CompletionState as State, Resources};
 use crate::direct::{self, DirectEditCause, DirectEditOutcome, Event, Output, observe};
 use crate::file_identity::{Entry, Version};
-use crate::generated_file::{DirectEditError, GeneratedFile, inner, public_result};
+use crate::generated_file::{
+    Error as DirectEditError, Tracked as GeneratedFile, inner, public_result,
+};
 use crate::inheritance::{HookTarget as _, captured_bindings};
 use crate::native_artifact::Kernel as _;
 use crate::native_artifact::{Artifact, Error as FileError, FileArtifact};
@@ -28,7 +30,7 @@ use crate::producer::{self, GateResult, RunResult};
 use crate::public_publication::DiscardEditor;
 use crate::signals::SignalIo as _;
 use crate::{
-    artifact_admission as admission, generated_file, native_artifact,
+    artifact_admission as admission, native_artifact,
     rewrite::{self, Backing as _},
 };
 use crate::{command_drop, launch, native_child, signals};
@@ -187,7 +189,7 @@ spec fn accepts<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(f:F,q
     &&& forall|arg:&mut Input<'_,K>| arg.ready() && (*arg) is File ==> #[trigger] f.requires((arg,))
     &&& forall|arg:&mut Input<'_,K>,r:Result<(),FileError>|
         arg.ready() && (*arg) is File
-        && #[trigger] f.ensures((arg,),r) ==> q((*arg)->File_0.file,backing::<K>(*final(arg)),r)
+        && #[trigger] f.ensures((arg,),r) ==> q((*arg).file_case().file,backing::<K>(*final(arg)),r)
 }
 
 struct User<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(F,Ghost<Claim<K>>);
@@ -217,7 +219,7 @@ impl<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>> Editor for User<
         let reply = {
             let editor = self.0;
             let file = buffer;
-            include!(concat!(env!("PUBLIC_VALUES"),"/generated_editor.rs"))
+            crate::invoke::one(editor,&mut Artifact::File(FileArtifact { file, size }))
         };
         assert(exists|out:Option<Buffer<K>>| #[trigger] (self.1@)(input,out,reply));
         assert(delivered::<K>(io,self.1@,*file,size,reply));
@@ -315,7 +317,8 @@ fn checked_bytes<K:ByteIo,C:FnOnce(&[u8])->Decision>(
         },
 {
     let verified = Ghost((abi,io.kernel));
-    include!(concat!(env!("PUBLIC_VALUES"),"/generated_checked.rs"))
+    let size = admit_native(io,abi,file,expected)?;
+    Ok(invoke_bytes(&mut io.kernel,file,size,editor,record,verified))
 }
 
 impl<K:ByteIo,C:FnOnce(&[u8])->Decision> DirectEditor<K> for Text<C> {
@@ -323,7 +326,7 @@ impl<K:ByteIo,C:FnOnce(&[u8])->Decision> DirectEditor<K> for Text<C> {
     closed spec fn checked(self,before:&K,after:&K,abi:Abi,file:File,size:u64,reply:EditResult) -> bool {
         match reply {
             Err(e) => exists|cause:admission::Rejection<FileError>| #[trigger] admitted(before,after,abi,file,size,Err(cause))
-                && generated_file::reason(cause) == e,
+                && native_artifact::rejected(cause) == e,
             Ok(r) => exists|w:Mutation<K>| #[trigger] rewritten(before,after,abi,file,size,self.0,w,r),
         }
     }
@@ -332,7 +335,7 @@ impl<K:ByteIo,C:FnOnce(&[u8])->Decision> DirectEditor<K> for Text<C> {
         let mut io = Inspect { kernel:actor, abi, begin:Ghost(0) };
         let mut record = Ghost(None);
         let reply = match checked_bytes(&mut io,abi,file,size,self,&mut record) {
-            Ok(x) => Ok(x), Err(e) => Err(generated_file::admission_error(e)),
+            Ok(x) => Ok(x), Err(e) => Err(native_artifact::admission_error(e)),
         };
         proof {
             if reply is Err && has_slot(current_slots(&actor),file.descriptor) {
@@ -606,10 +609,10 @@ type Run<K,S> = Option<Returned<K,S>>;
 fn gate_native<'a,K,S,P,C,const MUSL:bool>(
     fs:&mut Native<K,C>, command:NativeCommand, signals:&mut Signals<S,MUSL>, process:&mut P,
     target:Target, returned:&mut Ghost<Run<K,Signals<S,MUSL>>>,
-    scratch:super::Scratch, callback:Callback<'a,C>, diagnose:bool,
+    callback:Callback<'a,C>,
 ) -> (r:GateResult<Callback<'a,C>,WaitError,()>)
     where K:NativeIo+StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId<Task=K::Task>, C:DiscardEditor<Io=K>,
-    requires old(fs).active(), old(returned)@ is None, scratch is None, !diagnose,
+    requires old(fs).active(), old(returned)@ is None,
         old(fs).target == target, old(fs).events().len() == 1, old(fs).events()[0] is Lookup,
         old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         crate::native_task::matches_target::<K>(target,MUSL),
@@ -627,8 +630,7 @@ fn gate_native<'a,K,S,P,C,const MUSL:bool>(
     proof { reveal_with_fuel(owner,2); assert(owner(fs.events()) == Ok(None)); }
     let actor = fs.actor.take().unwrap();
     let ghost admitted = actor;
-    let (command,lease) = super::output_gate(command,&scratch,diagnose);
-    let (report,release,actor) = native_parent::run_public(actor,command,lease,signals,process,target);
+    let (report,release,actor) = native_parent::run_public(actor,command,None,signals,process,target);
     let ghost retired = actor;
     let mut resources = Gate { actor:Some(actor), initial:Ghost(retired), state:Ghost(State::Pending) };
     let (path,before,editor) = callback;
@@ -716,7 +718,16 @@ fn produce_native<K,S,P,C,const MUSL:bool>(
         direct::produced(final(fs).events(),*path,command,(),editor,run_report(command,final(returned)@),r),
 {
     proof { old(fs).actor.unwrap().stderr_parent_context(); }
-    include!(concat!(env!("PUBLIC_PRODUCER"),"/native-direct-produce.rs"))
+    let seen = fs.lookup_path(path);
+    proof {
+        fs.actor.unwrap().stderr_parent_context();
+        assert(fs.events() =~= seq![Event::Lookup(*path, seen)]);
+    }
+    let (before, command, editor) = preflight_result(fs, seen, command, editor, preflight)?;
+    let admitted = gate_native(fs, command, signals, process, target, returned, (path, before, editor));
+    let result = direct::edit_admitted(fs, admitted);
+    assert(fs.events().take(1)[0] == fs.events()[0]);
+    result
 }
 
 spec fn run_report<K,S>(command:NativeCommand, run:Run<K,S>) -> Option<(NativeCommand,(),Report)> {
@@ -781,7 +792,10 @@ impl GeneratedFile<Vec<u8>> {
                     _ => false,
                 }
         }),
-    { include!(concat!(env!("PUBLIC_VALUES"),"/generated_new.rs")) }
+    {
+        let sample = io.lookup_path(&path);
+        Self::capture(path,sample)
+    }
 }
 
 type Edit = Result<(),DirectEditError<Vec<u8>,FileError>>;
@@ -801,7 +815,7 @@ impl GeneratedFile<Vec<u8>> {
     fn rewrite_text<K:ByteIo,C:FnOnce(&[u8])->Decision>(self,actor:K,target:Target,rewrite:C) -> (r:Edited<K,Text<C>>)
         requires forall|s:&[u8]| #[trigger] rewrite.requires((s,)),
         ensures generated_result(actor,target,self,Text(rewrite),r),
-    { include!(concat!(env!("PUBLIC_VALUES"),"/generated_rewrite.rs")) }
+    { generated_edit(actor,target,self,Text(rewrite)) }
 }
 
 fn generated_edit<K:NativeIo,C:DirectEditor<K>>(
@@ -942,10 +956,10 @@ fn edit_after_native<K,S,P,C,const MUSL:bool>(
     let mut io = Native::new(actor,target);
     let mut checked = Ghost(None);
     let mut run = Ghost(None);
-    let fs = &mut io;
-    let preflight = &mut checked;
-    let returned = &mut run;
-    let result = include!(concat!(env!("PUBLIC_PRODUCER"),"/native-edit-after.rs"));
+    let result = match produce_native(&mut io, command, signals, process, target, &mut checked, &mut run, &path, editor) {
+        Ok(outcome) => Ok(outcome),
+        Err(cause) => Err(DirectEditError { path, cause }),
+    };
     proof {
         use_type_invariant(&io);
         let after = io.actor.unwrap();
@@ -1015,7 +1029,8 @@ fn edit_output_native<K,S,P,F,const MUSL:bool>(
         promised(&r.1.0,r.1.1@.4.skip(1),User(f,claim),produced_reply(r.0)),
 {
     let edit=User::<K,F>::new(f,claim);
-    let result=include!(concat!(env!("PUBLIC_PRODUCER"),"/native-edit-output.rs"));
+    let path = crate::unix_path::output_path(command.get_cwd(), output);
+    let result = edit_after_native(actor, signals, process, target, command, path, edit);
     proof {
         let (_,run,scope,cut,log)=result.1.1@;
         producer_edit(log,log[0]->Lookup_0,command,edit,run_report(command,run),result.0,(scope,target,1nat),&cut,&result.1.0);

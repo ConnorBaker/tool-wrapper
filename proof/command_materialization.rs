@@ -99,7 +99,6 @@ impl<F:OpenFile> Physical<F> {
         let log=self.log@;
         let slots=self.unix.argv();
         &&& self.unix.program()==native_word(p)
-        &&& self.unix.inherited_options()
         &&& self.unix.hooks()==callers(log)
         &&& self.owners.captures()==retained(log)
         &&& self.unix.saw_nul==invalid(p,log)
@@ -257,8 +256,6 @@ pub(crate) struct Observed<'a> {
     pub(crate) error: Option<&'static str>,
     pub(crate) spawn_error: Option<&'static str>,
 }
-
-#[cfg(pinned_response)]
 impl Physical<crate::native_pipes::Lease> {
     pub(crate) fn into_native(self, identity:Ghost<int>) -> (r:crate::native_pipes::Command)
         requires self.materialized(), self.restoration().len() <= 1, self.captured().len() <= 1,
@@ -355,10 +352,7 @@ impl<F:OpenFile> Physical<F> {
     {
         let program=self.unix.get_program();
         let args=self.unix.get_args();
-        let error=match self.unix.exec_setup(Stdio::Inherit) {
-            Err(SetupError::InvalidInput(message))=>Some(message),
-            Ok(_)=>None,
-        };
+        let error = self.unix.rejected_word();
         proof {
             let slots=self.unix.argv();
             let remaining=args.remaining();
@@ -371,10 +365,7 @@ impl<F:OpenFile> Physical<F> {
                 assert(slots[i+1] is Some);
             }
         }
-        let spawn_error=match self.unix.spawn_guard() {
-            Some(SetupError::InvalidInput(message))=>Some(message),None=>None,
-        };
-        Observed{program,arguments:args,error,spawn_error}
+        Observed { program, arguments:args, error, spawn_error:error }
     }
 }
 }

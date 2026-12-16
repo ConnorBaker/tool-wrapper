@@ -88,15 +88,8 @@ impl PendingOutput {
         self,
         edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
     ) -> PublishReport<()> {
-        let outcome = publication::publish(
-            &mut Filesystem,
-            &self.0.staged,
-            &self.0.destination,
-            self.0.mode,
-            edit,
-        );
-        let cleanup = StagingCleanup::Attempted(close_stage(self.0._directory));
-        PublishReport { outcome, cleanup }
+        let outcome = self.0.publish(&mut Filesystem, edit);
+        publication::remove_attempt(outcome, close_stage(self.0._directory))
     }
 }
 

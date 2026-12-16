@@ -334,10 +334,10 @@ pub(super) open spec fn respected<K:Runtime>(trace:Seq<Receipt>) -> bool {
 }
 
 pub(super) trait ArcDrop: SetFd<Lease,FlagFrame=Seq<u32>> + crate::native_stdio_guard::Bounds {
-    // The current Arc is the first in the initialized suffix. Its actual
-    // prior includes each pending occurrence and any distinct live owners.
-    fn fetch_release<F:OpenFile>(&mut self, files:&[Arc<F>], index:usize, live:&mut Vec<Arc<F>>, amount:usize) -> (prior:usize)
-        requires index < files.len(), amount == 1,
+    // Rust releases the first Arc in the initialized suffix. Its prior
+    // strong count includes pending occurrences and any distinct live owners.
+    fn release_owner<F:OpenFile>(&mut self, files:&[Arc<F>], index:usize, live:&mut Vec<Arc<F>>) -> (prior:usize)
+        requires index < files.len(),
         ensures {
             let owner = files@[index as int];
             &&& prior > 0 && strong(files@.skip(index as int),owner.slot()) <= prior && *final(live) == *old(live)
@@ -348,14 +348,6 @@ pub(super) trait ArcDrop: SetFd<Lease,FlagFrame=Seq<u32>> + crate::native_stdio_
             final(self).table() == old(self).table(), final(self).pid() == old(self).pid(),
             final(self).flag_frame() == old(self).flag_frame(),
             native_commit::unchanged_slots(old(self),final(self)),
-        no_unwind;
-
-    fn acquire_last<F:OpenFile>(&mut self, owner:&Arc<F>, prior:usize)
-        requires prior == 1,
-        ensures final(self).table() == old(self).table(),
-            final(self).pid() == old(self).pid(),
-            final(self).flag_frame() == old(self).flag_frame(),
-            native_commit::unchanged_history(old(self),final(self)),
         no_unwind;
 
     // Linux supplies the actual close reply when the File is dropped.
@@ -416,7 +408,13 @@ fn release_one<K:ArcDrop,F:OpenFile>(io:&mut K,files:&[Arc<F>], index:usize,live
     no_unwind
 {
     let owner=&files[index];
-    include!(concat!(env!("NATIVE_ARC"), "/drop-occurrence.rs"))
+    let prior = io.release_owner(files, index, live);
+    if prior == 1 {
+        let ghost before_close = *io;
+        io.drop_file::<F>(owner);
+        proof { retain(old(io), &before_close, io); }
+    }
+    prior
 }
 
 proof fn summarize<F:OpenFile>(owners:Seq<Arc<F>>,log:Seq<usize>,owner:Arc<F>,prior:usize,
@@ -715,7 +713,8 @@ pub(super) fn release<K:Runtime>(kernel:K, mut command:Command)
     let ghost old_kernel = kernel;
     let mut flags = LinuxFlags::new(kernel);
     let hooks = &mut command.hooks;
-    let trace = include!(concat!(env!("NATIVE_ARC"), "/command-callbacks.rs"));
+    let hook_count = hooks.len();
+    let trace = drop_slice(&mut flags, hooks, hook_count, owner);
     let mut kernel = flags.0;
     let ghost after_callbacks = kernel.table();
     // Declaration order of the three owned stdio fields in the pinned Command.

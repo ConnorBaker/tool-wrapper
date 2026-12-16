@@ -1,7 +1,7 @@
 //! Decode bounded, positioned metadata with the pinned object reader.
 
 use super::table_driver::{self, Identified, Rejection};
-use super::{Artifact, ElfHeaderVersion, elf, malformed_elf, metadata_cache};
+use super::{Artifact, ElfHeaderVersion, elf, malformed_elf, metadata_cache, object_layout};
 use crate::file_bytes::{read_until, within};
 use object::LittleEndian;
 use object::elf::{self as abi, FileHeader64, ProgramHeader64, SectionHeader64};
@@ -127,22 +127,25 @@ macro_rules! field_layout {
     };
 }
 
+macro_rules! identification {
+    ($($name:ident = $value:literal),+) => {
+        $(assert!(abi::$name.0 == $value);)+
+    };
+}
+
 // The positioned-read contracts use these exact widths at any file offset.
 const _: () = {
     assert!(size_of::<Header>() == 64 && align_of::<Header>() == 1);
     assert!(size_of::<SectionHeader64<LittleEndian>>() == 64);
     assert!(align_of::<SectionHeader64<LittleEndian>>() == 1);
     assert!(size_of::<ProgramHeader64<LittleEndian>>() as u64 == table_driver::PROGRAM_HEADER_SIZE);
-    field_layout!(Header,
-        e_ident: 0, e_type: 16, e_machine: 18, e_version: 20, e_phoff: 32, e_shoff: 40,
-        e_ehsize: 52, e_phentsize: 54, e_phnum: 56, e_shentsize: 58, e_shnum: 60, e_shstrndx: 62,
+    object_layout::fields!(
+        field_layout,
+        Header,
+        abi::Ident,
+        SectionHeader64<LittleEndian>
     );
-    field_layout!(abi::Ident,
-        magic: 0, class: 4, data: 5, version: 6, os_abi: 7, abi_version: 8,
-    );
-    field_layout!(SectionHeader64<LittleEndian>,
-        sh_name: 0, sh_type: 4, sh_flags: 8, sh_offset: 24, sh_size: 32, sh_link: 40, sh_info: 44,
-    );
+    object_layout::identification!(identification);
 };
 
 struct Decoded<'a, 'file> {

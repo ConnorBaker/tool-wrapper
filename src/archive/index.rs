@@ -399,8 +399,7 @@ verus! {
     }
 }
 
-// Both native borrows use Range<usize>. The proof uses the pinned Rust
-// implementation of this index operation, including pointer displacement.
+// A checked range borrows from the same allocation at its start offset.
 macro_rules! loan {
     ($bytes:expr,$range:expr) => {{
         #[cfg(not(verus_keep_ghost))]
@@ -409,7 +408,7 @@ macro_rules! loan {
         }
         #[cfg(verus_keep_ghost)]
         {
-            crate::slice::slice_index::<S::Placement>($bytes, $range)?
+            <S::Placement as crate::slice::MemoryViews<'_>>::subslice($bytes, $range)
         }
     }};
 }

@@ -881,6 +881,16 @@ fn failed_response_prefix_suppresses_source_display() {
     }
 }
 
+#[test]
+fn empty_absolute_spelling_retains_the_native_resolution_failure() {
+    let mut grammar = LoadGrammar(&Gnu);
+    let error = load::Grammar::absolute(&mut grammar, b"").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.raw_os_error().is_none());
+    assert!(error.get_ref().is_none());
+    assert_eq!(error.to_string(), "cannot make an empty path absolute");
+}
+
 struct FieldSyntax<F>(F);
 
 impl<F: Fn(&[u8], usize) -> io::Result<Option<IncludeField>>> Syntax for FieldSyntax<F> {

@@ -1,8 +1,8 @@
 //! Linux adapters for launch, job control, and signal termination.
 
 use super::{
-    RunReport, UnrestoredStop, child, completion, group, launch, reap, signals, stdio, supervision,
-    wake,
+    RunReport, UnrestoredStop, child, completion, forwarding, group, launch, reap, signals, stdio,
+    supervision, waiting, wake,
 };
 use libc::SIGCHLD;
 use rustix::io::retry_on_intr;
@@ -13,7 +13,7 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
 use std::process::Command;
-use supervision::{Delivery, WatchedSignals};
+use supervision::Delivery;
 
 #[cfg(kani)]
 #[path = "../../proof/producer_runner.rs"]
@@ -30,12 +30,18 @@ pub(super) fn supervise(command: &mut Command, lease: Option<&File>) -> RunRepor
     )
 }
 
-const WATCHED: WatchedSignals = WatchedSignals {
-    child: libc::SIGCHLD,
-    cont: libc::SIGCONT,
-    stop: [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU],
-    interrupt_quit: [libc::SIGINT, libc::SIGQUIT],
-    ordinary: [libc::SIGHUP, libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2],
+const _: () = {
+    let watch = wake::WATCHED;
+    assert!(watch.child == libc::SIGCHLD && watch.cont == libc::SIGCONT);
+    assert!(
+        watch.stop[0] == libc::SIGTSTP
+            && watch.stop[1] == libc::SIGTTIN
+            && watch.stop[2] == libc::SIGTTOU
+    );
+    assert!(watch.interrupt_quit[0] == libc::SIGINT && watch.interrupt_quit[1] == libc::SIGQUIT);
+    assert!(watch.ordinary[0] == libc::SIGHUP && watch.ordinary[1] == libc::SIGTERM);
+    assert!(watch.ordinary[2] == libc::SIGUSR1 && watch.ordinary[3] == libc::SIGUSR2);
+    assert!(wake::INTERRUPTED == libc::EINTR);
 };
 
 pub(super) fn watched_signals() -> libc::sigset_t {
@@ -43,7 +49,7 @@ pub(super) fn watched_signals() -> libc::sigset_t {
     unsafe {
         let mut watched = std::mem::zeroed();
         libc::sigemptyset(&raw mut watched);
-        for number in WATCHED.members() {
+        for number in wake::WATCHED.members() {
             libc::sigaddset(&raw mut watched, number);
         }
         watched
@@ -71,7 +77,7 @@ impl launch::Parent for LinuxLaunch {
     }
 
     fn configure(&mut self, command: &mut Command, group: group::Group) {
-        command.process_group(group.argument());
+        group::configure(command, group);
     }
 
     fn attach_lease(&mut self, command: &mut Command, file: &File) -> io::Result<()> {
@@ -236,7 +242,7 @@ fn check_errno(result: libc::c_int) -> Result<(), i32> {
 impl group::Terminal for LinuxLaunch {
     type Handle = File;
 
-    fn open_tty(&self) -> Option<File> {
+    fn open_tty(&mut self) -> Option<File> {
         OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOCTTY)
@@ -244,22 +250,32 @@ impl group::Terminal for LinuxLaunch {
             .ok()
     }
 
-    fn process_group(&self) -> i32 {
+    fn process_group(&mut self) -> i32 {
         // SAFETY: getpgrp has no arguments. Preserve zero when the inherited
         // process group is outside this PID namespace.
         unsafe { libc::getpgrp() }
     }
 
-    fn foreground_group(&self, tty: File) -> Option<i32> {
+    fn foreground_group(&mut self, tty: File) -> Option<i32> {
         tcgetpgrp(tty).ok().map(Pid::as_raw_pid)
     }
 
-    fn terminal_stream(&self, stream: group::Stream) -> bool {
+    fn release_tty(&mut self, tty: File) {
+        drop(tty);
+    }
+
+    fn terminal_stream(&mut self, stream: group::Stream) -> bool {
         match stream {
             group::Stream::Stderr => tcgetpgrp(io::stderr()).is_ok(),
             group::Stream::Stdin => tcgetpgrp(io::stdin()).is_ok(),
             group::Stream::Stdout => tcgetpgrp(io::stdout()).is_ok(),
         }
+    }
+}
+
+impl group::GroupRequest for Command {
+    fn request_group(&mut self, pgid: i32) {
+        self.process_group(pgid);
     }
 }
 
@@ -282,6 +298,40 @@ impl child::WaitError for io::Error {
 fn owned_wait(pid: Pid, flags: WaitOptions) -> rustix::io::Result<Option<(i32, i32)>> {
     waitpid(Some(pid), flags)
         .map(|pair| pair.map(|(actual, status)| (actual.as_raw_pid(), status.as_raw())))
+}
+
+struct LinuxWait;
+
+impl waiting::BlockingWait for LinuxWait {
+    type Error = io::Error;
+    type Pid = Pid;
+
+    fn raw(child: Pid) -> i32 {
+        child.as_raw_pid()
+    }
+
+    fn blocking(&mut self, child: Pid) -> io::Result<Option<(i32, i32)>> {
+        retry_on_intr(|| owned_wait(child, WaitOptions::empty())).map_err(io::Error::from)
+    }
+}
+
+struct LinuxKill;
+
+impl forwarding::Sender for LinuxKill {
+    type Pid = Pid;
+    type Signal = Signal;
+
+    fn raw_pid(child: Pid) -> i32 {
+        child.as_raw_pid()
+    }
+
+    fn process(&mut self, child: Pid, signal: Signal) {
+        let _ = kill_process(child, signal);
+    }
+
+    fn group(&mut self, child: Pid, signal: Signal) {
+        let _ = kill_process_group(child, signal);
+    }
 }
 
 impl supervision::DirectChild for LinuxChild {
@@ -312,13 +362,12 @@ impl supervision::DirectChild for LinuxChild {
     }
 
     fn forward(&mut self, target: supervision::Target, delivery: Delivery<Signal>) {
-        let pid = Pid::from_child(&self.handle);
-        let _ = match target {
-            supervision::Target::Process => kill_process(pid, delivery.signal),
-            // kill(-1, ...) broadcasts to eligible processes.
-            supervision::Target::Group if pid == Pid::INIT => return,
-            supervision::Target::Group => kill_process_group(pid, delivery.signal),
-        };
+        forwarding::send(
+            &mut LinuxKill,
+            Pid::from_child(&self.handle),
+            target,
+            delivery.signal,
+        );
     }
 
     fn lost_child(error: &io::Error) -> bool {
@@ -340,15 +389,7 @@ impl supervision::DirectChild for LinuxChild {
     }
 
     fn reap(&mut self) -> io::Result<child::WaitStatus> {
-        let pid = Pid::from_child(&self.handle);
-        loop {
-            let observed = retry_on_intr(|| owned_wait(pid, WaitOptions::empty()));
-            if let Some(status) =
-                reap::terminal(pid.as_raw_pid(), observed.map_err(io::Error::from))?
-            {
-                return Ok(status);
-            }
-        }
+        waiting::reap(&mut LinuxWait, Pid::from_child(&self.handle))
     }
 }
 
@@ -358,36 +399,29 @@ pub(super) fn receive_signal(
     let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
     // SAFETY: watched is a valid signal set and info is writable.
     let number = unsafe { libc::sigwaitinfo(watched, info.as_mut_ptr()) };
-    match check_errno(number) {
-        Err(libc::EINTR) => return Ok(wake::Notice::Retry),
-        Err(error) => return Err(io::Error::from_raw_os_error(error)),
-        Ok(()) => (),
-    }
-    let Some(signal) = Signal::from_named_raw(number) else {
-        return Ok(wake::Notice::Retry);
-    };
-    // SAFETY: A successful sigwaitinfo initialized the receipt.
-    let from_kernel = unsafe { info.assume_init_ref().si_code } == libc::SI_KERNEL;
-    Ok(WATCHED.classify(number, signal, from_kernel))
+    let sample = check_errno(number).map(|()| {
+        Signal::from_named_raw(number).map(|signal| {
+            // SAFETY: A successful sigwaitinfo initialized the receipt.
+            let from_kernel = unsafe { info.assume_init_ref().si_code } == libc::SI_KERNEL;
+            (number, signal, from_kernel)
+        })
+    });
+    wake::received(sample).map_err(io::Error::from_raw_os_error)
 }
 
 pub(super) fn suspend_linux(
     signal: i32,
     unrestored_stop: &mut Option<UnrestoredStop<io::Error>>,
 ) -> io::Result<()> {
-    signals::suspend(&mut LinuxStop::new(signal)).map_err(|failure| {
-        let errno = match failure {
-            signals::StopFailure::Operation(e) => e,
-            signals::StopFailure::Disposition { earlier, restore } => {
-                *unrestored_stop = Some(UnrestoredStop {
-                    signal,
-                    error: io::Error::from_raw_os_error(restore),
-                });
-                earlier.unwrap_or(restore)
-            }
-        };
-        io::Error::from_raw_os_error(errno)
-    })
+    let (result, failed) =
+        signals::report_stop(signals::suspend(&mut LinuxStop::new(signal)), signal);
+    if let Some(UnrestoredStop { signal, error }) = failed {
+        *unrestored_stop = Some(UnrestoredStop {
+            signal,
+            error: io::Error::from_raw_os_error(error),
+        });
+    }
+    result.map_err(io::Error::from_raw_os_error)
 }
 
 #[cfg(not(kani))]
@@ -486,27 +520,31 @@ impl signals::StopIo for LinuxStop {
 pub(super) struct LinuxExit;
 
 impl completion::ExitIo for LinuxExit {
-    fn reset(&mut self, signal: i32) {
+    type Terminated = completion::Returned;
+
+    fn reset(&mut self, signal: i32) -> Result<(), Self::Terminated> {
         // SAFETY: The wait decoder supplies the terminating signal number.
         unsafe { libc::signal(signal, libc::SIG_DFL) };
+        Ok(())
     }
 
-    fn unblock(&mut self, signal: i32) -> bool {
+    fn unblock(&mut self, signal: i32) -> Result<bool, Self::Terminated> {
         // SAFETY: The singleton mask is initialized before it is used.
         unsafe {
             let mut only = std::mem::zeroed();
             libc::sigemptyset(&raw mut only);
             if libc::sigaddset(&raw mut only, signal) != 0 {
-                return false;
+                return Ok(false);
             }
             libc::sigprocmask(libc::SIG_UNBLOCK, &raw const only, std::ptr::null_mut());
         }
-        true
+        Ok(true)
     }
 
-    fn raise(&mut self, signal: i32) {
+    fn raise(&mut self, signal: i32) -> Result<(), Self::Terminated> {
         // SAFETY: The singleton mask admitted this signal number.
         unsafe { libc::raise(signal) };
+        Ok(())
     }
 }
 

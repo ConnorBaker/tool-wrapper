@@ -235,10 +235,12 @@ def failed_exec(shim, directory):
 
 def launcher_entry(probe, directory):
     # Exercise the same public entry with a caller-provided argv[0].
-    def run(*args):
+    def run(*args, close_stdin=False):
         return subprocess.run(
             ["launcher-fixture", "--private", *args], executable=probe,
             stderr=subprocess.PIPE, timeout=TIMEOUT,
+            stdin=subprocess.DEVNULL,
+            preexec_fn=(lambda: os.close(0)) if close_stdin else None,
         )
 
     bad_path = run("relative")
@@ -248,6 +250,8 @@ def launcher_entry(probe, directory):
     assert (failure.returncode, failure.stderr) == (1, b"my-tool wrapper: error: injected adapter error\n"), failure
     returned = run(public_path, bytes([0xff]))
     assert (returned.returncode, returned.stderr) == (255, b""), returned
+    captured = run(public_path, "capture", close_stdin=True)
+    assert (captured.returncode, captured.stderr) == (1, b""), captured
 
 
 def child_exit_wakeup():
@@ -338,10 +342,10 @@ def process_and_file_contracts(probe, directory):
     )
 
 
-def main(shim, shell, passthrough, probe):
+def main(shim, shell, passthrough, probe, launcher):
     with tempfile.TemporaryDirectory(prefix="supervision-") as directory:
         root = Path(directory)
-        launcher_entry(probe, root)
+        launcher_entry(launcher, root)
         failed_exec(passthrough, root)
         process_and_file_contracts(probe, root)
         script = shlex.join([sys.executable, __file__, "--vendor"])

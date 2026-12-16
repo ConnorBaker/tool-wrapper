@@ -681,6 +681,46 @@ pub(super) enum StopFailure<E> {
     Disposition { earlier: Option<E>, restore: E },
 }
 
+verus! {
+    pub(super) open spec fn stop_outcome(driver: Result<(), StopFailure<i32>>) -> Result<(), i32> {
+        match driver {
+            Ok(()) => Ok(()),
+            Err(StopFailure::Operation(error)) => Err(error),
+            Err(StopFailure::Disposition { earlier, restore }) =>
+                Err(match earlier { Some(error) => error, None => restore }),
+        }
+    }
+
+    pub(super) open spec fn stop_unrestored(
+        driver: Result<(), StopFailure<i32>>, signal: i32,
+    ) -> Option<UnrestoredStop<i32>> {
+        match driver {
+            Err(StopFailure::Disposition { restore, .. }) => Some(UnrestoredStop { signal, error: restore }),
+            _ => None,
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (stop_outcome(driver), stop_unrestored(driver,signal)),
+))]
+pub(super) fn report_stop(
+    driver: Result<(), StopFailure<i32>>,
+    signal: i32,
+) -> (Result<(), i32>, Option<UnrestoredStop<i32>>) {
+    match driver {
+        Ok(()) => (Ok(()), None),
+        Err(StopFailure::Operation(error)) => (Err(error), None),
+        Err(StopFailure::Disposition { earlier, restore }) => (
+            Err(earlier.unwrap_or(restore)),
+            Some(UnrestoredStop {
+                signal,
+                error: restore,
+            }),
+        ),
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(stop_report), open))]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures result == stop_report(operation, restored),

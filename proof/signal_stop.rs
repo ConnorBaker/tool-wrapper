@@ -1,5 +1,6 @@
 //! Check the returning native stop path over one Linux ABI call sequence.
 use super::linux::suspend_linux;
+use super::signals::UnrestoredStop;
 
 unsafe extern "C" {
     fn stop_script(
@@ -8,6 +9,8 @@ unsafe extern "C" {
         witness: usize,
         handlers: u8,
         signal: i32,
+        process_id: i32,
+        thread_id: i32,
     ) -> usize;
     fn setup_calls() -> u32;
 }
@@ -46,6 +49,9 @@ pub fn check() {
     };
     let witness: usize = kani::any();
     kani::assume(witness < size_of::<libc::sigset_t>());
+    let process_id: i32 = kani::any();
+    let thread_id: i32 = kani::any();
+    kani::assume(process_id > 0 && thread_id > 0);
     // SAFETY: The linked script uses its seven outcomes and one valid byte
     // position only within this proof.
     let size = unsafe {
@@ -55,10 +61,20 @@ pub fn check() {
             witness,
             kani::any(),
             signal,
+            process_id,
+            thread_id,
         )
     };
     assert_eq!(size, size_of::<libc::sigaction>());
-    let mut unrestored = None;
+    let prior: Option<(i32, u16)> = kani::any();
+    kani::assume(prior.is_none_or(|(number, error)| {
+        matches!(number, libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU)
+            && (1..=4095).contains(&error)
+    }));
+    let mut unrestored = prior.map(|(signal, error)| UnrestoredStop {
+        signal,
+        error: std::io::Error::from_raw_os_error(i32::from(error)),
+    });
     let result = suspend_linux(signal, &mut unrestored);
     let primary = [
         install,
@@ -82,7 +98,11 @@ pub fn check() {
     );
     assert_eq!(
         unrestored.map(|failure| (failure.signal, failure.error.raw_os_error().unwrap())),
-        (install == 0 && restore != 0).then_some((signal, i32::from(restore)))
+        if install == 0 && restore != 0 {
+            Some((signal, i32::from(restore)))
+        } else {
+            prior.map(|(number, error)| (number, i32::from(error)))
+        }
     );
 
     kani::cover!(

@@ -1,31 +1,21 @@
 //! Public observations of a response error, including a failed formatter.
 use crate::inputs::RewriteError;
-use crate::issue::GrammarError;
+use crate::issue::{GrammarError, INDEX_PREFIX, PATH_PREFIX, PATH_SUFFIX, Reason};
 use crate::load::{FileError, LoadError};
 use crate::quoted_path::{self as quote, observed};
 use crate::read_budget::ReadError;
 use crate::staged::{StageError, StoreError};
 use vstd::prelude::*;
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 broadcast use vstd::seq_lib::group_seq_properties;
-
-// Unix OsStr and Path views preserve the borrowed bytes. Upcasting to
-// dyn Error preserves the borrowed cause.
-fn borrowed<T:?Sized>(v:&T) -> (r:&T) ensures r==v, { v }
 
 // Keep all undeclared standard kinds distinct through the opaque K.
 pub(crate) enum Category<K> {
     Other, InvalidData, InvalidInput, FileTooLarge, WriteZero, OutOfMemory, Interrupted, Remaining(K),
 }
 pub(crate) type Diagnostic<E> = crate::issue::Cause<E,E,E,E>;
-
-// The packed branch must round-trip any u32 discriminant. NonNull
-// preserves the address and from_prim recognizes the original kind.
-#[verifier::inline]
-pub(crate) open spec fn simple_round_trip(kind:u32)->bool {
-    include!(concat!(env!("RUST_RESPONSE_STREAM"),"/simple_bits.rs"))
-}
 
 // The direct get_ref observer stops at the outer payload. StringError
 // records the literal bytes copied by String::from.
@@ -41,34 +31,23 @@ pub(crate) open spec fn string_bytes<E>(p:Payload<E>) -> Option<Seq<u8>> {
 pub(crate) open spec fn observations<E,K>(data:Data<E,K>)->(Option<i32>,Option<Payload<E>>,Category<K>,Option<Seq<u8>>) {
     match data {
         Data::Other(code,k) => (code,None,k,None),
-        Data::SimpleMessage(msg) => include!(concat!(env!("RUST_RESPONSE_STREAM"),"/simplemessage.rs")),
-        Data::Simple(kind) => include!(concat!(env!("RUST_RESPONSE_STREAM"),"/simple.rs")),
-        Data::Custom(custom) => include!(concat!(env!("RUST_RESPONSE_STREAM"),"/custom.rs")),
+        Data::SimpleMessage((kind, msg)) => (None,None,kind,Some(msg)),
+        Data::Simple(kind) => (None,None,kind,None),
+        Data::Custom((kind, payload)) => (None,Some(payload),kind,string_bytes(payload)),
     }
 }
 
-pub(crate) open spec fn pointer_round_trip(p:u64,boxed:bool)->bool {
-    include!(concat!(env!("RUST_RESPONSE_STREAM"),"/pointer_bits.rs"))
-}
-
-// On return, ownership transfers and static references preserve live
-// aligned objects, provenance and dynamic type. The selected arm requires
-// the packed address and tag proof for every permitted pointer.
+// The std::io::Error boundary exposes the category, original OS code,
+// typed custom payload or literal message. Its private layout is irrelevant
+// to these observations.
 pub(crate) trait NativeError: Sized {
     type Rest;
     spec fn data(&self)->Data<Self,Self::Rest>;
-    spec fn discriminant(kind:Category<Self::Rest>) -> u32;
-    spec fn simple(kind:Category<Self::Rest>) -> Self;
-    fn pack_simple(kind:Category<Self::Rest>) -> (e:Self)
-        requires simple_round_trip(Self::discriminant(kind)),
-        ensures e==Self::simple(kind), e.data()==Data::Simple(kind);
 
     fn new_simple_message(msg:Ghost<(Category<Self::Rest>,Seq<u8>)>) -> (e:Self)
-        requires forall|p:u64| #[trigger] pointer_round_trip(p,false),
         ensures e.data()==Data::SimpleMessage(msg@);
 
     fn new_custom(custom:(Category<Self::Rest>,Payload<Self>)) -> (e:Self)
-        requires forall|p:u64| #[trigger] pointer_round_trip(p,true),
         ensures e.data()==Data::Custom(custom);
 
     fn read_code(&self) -> (code:Option<i32>) ensures code==observations(self.data()).0;
@@ -86,11 +65,6 @@ pub(crate) trait IoDiagnostic: NativeError {
     // get_ref().is_some() unknown. An OS code identifies the Os arm.
     spec fn message(&self) -> Option<Seq<u8>>;
     spec fn has_ref(&self) -> Option<bool>;
-    fn new_simple(kind:Category<Self::Rest>) -> (e:Self)
-        requires simple_round_trip(Self::discriminant(kind)),
-        ensures e==Self::simple(kind), e.category()==kind, e.raw_errno() is None,
-            e.has_ref()==Some(false), e.message() is None,
-            e.payload() is None, e.read_payload() is None;
     fn new(k:Category<Self::Rest>,error:Diagnostic<Self>) -> (r:Self)
         ensures r.category()==k, r.payload()==Some(error), r.read_payload() is None, r.raw_errno() is None;
     fn new_read(k:Category<Self::Rest>,error:ReadError<Self>) -> (r:Self)
@@ -101,9 +75,8 @@ impl<E:NativeError> IoDiagnostic for E {
     open spec fn has_ref(&self) -> Option<bool> {
         if self.data() matches Data::Other(None,_) { None } else { Some(observations(self.data()).1 is Some) }
     }
-    fn new_simple(kind:Category<Self::Rest>) -> Self { Self::pack_simple(kind) }
-    fn new(k:Category<Self::Rest>,error:Diagnostic<Self>) -> Self { boxed(k,Payload::Response(error)) }
-    fn new_read(k:Category<Self::Rest>,error:ReadError<Self>) -> Self { boxed(k,Payload::Read(error)) }
+    fn new(k:Category<Self::Rest>,error:Diagnostic<Self>) -> Self { Self::new_custom((k,Payload::Response(error))) }
+    fn new_read(k:Category<Self::Rest>,error:ReadError<Self>) -> Self { Self::new_custom((k,Payload::Read(error))) }
     fn raw_os_error(&self)->Option<i32> { self.read_code() }
     fn kind(&self)->Category<Self::Rest> { self.read_kind() }
     open spec fn raw_errno(&self) -> Option<i32> { observations(self.data()).0 }
@@ -113,21 +86,6 @@ impl<E:NativeError> IoDiagnostic for E {
     }
     open spec fn read_payload(&self) -> Option<ReadError<Self>> {
         if let Some(Payload::Read(d))=observations(self.data()).1 { Some(d) } else { None }
-    }
-}
-
-fn boxed<E:NativeError>(kind:Category<E::Rest>,error:Payload<E>) -> (r:E)
-    ensures r.data()==Data::Custom((kind,error)),
-{
-    proof { pointer_tags(true); }
-    include!(concat!(env!("RUST_RESPONSE_STREAM"),"/new_custom.rs"))
-}
-
-proof fn pointer_tags(boxed:bool)
-    ensures forall|p:u64| #[trigger] pointer_round_trip(p,boxed),
-{
-    assert forall|p:u64| #[trigger] pointer_round_trip(p,boxed) by {
-        assert(pointer_round_trip(p,boxed)) by (bit_vector);
     }
 }
 
@@ -144,11 +102,10 @@ pub(crate) trait Literal: IoDiagnostic {
 }
 impl<E:NativeError> Literal for E {
     fn from_static(kind:Category<Self::Rest>,text:&'static [u8]) -> Self {
-        boxed(kind,include!(concat!(env!("RUST_RESPONSE_STREAM"),"/string.rs")))
+        Self::new_custom((kind,Payload::StringError(text)))
     }
     fn constant(msg:Ghost<(Category<Self::Rest>,Seq<u8>)>) -> Self {
-        proof { pointer_tags(false); }
-        include!(concat!(env!("RUST_RESPONSE_STREAM"),"/constant.rs"))
+        Self::new_simple_message(msg)
     }
 }
 
@@ -171,20 +128,27 @@ impl<E> Diagnostic<E> {
 
     pub(crate) fn path(&self) -> (p:Option<&[u8]>)
         ensures self.filename()==match p { Some(path)=>Some(path@), None=>None },
-    { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-path.rs")) }
+    { self.path_bytes() }
 
     pub(crate) fn source(&self) -> (e:Option<&E>)
         ensures e==self.original(),
-    { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-source.rs")) }
+    { self.io_error() }
 
     pub(crate) fn kind(&self) -> (k:Category<E::Rest>) where E:IoDiagnostic,
         ensures k==self.classification(),
-    { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-kind.rs")) }
+    {
+        match self.reason() {
+            Reason::Read(read) => read.kind(),
+            Reason::Io(error) => error.kind(),
+            Reason::Message(_) if self.is_structural_limit() => Category::Other,
+            _ => Category::InvalidData,
+        }
+    }
 
     pub(crate) fn into_io_error(self) -> (r:E) where E:IoDiagnostic,
         ensures r.category()==self.classification(), r.raw_errno() is None,
             r.payload()==Some(self), r.read_payload() is None,
-    { include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-into_io_error.rs")) }
+    { E::new(self.kind(), self) }
 }
 
 type Bytes = Seq<u8>;
@@ -227,22 +191,16 @@ impl<E> Diagnostic<E> {
     spec fn header<U:quote::Unicode>(&self) -> Bytes {
         match self.filename() {
             None => Seq::empty(),
-            Some(path) => b"response file "@ + quote::spelling::<U>(path) + b": "@,
+            Some(path) => PATH_PREFIX.spec_bytes() + quote::spelling::<U>(path) + PATH_SUFFIX.spec_bytes(),
         }
     }
 
-    spec fn reason<U:quote::Unicode,W:Formatter<E,U>>(&self) -> Bytes {
-        match *self {
-            Self::Grammar((_, GrammarError::Nul)) => b"replacement argument contains a NUL byte"@,
-            Self::Grammar((_, GrammarError::Depth)) => b"options files are nested too deeply"@,
-            Self::Grammar((_, GrammarError::InvalidGroup)) => b"invalid response-file argument group"@,
-            Self::Grammar((_, GrammarError::InvalidSpan)) => b"invalid response-file field span"@,
-            Self::Grammar((_, GrammarError::InvalidPath | GrammarError::InvalidRebase)) =>
-                b"cannot preserve the path of a response file"@,
-            Self::Stage(FileError {source:StageError::Word(i),..}) =>
-                b"cannot represent the rewritten argument at index "@ + W::decimal(i),
-            Self::Load(FileError {source:LoadError::Read(read),..}) => read.reason(),
-            _ => Seq::empty(),
+    spec fn rendered_reason<U:quote::Unicode,W:Formatter<E,U>>(&self) -> Bytes {
+        match self.reported_reason() {
+            Reason::Message(text) => text.spec_bytes(),
+            Reason::Index(i) => INDEX_PREFIX.spec_bytes() + W::decimal(i),
+            Reason::Read(read) => read.reason(),
+            Reason::Io(_) => Seq::empty(),
         }
     }
 
@@ -258,13 +216,21 @@ impl<E> Diagnostic<E> {
                 (Some(e),Some((source,at,reply))) => source==*e && at==start+title
                     && at.is_prefix_of(end) && reply==r && failed==r.err(),
                 (Some(_),None) => self.filename() is Some && r is Err && observed(start,end,failed,title,r),
-                (None,None) => observed(start,end,failed,title+self.reason::<U,W>(),r),
+                (None,None) => observed(start,end,failed,title+self.rendered_reason::<U,W>(),r),
                 _ => false,
             }
         }),
     {
         broadcast use append;
-        include!(concat!(env!("RUST_RESPONSE_WALKER"),"/issue-fmt.rs"))
+        if let Some(path) = self.path() {
+            header(f, codec, PATH_PREFIX.as_bytes(), path, PATH_SUFFIX.as_bytes())?;
+        }
+        match self.reason() {
+            Reason::Message(text) => f.bytes(text.as_bytes()),
+            Reason::Index(i) => { f.bytes(INDEX_PREFIX.as_bytes())?; f.index(i) },
+            Reason::Read(read) => read.fmt::<U,W>(f,call),
+            Reason::Io(error) => f.error(error, call),
+        }
     }
 }
 
@@ -281,7 +247,7 @@ impl<E> ReadError<E> {
 
     pub(crate) fn source(&self) -> (r:Option<&E>)
         ensures r==self.original(),
-    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/read-source.rs")) }
+    { self.io_error() }
 
     pub(crate) fn fmt<U:quote::Unicode,W:Formatter<E,U>>(
         &self,f:&mut W,call:&mut Ghost<Call<E,W::Error>>,
@@ -293,7 +259,13 @@ impl<E> ReadError<E> {
             None => final(call)@ is None && observed(
                 old(f).accepted(),final(f).accepted(),final(f).failure(),self.reason(),r),
         },
-    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/read-fmt.rs")) }
+    { match self {
+            Self::Io(_,e) => f.error(e,call),
+            Self::PathNotRegular => f.bytes(b"input path is not a regular file"),
+            Self::OpenedNotRegular => f.bytes(b"opened input is not a regular file"),
+            Self::TooLarge {..} => f.bytes(b"input exceeds the inspection size limit"),
+            Self::LengthMismatch {..} => f.bytes(b"input length differs from its contents"),
+        } }
 
     pub(crate) open spec fn classification(&self) -> Category<E::Rest> where E:IoDiagnostic {
         if let Some(e)=self.original() { e.category() }
@@ -304,7 +276,12 @@ impl<E> ReadError<E> {
 
     pub(crate) fn kind(&self) -> (k:Category<E::Rest>) where E:IoDiagnostic,
         ensures k==self.classification(),
-    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/read-kind.rs")) }
+    { match self {
+            Self::Io(_,e) => e.kind(),
+            Self::TooLarge {..} => Category::FileTooLarge,
+            Self::LengthMismatch {..} => Category::InvalidData,
+            _ => Category::Other,
+        } }
 
     pub(crate) fn into_io_error(self) -> (r:E) where E:IoDiagnostic,
         ensures r.category()==self.classification(),
@@ -312,26 +289,29 @@ impl<E> ReadError<E> {
                 Self::Io(_,e) => r==e,
                 _ => r.read_payload()==Some(self) && r.payload() is None && r.raw_errno() is None,
             },
-    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/read-into_io_error.rs")) }
+    { match self {
+            Self::Io(_,e) => e,
+            reason => E::new_read(reason.kind(),reason),
+        } }
 }
 
 impl<E> StoreError<E> {
     fn source(&self) -> (e:Option<&E>)
         ensures e==Some(&self.source),
-    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/store-source.rs")) }
+    { Some(&self.source) }
 
     fn fmt<U:quote::Unicode,W:Formatter<E,U>>(&self, f:&mut W, call:&mut Ghost<Call<E,W::Error>>)
         -> (r:Result<(),W::Error>)
         requires old(f).failure() is None, old(call)@ is None,
         ensures final(call)@==Some((self.source,old(f).accepted(),r))
             && old(f).accepted().is_prefix_of(final(f).accepted()) && final(f).failure()==r.err(),
-    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/store-fmt.rs")) }
+    { f.error(&self.source,call) }
 }
 
 impl<E> RewriteError<E> {
     fn source(&self) -> (e:Option<&E>)
         ensures e==self.original(),
-    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/rewrite-source.rs")) }
+    { self.io_error() }
 
     fn into_io_error(self) -> (r:E) where E:IoDiagnostic,
         ensures match self.original() {
@@ -340,7 +320,10 @@ impl<E> RewriteError<E> {
                 && r.category()==read.classification() && r.raw_errno() is None
                 && r.read_payload()==Some(read) && r.payload() is None,
         },
-    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/rewrite-into_io_error.rs")) }
+    { match self {
+            Self::Read(read) => read.into_io_error(),
+            Self::Edit(e) | Self::Store(StoreError {source:e,..}) => e,
+        } }
 
     fn fmt<U:quote::Unicode,W:Formatter<E,U>>(&self, f:&mut W, call:&mut Ghost<Call<E,W::Error>>)
         -> (r:Result<(),W::Error>)
@@ -351,6 +334,9 @@ impl<E> RewriteError<E> {
             None => final(call)@ is None && (self matches Self::Read(read)
                 && observed(old(f).accepted(),final(f).accepted(),final(f).failure(),read.reason(),r)),
         },
-    { include!(concat!(env!("RUST_RESPONSE_STAGE"),"/rewrite-fmt.rs")) }
+    { match self {
+            Self::Read(read) => read.fmt::<U,W>(f,call),
+            Self::Edit(e) | Self::Store(StoreError {source:e,..}) => f.error(e,call),
+        } }
 }
 }

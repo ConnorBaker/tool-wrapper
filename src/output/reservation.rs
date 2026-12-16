@@ -1,8 +1,10 @@
 //! Preflight a destination, then retain the private directory that will hold its staged basename.
 
+#[cfg(verus_keep_ghost)]
+use super::publication::StagingCleanup;
 use super::publication::{
     self, Lookup, PublicationError, PublicationOperation::*, PublicationPath, PublicationReport,
-    PublishOutcome, RenameMode, StagingCleanup, UnpublishedCause,
+    PublishOutcome, RenameMode, UnpublishedCause,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::process::{completion, producer};
@@ -22,6 +24,23 @@ pub(super) struct Reserved<P, D> {
     pub staged: P,
     pub mode: RenameMode,
     pub _directory: D,
+}
+
+impl<P: PublicationPath, D> Reserved<P, D> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires old(fs).active(), old(fs).events().len() == 0,
+        ensures publication::finished(final(fs).events(),self.staged,self.destination,self.mode,editor,r),
+            publication::commit_operands(final(fs).events(),self.staged,self.destination,self.mode),
+            publication::owner_operands(final(fs).events()),
+            final(fs).retired(), final(fs).scope() == old(fs).scope(),
+    ))]
+    pub(super) fn publish<H, C, E, I: publication::Publication<P, H, C, E>>(
+        &self,
+        fs: &mut I,
+        editor: C,
+    ) -> Result<(), PublicationError<E>> {
+        publication::publish(fs, &self.staged, &self.destination, self.mode, editor)
+    }
 }
 
 proof_trait! {
@@ -143,20 +162,34 @@ proof_trait! {
         spec {
             spec fn events(&self) -> Seq<Event<Self::Path,Self::Directory,Self::Error>>;
             spec fn owned(directory: Self::Directory) -> Seq<u8>;
+            spec fn recorded(&self) -> bool;
+            type Origin;
+            spec fn origin(&self) -> Self::Origin;
         }
         type Path: PublicationPath;
         type Directory;
         type Error;
 
         fn resolve(&mut self, input: &[u8]) -> (r: Result<Self::Path,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Resolve(input@,r)),
+            requires old(self).recorded(), old(self).events().len() == 0, !directory_spelling(input@),
+            ensures final(self).recorded(),
+                final(self).origin() == old(self).origin(),
+                final(self).events() == old(self).events().push(Event::Resolve(input@,r)),
                 r matches Ok(p) ==> p.bytes().len() > 0 && p.bytes()[0] == b'/',
         }
         fn lookup(&mut self, path: &Self::Path) -> (r: Lookup<bool,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Lookup(*path,r)),
+            requires old(self).recorded(), old(self).events().len() == 1,
+                old(self).events()[0] matches Event::Resolve(_,Ok(value)) && value == *path,
+            ensures final(self).recorded(),
+                final(self).origin() == old(self).origin(),
+                final(self).events() == old(self).events().push(Event::Lookup(*path,r)),
         }
         fn create(&mut self, parent: &[u8], stem: &[u8], mode: u32) -> (r: Result<Self::Directory,Self::Error>) {
-            ensures final(self).events() == old(self).events().push(Event::Create(parent@,stem@,mode,r)),
+            requires old(self).recorded(), old(self).events().len() == 2, parent.len() > 0 && parent@[0] == b'/',
+                stem@ == DOUBLE_DOT_PREFIX@.skip(1) || stem@ == DOUBLE_DOT_PREFIX@,
+            ensures final(self).recorded(),
+                final(self).origin() == old(self).origin(),
+                final(self).events() == old(self).events().push(Event::Create(parent@,stem@,mode,r)),
                 r matches Ok(d) ==> (stem@ == DOUBLE_DOT_PREFIX@.skip(1) || stem@ == DOUBLE_DOT_PREFIX@ ==> {
                     let name = Self::owned(d).skip(prefix(parent@).len() as int);
                     &&& child_named(Self::owned(d),parent@,stem@)
@@ -203,8 +236,9 @@ verus! {
 pub(super) type ReservationResult<P, D, E> = Result<Reserved<P, D>, PublicationError<E>>;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(fs).events().len() == 0,
+    requires old(fs).recorded(), old(fs).events().len() == 0,
     ensures finished::<R>(final(fs).events(),input@,r),
+        final(fs).recorded(), final(fs).origin() == old(fs).origin(),
         r matches Err(e) ==> e is NotPublished,
 ))]
 pub(super) fn reserve<R: Reservation>(
@@ -321,7 +355,7 @@ verus! {
     reason = "each mutable argument records a distinct ordered protocol"
 )]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
+    requires old(reservation).recorded(), old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
         old(runner).run() is None, old(resources).state() is Pending,
     ensures exists|target: ReservationResult<A::Path, A::Directory, A::Error>|
         finished::<A>(final(reservation).events(), input@, target) &&
@@ -350,15 +384,15 @@ where
     B: producer::Builder<A::Path, Command = R::Command, Error = A::Error>,
 {
     let target = reserve(reservation, input);
-    let (outcome, cleanup) = match target {
-        Err(e) => (Err(e), StagingCleanup::NoOwner),
+    let report = match target {
+        Err(e) => publication::unreserved(e),
         Ok(reserved) => match build.command(&reserved.staged) {
-            Err(e) => (
+            Err(e) => publication::remove_attempt(
                 Err(PublicationError::NotPublished(UnpublishedCause::Io(
                     BuildProducerCommand,
                     e,
                 ))),
-                StagingCleanup::Attempted(resources.retire(reserved._directory)),
+                resources.retire(reserved._directory),
             ),
             Ok(command) => {
                 proof_decl! { let ghost captured = (reserved,editor); }
@@ -372,34 +406,23 @@ where
                 ) {
                     Err((report, reply)) => {
                         proof! { G::discarded_stage(captured,reply); }
-                        (
+                        publication::remove_attempt(
                             Ok(PublishOutcome::ProducerReturned(report)),
-                            StagingCleanup::Attempted(reply),
+                            reply,
                         )
                     }
                     Ok((reserved, editor)) => {
-                        let published = publication::publish(
-                            fs,
-                            &reserved.staged,
-                            &reserved.destination,
-                            reserved.mode,
-                            editor,
-                        );
-                        let cleanup =
-                            StagingCleanup::Attempted(resources.retire(reserved._directory));
-                        let outcome = match published {
-                            Ok(()) => Ok(PublishOutcome::PublishedDurably),
-                            Err(e) => Err(e),
-                        };
-                        (outcome, cleanup)
+                        let published = reserved.publish(fs, editor);
+                        let cleanup = resources.retire(reserved._directory);
+                        publication::remove_attempt(publication::reported(published), cleanup)
                     }
                 }
             }
         },
     };
     proof! {
-        assert(performed(target,build,scratch,editor,runner.run(),resources.state(),fs.events(),outcome));
-        assert(reports_cleanup::<A::Path,A::Directory,Editor,A::Error,G>(target,cleanup));
+        assert(performed(target,build,scratch,editor,runner.run(),resources.state(),fs.events(),report.outcome));
+        assert(reports_cleanup::<A::Path,A::Directory,Editor,A::Error,G>(target,report.cleanup));
     }
-    PublicationReport { outcome, cleanup }
+    report
 }

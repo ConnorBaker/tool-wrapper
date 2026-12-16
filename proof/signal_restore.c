@@ -10,6 +10,7 @@ static size_t index_byte;
 static unsigned calls;
 static unsigned char watched_byte, empty_byte, saved_mask_byte, handlers;
 static int stop_signal;
+static int stop_process_id, stop_thread_id;
 static sigset_t *stop_empty;
 static unsigned char stop_byte;
 static struct sigaction saved_action;
@@ -35,12 +36,15 @@ size_t setup_script(sigset_t *watched, const uint16_t *outcomes, size_t set_size
     return sizeof(struct sigaction);
 }
 
-size_t stop_script(const uint16_t *outcomes, size_t set_size, size_t witness, unsigned char choices, int signal) {
+size_t stop_script(const uint16_t *outcomes, size_t set_size, size_t witness, unsigned char choices,
+                   int signal, int process_id, int thread_id) {
     __CPROVER_assert(set_size == sizeof(sigset_t), "use the target signal set size");
     errors = outcomes;
     index_byte = witness;
     handlers = choices;
     stop_signal = signal;
+    stop_process_id = process_id;
+    stop_thread_id = thread_id;
     return sizeof(struct sigaction);
 }
 
@@ -81,15 +85,15 @@ long stop_syscall_abi(long number, long pid, long tid, long sig, long pad1, long
     if (number == SYS_getpid) {
         expect(4);
         __CPROVER_assert(!pid && !tid && !sig, "getpid takes no arguments");
-        return result(5) ? -1 : 731;
+        return result(5) ? -1 : stop_process_id;
     }
     if (number == SYS_gettid) {
         expect(5);
         __CPROVER_assert(!pid && !tid && !sig && !errors[5], "gettid follows a successful getpid");
-        return result(6) ? -1 : 913;
+        return result(6) ? -1 : stop_thread_id;
     }
     expect(6);
-    __CPROVER_assert(number == SYS_tgkill && pid == 731 && tid == 913 && sig == stop_signal &&
+    __CPROVER_assert(number == SYS_tgkill && pid == stop_process_id && tid == stop_thread_id && sig == stop_signal &&
                      !errors[5] && !errors[6], "target the exact process, calling thread and selected signal");
     return result(1);
 }

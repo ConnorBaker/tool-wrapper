@@ -422,6 +422,59 @@ pub(super) fn normalize<A: ArchiveInput>(
     Ok(())
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) const ZERO_FIELDS: &[u8; 24] = b"0           0     0     ";
+
+proof_trait! {
+    trait ArchiveEdit: ArchiveInput {
+        spec { spec fn gate(&self, end:&Self, r:Result<(),Self::Error>) -> bool; }
+
+        fn check_mode(&mut self) -> (r:Result<(),Self::Error>) {
+            ensures old(self).gate(final(self),r), old(self).frame(final(self)),
+                keeps(old(self),final(self)),
+                unchanged(old(self),final(self)), final(self).ready() == old(self).ready(),
+                final(self).fault() == old(self).fault(), final(self).reserves() == old(self).reserves(),
+        }
+        fn extent(&self) -> (r:u64) {
+            requires self.ready(),
+            ensures r == self.bytes().len(),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(io).ready(), old(io).fault() is None, old(io).reserves().len() == 0,
+        old(io).writes().len() == 0,
+    ensures final(io).ready(), final(io).descriptor() == old(io).descriptor(),
+        old(io).bytes().len() <= u64::MAX, final(io).bytes().len() == old(io).bytes().len(),
+        old(io).frame(final(io)),
+        (r is Err && old(io).gate(final(io),r)) ||
+            (exists|checked:&A| old(io).gate(checked,Ok(())) &&
+                #[trigger] effects(checked,final(io),header::MAGIC@,header::THIN_MAGIC@,ZERO_FIELDS@)) &&
+            allocation_phase(final(io).reserves(),r) &&
+            (match plan(old(io).bytes(),old(io).bytes().len() as u64,header::MAGIC@,header::THIN_MAGIC@,ZERO_FIELDS@) {
+                Some(edits) => final(io).reserves().len() <= edits.len()
+                    && (final(io).fault() is None ==> reserved(final(io).reserves(),edits.len())),
+                None => true,
+            }) &&
+            applied(old(io).bytes(),old(io).bytes().len() as u64,header::MAGIC@,header::THIN_MAGIC@,ZERO_FIELDS@,
+                final(io).fault(),final(io).writes(),final(io).bytes(),old(io).buffered(),old(io).memory(),A::invalid(),r) &&
+            (r is Ok ==> plan(final(io).bytes(),old(io).bytes().len() as u64,header::MAGIC@,header::THIN_MAGIC@,ZERO_FIELDS@)
+                == Some(Seq::empty())),
+))]
+pub(super) fn normalize_checked<A: ArchiveEdit>(io: &mut A) -> Result<(), A::Error> {
+    let limit = io.extent();
+    io.check_mode()?;
+    proof_decl! { let ghost admitted = *io; }
+    let result = normalize(io, limit, &header::MAGIC, &header::THIN_MAGIC, ZERO_FIELDS);
+    proof! { assert(effects(&admitted,io,header::MAGIC@,header::THIN_MAGIC@,ZERO_FIELDS@)); }
+    result
+}
+
+const _: () = {
+    assert!(header::DATE + ZERO_FIELDS.len() == header::MODE);
+};
+
 #[test]
 fn malformed_tail_prevents_writes_and_a_partial_write_stops_the_plan() {
     const FIELD: &[u8; 24] = b"0           0     0     ";

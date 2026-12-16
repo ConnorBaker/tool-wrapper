@@ -2,8 +2,6 @@
 use super::*;
 use crate::{acquire, cleanup, prepare, stable_id};
 use crate::{cleanup::ScratchRelease, prepare::ScratchFailure};
-
-#[cfg(pinned_response)]
 use crate::{diagnostic_exit::WriteResult, native_diagnostic::Actor, scratch_diagnostic};
 
 verus! {
@@ -15,17 +13,11 @@ verus! {
     pub(super) trait Location:acquire::Acquire {
         fn export(&self)->(path:Vec<u8>) ensures path@==self.spelling();
     }
-    pub(super) const GETEUID: u32 = include!(concat!(env!("RUST_SCRATCH"),"/geteuid_opcode.rs"));
     pub(super) trait Credentials {
         spec fn effective(&self)->u32;
-        fn raw_geteuid(&self,opcode:u32)->(word:u64)
-            requires opcode == GETEUID,
-            ensures word == self.effective(), word < u32::MAX;
+        fn geteuid(&self)->(uid:u32)
+            ensures uid == self.effective();
     }
-
-    fn effective_uid<C:Credentials>(uid:&C)->(r:u32)
-        ensures r == uid.effective(),
-    {include!(concat!(env!("RUST_SCRATCH"),"/geteuid.rs"))}
 
     pub(super) open spec fn acquisition<A:Location>(initial:A,after:A,uid:u32,marker:Seq<u8>,raw:Record<A::Handle,A::Error>,
         prep:Option<acquire::Preparation<A::Error>>,public:Result<ScratchDirectory<A::Handle>,ScratchAcquireError<A::Error>>)->bool {
@@ -42,19 +34,24 @@ verus! {
             requires old(receipt)@ is None, old(location).failed() is None, old(location).candidate() is None, old(location).listing_cursor() is None, !old(location).anchored(), old(location).consistent(), old(location).fresh(),
             ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),marker@,raw,final(receipt)@,r),
         {
-            include!(concat!(env!("RUST_SCRATCH"),"/public_acquire.rs"))
+            let result = acquire::acquire(location, uid.geteuid(), marker, receipt);
+            proof { *observed = Ghost(Some(result)); }
+            match acquire::located(location.export(), result) {
+                Ok((path, lease)) => Ok(Self { path, lease: Some(lease) }),
+                Err((path, reason)) => Err(ScratchAcquireError { path, reason }),
+            }
         }
         pub(super) fn acquire<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<Option<acquire::Preparation<A::Error>>>,
             observed:&mut Ghost<Option<Record<H,A::Error>>>)->(r:Result<Self,ScratchAcquireError<A::Error>>)
             requires old(receipt)@ is None, old(location).failed() is None, old(location).candidate() is None, old(location).listing_cursor() is None, !old(location).anchored(), old(location).consistent(), old(location).fresh(),
             ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),b".tool-wrapper"@,raw,final(receipt)@,r),
-        {include!(concat!(env!("RUST_SCRATCH"),"/public_default.rs"))}
+        { Self::acquire_with_marker(location,uid,receipt,observed,acquire::default_marker()) }
         fn path(&self)->(r:&Vec<u8>) ensures *r==self.path,
-        {include!(concat!(env!("RUST_SCRATCH"),"/public_path.rs"))}
+        { &self.path }
         pub(crate) closed spec fn path_bytes(&self) -> Seq<u8> { self.path@ }
         pub(crate) closed spec fn held_lease(&self) -> Option<H> { self.lease }
         pub(crate) fn lease(&self)->(r:Option<&H>) ensures match (self.held_lease(),r) {(Some(h),Some(b))=>h==*b,(None,None)=>true,_=>false},
-        {include!(concat!(env!("RUST_SCRATCH"),"/public_lease.rs"))}
+        { self.lease.as_ref() }
     }
 
     impl ScratchDirectory<Owner> {
@@ -79,13 +76,15 @@ verus! {
         ensures *final(lease) is None, native_commit::retains(&io.native(),&r.0.native()),
             r.0.coordinate()==io.coordinate(), cleanup::consumed(io,r.0,old(lease).unwrap(),r.1),
             r.0.slots()==io.slots().remove(R::slot(old(lease).unwrap())),
-    {include!(concat!(env!("RUST_SCRATCH"),"/public_release.rs"))}
+    {
+        let (next, report) = cleanup::release_owned(io, lease);
+        (next, report.unwrap_or_else(|| ScratchRelease::Unexamined(missing())))
+    }
 }
 
 verus! {
     // The explicit result belongs to the completed cleanup. Dropping the
     // consumed directory afterwards has no lease and emits no diagnostic.
-    #[cfg(pinned_response)]
     fn release_owner<K:ReleaseKernel+Actor>(directory:ScratchDirectory<Owner>,kernel:K,target:Target)
         ->(r:(K,Report<i32>,Ghost<Phase<K>>))
         where K::Stderr: scratch_diagnostic::Formatter,
@@ -145,8 +144,6 @@ verus! {
     pub(crate) open spec fn release_ready<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
         holds_owner(kernel,scratch) && release_spelling(scratch)
     }
-
-    #[cfg(pinned_response)]
     pub(crate) struct ReleaseCut<K> {
         pub(crate) before:K,
         pub(crate) namespace:K,
@@ -156,8 +153,6 @@ verus! {
         pub(crate) report:Option<Report<i32>>,
         pub(crate) warning:Option<(K,WriteResult)>,
     }
-
-    #[cfg(pinned_response)]
     spec fn before_warning<K:ReleaseKernel>(before:&K,cleaned:&K,target:Target,lease:Option<Owner>,
         phase:Phase<K>,report:Option<Report<i32>>) -> bool
     {
@@ -171,8 +166,6 @@ verus! {
             _ => false,
         }
     }
-
-    #[cfg(pinned_response)]
     pub(crate) closed spec fn used_owner<K:ReleaseKernel+Actor>(scratch:ProducerScratch,cut:ReleaseCut<K>) -> bool
         where K::Stderr: scratch_diagnostic::Formatter,
     {
@@ -192,22 +185,16 @@ verus! {
             None=>cut.namespace==cut.before && cut.before==cut.after && cut.report is None && cut.phase is Held && cut.warning is None,
         }
     }
-
-    #[cfg(pinned_response)]
     pub(crate) proof fn no_scratch_cut<K:ReleaseKernel+Actor>(cut:ReleaseCut<K>)
         where K::Stderr: scratch_diagnostic::Formatter,
         requires used_owner(None,cut),
         ensures cut.before == cut.after,
     {}
-
-    #[cfg(pinned_response)]
     pub(crate) proof fn owner_history<K:ReleaseKernel+Actor>(scratch:ProducerScratch, cut:ReleaseCut<K>)
         where K::Stderr: scratch_diagnostic::Formatter,
         requires used_owner(scratch,cut),
         ensures native_commit::retains(&cut.before,&cut.after),
     {}
-
-    #[cfg(pinned_response)]
     pub(crate) fn drop_owner<K:ReleaseKernel+Actor>(scratch:ProducerScratch,mut kernel:K,target:Target)
         ->(r:(K,Ghost<ReleaseCut<K>>))
         where K::Stderr: scratch_diagnostic::Formatter,
@@ -276,7 +263,7 @@ verus! {
             ensures anchored(old(self).0@,final(io).observations(),final(self).0,r), final(self).1==old(self).1,
                 coordinates::cwd_effect(*old(io),*final(io)),
         {
-            let entry=include!(concat!(env!("RUST_SCRATCH"),"/public_entry.rs"))?;
+            let entry=acquire::directory_entry(self.0.as_slice()).ok_or(ScratchFailure::InvalidDirectoryPath)?;
             let ghost path=self.0@;
             let ghost (at,end)=choose|s:int,e:int| #[trigger] acquire::cuts(path,s,e) && entry@==path.take(e) && prepare::component(path.subrange(s,e));
             proof {
@@ -284,7 +271,8 @@ verus! {
                 if at>0 { assert(entry@[at-1]==path[at-1]); }
             }
             let coordinate=Ghost(at);
-            include!(concat!(env!("RUST_SCRATCH"),"/public_anchor.rs"))
+            self.0 = coordinates::absolute_entry(io,entry,coordinate)?;
+            Ok(())
         }
     }
 }
@@ -313,7 +301,7 @@ verus! {
     impl<E> ScratchAcquireError<E> {
         fn source(&self)->(r:Option<&E>)
             ensures match self.reason {Reason::Io(e)=>r matches Some(cause) && *cause==e,_=>r is None},
-        {include!(concat!(env!("RUST_SCRATCH"),"/public_source.rs"))}
+        { self.reason.presentation().err() }
         fn fmt<W:Formatter<E>>(&self,f:&mut W)->(r:Result<(),u8>)
             ensures ({
                 let begin=old(f).writes().len() as int;
@@ -323,7 +311,13 @@ verus! {
                 &&& if out[begin].1 is Err {out.len()==begin+1 && r==out[begin].1}
                     else {out.len()==begin+2 && out.last()==(message(self.reason),r)}
             }),
-        {include!(concat!(env!("RUST_SCRATCH"),"/public_fmt.rs"))}
+        {
+            f.prefix("scratch directory {}: ", &self.path)?;
+            match self.reason.presentation() {
+                Ok(text) => f.write_str(text),
+                Err(error) => f.os(error),
+            }
+        }
     }
 
     spec fn framed(prefix:Seq<u8>,fields:Seq<Vec<u8>>)->Seq<u8>

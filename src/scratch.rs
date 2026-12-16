@@ -32,29 +32,16 @@ pub struct ScratchAcquireError {
 impl std::fmt::Display for ScratchAcquireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "scratch directory {}: ", quoted_path(&self.path))?;
-        match &self.reason {
-            ScratchFailure::InvalidMarkerName => f.write_str("invalid marker name"),
-            ScratchFailure::InvalidDirectoryPath => {
-                f.write_str("scratch path must name a directory entry")
-            }
-            ScratchFailure::UnsafeDirectory => {
-                f.write_str("not a private directory owned by the caller")
-            }
-            ScratchFailure::InvalidMarker => f.write_str("invalid scratch marker"),
-            ScratchFailure::UnmarkedContents => {
-                f.write_str("contains files but has no scratch marker")
-            }
-            ScratchFailure::Io(error) => std::fmt::Display::fmt(error, f),
+        match self.reason.presentation() {
+            Ok(message) => f.write_str(message),
+            Err(error) => std::fmt::Display::fmt(error, f),
         }
     }
 }
 
 impl std::error::Error for ScratchAcquireError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.reason {
-            ScratchFailure::Io(error) => Some(error),
-            _ => None,
-        }
+        self.reason.presentation().err().map(|error| error as _)
     }
 }
 
@@ -76,7 +63,7 @@ impl ScratchDirectory {
     /// # Errors
     /// Returns the same acquisition errors as [`Self::acquire_with_marker`].
     pub fn acquire(path: PathBuf) -> Result<Self, ScratchAcquireError> {
-        Self::acquire_with_marker(path, ".tool-wrapper")
+        Self::acquire_bytes(path, acquire::default_marker())
     }
 
     /// Use the same marker as a previous implementation when migrating scratch directories.
@@ -89,23 +76,24 @@ impl ScratchDirectory {
     /// original [`io::Error`]. If clearing fails, some entries may already be gone.
     /// A newly created marker may remain if reading or validating its metadata fails.
     pub fn acquire_with_marker(path: PathBuf, marker: &str) -> Result<Self, ScratchAcquireError> {
+        Self::acquire_bytes(path, marker.as_bytes())
+    }
+
+    fn acquire_bytes(path: PathBuf, marker: &[u8]) -> Result<Self, ScratchAcquireError> {
         let mut location = ScratchPath(path);
         let result = acquire::acquire(
             &mut location,
             rustix::process::geteuid().as_raw(),
-            marker.as_bytes(),
+            marker,
             #[cfg(verus_keep_ghost)]
             &mut vstd::prelude::verus_exec_expr!(vstd::prelude::Ghost(None)),
         );
-        match result {
-            Ok(lease) => Ok(Self {
-                path: location.0,
+        match acquire::located(location.0, result) {
+            Ok((path, lease)) => Ok(Self {
+                path,
                 lease: Some(lease),
             }),
-            Err(reason) => Err(ScratchAcquireError {
-                path: location.0,
-                reason,
-            }),
+            Err((path, reason)) => Err(ScratchAcquireError { path, reason }),
         }
     }
 
@@ -135,7 +123,7 @@ impl ScratchDirectory {
 impl Drop for ScratchDirectory {
     fn drop(&mut self) {
         let (_, report) = cleanup::release_owned(ScratchLease(&self.path), &mut self.lease);
-        if let Some(ScratchRelease::RemovalFailed(error)) = report {
+        if let Some(error) = cleanup::removal_error(&report) {
             let _ = writeln!(
                 io::stderr().lock(),
                 "tool wrapper: cannot remove {}: {error}",

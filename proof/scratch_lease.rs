@@ -3,16 +3,17 @@
 use crate::cleanup::{LeasePhase, Observation, Release};
 use crate::file_identity::FileIdentity;
 use crate::inheritance::{Descriptor, DescriptorTable};
-use crate::native_commit::{self, Abi, Call, OpenRequest, Reply};
+use crate::native_commit::{self, Abi, Call, Reply};
 use crate::native_direct_output::close_call;
 use crate::native_directory::{self, Physical};
-use crate::native_dirstream::release::{drop_raw_owner, observed_close};
+use crate::native_dirstream::release::{FileClose, observed_close};
 use crate::native_fcntl::Target;
 use crate::native_fd_status;
 use crate::native_metadata::{Stat, file_identity};
 use crate::native_path_status::{self as status, Kernel as PathKernel};
 use crate::{native_pipes::Lease, staged::OpenFile};
-use acquisition::removal::tree as traversal;
+#[path = "scratch_tree.rs"]
+mod traversal;
 pub(crate) use traversal::{
     Branch, CoordinateScope, admit_named_root, named_admitted, named_outside, named_tree,
     run_named, same_named_scope, traversal_scope,
@@ -56,10 +57,10 @@ pub(crate) mod named_cleanup {
 }
 
 verus! {
-    const LOCK_EX:u32 = include!(concat!(env!("RUST_SCRATCH"),"/LOCK_EX.rs"));
-    const LOCK_NB:u32 = include!(concat!(env!("RUST_SCRATCH"),"/LOCK_NB.rs"));
-    const EINTR:i32 = include!(concat!(env!("RUST_SCRATCH"),"/EINTR.rs"));
-    const EWOULDBLOCK:i32 = include!(concat!(env!("RUST_SCRATCH"),"/EWOULDBLOCK.rs"));
+    const LOCK_EX:u32 = 2;
+    const LOCK_NB:u32 = 4;
+    const EINTR:i32 = 4;
+    const EWOULDBLOCK:i32 = 11;
 
     pub(crate) struct Owner { file:Lease }
 
@@ -86,7 +87,7 @@ verus! {
     spec fn sampled<K:PathKernel>(before:&K,after:&K,target:Target,path:Seq<u8>,answer:Result<Stat,i32>)->bool {
         let prefix=status::History::status_history(before);
         let history=status::History::status_history(after);
-        prefix.is_prefix_of(history) && status::observed(target,before.linked(),path,history.skip(prefix.len() as int),answer)
+        prefix.is_prefix_of(history) && status::observed(target,path,history.skip(prefix.len() as int),answer)
     }
 
     // Both users of open_directory call openat, including on x86-64.
@@ -124,14 +125,17 @@ verus! {
         forall|slot:u32| #[trigger] io.slots().contains_key(slot) ==> slot<=i32::MAX
     }
 
-    trait Linux: crate::native_dirstream::release::Streams + Sized {
-        fn directory_word(&mut self,target:Target,request:OpenRequest<'_>,base:Option<&Owner>)->(raw:i64)
-            requires valid_base(old(self),base,request.path@),
-                request.call()==directory_call(target.abi(),base,request.path@),
-            ensures -4095<=raw<=i32::MAX, descriptor_frame(old(self),final(self)),
-                native_commit::retry_attempt(old(self),final(self),request.call(),native_commit::fd_word(raw)),
-                native_commit::opening(old(self),final(self),request.call(),native_commit::fd_word(raw)),
-                raw>=0 ==> directory_binding(old(self),final(self),base,raw as i32);
+    trait Linux: FileClose + Sized {
+        // Rustix openat with the production adapter's mode and flags. The
+        // retry wrapper issues the same request until the first non-EINTR reply.
+        fn open_directory(&mut self,target:Target,path:&[u8],base:Option<&Owner>)->(r:Result<i32,i32>)
+            requires valid_base(old(self),base,path@),
+            ensures descriptor_frame(old(self),final(self)),
+                native_commit::finished(directory_call(target.abi(),base,path@),old(self).history(),final(self).history(),native_commit::fd_reply(r)),
+                native_commit::opening(old(self),final(self),directory_call(target.abi(),base,path@),native_commit::fd_reply(r)),
+                native_commit::retains(old(self),final(self)),
+                r matches Err(error) ==> error!=EINTR,
+                r matches Ok(fd) ==> directory_binding(old(self),final(self),base,fd);
     }
 
     trait ReleaseKernel: Linux + Branch + PathKernel + acquisition::Blocking {
@@ -148,73 +152,6 @@ verus! {
                 crate::native_named_entry::received(before,self,target,path,Ok(result)),
                 (result.dev,result.ino)==Self::inode(file.description()),
             ensures crate::native_named_entry::current_binding(self,path,result), traversal_scope(self);
-    }
-
-    fn try_open<K:Linux>(io:&mut K,target:Target,base:Option<&Owner>,path:&[u8],flags:u32,mode:u32)
-        ->(r:Result<i32,i32>)
-        requires valid_base(old(io),base,path@), mode==0, flags==directory_flags(target.abi()),
-        ensures descriptor_frame(old(io),final(io)),
-            native_commit::retry_attempt(old(io),final(io),directory_call(target.abi(),base,path@),native_commit::fd_reply(r)),
-            native_commit::opening(old(io),final(io),directory_call(target.abi(),base,path@),native_commit::fd_reply(r)),
-            r matches Ok(fd) ==> directory_binding(old(io),final(io),base,fd),
-    {
-        let abi=target.architecture();
-        let dirfd=match base {
-            Some(owner)=>owner.raw(),
-            None=>match abi { Abi::Arm=>native_commit::arm::AT_FDCWD, Abi::X86=>native_commit::x86::AT_FDCWD },
-        };
-        let (opcode,large)=match abi {
-            Abi::Arm => (native_commit::arm::__NR_OPENAT,native_commit::arm::O_LARGEFILE),
-            Abi::X86 => (native_commit::x86::__NR_OPENAT,native_commit::x86::O_LARGEFILE),
-        };
-        proof {
-            if abi is Arm {
-                assert((0o2140000u32 | 0o400000u32)==0o2540000u32) by(compute);
-            } else {
-                assert((0o2600000u32 | 0o100000u32)==0o2700000u32) by(compute);
-            }
-        }
-        include!(concat!(env!("RUST_SCRATCH"),"/openat.rs"))
-    }
-
-    spec fn directory_flags(abi:Abi)->u32 {
-        if abi is Arm { 0o2140000 } else { 0o2600000 }
-    }
-
-    #[verifier::loop_isolation(false)]
-    fn retry_open<K:Linux>(io:&mut K,target:Target,base:Option<&Owner>,path:&[u8],flags:u32,mode:u32)
-        ->(r:Result<i32,i32>)
-        requires valid_base(old(io),base,path@), mode==0, flags==directory_flags(target.abi()),
-        ensures descriptor_frame(old(io),final(io)),
-            native_commit::finished(directory_call(target.abi(),base,path@),old(io).history(),final(io).history(),native_commit::fd_reply(r)),
-            native_commit::opening(old(io),final(io),directory_call(target.abi(),base,path@),native_commit::fd_reply(r)),
-            native_commit::retains(old(io),final(io)),
-            r matches Ok(fd) ==> directory_binding(old(io),final(io),base,fd),
-    {
-        let ghost initial=*io;
-        let ghost start=io.history();
-        let ghost call=directory_call(target.abi(),base,path@);
-        loop
-            invariant descriptor_frame(&initial,io), io.slots()==initial.slots(),
-                native_commit::unchanged_slots(&initial,io), native_commit::interrupted(call,start,io.history()),
-            decreases io.interruptions_left(call),
-        {
-            let ghost before=*io;
-            let next=try_open(io,target,base,path,flags,mode);
-            proof {
-                native_commit::extend(call,start,before.history(),native_commit::fd_reply(next));
-                native_commit::extend_opening(&initial,&before,io,call,native_commit::fd_reply(next));
-                before.slots_at_current_cut();
-                io.slots_at_current_cut();
-                initial.slots_at_current_cut();
-                if next==Err(EINTR) {
-                    assert(io.slots()==initial.slots());
-                } else {
-                    assert(native_commit::retains(&initial,io));
-                }
-            }
-            include!(concat!(env!("RUST_SCRATCH"),"/retry.rs"));
-        }
     }
 
     spec fn directory_opened<K:Linux>(before:&K,after:&K,target:Target,base:Option<&Owner>,path:Seq<u8>,r:Result<Owner,i32>)->bool {
@@ -240,27 +177,14 @@ verus! {
             native_commit::retains(old(io),final(io)),
             directory_opened(old(io),final(io),target,base,path@,r),
     {
-        let (rdonly,directory,nofollow,cloexec)=match target.architecture() {
-            Abi::Arm => (native_commit::arm::O_RDONLY,native_commit::arm::O_DIRECTORY,
-                native_commit::arm::O_NOFOLLOW,native_commit::arm::O_CLOEXEC),
-            Abi::X86 => (native_commit::x86::O_RDONLY,native_commit::x86::O_DIRECTORY,
-                native_commit::x86::O_NOFOLLOW,native_commit::x86::O_CLOEXEC),
-        };
-        proof {
-            assert((native_commit::arm::O_RDONLY | native_commit::arm::O_DIRECTORY |
-                native_commit::arm::O_NOFOLLOW | native_commit::arm::O_CLOEXEC)==0o2140000u32) by(compute);
-            assert((native_commit::x86::O_RDONLY | native_commit::x86::O_DIRECTORY |
-                native_commit::x86::O_NOFOLLOW | native_commit::x86::O_CLOEXEC)==0o2600000u32) by(compute);
-        }
         let before=Ghost(*io);
-        let raw=include!(concat!(env!("RUST_SCRATCH"),"/open.rs"));
+        let raw=io.open_directory(target,path,base);
         proof {
             before@.slots_at_current_cut();
             io.slots_at_current_cut();
         }
         let fd=raw?;
-        let word=native_commit::from_owned_fd(fd);
-        let slot=word.descriptor as u32;
+        let slot=fd as u32;
         let file=Lease::opened_directory(slot,Ghost(io.slots()[slot].descriptor.description));
         proof {
             let current=descriptor_view(io);
@@ -278,7 +202,7 @@ verus! {
         Ok(Owner{file})
     }
 
-    fn close_owned<K:crate::native_dirstream::release::Streams>(io:&mut K,target:Target,owner:Owner)->(raw:i64)
+    fn close_owned<K:FileClose>(io:&mut K,target:Target,owner:Owner)->(raw:i64)
         requires live(descriptor_view(old(io)),owner), old(io).returning_context(),
         ensures descriptor_frame(old(io),final(io)), kernel_slots(old(io)) ==> kernel_slots(final(io)),
             native_commit::retains(old(io),final(io)),
@@ -288,7 +212,7 @@ verus! {
             native_commit::carrying_close(old(io),final(io),owner.slot() as i32,native_commit::unit_word(raw)),
     {
         let fd=owner.raw();
-        let raw=drop_raw_owner(io,target,fd);
+        let raw=io.drop_file(target,fd);
         proof {
             assert(descriptor_view(io) =~= descriptor_view(old(io)).remove(owner.slot()));
             assert(io.history().take(old(io).history().len() as int) =~= old(io).history());
@@ -316,7 +240,11 @@ verus! {
             r==Err(TryLockError::WouldBlock) ==> (final(io).blocker() matches Some(other) && other!=file.description()),
             r is Ok ==> !(final(io).blocker() matches Some(other) && other!=file.description()),
     {
-        include!(concat!(env!("RUST_SCRATCH"),"/flock.rs"))
+        match acquisition::libc_flock(io,target,file.raw(),LOCK_EX|LOCK_NB) {
+            Ok(_) => Ok(()),
+            Err(EWOULDBLOCK) => Err(TryLockError::WouldBlock),
+            Err(error) => Err(TryLockError::Error(error)),
+        }
     }
 
     // Both admission and release use the live file description at these
@@ -328,7 +256,7 @@ verus! {
         &&& r matches Ok(info) ==> (info.dev,info.ino)==K::inode(file.description())
         &&& exists|receipt:native_fd_status::Receipt|
             #[trigger] native_fd_status::recorded(before,after,receipt) &&
-            native_fd_status::observed(target,before.linked(),file.slot() as i32,receipt,r)
+            native_fd_status::observed(target,file.slot() as i32,receipt,r)
     }
 
     fn descriptor_status<K:native_fd_status::Kernel>(kernel:&mut K,target:Target,file:&Owner)->(r:Result<Stat,i32>)
@@ -353,7 +281,8 @@ verus! {
             inspected(old(kernel),final(kernel),target,*file,r),
             r matches Ok(id) ==> id==K::inode(file.description()),
     {
-        include!(concat!(env!("RUST_SCRATCH"),"/release_fstat.rs"))
+        let stat = descriptor_status(kernel,target,file)?;
+        Ok(file_identity(&stat))
     }
 
     fn release_binding<K:ReleaseKernel>(
@@ -368,10 +297,22 @@ verus! {
     {
         let info=status::lstat(kernel,target,path);
         proof {*witness=Ghost(info);}
-        include!(concat!(env!("RUST_SCRATCH"),"/release_binding_projection.rs"))
+        identity_result(info)
     }
 
-    const ENOENT:i32=include!(concat!(env!("RUST_SCRATCH"),"/ENOENT.rs"));
+    fn identity_result(info:Result<Stat,i32>) -> (r:Result<Option<FileIdentity>,i32>)
+        ensures r==match info {
+            Ok(stat)=>Ok(Some((stat.dev,stat.ino))), Err(ENOENT)=>Ok(None), Err(error)=>Err(error),
+        },
+    {
+        match info {
+            Ok(stat) => Ok(Some(file_identity(&stat))),
+            Err(ENOENT) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    const ENOENT:i32=2;
 
     struct ScratchLease<'a,K> {
         kernel:K,
@@ -416,13 +357,13 @@ verus! {
 
         fn independent(&mut self,lease:&Owner)->(r:Result<Owner,i32>) {
             proof { assert(old(self).owns(*lease)); }
-            let r=include!(concat!(env!("RUST_SCRATCH"),"/independent.rs"));
+            let r=open_directory(&mut self.kernel,self.target,Some(lease),b".");
             proof {self.stage=Ghost(LeasePhase::Reopened(*lease,r));}
             r
         }
         fn relinquish(&mut self,lease:Owner) {
             proof { assert(old(self).owns(lease)); }
-            include!(concat!(env!("RUST_SCRATCH"),"/relinquish.rs"));
+            close_owned(&mut self.kernel,self.target,lease);
             proof {
                 self.stage=Ghost(match old(self).stage@->Reopened_1 {
                     Ok(file)=>LeasePhase::Cleaning(lease,file,Observation::Ready),
@@ -433,7 +374,11 @@ verus! {
         }
         fn try_lock(&mut self,file:&Owner)->(r:Result<bool,i32>) {
             proof { assert(old(self).cleaning(*file)); }
-            let r=include!(concat!(env!("RUST_SCRATCH"),"/probe.rs"));
+            let r=match std_try_lock(&mut self.kernel,self.target,file) {
+                Ok(()) => Ok(true),
+                Err(TryLockError::WouldBlock) => Ok(false),
+                Err(TryLockError::Error(error)) => Err(error),
+            };
             proof {self.stage=Ghost(LeasePhase::Cleaning(old(self).stage@->Cleaning_0,*file,Observation::Lock(r)));}
             r
         }
@@ -450,7 +395,7 @@ verus! {
             proof { assert(old(self).cleaning(*file)); }
             let checkpoint=Ghost(self.kernel);
             let mut witness=Ghost(Err(0));
-            let r=include!(concat!(env!("RUST_SCRATCH"),"/release_binding.rs"));
+            let r=release_binding(&mut self.kernel,self.target,self.path,&mut witness);
             proof {
                 if r==Ok(Some(K::inode(file.description()))) {
                     let info=witness@->Ok_0;
@@ -470,14 +415,14 @@ verus! {
             let ghost before=named_tree(&kernel).unwrap();
             let observed=crate::native_named_entry::probe(&mut kernel,target,path);
             proof {traversal::same_named_scope(&self.kernel,&kernel,path@);}
-            let ((kernel,removed),reply)=include!(concat!(env!("RUST_SCRATCH"),"/release_remove.rs"));
+            let (kernel,reply)=run_named(kernel,target,path,observed);
             let ghost after=named_tree(&kernel);
-            let stage=Ghost(LeasePhase::Cleaning(stage@->Cleaning_0,*file,Observation::Remove(K::inode(file.description()),removed,before,after,stage@->Cleaning_2->Path_2)));
+            let stage=Ghost(LeasePhase::Cleaning(stage@->Cleaning_0,*file,Observation::Remove(K::inode(file.description()),reply,before,after,stage@->Cleaning_2->Path_2)));
             (ScratchLease{kernel,path,target,stage},reply)
         }
         fn retire(&mut self,file:Owner) {
             proof { assert(old(self).cleaning(file)); }
-            include!(concat!(env!("RUST_SCRATCH"),"/retire.rs"));
+            close_owned(&mut self.kernel,self.target,file);
             proof {self.stage=Ghost(LeasePhase::Finished(old(self).stage@->Cleaning_0,Ok((file,old(self).stage@->Cleaning_2))));}
         }
     }
@@ -486,9 +431,7 @@ verus! {
 #[path = "scratch_acquire.rs"]
 mod acquisition;
 
-#[path = "scratch_public.rs"]
-pub(super) mod public;
-
-#[cfg(pinned_response)]
 #[path = "native_completion.rs"]
 pub(crate) mod completion;
+#[path = "scratch_public.rs"]
+pub(super) mod public;

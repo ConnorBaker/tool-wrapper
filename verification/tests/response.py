@@ -30,13 +30,39 @@ def check(directory, wrapper, ar):
     expected = (directory / "direct.a").read_bytes()
     child = f"<{directory / 'operation'}>"
 
-    def traced(injection=None):
+    def read_counts(events):
+        remaining = (directory / "operation").stat().st_size + 1
+        observed = [line for line in events if line.startswith("read(") and child in line]
+        replies = []
+        for line in observed:
+            args, reply = line.rsplit(" = ", 1)
+            count = int(args.rsplit(", ", 1)[1].removesuffix(")"))
+            sent = int(reply)
+            assert 0 <= sent <= count <= remaining and count > 0, observed
+            remaining -= sent
+            replies.append(sent)
+        assert replies and replies[-1] == 0 and all(n > 0 for n in replies[:-1]), observed
+        assert remaining == 1, observed
+
+    def traced(injection=None, *, limit_write=False):
         archive.unlink(missing_ok=True)
         trace = directory / "trace"
         flags = [] if injection is None else ["-e", f"inject={injection}"]
+        command = [shim, "@outer"]
+        if limit_write:
+            command = [sys.executable, "-c", """
+import os
+import resource
+import signal
+import sys
+
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (2, 2))
+os.execv(sys.argv[1], sys.argv[1:])
+""", *command]
         result = subprocess.run(
             ["strace", "-qq", "-y", "-e", "trace=open,openat,statx,newfstatat,fstat,lseek,read,pwrite64,close,memfd_create,execve", *flags,
-             "-o", trace, shim, "@outer"],
+             "-o", trace, *command],
             cwd=directory, capture_output=True, timeout=10,
         )
         return result, trace.read_text().splitlines()
@@ -56,6 +82,7 @@ def check(directory, wrapper, ar):
     first_read = next(line for line in events if line.startswith("read(") and child in line)
     assert first_read.startswith(f"read({descriptor},"), events
     assert events.index(measured) < events.index(rewound) < events.index(first_read), events
+    read_counts(events)
 
     stat_names = ("statx(", "newfstatat(", "fstat(")
     path_status, = [
@@ -79,6 +106,25 @@ def check(directory, wrapper, ar):
     assert handle_status.split("(", 1)[1].startswith(f"{descriptor},"), events
     assert events.index(path_status) < events.index(opened) < events.index(handle_status) < events.index(measured), events
 
+    open_call = opened.split("(", 1)[0]
+    open_request = opened.split(" = ", 1)[0]
+    open_number = [line for line in events if line.startswith(f"{open_call}(")].index(opened) + 1
+    for code in (errno.EINTR, errno.EIO):
+        label = errno.errorcode[code]
+        attempt, sampled = traced(f"{open_call}:error={label}:when={open_number}")
+        child_opens = [line for line in sampled if line.startswith(f"{open_request} = ")]
+        assert f"= -1 {label} " in child_opens[0] and child_opens[0].endswith("(INJECTED)"), sampled
+        if code == errno.EINTR:
+            attempt.check_returncode()
+            assert archive.read_bytes() == expected
+            assert len(child_opens) == 2 and child in child_opens[1], sampled
+        else:
+            assert attempt.returncode == 1 and not attempt.stdout, attempt
+            assert b"operation" in attempt.stderr and f"(os error {code})".encode() in attempt.stderr, attempt
+            assert len(child_opens) == 1 and not any(child in line for line in sampled), sampled
+            assert sum(line.startswith("execve(") for line in sampled) == 1, sampled
+            assert not archive.exists()
+
     child_stage, parent_stage = [line for line in events if line.startswith("memfd_create(")]
     assert child_stage.startswith('memfd_create("gnu-response", MFD_CLOEXEC)'), child_stage
     candidate = child_stage.rsplit("=", 1)[1].strip()
@@ -86,6 +132,23 @@ def check(directory, wrapper, ar):
     child_write, parent_write = [line for line in events if line.startswith("pwrite64(")]
     assert child_write == f"{request} = 6", child_write
     assert events.index(child_stage) < events.index(child_write) < events.index(parent_stage) < events.index(parent_write)
+
+    result, staged_events = traced("pwrite64:error=EINTR:when=1")
+    result.check_returncode()
+    assert archive.read_bytes() == expected
+    interrupted, retried, _ = [line for line in staged_events if line.startswith("pwrite64(")]
+    assert interrupted.startswith(request) and "= -1 EINTR " in interrupted, staged_events
+    assert interrupted.endswith("(INJECTED)") and retried == f"{request} = 6", staged_events
+
+    result, staged_events = traced(limit_write=True)
+    assert result.returncode == 1 and f"(os error {errno.EFBIG})".encode() in result.stderr, result
+    assert not archive.exists()
+    first, suffix = [line for line in staged_events if line.startswith("pwrite64(")]
+    partial = first.split(",", 1)[0].removeprefix("pwrite64(")
+    assert first == rf'pwrite64({partial}, "\"crD\"\n", 6, 0) = 2', first
+    assert suffix.startswith(rf'pwrite64({partial}, "rD\"\n", 4, 2) = -1 EFBIG '), suffix
+    closed, = [line for line in staged_events if line.startswith(f"close({partial})")]
+    assert staged_events.index(first) < staged_events.index(suffix) < staged_events.index(closed), staged_events
 
     for injection, diagnostic in (
         ("memfd_create:error=ENOMEM", f"(os error {errno.ENOMEM})".encode()),
@@ -174,6 +237,7 @@ def check(directory, wrapper, ar):
     result, events = traced()
     result.check_returncode()
     assert archive.read_bytes() == expected
+    read_counts(events)
     reads = [line for line in events if line.startswith("read(")]
     (probe_number, probe), (buffered_number, buffered), *_ = [
         (number, line) for number, line in enumerate(reads, 1) if child in line

@@ -62,6 +62,21 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == match observed {
+        Err(error) => Err(Rejection::Io(error)),
+        Ok(true) => Err(Rejection::Append),
+        Ok(false) => Ok(()),
+    },
+))]
+pub(super) fn require_positioned<E>(observed: Result<bool, E>) -> Result<(), Rejection<E>> {
+    match observed {
+        Err(error) => Err(Rejection::Io(error)),
+        Ok(true) => Err(Rejection::Append),
+        Ok(false) => Ok(()),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures final(io).frame() == old(io).frame(), final(io).events().len() > old(io).events().len(),
         admitted(final(io).events().skip(old(io).events().len() as int), *file, expected, r),
 ))]
@@ -77,11 +92,7 @@ pub(super) fn admit<H, E, I: Inspection<H, E>>(
     if !regular {
         return Err(Rejection::NotRegular);
     }
-    match io.appends(file) {
-        Err(error) => return Err(Rejection::Io(error)),
-        Ok(true) => return Err(Rejection::Append),
-        Ok(false) => {}
-    }
+    require_positioned(io.appends(file))?;
     if matches!(expected, Some(expected) if expected != size) {
         return Err(Rejection::ChangedLength);
     }

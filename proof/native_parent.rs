@@ -6,33 +6,25 @@ use crate::inheritance::{self as files, DescriptorFlags};
 use crate::launch::{self, Parent, Report, Stage, State};
 use crate::native_child;
 use crate::native_delivery::{self as delivery, ProcessId};
-#[cfg(pinned_response)]
 use crate::native_invocation::{self, Linux as Invocation};
 use crate::native_task::Current;
 use crate::native_wait::Error;
-#[cfg(pinned_response)]
 use crate::path_coordinates::WorkingDirectory;
-#[cfg(pinned_response)]
 use crate::publication::Publication;
 use crate::reap;
 use crate::signals::{self, SignalIo, SignalState};
 use crate::staged::Duplicate;
 use crate::supervision::DirectChild;
 use crate::wake::{self, Schedule, Scheduled, Timeline, pending_after_spawn};
-#[cfg(pinned_response)]
 use crate::{
     artifact_exact_write, command_drop, launch_channel, native_reservation::TempDir,
     public_publication, reservation::Reserved, response_stage, supervised_command,
 };
-#[cfg(pinned_response)]
 use crate::{diagnostic_exit::WriteResult, native_diagnostic as diag, public_exec};
 use crate::{fork_mask, native_group, native_signals};
-#[cfg(pinned_response)]
 use supervised_command::{Child, Effect, HookBatch};
 
 verus! {
-
-#[cfg(pinned_response)]
 proof fn pending_cut_cases(terminal: crate::child::WaitStatus)
     ensures ({
         let before = Schedule { now:1, waitable_at:2, terminal, notify_delay:0, pending:true };
@@ -52,8 +44,7 @@ proof fn pending_cut_cases(terminal: crate::child::WaitStatus)
 // signal configuration and do not consume blocked SIGCHLD. A guarded
 // parent wait can reap a status without dequeuing this signal. Linux
 // supplies elapsed time and the new child's identity and notification time.
-#[cfg(pinned_response)]
-pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
+pub(crate) trait ForkTimeline: LaunchKernel<Error=Error> + native_group::Observed
     + response_stage::Fcntl<Lease, DuplicateFrame=(PipeHistory<Error>,Seq<launch_channel::Event>)> {
     proof fn observe_duplicate_frame(&self)
         ensures self.duplicate_frame() == (self.pipe_history(),self.trace());
@@ -71,44 +62,32 @@ pub(crate) trait ForkTimeline: Linux<Error=Error> + native_group::Observed
             wake::guarded(&prior) && (observed@ matches Some(token) ==> fork_mask::protects_notification(token.mask()))
                 ==> pending_after_spawn(prior.schedule(),native.schedule(),child@ is Some);
 }
-
-#[cfg(pinned_response)]
 pub(crate) open spec fn same_thread<N:native_child::Kernel>(prior:&N, after:&N) -> bool {
     &&& forall|sig:i32| #[trigger] after.disposition(sig) == prior.disposition(sig)
     &&& prior.first_unmask() == after.first_unmask()
     &&& prior.chronology() == after.chronology()
 }
-
-#[cfg(pinned_response)]
 spec fn last_fork<K: ForkTimeline>(kernel:&K) -> Option<Process> {
     let launches = kernel.pipe_history().launches;
     if launches.len() > 0 && launches.last().1 is Ok {
         Some(launches.last().1->Ok_0)
     } else { None }
 }
-
-#[cfg(pinned_response)]
 pub(crate) closed spec fn forked_mask<K: ForkTimeline>(kernel:&K) -> Option<ISet<i32>> {
     match last_fork(kernel) {
         Some(child) => Some(child.fork_mask().entry.members()),
         _ => None,
     }
 }
-
-#[cfg(pinned_response)]
 spec fn inherited_from<K: ForkTimeline>(kernel:&K) -> Option<((int,i32),DescriptorTable)> {
     match last_fork(kernel) {
         Some(child) => Some((child.fork_origin().0,child.fork_table())),
         None => None,
     }
 }
-
-#[cfg(pinned_response)]
 pub(crate) open spec fn before_supervisor(fields:ForkFields) -> LaunchImage {
     (fields.1.drop_last(),fields.2,fields.3)
 }
-
-#[cfg(pinned_response)]
 spec fn forked_image<K:ForkTimeline>(actor:&K) -> Option<(LaunchImage,ChildSetup<Mask,Action>)> {
     match low::last_origin(actor) {
         Some(origin) => {
@@ -121,13 +100,9 @@ spec fn forked_image<K:ForkTimeline>(actor:&K) -> Option<(LaunchImage,ChildSetup
         None => None,
     }
 }
-
-#[cfg(pinned_response)]
 pub(crate) closed spec fn original_image<K:ForkTimeline>(actor:&K,expected:LaunchImage) -> bool {
     forked_image(actor) matches Some((image,_)) && image == expected
 }
-
-#[cfg(pinned_response)]
 pub(crate) open spec fn admitted<K:ForkTimeline,S>(
     release:&ParentRelease<S,K>, command:&Command, admission:crate::supervision::Admission,
 ) -> bool {
@@ -138,13 +113,9 @@ pub(crate) open spec fn admitted<K:ForkTimeline,S>(
         && origin.1.0 == (command.identity@,Some(admission.group.configured()))
         && files::captured_bindings(release.command.captures(),origin.2)
 }
-
-#[cfg(pinned_response)]
 pub(crate) open spec fn borrowed(lease:Option<&Lease>) -> Option<Lease> {
     match lease { Some(file) => Some(*file), None => None }
 }
-
-#[cfg(pinned_response)]
 pub(crate) open spec fn launched<K:ForkTimeline,S>(
     before:&K, command:&Command, lease:Option<Lease>, release:&ParentRelease<S,K>,
     admission:crate::supervision::Admission,
@@ -163,15 +134,11 @@ pub(crate) open spec fn launched<K:ForkTimeline,S>(
     &&& launch::placement(before.table(),release.retiring.table(),command,actual,lease,release.stage)
     &&& lease is Some ==> files::marked(actual.captures().last()[0],origin.2,true)
 }
-
-#[cfg(pinned_response)]
 struct LinuxLaunch<K: ForkTimeline, const MUSL:bool> {
     pipes: Guarded<K>,
     saved: Option<ChildSetup<Mask,Action>>,
     stage: Ghost<Stage<Mask,Error>>,
 }
-
-#[cfg(pinned_response)]
 impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     type Mask = Mask;
     type Action = Action;
@@ -221,8 +188,7 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     closed spec fn forked_mask(&self) -> Option<ISet<i32>> { forked_mask(&self.pipes.kernel) }
 
     fn protect(&mut self, setup: ChildSetup<Mask,Action>) {
-        let saved = &mut self.saved;
-        include!(concat!(env!("NATIVE_DELIVERY"), "/protect-guard.rs"));
+        self.saved = Some(setup);
     }
 
     fn select_group(&mut self) -> Group {
@@ -232,7 +198,7 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     }
 
     fn configure(&mut self, command: &mut Command, group: Group) {
-        native_group::configure(command,group);
+        crate::group::configure(command,group);
         self.stage = Ghost(Stage::Configured(group));
     }
 
@@ -241,7 +207,7 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     }
 
     fn attach_lease(&mut self, command: &mut Command, file: &Lease) -> Result<(),Error> {
-        let result = include!(concat!(env!("NATIVE_PARENT"), "/attach.rs"));
+        let result = files::attach_lease(&mut self.pipes, command, file);
         proof {
             if let Err(error) = result {
                 self.stage = Ghost(Stage::LeaseFailed(self.stage@->Configured_0,error));
@@ -251,7 +217,7 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     }
 
     fn install(&mut self, command: &mut Command, setup: ChildSetup<Mask,Action>) {
-        include!(concat!(env!("NATIVE_PARENT"), "/install.rs"));
+        crate::pre_exec::register(&mut command.hooks, CommandHook::Supervisor(setup));
         proof {
             command.preserves_captures(old(command),CommandHook::Supervisor(setup));
             assert(command.hooks@.drop_last() =~= old(command).hooks@);
@@ -326,12 +292,9 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     }
 
     fn release(&mut self, _signals: &Self::Signals) {
-        let saved = &mut self.saved;
-        include!(concat!(env!("NATIVE_DELIVERY"), "/release-guard.rs"));
+        self.saved = None;
     }
 }
-
-#[cfg(pinned_response)]
 pub(super) fn enable_lease<K: response_stage::SetFd<Lease>>(
     entry: &mut CommandHook, flags: &mut response_stage::LinuxFlags<K,Lease>,
 ) -> (r: Result<(),Error>)
@@ -344,15 +307,11 @@ pub(super) fn enable_lease<K: response_stage::SetFd<Lease>>(
         files::hook_effect((*old(entry))->Lease_0.owners(),old(flags).table(),final(flags).table(),false,r is Ok),
 {
     let CommandHook::Lease(hook) = entry else { unreachable!() };
-    let r = include!(concat!(env!("NATIVE_PARENT"), "/enable.rs"));
+    let r = hook.enable(flags);
     proof { flags.errors_are_os(); }
     r
 }
-
-#[cfg(pinned_response)]
 pub(crate) type LeaseFrame = (Seq<Effect>,usize,usize,Seq<Move>,usize,bool);
-
-#[cfg(pinned_response)]
 pub(crate) trait CallerHooks: Child + Invocation<Auxiliary=supervised_command::SignalFrame> + response_stage::SetFd<Lease, FlagFrame=LeaseFrame> {
     type Error: LaunchError;
     // Preserve the whole stop before projecting its optional OS number.
@@ -383,8 +342,6 @@ pub(crate) trait CallerHooks: Child + Invocation<Auxiliary=supervised_command::S
             },
         no_unwind;
 }
-
-#[cfg(pinned_response)]
 spec fn prefix_captures(command: &Command, count:int, admissible: spec_fn(Arc<Lease>) -> bool) -> bool {
     forall|i:int| 0 <= i < count ==>
         match #[trigger] command.hooks@[i].capture() {
@@ -393,24 +350,16 @@ spec fn prefix_captures(command: &Command, count:int, admissible: spec_fn(Arc<Le
             Capture::Supervisor(_) => false,
         }
 }
-
-#[cfg(pinned_response)]
 pub(crate) closed spec fn ignores_channel(command: &Command, private: u32) -> bool {
     prefix_captures(command, command.hooks@.len() - 1, |owner:Arc<Lease>| owner.slot() != private)
 }
-
-#[cfg(pinned_response)]
 pub(crate) closed spec fn owns_prefix(command: &Command, table: DescriptorTable) -> bool {
     prefix_captures(command, command.hooks@.len() - 1, |owner:Arc<Lease>| table.contains_key(owner.slot())
         && table[owner.slot()].description == owner.description())
 }
-
-#[cfg(pinned_response)]
 pub(crate) closed spec fn direct_captures(command: &Command) -> bool {
     prefix_captures(command,command.hooks@.len() as int, |owner:Arc<Lease>| true)
 }
-
-#[cfg(pinned_response)]
 pub(crate) proof fn direct_tool(command:&Command,restore:Option<crate::caller::CallerState>)
     requires command.tool_caller(restore),
     ensures direct_captures(command),
@@ -422,8 +371,6 @@ pub(crate) proof fn direct_tool(command:&Command,restore:Option<crate::caller::C
         if i >= first { assert(hooks[i] == Capture::Lease(command.captures()[i-first])); }
     }
 }
-
-#[cfg(pinned_response)]
 pub(crate) proof fn outside_prefix(command: &Command, table: DescriptorTable, private: u32)
     requires owns_prefix(command,table), !table.contains_key(private),
     ensures ignores_channel(command,private),
@@ -442,14 +389,10 @@ pub(crate) proof fn outside_prefix(command: &Command, table: DescriptorTable, pr
         }
     }
 }
-
-#[cfg(pinned_response)]
 spec fn visited(log:Seq<Effect>, index:int) -> bool {
     exists|i:int| 0 <= i < log.len()
         && ((#[trigger] log[i]) matches Effect::Hook(selected,_,_,_,_) && selected == index)
 }
-
-#[cfg(pinned_response)]
 pub(crate) enum Observation {
     Caller(int),
     Restore(native_invocation::Errno),
@@ -458,7 +401,6 @@ pub(crate) enum Observation {
 
 // On either launch path a failed lease retains the actual call prefix.
 // The first rejected owner fixes the errno even when no bit changed.
-#[cfg(pinned_response)]
 #[verifier::opaque]
 pub(crate) open spec fn matching_capture(captures:Seq<Capture>, event:Effect) -> bool {
     event matches Effect::Hook(index,source,_,images,reply) ==>
@@ -472,8 +414,6 @@ pub(crate) open spec fn matching_capture(captures:Seq<Capture>, event:Effect) ->
             _ => false,
         }
 }
-
-#[cfg(pinned_response)]
 pub(crate) closed spec fn armed_after(before: &Command, after: &Command, log:Seq<Effect>) -> bool {
     &&& forall|i:int| 0 <= i < log.len() ==> matching_capture(before.fork_fields().1,#[trigger] log[i])
     &&& forall|i:int| 0 <= i < before.hooks@.len() ==> {
@@ -483,25 +423,17 @@ pub(crate) closed spec fn armed_after(before: &Command, after: &Command, log:Seq
         } else { entry == before.hooks@[i] }
     }
 }
-
-#[cfg(pinned_response)]
 pub(crate) proof fn no_hooks(before:&Command, after:&Command)
     requires before.hooks@ == after.hooks@,
     ensures armed_after(before,after,Seq::empty()),
 {}
-
-#[cfg(pinned_response)]
 pub(crate) proof fn same_hooks(before:&Command, source:&Command, after:&Command, log:Seq<Effect>)
     requires before.hooks@ == source.hooks@, armed_after(source,after,log),
     ensures armed_after(before,after,log),
 {}
-
-#[cfg(pinned_response)]
 pub(crate) open spec fn no_hook_events(log:Seq<Effect>) -> bool {
     forall|i:int| 0 <= i < log.len() ==> !(#[trigger] log[i] is Hook)
 }
-
-#[cfg(pinned_response)]
 pub(crate) proof fn retain_hooks(before:&Command, after:&Command, log:Seq<Effect>,
     prefix:Seq<Effect>, suffix:Seq<Effect>)
     requires armed_after(before,after,log), no_hook_events(prefix), no_hook_events(suffix),
@@ -529,8 +461,6 @@ pub(crate) proof fn retain_hooks(before:&Command, after:&Command, log:Seq<Effect
         }
     }
 }
-
-#[cfg(pinned_response)]
 proof fn visited_next(log:Seq<Effect>, event:Effect, index:usize)
     requires event matches Effect::Hook(selected,_,_,_,_) && selected == index,
     ensures forall|i:int| #[trigger] visited(log.push(event),i) <==> (i == index || visited(log,i)),
@@ -550,8 +480,6 @@ proof fn visited_next(log:Seq<Effect>, event:Effect, index:usize)
         }
     }
 }
-
-#[cfg(pinned_response)]
 #[verifier::opaque]
 pub(crate) open spec fn callback_effect(capture:Capture, before:native_invocation::Image,
     after:native_invocation::Image, reply:Result<(),i32>) -> bool {
@@ -563,8 +491,6 @@ pub(crate) open spec fn callback_effect(capture:Capture, before:native_invocatio
         Capture::Supervisor(_) => false,
     }
 }
-
-#[cfg(pinned_response)]
 #[verifier::opaque]
 pub(crate) open spec fn restore_history(captures: Seq<Capture>, log:Seq<Effect>, end:native_invocation::Image) -> bool {
     forall|i:int| 0 <= i < log.len() ==>
@@ -577,7 +503,6 @@ pub(crate) open spec fn restore_history(captures: Seq<Capture>, log:Seq<Effect>,
 // A later caller hook may change other descriptors. On this slot require
 // only that its own before/after event retains the binding and flag. A
 // restoration can only interfere with a selected standard descriptor.
-#[cfg(pinned_response)]
 pub(crate) open spec fn leaves_slot(
     entry:Capture,before:native_invocation::Image,after:native_invocation::Image,slot:u32,
 ) -> bool {
@@ -588,16 +513,12 @@ pub(crate) open spec fn leaves_slot(
         _ => true,
     }
 }
-
-#[cfg(pinned_response)]
 pub(crate) open spec fn preserved_later(
     captures:Seq<Capture>,log:Seq<Effect>,index:int,slot:u32,
 ) -> bool {
     forall|j:int| index < j < log.len() ==>
         leaves_slot(#[trigger] captures[j],log[j]->Hook_3.0,log[j]->Hook_3.1,slot)
 }
-
-#[cfg(pinned_response)]
 proof fn retained_step(entry:Capture,before:native_invocation::Image,after:native_invocation::Image,owner:Arc<Lease>)
     requires callback_effect(entry,before,after,Ok(())), files::marked(owner,before.0,false),
         leaves_slot(entry,before,after,owner.slot()),
@@ -607,8 +528,6 @@ proof fn retained_step(entry:Capture,before:native_invocation::Image,after:nativ
     let fd = owner.slot();
     assert(after.0[fd] == before.0[fd]);
 }
-
-#[cfg(pinned_response)]
 proof fn successful_step(captures:Seq<Capture>,log:Seq<Effect>,end:native_invocation::Image,count:usize,k:int)
     requires count <= captures.len(), supervised_command::hook_run(log,count,Ok(())), restore_history(captures,log,end),
         0 <= k < log.len(),
@@ -628,8 +547,6 @@ proof fn successful_step(captures:Seq<Capture>,log:Seq<Effect>,end:native_invoca
     assert(callback_effect(captures[index as int],log[k]->Hook_3.0,log[k]->Hook_3.1,reply));
     assert(k > 0 ==> log[k-1] is Hook);
 }
-
-#[cfg(pinned_response)]
 proof fn retained_prefix(
     captures:Seq<Capture>,log:Seq<Effect>,end:native_invocation::Image,count:usize,index:int,j:int,k:int,
 )
@@ -651,8 +568,6 @@ proof fn retained_prefix(
         retained_step(captures[k],before,after,owner);
     }
 }
-
-#[cfg(pinned_response)]
 pub(crate) proof fn retained_owner(
     captures:Seq<Capture>,log:Seq<Effect>,end:native_invocation::Image,count:usize,index:int,j:int,
 )
@@ -666,18 +581,12 @@ pub(crate) proof fn retained_owner(
     retained_prefix(captures,log,end,count,index,j,log.len()-1);
     assert(log[log.len()-1]->Hook_3.1 == end);
 }
-
-#[cfg(pinned_response)]
 proof fn empty_history(captures:Seq<Capture>, end:native_invocation::Image)
     ensures restore_history(captures,Seq::empty(),end),
 { reveal(restore_history); }
-
-#[cfg(pinned_response)]
 pub(crate) open spec fn no_callers(captures:Seq<Capture>) -> bool {
     forall|i:int| 0 <= i < captures.len() ==> !(#[trigger] captures[i] is Caller)
 }
-
-#[cfg(pinned_response)]
 struct NativeHooks<K: CallerHooks> {
     command: Command,
     kernel: Option<K>,
@@ -687,8 +596,6 @@ struct NativeHooks<K: CallerHooks> {
     initial: Ghost<native_invocation::Image>,
     visited: Ghost<Seq<Effect>>,
 }
-
-#[cfg(pinned_response)]
 impl<K: CallerHooks> HookBatch for NativeHooks<K> {
     type Basis = (ForkFields,Option<u32>,Option<Descriptor>,Option<CommandHook>,i32,bool,Command,native_invocation::Image,Option<(usize,usize)>);
 
@@ -832,8 +739,6 @@ impl<K: CallerHooks> HookBatch for NativeHooks<K> {
         result
     }
 }
-
-#[cfg(pinned_response)]
 #[verifier::spinoff_prover]
 pub(crate) fn run_ordered_hooks<K: CallerHooks>(
     command: Command, kernel: K, reset:Ghost<Option<K>>, private:Ghost<u32>,
@@ -873,8 +778,6 @@ pub(crate) fn run_ordered_hooks<K: CallerHooks>(
     kernel.observe_restore_frame();
     (result,batch.command,kernel,batch.visited)
 }
-
-#[cfg(pinned_response)]
 pub(crate) open spec fn direct_enabled(command:&Command,table:DescriptorTable) -> bool {
     command.lease_hook(0) matches Some(owners) ==> forall|i:int| 0 <= i < owners.len() ==>
         files::marked(#[trigger] owners[i],table,false)
@@ -882,7 +785,6 @@ pub(crate) open spec fn direct_enabled(command:&Command,table:DescriptorTable) -
 
 // Tool::forward's lease, if present, is the last hook. No intervening user
 // callback or supervisor can subsequently rebind or close its descriptors.
-#[cfg(pinned_response)]
 proof fn direct_retained(command:&Command,log:Seq<Effect>,end:native_invocation::Image,count:usize)
     requires count == command.hooks@.len(), supervised_command::hook_run(log,count,Ok(())),
         restore_history(command.fork_fields().1,log,end),
@@ -897,8 +799,6 @@ proof fn direct_retained(command:&Command,log:Seq<Effect>,end:native_invocation:
         }
     }
 }
-
-#[cfg(pinned_response)]
 pub(crate) fn run_direct_hooks<K: CallerHooks>(
     command: Command, kernel: K,
 ) -> (r: (Result<(),i32>,Command,K,Ghost<Seq<Effect>>))
@@ -935,14 +835,10 @@ pub(crate) fn run_direct_hooks<K: CallerHooks>(
     }
     (result,batch.command,kernel,batch.visited)
 }
-
-#[cfg(pinned_response)]
 pub(crate) open spec fn lease_denied<K:ForkTimeline>(before:&K,after:&K,slot:u32,error:Error) -> bool {
     error matches Error::Os(errno) && 1 <= errno <= 4095 && after.history() == before.history().push((
         response_stage::copy_call(slot),Reply::Error(errno)))
 }
-
-#[cfg(pinned_response)]
 impl<K: ForkTimeline> Duplicate for Guarded<K> {
     type Native = K;
     closed spec fn descriptor_actor(&self) -> Self::Native { self.kernel }
@@ -978,11 +874,7 @@ impl<K: ForkTimeline> Duplicate for Guarded<K> {
         }
     }
 }
-
-#[cfg(pinned_response)]
 pub(crate) type ProgramDiagnostic = (Seq<u8>,Seq<u8>,Error);
-
-#[cfg(pinned_response)]
 pub(crate) open spec fn launch_message(
     name:Option<&[u8]>, program:Seq<u8>, report:Report<Error>,
 ) -> Option<ProgramDiagnostic> {
@@ -991,24 +883,18 @@ pub(crate) open spec fn launch_message(
         _ => None,
     }
 }
-
-#[cfg(pinned_response)]
 pub(crate) trait StderrActor: ForkTimeline + command_drop::Runtime
     + diag::Actor<Context=(DescriptorTable,PipeHistory<Error>,Seq<launch_channel::Event>)> {
     proof fn stderr_parent_context(&self)
         ensures self.stderr_context() == (self.table(),self.pipe_history(),self.trace()),
             self.table() == descriptors(current_slots(self));
 }
-
-#[cfg(pinned_response)]
 pub(crate) open spec fn stderr_frame<K:ForkTimeline>(before:&K, after:&K) -> bool {
     &&& after.table() == before.table()
     &&& after.pipe_history() == before.pipe_history()
     &&& after.trace() == before.trace()
     &&& crate::native_commit::unchanged_history(before,after)
 }
-
-#[cfg(pinned_response)]
 pub(crate) trait LaunchWriter<K:ForkTimeline> {
     spec fn enabled(&self) -> bool;
     spec fn observed(before:&K, after:&K, operands:ProgramDiagnostic, reply:WriteResult) -> bool;
@@ -1018,11 +904,7 @@ pub(crate) trait LaunchWriter<K:ForkTimeline> {
         ensures stderr_frame(old(actor),final(actor)),
             Self::observed(old(actor),final(actor),(name@,program@,*error),reply);
 }
-
-#[cfg(pinned_response)]
 struct Silent;
-
-#[cfg(pinned_response)]
 impl<K:ForkTimeline> LaunchWriter<K> for Silent {
     closed spec fn enabled(&self) -> bool { false }
     closed spec fn observed(before:&K, after:&K, operands:ProgramDiagnostic, reply:WriteResult) -> bool { false }
@@ -1031,11 +913,7 @@ impl<K:ForkTimeline> LaunchWriter<K> for Silent {
         unreachable!()
     }
 }
-
-#[cfg(pinned_response)]
 pub(crate) struct StderrWriter;
-
-#[cfg(pinned_response)]
 impl<K:StderrActor> LaunchWriter<K> for StderrWriter {
     open spec fn enabled(&self) -> bool { true }
     open spec fn observed(before:&K, after:&K, operands:ProgramDiagnostic, reply:WriteResult) -> bool {
@@ -1050,8 +928,6 @@ impl<K:StderrActor> LaunchWriter<K> for StderrWriter {
         result
     }
 }
-
-#[cfg(pinned_response)]
 pub(crate) struct ParentRelease<S,K> {
     pub(crate) command: Command,
     pub(crate) stage: Stage<Mask,Error>,
@@ -1061,8 +937,6 @@ pub(crate) struct ParentRelease<S,K> {
     pub(crate) diagnostic: Option<(ProgramDiagnostic,WriteResult)>,
     pub(crate) callbacks: (Seq<command_drop::Receipt>,DescriptorTable),
 }
-
-#[cfg(pinned_response)]
 impl<S,K: ForkTimeline> ParentRelease<S,K> {
     pub(crate) open spec fn channel_report(&self, before:&K, report:Report<Error>) -> bool {
         &&& launch::channel_result(before,&self.supervised,self.stage)
@@ -1102,8 +976,6 @@ impl<S,K: ForkTimeline> ParentRelease<S,K> {
         }
     }
 }
-
-#[cfg(pinned_response)]
 impl<S:SignalIo<Mask=Mask,Child=Action,Error=Error>,K:ForkTimeline> ParentRelease<S,K> {
     // One return law for a public command and its producer adapters.
     pub(crate) open spec fn returned(&self,before:&K,original:&Command,lease:Option<Lease>,
@@ -1179,8 +1051,6 @@ impl<S:SignalIo<Mask=Mask,Child=Action,Error=Error>,K:ForkTimeline> ParentReleas
         &&& launch::group_report(before,&self.retiring,self.stage,self.command.invocation().1)
     }
 }
-
-#[cfg(pinned_response)]
 pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
     pipes: K, command: Command, lease: Option<&Lease>,
     signals: &mut native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>, process: &mut P, target:crate::native_fcntl::Target,
@@ -1218,7 +1088,11 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
         assert(launch::signal_reported(stage,&restored,report,delivery::watched_mask()));
         assert(!(restored.phase() is Supervising)) by { reveal(launch::signal_reported); }
     }
-    let (report,retiring,after,callbacks,written) = include!(concat!(env!("NATIVE_DELIVERY"),"/report-retire.rs"));
+    let written = if let Some((name,error)) = crate::producer::launch_diagnostic_error(diagnostic_name,&report) {
+        Some(diagnostic.write(&mut actor,name,command.program_word(),error))
+    } else { None };
+    let retiring = Ghost(actor);
+    let (after,callbacks) = command_drop::release(actor,command);
     proof { crate::native_commit::retain(&pipes,&supervised,&retiring@); }
     let receipt = Ghost(ParentRelease { command:owned, stage, restored, supervised, retiring:retiring@,
         diagnostic:match written {
@@ -1242,12 +1116,7 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
     }
     (report,receipt,after)
 }
-
-
-#[cfg(pinned_response)]
 type Restored<S,const MUSL:bool> = native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>;
-
-#[cfg(pinned_response)]
 pub(crate) fn run_public<K,S,P,const MUSL:bool>(
     pipes:K,command:Command,lease:Option<&Lease>,
     signals:&mut Restored<S,MUSL>,process:&mut P,target:crate::native_fcntl::Target,
@@ -1262,16 +1131,12 @@ pub(crate) fn run_public<K,S,P,const MUSL:bool>(
         crate::native_commit::retains(&pipes,&r.2),
 {
     let ghost before = pipes;
-    let result = include!(concat!(env!("NATIVE_DELIVERY"),"/public-run-command.rs"));
+    let result = run_command(pipes,command,lease,signals,process,target,&mut Silent,None);
     proof { crate::native_commit::retain(&before,&result.1@.retiring,&result.2); }
     result
 }
-
-#[cfg(pinned_response)]
 type StagedRun<K,V,C,S> = (Report<Error>,ParentRelease<S,K>,
     public_publication::EnteredStage<K,V,C>,public_publication::CompletedStage<K,V,C>);
-
-#[cfg(pinned_response)]
 spec fn publication_entry<K,V,C,S>(
     before:&K, prior:&S, built:(Reserved<V,TempDir>,Command), editor:C, target:crate::native_fcntl::Target,
     stage:&public_publication::EnteredStage<K,V,C>, report:Report<Error>, release:ParentRelease<S,K>,
@@ -1289,8 +1154,6 @@ spec fn publication_entry<K,V,C,S>(
     &&& release.diagnosed::<Silent>(None)
     &&& !(release.stage is LeaseFailed)
 }
-
-#[cfg(pinned_response)]
 spec fn completed_release<K,V,C,S>(before:&K,prior:&S,signals:&S,built:(Reserved<V,TempDir>,Command), editor:C,
     target:crate::native_fcntl::Target, result:public_publication::RunResult<crate::native_artifact::Error,Error>,
     after:&K, receipt:StagedRun<K,V,C,S>,) -> bool
@@ -1304,8 +1167,6 @@ spec fn completed_release<K,V,C,S>(before:&K,prior:&S,signals:&S,built:(Reserved
     &&& public_publication::edited(after,finished.0.events(),editor,public_publication::reported_edit(result))
     &&& crate::native_commit::retains(&release.retiring,after)
 }
-
-#[cfg(pinned_response)]
 fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
     actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
     signals:&mut Restored<S,MUSL>, process:&mut P,
@@ -1322,19 +1183,14 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
 {
     use crate::native_publication_io::Native;
     let (reserved,command) = built;
-    let scratch = include!(concat!(env!("PUBLIC_PUBLICATION"),"/producer-scratch.rs"));
-    let (command,scratch,(reserved,editor),diagnose) = include!(concat!(env!("PUBLIC_PUBLICATION"),"/producer-gate.rs"));
-    let (command,lease) = crate::public_producer::output_gate(command,&scratch,diagnose);
     let ghost before = actor;
-    let (report,receipt,actor) = run_command(actor,command,lease,signals,process,target,&mut Silent,None);
+    let (report,receipt,actor) = run_command(actor,command,None,signals,process,target,&mut Silent,None);
     proof {
         actor.descriptor_cut();
         crate::native_commit::retain(&before,&receipt@.retiring,&actor);
     }
     (report,(reserved,editor,Native::new(actor,target)),receipt)
 }
-
-#[cfg(pinned_response)]
 fn run_built_stage<K,S,P,V,C,const MUSL:bool>(
     actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
     signals:&mut Restored<S,MUSL>, process:&mut P, target:crate::native_fcntl::Target,
@@ -1360,28 +1216,24 @@ fn run_built_stage<K,S,P,V,C,const MUSL:bool>(
     }
     (result,after,Ghost((report,receipt@,entry,finished@)))
 }
-
-#[cfg(pinned_response)]
 spec fn discarded_both<K:crate::native_publication_io::NativeIo,C:public_publication::DiscardEditor<Io=K>>(
     editor:C, before:&K, after:&K,
 ) -> bool {
     exists|mid:K| editor.discarded(before,&mid) && crate::native_commit::retains(before,&mid)
         && #[trigger] public_publication::unused_builder_dropped(&mid,after)
 }
-
-#[cfg(pinned_response)]
 fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
-    actor:K, cwd:&mut crate::public_files::Cwd<D>, stat:&mut F,
+    actor:K, cwd:crate::public_files::Cwd<D>, stat:F,
     input:&[u8], build:B, editor:C, signals:&mut Restored<S,MUSL>, process:&mut P,
     target:crate::native_fcntl::Target,
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
-    Ghost<(K,public_publication::Built<K,B,Error>,Option<StagedRun<K,crate::native_publication_io::OutputPath,C,Restored<S,MUSL>>>)>))
+    Ghost<(K,public_publication::Built<K,B,Error>,Option<StagedRun<K,crate::native_publication_io::OutputPath,C,Restored<S,MUSL>>>)>,crate::public_files::Cwd<D>,F))
     where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_publication_io::NativeIo
         +public_publication::CleanupView+public_publication::BuilderWorld<MkdirScope=crate::scratch_lease::CoordinateScope>,
         D:crate::public_files::CwdKernel, F:crate::native_direct_output::PathIo,
         S:native_child::Kernel, P:ProcessId<Task=K::Task>, C:public_publication::DiscardEditor<Io=K>,
         B:FnOnce(&Vec<u8>)->Result<Command,crate::native_artifact::Error>,
-    requires old(cwd).unused(), old(cwd).observations().len() == 0, old(stat).history().len() == 0,
+    requires cwd.unused(), cwd.observations().len() == 0, stat.history().len() == 0,
         actor.mkdirs().len() == 0, target == D::libc(), target == actor.native_target(),
         old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()), crate::native_task::matches_target::<K>(target,MUSL),
         public_publication::builder_domain::<D,F,K,B>(input@,target,build),
@@ -1390,7 +1242,7 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
         &&& public_publication::edited(&r.1,match ran {
             Some(receipt) => receipt.3.0.events(), None => Seq::empty(),
         },editor,public_publication::reported_edit(r.0))
-        &&& public_publication::preparation_returned(input@,target,final(cwd),final(stat),build,&actor,&prepared_at,prepared)
+        &&& public_publication::preparation_returned(input@,target,&r.3,&r.4,build,&actor,&prepared_at,prepared)
         &&& crate::native_commit::retains(&actor,&prepared_at)
         &&& crate::native_commit::retains(&actor,&r.1)
         &&& crate::native_commit::retains(&prepared_at,&r.1)
@@ -1405,7 +1257,7 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
     }),
 {
     let ghost prior = actor;
-    let (actor,prepared) = public_publication::reserve_and_build(cwd,stat,actor,target,input,build);
+    let (actor,prepared,cwd,stat) = public_publication::reserve_and_build(cwd,stat,actor,target,input,build);
     let ghost before_run = actor;
     let ghost result = prepared;
     let answer = match prepared {
@@ -1429,7 +1281,7 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
         },
     };
     proof { crate::native_commit::retain(&prior,&before_run,&answer.1); }
-    answer
+    (answer.0,answer.1,answer.2,cwd,stat)
 }
 
 }

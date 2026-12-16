@@ -166,10 +166,8 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self {
-            depth: 15,
-            bytes: 64 * 1024 * 1024,
-        }
+        let (depth, bytes) = replay::default_limits();
+        Self { depth, bytes }
     }
 }
 
@@ -207,7 +205,7 @@ pub fn visit_until<S: Syntax>(
     mut visit: impl FnMut(S::Word<'_>) -> ControlFlow<()>,
 ) -> Result<ControlFlow<()>, Error> {
     replay::visited(walk(args, syntax, limits, false, move |word, _| {
-        Ok(crate::invoke::one(&mut visit, word).map_continue(|()| None))
+        replay::observe_word(crate::invoke::one(&mut visit, word))
     }))
 }
 
@@ -229,7 +227,7 @@ pub fn rewrite<S: Syntax>(
     mut edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<Option<Argument>>,
 ) -> Result<Option<PreparedArgs>, Error> {
     rewrite_until(args, syntax, limits, move |word, files| {
-        crate::invoke::two(&mut edit, word, files).map(ControlFlow::Continue)
+        replay::proposed(crate::invoke::two(&mut edit, word, files))
     })
 }
 
@@ -294,12 +292,14 @@ struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    fn context(&self, error: GrammarError<io::Error>) -> issue::Contextual<io::Error> {
-        let source = self
-            .source
+    fn source_bytes(&self) -> Option<&[u8]> {
+        self.source
             .as_deref()
-            .map(|path| path.as_os_str().as_bytes());
-        issue::contextual(source, error)
+            .map(|path| path.as_os_str().as_bytes())
+    }
+
+    fn context(&self, error: GrammarError<io::Error>) -> issue::Contextual<io::Error> {
+        issue::contextual(self.source_bytes(), error)
     }
 }
 
@@ -425,13 +425,13 @@ where
     }
 
     fn reject(&mut self, reason: replay::Rejection<'_, Frame<'a>>) -> Halt {
-        match reason {
-            replay::Rejection::Depth(path) => issue::contextual(Some(path), GrammarError::Depth),
-            replay::Rejection::InvalidPath => (None, GrammarError::InvalidPath),
-            replay::Rejection::InvalidSpan(frame) => frame.context(GrammarError::InvalidSpan),
-            replay::Rejection::InvalidFrame(frame) => frame.context(GrammarError::InvalidRebase),
-        }
-        .into()
+        let frame = match reason {
+            replay::Rejection::InvalidSpan(frame) | replay::Rejection::InvalidFrame(frame) => {
+                frame.source_bytes()
+            }
+            _ => None,
+        };
+        replay::rejection(reason, frame).into()
     }
 }
 

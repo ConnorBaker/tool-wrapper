@@ -1,7 +1,7 @@
 //! The library entry, interpreting Unix boundary values as their bytes.
 
 use crate::{
-    command_words::{self, LauncherArgs, Location, UnixName},
+    command_words::{self, LaunchError, LaunchSource, LauncherArgs, Location, UnixName},
     entry::{self, Startup as _},
 };
 use vstd::{prelude::*, std_specs::iter::IteratorSpec};
@@ -31,7 +31,7 @@ use crate::path_coordinates::{name_bytes,parent_bytes,file_name,parent};
 impl UnixName for Vec<u8> {
     closed spec fn named(path:Seq<u8>) -> bool { name_bytes(path) is Some }
     fn has_name(path:&[u8]) -> bool {
-        include!(concat!(env!("LIBRARY_ENTRY"), "/has-name.rs"))
+        file_name(path).is_some()
     }
 }
 
@@ -44,10 +44,14 @@ impl Location for Vec<u8> {
     }
     open spec fn name(&self) -> Option<Seq<u8>> { name_bytes(self@) }
     fn directory(&self) -> &[u8] {
-        include!(concat!(env!("LIBRARY_ENTRY"), "/directory.rs"))
+        let bytes = self.as_slice();
+        match file_name(bytes) {
+            Some(_) => parent(bytes).unwrap_or(bytes),
+            None => bytes,
+        }
     }
     fn basename(&self) -> Option<&[u8]> {
-        include!(concat!(env!("LIBRARY_ENTRY"), "/basename.rs"))
+        file_name(self.as_slice())
     }
 }
 
@@ -55,23 +59,7 @@ pub(crate) open spec fn view_name(name: Option<&[u8]>) -> Option<Seq<u8>> {
     match name { Some(bytes) => Some(bytes@), None => None }
 }
 
-#[derive(Clone, Copy)]
-pub enum Invocation {
-    Standalone(Option<&'static [u8]>),
-    Launcher,
-}
-
-impl Invocation {
-    pub open spec fn explicit(&self) -> Option<Seq<u8>> {
-        match *self { Self::Standalone(Some(name)) => Some(name@), _ => None }
-    }
-
-    fn name(self) -> (name: Option<&'static [u8]>)
-        ensures view_name(name) == self.explicit(),
-    {
-        include!(concat!(env!("LIBRARY_ENTRY"), "/name.rs"))
-    }
-}
+pub type Invocation = command_words::Mode<&'static [u8]>;
 
 type Launch = (Option<Vec<u8>>, LauncherArgs<Vec<u8>>);
 
@@ -154,25 +142,19 @@ impl Tool {
     ) -> (result: Result<Self,Error<E>>)
         ensures named_tool(executable, view_name(name), argv0, launcher_options@, args@, result),
     {
-        include!(concat!(env!("LIBRARY_ENTRY"), "/tool.rs"))
+        match command_words::tool_names(executable, name, argv0) {
+            Some(names) => Ok(Self {
+                name: crate::exec_runtime::copy_word(names.name),
+                args,
+                launcher_options,
+                argv0: names.argv0,
+                installed: names.installed,
+                vendor: names.vendor,
+                inputs: crate::staged::Owners(Vec::new()),
+            }),
+            None => Err(invalid_name()),
+        }
     }
-}
-
-fn read_launcher<E>(args: Vec<Vec<u8>>) -> (result: Result<LauncherArgs<Vec<u8>>,Error<E>>)
-    ensures match result {
-        Ok(launch) => {
-            let path = launch.path@;
-            &&& exists|word:Vec<u8>| #[trigger] word@ == path && args@ == launch.options@ + seq![word] + launch.arguments@
-            &&& path.len() > 0 && path[0] == b'/' && Vec::<u8>::named(path)
-            &&& forall|i:int| 0 <= i < launch.options.len()
-                ==> command_words::launcher_option(#[trigger] launch.options@[i]@)
-        },
-        Err(error) => error == Error::LauncherOperand &&
-            forall|i:int| #[trigger] command_words::first_operand(args@,i)
-                ==> args@[i].len() == 0 || args@[i]@[0] != b'/' || !Vec::<u8>::named(args@[i]@),
-    },
-{
-    include!(concat!(env!("LIBRARY_ENTRY"), "/launcher.rs"))
 }
 
 pub(crate) trait Runtime<E>: Sized {
@@ -188,6 +170,36 @@ pub(crate) trait Runtime<E>: Sized {
     fn at_lock(&mut self) -> (actor:Self::Actor)
         ensures final(self).target() == old(self).target(),
             final(self).locks() == old(self).locks().push(actor);
+}
+
+// Each lookup samples the runtime through the named /proc/self/exe contract.
+struct LaunchLookup<'a,I,E> {
+    io: &'a I,
+    log: Ghost<Seq<Lookup<i32>>>,
+    error_type: Ghost<Option<E>>,
+}
+
+impl<I: Runtime<E>, E> LaunchSource for LaunchLookup<'_,I,E> {
+    type Path = Vec<u8>;
+    type Error = Error<E>;
+
+    closed spec fn spelling(path: Vec<u8>) -> Seq<u8> { path@ }
+
+    closed spec fn lookup_receipt(&self, after: &Self, reply: Result<Vec<u8>,Error<E>>) -> bool {
+        after.io == self.io && observed(after.log@, self.io.target()) && match after.log@.last().2 {
+            Err(error) => reply == Err(Error::Executable(error)),
+            Ok(path) => reply matches Ok(word) && word@ == path@,
+        }
+    }
+
+    fn executable(&mut self) -> (r: Result<Vec<u8>,Error<E>>) {
+        let mut log = Ghost(Seq::empty());
+        let result = executable(self.io.reader(), &mut log);
+        self.log = log;
+        result
+    }
+
+    fn path(word: Vec<u8>) -> Vec<u8> { word }
 }
 
 type Line<K,E> = (Seq<u8>,Error<E>,K,WriteResult);
@@ -206,7 +218,7 @@ fn report_line<K:diag::Actor,E>(mut actor:K,label:&[u8],error:Error<E>) -> (line
     ensures reported(&actor,line@,label@,error),
 {
     let io = actor.stderr_mut();
-    let prefix:&[u8] = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/startup_text.rs"));
+    let prefix = b" wrapper: error: ";
     let parts = io.line_fragments(Some(label),prefix,&error);
     let reply = diag::write_fragments(io,parts.as_slice());
     Ghost((label@,error,actor,reply))
@@ -214,10 +226,7 @@ fn report_line<K:diag::Actor,E>(mut actor:K,label:&[u8],error:Error<E>) -> (line
 
 spec fn diagnostic_label(invocation: Invocation, launcher: Option<Vec<u8>>) -> Seq<u8> {
     let basename = match launcher { Some(path) => path.name(), None => None };
-    match basename {
-        Some(name) => name,
-        None => match invocation.explicit() { Some(name) => name, None => (b"tool")@ },
-    }
+    command_words::label(invocation.explicit(),basename)
 }
 
 struct Startup<I> {
@@ -232,16 +241,30 @@ impl<I> Startup<I> {
         requires old(log)@.len() == 0,
         ensures resolved(self.invocation,original@,self.io.target(),final(log)@,result),
     {
-        include!(concat!(env!("LIBRARY_ENTRY"), "/resolve.rs"))
+        let (argv0, args) = command_words::capture(original.into_iter());
+        proof {
+            let words = original@;
+            assert(args@ =~= if words.len() == 0 { words } else { words.skip(1) });
+        }
+        let mut lookup = LaunchLookup { io: &self.io, log: *log, error_type: Ghost(None::<E>) };
+        let result = command_words::launch(self.invocation, args, &mut lookup);
+        *log = lookup.log;
+        match result {
+            Ok(launch) => Ok((argv0, launch)),
+            Err(LaunchError::Executable(error)) => Err(error),
+            Err(LaunchError::LauncherOperand) => Err(bad_launcher()),
+        }
     }
 
     fn prepare_tool<E>(&mut self, (argv0, launch): Launch) -> (result: Result<Tool,Error<E>>)
-        ensures named_tool(&launch.path, old(self).invocation.explicit(), argv0, launch.options@, launch.arguments@, result),
+        ensures named_tool(&launch.path, view_name(old(self).invocation.explicit()), argv0, launch.options@, launch.arguments@, result),
             final(self).launcher == if old(self).invocation is Launcher { Some(launch.path) } else { old(self).launcher },
             final(self).invocation == old(self).invocation,
             final(self).io == old(self).io,
     {
-        include!(concat!(env!("LIBRARY_ENTRY"), "/prepare.rs"))
+        let result = Tool::new(&launch.path,self.invocation.name(),argv0,launch.options,launch.arguments);
+        command_words::remember_launcher(self.invocation,&mut self.launcher,launch.path);
+        result
     }
 
     fn invoke_wrapper<C,E>(wrapper: C, tool: Tool) -> (result: Result<i32,Error<E>>)
@@ -249,7 +272,7 @@ impl<I> Startup<I> {
         requires wrapper.requires((tool,)),
         ensures wrapper.ensures((tool,), result),
     {
-        include!(concat!(env!("LIBRARY_ENTRY"), "/invoke.rs"))
+        wrapper(tool)
     }
 
     fn report_startup<E>(&mut self, error: Error<E>) -> (line:Ghost<Line<I::Actor,E>>)
@@ -259,7 +282,8 @@ impl<I> Startup<I> {
             final(self).io.locks()==old(self).io.locks().push(final(self).io.locks().last()),
             reported(&final(self).io.locks().last(),line@,diagnostic_label(old(self).invocation,old(self).launcher),error),
     {
-        include!(concat!(env!("LIBRARY_ENTRY"), "/report.rs"))
+        let label = command_words::diagnostic_label(self.invocation,self.launcher.as_ref());
+        report_line(self.io.at_lock(),label,error)
     }
 }
 
@@ -287,7 +311,7 @@ spec fn valid_event<K,C: FnOnce(Tool) -> Result<i32,Error<E>>, E>(
     match event {
         entry::Event::Resolved(result) => resolved(invocation,words,target,log,result),
         entry::Event::Prepared((argv0, launch), result) =>
-            named_tool(&launch.path, invocation.explicit(), argv0, launch.options@, launch.arguments@, result),
+            named_tool(&launch.path, view_name(invocation.explicit()), argv0, launch.options@, launch.arguments@, result),
         entry::Event::Called(_, _, _) => true,
         entry::Event::Reported(_) => true,
     }
@@ -410,7 +434,8 @@ fn wrapper_main<M: Memory,I: Runtime<E>,C: FnOnce(Tool) -> Result<i32,Error<E>>,
     ensures exists|words: Seq<Vec<u8>>| #[trigger] native_arguments::original(*saved,memory,words) &&
         returned((invocation,words,io.target(),io.locks()),wrapper,output),
 {
-    include!(concat!(env!("LIBRARY_ENTRY"), "/wrapper.rs"))
+    let startup = Startup { invocation, launcher: None, io };
+    checked_run(startup,wrapper,native_arguments::copy(saved,memory))
 }
 
 // Once Rust's main startup reached its argument initializer, both ABI

@@ -1,5 +1,8 @@
 //! Positioned reads of regular and thin `ar` archives.
 
+#[cfg(kani)]
+#[path = "../proof/archive_fields.rs"]
+mod archive_fields;
 pub(crate) mod header;
 mod index;
 #[cfg(kani)]
@@ -8,22 +11,19 @@ mod kani_object;
 pub(crate) mod layout;
 #[cfg(any(test, kani))]
 mod object_cases;
+mod read;
 mod thin;
 
-use object::archive::{Header, MAGIC, THIN_MAGIC};
+use header::{MAGIC, THIN_MAGIC};
+use object::archive::Header;
 use object::read::ReadRef;
 use object::read::archive::{ArchiveFile, ArchiveOffset};
+pub use read::Archive;
+use read::MAGIC_SIZE;
 use std::collections::HashSet;
 use std::io;
 use std::mem::offset_of;
 use std::ops::ControlFlow;
-
-/// A read-only view of an archive. The reader fills the requested range.
-pub struct Archive<R> {
-    size: u64,
-    thin: bool,
-    read: R,
-}
 
 pub use header::MemberHeader;
 
@@ -35,8 +35,9 @@ impl MemberHeader<'_> {
     }
 }
 
-const MAGIC_SIZE: u64 = 8;
 const _: () = {
+    assert!(u64::from_ne_bytes(MAGIC) == u64::from_ne_bytes(object::archive::MAGIC));
+    assert!(u64::from_ne_bytes(THIN_MAGIC) == u64::from_ne_bytes(object::archive::THIN_MAGIC));
     assert!(MAGIC.len() as u64 == MAGIC_SIZE && THIN_MAGIC.len() as u64 == MAGIC_SIZE);
     assert!(header::LENGTH == size_of::<Header>() && align_of::<Header>() == 1);
     assert!(header::DATE == offset_of!(Header, date));
@@ -54,20 +55,8 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
     ///
     /// # Errors
     /// Returns the reader's error if the magic bytes cannot be read.
-    pub fn open(size: u64, mut read: R) -> io::Result<Option<Self>> {
-        if size < MAGIC_SIZE {
-            return Ok(None);
-        }
-        let mut magic = [0; MAGIC_SIZE as usize];
-        layout::fill_buffer(&mut read, (0, magic.as_mut_slice()))?;
-        let thin = if crate::bytes::equal(&magic, &MAGIC) {
-            false
-        } else if crate::bytes::equal(&magic, &THIN_MAGIC) {
-            true
-        } else {
-            return Ok(None);
-        };
-        Ok(Some(Self { size, thin, read }))
+    pub fn open(size: u64, read: R) -> io::Result<Option<Self>> {
+        read::open_read(size, read)
     }
 
     /// Walk physical headers, validating bounds through the last visited member.
@@ -81,14 +70,7 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
         &mut self,
         mut visit: impl FnMut(&MemberHeader<'_>) -> io::Result<ControlFlow<()>>,
     ) -> io::Result<ControlFlow<()>> {
-        layout::visit_headers(
-            &mut self.read,
-            &mut visit,
-            MAGIC_SIZE,
-            self.size,
-            self.thin,
-            malformed,
-        )
+        read::headers_read(self, &mut visit, malformed)
     }
 
     /// Visit the external paths a GNU thin archive depends on. Relative names
@@ -116,10 +98,7 @@ impl<R> index::Reader for Archive<R> {
 
 impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> index::TableIo for Archive<R> {
     fn read(&mut self, start: u64, size: u64) -> io::Result<Vec<u8>> {
-        if !matches!(start.checked_add(size), Some(end) if end <= self.size) {
-            return Err(malformed());
-        }
-        let len = usize::try_from(size).map_err(|_| malformed())?;
+        let len = read::table_length(self.size, start, size).ok_or_else(malformed)?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).map_err(io::Error::other)?;
         bytes.resize(len, 0);
@@ -171,7 +150,8 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
 
 impl<'a> thin::Members for ArchiveFile<'a, Snapshot<'a>> {
     fn candidate(&self, offset: u64) -> Option<&[u8]> {
-        thin::external_name!(self, offset)
+        let member = self.member(ArchiveOffset(offset)).ok()?;
+        member.is_thin().then(|| member.name())
     }
 }
 

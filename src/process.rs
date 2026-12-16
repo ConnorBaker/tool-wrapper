@@ -6,6 +6,7 @@ mod command_words;
 pub(crate) mod completion;
 mod entry;
 mod exec;
+mod forwarding;
 mod group;
 mod invocation;
 mod launch;
@@ -15,6 +16,8 @@ mod reap;
 mod signals;
 mod stdio;
 mod supervision;
+mod tool;
+mod waiting;
 mod wake;
 pub use caller::CallerState;
 #[cfg(kani)]
@@ -44,16 +47,12 @@ pub type Argument = Vec<u8>;
 pub type Arguments = Vec<Argument>;
 
 /// Replacement arguments and the files they refer to.
-#[must_use = "attach the prepared arguments to the tool to keep their files alive"]
-pub struct PreparedArgs {
-    pub(crate) args: Arguments,
-    pub(crate) inputs: InputFiles,
-}
+pub type PreparedArgs = tool::PreparedArgs<InputFiles>;
 
 impl PreparedArgs {
     /// Pair argument bytes with the staged descriptors they name.
     pub const fn new(args: Arguments, inputs: InputFiles) -> Self {
-        Self { args, inputs }
+        Self::assemble(args, inputs)
     }
 }
 
@@ -102,18 +101,15 @@ impl<E: std::fmt::Display> std::fmt::Display for ChildCleanup<E> {
 }
 
 /// The installed wrapper, vendor executable, caller arguments, and staged inputs.
-pub struct Tool {
-    name: OsString,
-    /// Current arguments, excluding the program name and any private launcher options.
-    pub args: Arguments,
-    launcher_options: Arguments,
-    argv0: OsString,
-    installed: PathBuf,
-    vendor: PathBuf,
-    inputs: InputFiles,
-}
+pub type Tool = tool::Tool<InputFiles, OsString, PathBuf>;
 
 impl Tool {
+    /// Use staged arguments when available and retain their files for subsequent launches.
+    #[must_use = "the returned tool owns the prepared invocation"]
+    pub fn with_prepared_args(self, prepared: Option<PreparedArgs>) -> Self {
+        self.prepare_args(prepared)
+    }
+
     /// The tool's logical name, also used for wrapper diagnostics.
     #[must_use]
     pub fn name(&self) -> &OsStr {
@@ -125,17 +121,6 @@ impl Tool {
     #[must_use]
     pub fn launcher_options(&self) -> &[Argument] {
         &self.launcher_options
-    }
-
-    /// Use staged arguments when available and retain their files for subsequent launches.
-    #[must_use = "the returned tool owns the prepared invocation"]
-    pub fn with_prepared_args(mut self, prepared: Option<PreparedArgs>) -> Self {
-        command_words::prepared(
-            &mut self.args,
-            &mut self.inputs.0,
-            prepared.map(|value| (value.args, value.inputs.0)),
-        );
-        self
     }
 
     /// Prepare a command with inherited standard I/O and the staged files
@@ -219,7 +204,7 @@ impl Tool {
     /// # Errors
     /// Returns supervision errors from [`Self::run_command`]. Launch failure is reported as status 127.
     pub fn supervise(&self) -> io::Result<i32> {
-        self.run_then(self.command(&self.args), None, || Ok(()))
+        self.run_then(self.command(&self.args), None, producer::no_completion)
     }
 
     /// Run and reap a child while forwarding cancellation signals.
@@ -264,7 +249,7 @@ impl Tool {
         diagnostic_name: Option<&OsStr>,
     ) -> RunReport {
         let report = linux::supervise(&mut command, lease);
-        if let (Some(name), RunOutcome::LaunchFailed(error)) = (diagnostic_name, &report.outcome) {
+        if let Some((name, error)) = producer::launch_diagnostic_error(diagnostic_name, &report) {
             launch_failed(name, command.get_program(), error);
         }
         drop(command);
@@ -371,11 +356,7 @@ impl producer::Runner for &Tool {
         Tool::run_command_report(
             command,
             scratch.as_ref().and_then(ScratchDirectory::lease),
-            if diagnose_launch {
-                Some(self.name())
-            } else {
-                None
-            },
+            producer::launch_diagnostic(self.name(), diagnose_launch),
         )
     }
 }
@@ -398,7 +379,7 @@ impl<C> completion::Resources<C> for RunCompletion {
 
 impl<C: FnOnce() -> io::Result<()>> completion::Completion<C> for RunCompletion {
     fn complete(&mut self, callback: C) -> io::Result<()> {
-        callback()
+        producer::call_completion(callback)
     }
 }
 

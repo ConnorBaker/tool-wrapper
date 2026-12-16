@@ -10,6 +10,26 @@ use crate::{
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(marker => ensures marker@ == b".tool-wrapper"@,))]
+pub(super) fn default_marker() -> &'static [u8] {
+    b".tool-wrapper"
+}
+
+/// Export both the result and the final spelling to the caller.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == match result {
+    Ok(lease) => Ok((path, lease)),
+    Err(reason) => Err((path, reason)),
+},))]
+pub(super) fn located<P, H, E>(
+    path: P,
+    result: Result<H, ScratchFailure<E>>,
+) -> Result<(P, H), (P, ScratchFailure<E>)> {
+    match result {
+        Ok(lease) => Ok((path, lease)),
+        Err(reason) => Err((path, reason)),
+    }
+}
+
 pub(super) struct Directory {
     pub identity: FileIdentity,
     pub uid: u32,

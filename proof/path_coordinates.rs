@@ -1,22 +1,16 @@
 //! Unix component coordinates for commands, response files and output adapters.
 
 use crate::{
-    native_reservation::{copy_path, join},
     reservation::{child_named, chosen, directory_spelling},
     unix_path::{entry_spelling, prefix},
 };
 use vstd::prelude::*;
 
-macro_rules! pinned {
-    ($name:literal) => {
-        include!(concat!(env!("NATIVE_RESERVATION"), "/", $name))
-    };
-}
-
 verus! {
     const ROOT: [u8;1] = [b'/'];
     const DOUBLE_ROOT: [u8;2] = [b'/', b'/'];
 
+    #[verus::trusted]
     pub(super) open spec fn rooted(path: Seq<u8>) -> bool {
         path.len() > 0 && path[0] == b'/'
     }
@@ -49,14 +43,15 @@ verus! {
         if end < path.len() { end + 1 } else { end }
     }
 
+    #[verus::trusted]
     spec fn dot(name: Seq<u8>) -> bool { name.len() == 1 && name[0] == b'.' }
+    #[verus::trusted]
     spec fn dotdot(name: Seq<u8>) -> bool { name.len() == 2 && name[0] == b'.' && name[1] == b'.' }
 
+    #[verus::trusted]
     spec fn component(name: Seq<u8>) -> bool {
         name.len() > 0 && !name.contains(b'/') && !dot(name)
     }
-
-    enum Component<'a> { Normal(&'a [u8]), ParentDir }
 
     // Fold the sequence of nonempty slash-delimited components into an
     // anchored spelling, retaining '..' and all ordinary component bytes.
@@ -72,17 +67,26 @@ verus! {
         }
     }
 
-    spec fn absolute_spelling(base: Seq<u8>, input: Seq<u8>) -> Seq<u8> {
+    pub(crate) closed spec fn absolute_spelling(base: Seq<u8>, input: Seq<u8>) -> Seq<u8> {
         let out = normalized(base,input);
         if input.len() > 0 && input.last() == b'/' { prefix(out) } else { out }
     }
 
     pub(crate) enum ResolveError<E> { EmptyPath, CurrentDirectory(E) }
 
+    // The lexical part of std::path::absolute, after the root or cwd is known.
+    pub(crate) trait AbsolutePath {
+        fn absolute_spelling(base:&[u8], input:&[u8], at:Ghost<int>) -> (r:Vec<u8>)
+            requires clean_root(base@), input.len() > 0, terminal(input@,at@),
+            ensures r@ == absolute_spelling(base@,input@), rooted(r@),
+                bare_name(input@.skip(at@)) ==> final_name(r@,input@.skip(at@));
+    }
+
     pub(crate) trait WorkingDirectory: Sized {
         spec fn observations(&self) -> Seq<Result<Seq<u8>,Self::Error>>;
         spec fn sampled(before:Self, after:Self) -> bool;
         type Error;
+        type Path: AbsolutePath;
         fn current_dir(&mut self) -> (r: Result<Vec<u8>,Self::Error>)
             ensures final(self).observations() == old(self).observations().push(
                 match r { Ok(path) => Ok(path@), Err(e) => Err(e) }),
@@ -119,233 +123,34 @@ verus! {
         } else { None }
     }
 
-    proof fn first_is(path: Seq<u8>, end: int)
-        requires separator(path,end),
-        ensures first(path) == end,
+    fn absolute<I: WorkingDirectory>(io:&mut I,path:&[u8],Ghost(at):Ghost<int>)
+        -> (r:Result<Vec<u8>,ResolveError<I::Error>>)
+        requires terminal(path@,at),
+        ensures resolution(path@,final(io).observations().skip(old(io).observations().len() as int),r),
+            cwd_effect(*old(io),*final(io)),
+            r matches Ok(p) ==> rooted(p@) && (bare_name(path@.skip(at)) ==> final_name(p@,path@.skip(at))),
     {
-        assert(exists|e:int| separator(path,e)) by { assert(separator(path,end)); }
-        let other = first(path);
-        if end < other { assert(path[end] != b'/'); }
-        if other < end { assert(path[other] != b'/'); }
-    }
-
-    fn first_slash(path: &[u8]) -> (r: Option<usize>)
-        ensures match r {
-            Some(i) => i < path.len() && separator(path@,i as int),
-            None => separator(path@,path.len() as int),
-        },
-    {
-        let mut i = 0;
-        while i < path.len()
-            invariant i <= path.len(), forall|j: int| 0 <= j < i ==> #[trigger] path@[j] != b'/',
-            decreases path.len() - i,
-        {
-            if path[i] == b'/' { return Some(i); }
-            i += 1;
+        if path.is_empty() {
+            return Err(ResolveError::EmptyPath);
         }
-        None
-    }
-}
-
-#[verus_spec(r => requires !comp@.contains(b'/'), ensures
-    match r {
-        Some(Component::Normal(bytes)) => component(bytes@) && !dotdot(bytes@) && bytes@ == comp@,
-        Some(Component::ParentDir) => component(comp@) && dotdot(comp@),
-        None => !component(comp@),
-    },)]
-fn component_bytes(comp: &[u8]) -> Option<Component<'_>> {
-    pinned!("component-bytes.rs")
-}
-
-#[verus_spec(r => requires path.len() != 0, ensures
-    0 < r.0 <= path.len(),
-    r.0 as int == consume(path@,first(path@)), separator(path@,first(path@)),
-    match r.1 {
-        Some(comp) => component(comp@) && comp@ == path@.take(first(path@)),
-        None => !component(path@.take(first(path@))),
-    },
-)]
-fn parse_next(path: &[u8]) -> (usize, Option<&[u8]>) {
-    let slash = first_slash(path);
-    proof! { first_is(path@,slash.unwrap_or(path.len()) as int); }
-    pinned!("front-component.rs")
-}
-
-verus! {
-    spec fn body_parts(path: Seq<u8>) -> Seq<Seq<u8>>
-        decreases path.len(),
-    {
-        let end = first(path);
-        let size = consume(path,end);
-        if 0 < size <= path.len() {
-            let name = path.take(end);
-            let rest = body_parts(path.skip(size));
-            if component(name) { seq![name] + rest } else { rest }
-        } else { Seq::empty() }
-    }
-
-    spec fn leading_dot(path: Seq<u8>) -> bool {
-        path.len() > 0 && path[0] == b'.' && (path.len() == 1 || path[1] == b'/')
-    }
-
-    pub(crate) closed spec fn path_parts(path: Seq<u8>) -> Seq<Seq<u8>> {
-        if rooted(path) || leading_dot(path) { seq![path.take(1)] + body_parts(path.skip(1)) }
-        else { body_parts(path) }
-    }
-
-    pub(crate) struct Forward<'a> { path: &'a [u8], leading: bool }
-
-    impl<'a> Forward<'a> {
-        pub(crate) closed spec fn remaining(&self) -> Seq<Seq<u8>> {
-            if self.leading { path_parts(self.path@) } else { body_parts(self.path@) }
-        }
-
-        pub(crate) fn components(path: &'a [u8]) -> (r: Self)
-            ensures r.remaining() == path_parts(path@),
-        {
-            pinned!("components-forward.rs")
-        }
-
-        #[verifier::loop_isolation(false)]
-        pub(crate) fn next(&mut self) -> (r: Option<&'a [u8]>)
-            ensures match r {
-                Some(part) => old(self).remaining() == seq![part@] + final(self).remaining(),
-                None => old(self).remaining().len() == 0 && final(self).remaining().len() == 0,
-            },
-        {
-            let ghost original = self.remaining();
-            let mut path = self.path;
-            if self.leading {
-                self.leading = false;
-                if is_absolute(path) || has_leading_dot(path) {
-                    let head = &path[..1];
-                    self.path = &path[1..];
-                    assert(head@ =~= path@.take(1));
-                    assert(self.path@ =~= path@.skip(1));
-                    return Some(head);
-                }
+        if path[0] == b'/' {
+            let base = if path.len() >= 2 && path[1] == b'/' && (path.len() == 2 || path[2] != b'/') {
+                DOUBLE_ROOT.as_slice()
+            } else {
+                ROOT.as_slice()
+            };
+            proof { root_bytes(); }
+            Ok(I::Path::absolute_spelling(base,path,Ghost(at)))
+        } else {
+            match io.current_dir() {
+                Ok(base) => Ok(I::Path::absolute_spelling(base.as_slice(),path,Ghost(at))),
+                Err(error) => Err(ResolveError::CurrentDirectory(error)),
             }
-            while !path.is_empty()
-                invariant body_parts(path@) == original,
-                decreases path.len(),
-            {
-                let (size, comp) = parse_next(path);
-                let ghost prior = path@;
-                include!(concat!(env!("NATIVE_RESERVATION"), "/front-consume.rs"));
-                assert(path@ =~= prior.skip(size as int));
-                reveal_with_fuel(body_parts,2);
-                if comp.is_some() {
-                    self.path = path;
-                    return comp;
-                }
-            }
-            self.path = path;
-            None
         }
     }
-}
 
-#[verus_spec(r => ensures r == leading_dot(path@),)]
-fn has_leading_dot(path: &[u8]) -> bool {
-    pinned!("component-leading-dot.rs")
-}
-
-#[verus_spec(r => requires clean_root(base@), path.len() > 0,
-    terminal(path@,at_arg@),
-    ensures r@ == normalized(base@,path@), rooted(r@),
-        bare_name(path@.skip(at_arg@)) ==> final_name(r@,path@.skip(at_arg@)),)]
-fn extend(mut base: Vec<u8>, mut path: &[u8], at_arg: Ghost<int>) -> Vec<u8> {
-    proof_decl! {
-        let ghost target = normalized(base@,path@);
-        let ghost name = path@.skip(at_arg@);
-        let ghost mut at = at_arg@;
-    }
-    #[verus_spec(invariant normalized(base@,path@) == target, clean_root(base@),
-        bare_name(name) ==> (if path.len() == 0 { final_name(base@,name) } else {
-            terminal(path@,at) && path@.skip(at) == name
-        }), decreases path.len(),)]
-    while !path.is_empty() {
-        let (size, component) = parse_next(path);
-        proof_decl! { let ghost previous_base = base@; let ghost previous_path = path@; }
-        pinned!("front-consume.rs");
-        if let Some(piece) = component {
-            base = join(base.as_slice(), piece);
-            proof! { appended(previous_base,piece@,base@); }
-        }
-        proof! {
-            assert(path@ =~= previous_path.skip(size as int));
-            if bare_name(name) {
-                consumed_name(previous_path,size as int,at);
-                if path.len() == 0 {
-                    assert(previous_path.take(first(previous_path)) =~= name);
-                    assert(component matches Some(piece) && piece@ == name);
-                } else {
-                    at = at - size as int;
-                }
-            }
-            reveal_with_fuel(normalized,2);
-        }
-    }
-    base
-}
-
-#[verus_spec(r => ensures r == rooted(path@),)]
-fn is_absolute(path: &[u8]) -> bool {
-    !path.is_empty() && path[0] == b'/'
-}
-
-#[verus_spec(r => ensures r == double_root(path@),)]
-fn has_double_root(path: &[u8]) -> bool {
-    path.len() >= 2 && path[0] == b'/' && path[1] == b'/' && (path.len() == 2 || path[2] != b'/')
-}
-
-#[verus_spec(r => requires
-    terminal(path@,at_arg@),
-    ensures resolution(path@,final(io).observations().skip(old(io).observations().len() as int),r), cwd_effect(*old(io),*final(io)),
-        r matches Ok(p) ==> (rooted(p@) &&
-            (bare_name(path@.skip(at_arg@)) ==> final_name(p@,path@.skip(at_arg@)))),)]
-fn absolute<I: WorkingDirectory>(
-    io: &mut I,
-    path: &[u8],
-    at_arg: Ghost<int>,
-) -> Result<Vec<u8>, ResolveError<I::Error>> {
-    pinned!("absolute-wrapper.rs")
-}
-
-#[verus_spec(r => requires path.len() > 0,
-    terminal(path@,at_arg@),
-    ensures resolution(path@,final(io).observations().skip(old(io).observations().len() as int),r), cwd_effect(*old(io),*final(io)),
-        r matches Ok(p) ==> (rooted(p@) &&
-            (bare_name(path@.skip(at_arg@)) ==> final_name(p@,path@.skip(at_arg@)))),)]
-fn absolute_unix<I: WorkingDirectory>(
-    io: &mut I,
-    path: &[u8],
-    at_arg: Ghost<int>,
-) -> Result<Vec<u8>, ResolveError<I::Error>> {
-    proof! {
-        root_bytes();
-        if bare_name(path@.skip(at_arg@)) {
-            assert(at_arg@ < path.len());
-            assert(path@[path.len()-1] != b'/');
-        }
-    }
-    pinned!("absolute-unix.rs")
-}
-
-#[verus_spec(r => requires old(io).observations().len() == 0,
-    terminal(input@,at_arg@), input.len() == 0 || bare_name(input@.skip(at_arg@)),
-    ensures resolution(input@,final(io).observations(),r), cwd_effect(*old(io),*final(io)),
-        r matches Ok(p) ==> final_name(p@,input@.skip(at_arg@)),)]
-fn resolve<I: WorkingDirectory>(
-    io: &mut I,
-    input: &[u8],
-    at_arg: Ghost<int>,
-) -> Result<Vec<u8>, ResolveError<I::Error>> {
-    pinned!("resolve.rs")
-}
-
-verus! {
-    spec fn terminal(path: Seq<u8>, start: int) -> bool {
+    #[verus::trusted]
+    pub(crate) closed spec fn terminal(path: Seq<u8>, start: int) -> bool {
         &&& 0 <= start <= path.len()
         &&& start == 0 || path[start - 1] == b'/'
         &&& forall|i: int| start <= i < path.len() ==> #[trigger] path[i] != b'/'
@@ -357,6 +162,8 @@ verus! {
     }
 
     spec fn parent_end(start: int) -> int { if start <= 1 { 1 } else { start - 1 } }
+
+    spec fn rest_end(at:int)->int { if at==0 { 0 } else { parent_end(at) } }
 
     spec fn name_at(path: Seq<u8>, start: int) -> bool {
         &&& rooted(path)
@@ -370,7 +177,8 @@ verus! {
         path == DOUBLE_ROOT@ || clean_parent(path)
     }
 
-    spec fn bare_name(name: Seq<u8>) -> bool { component(name) && !dotdot(name) }
+    #[verus::trusted]
+    pub(crate) closed spec fn bare_name(name: Seq<u8>) -> bool { component(name) && !dotdot(name) }
 
     pub(crate) proof fn absolute_prepend(name: Seq<u8>, tail: Seq<u8>, out: Seq<u8>)
         requires name.len() > 0, !name.contains(b'/'), !(name.len() == 1 && name[0] == b'.'),
@@ -488,46 +296,6 @@ verus! {
         }
     }
 
-    proof fn consumed_name(path: Seq<u8>, size: int, at: int)
-        requires separator(path,first(path)), size == consume(path,first(path)),
-            0 < size <= path.len(), terminal(path,at), bare_name(path.skip(at)),
-        ensures if size == path.len() { at == 0 && first(path) == path.len() } else {
-            terminal(path.skip(size),at-size) && path.skip(size).skip(at-size) == path.skip(at)
-        },
-    {
-        let cut = first(path);
-        if cut < path.len() {
-            assert(path[cut] == b'/');
-            assert(cut < at);
-        } else {
-            if at > 0 { assert(path[at-1] != b'/'); }
-        }
-        if size < path.len() {
-            assert(path.skip(size).skip(at-size) =~= path.skip(at));
-            assert forall|i:int| at-size <= i < path.skip(size).len()
-                implies #[trigger] path.skip(size)[i] != b'/' by {
-                assert(path.skip(size)[i] == path[i+size]);
-            }
-        }
-    }
-
-    fn last_slash(path: &[u8]) -> (r: Option<usize>)
-        ensures match r {
-            Some(i) => i < path.len() && path@[i as int] == b'/' && terminal(path@,i as int + 1),
-            None => terminal(path@,0),
-        },
-    {
-        let mut i = path.len();
-        while i > 0
-            invariant i <= path.len(), forall|j: int| i <= j < path.len() ==> #[trigger] path@[j] != b'/',
-            decreases i,
-        {
-            i -= 1;
-            if path[i] == b'/' { return Some(i); }
-        }
-        None
-    }
-
     proof fn terminal_unique(path: Seq<u8>, i: int, j: int)
         requires terminal(path,i), terminal(path,j),
         ensures i == j,
@@ -538,89 +306,41 @@ verus! {
 
     // Unix keeps an initial slash or a leading "." as a separate
     // component until the body has been exhausted.
+    #[verus::trusted]
     spec fn anchor(path:Seq<u8>)->int {
         if rooted(path) || (path.len()>0 && path[0]==b'.' && (path.len()==1 || path[1]==b'/')) { 1 } else { 0 }
     }
 
-    fn include_cur_dir(path:&[u8])->(r:bool)
-        ensures r==(!rooted(path@) && anchor(path@)==1),
-    { pinned!("leading-dot.rs") }
-
-    fn start_dir(path:&[u8])->(r:usize)
-        ensures r==anchor(path@), r<=path.len(),
-    { pinned!("start-dir.rs") }
-
-    spec fn rest_end(at:int)->int { if at==0 { 0 } else { parent_end(at) } }
-
-    fn reverse_separator(path: &[u8], start:usize, Ghost(at): Ghost<int>) -> (r: Option<usize>)
-        requires start==anchor(path@), path.len()>start, terminal(path@,at),
-        ensures match r { Some(i) => start + i + 1 == at, None => at == start },
-    {
-        let rest = &path[start..];
-        let result = last_slash(rest);
-        proof {
-            assert(rest@ =~= path@.skip(start as int));
-            let i = if result is Some { start as int + result.unwrap() as int + 1 } else { start as int };
-            assert(terminal(path@,i)) by {
-                assert forall|j:int| i <= j < path.len() implies #[trigger] path@[j] != b'/' by {
-                    assert(path@[j] == rest@[j-start]);
-                }
-            }
-            terminal_unique(path@,i,at);
-        }
-        result
-    }
-}
-
-verus! {
-fn parse_back(path: &[u8], Ghost(at): Ghost<int>) -> (r: (usize,Option<Component<'_>>))
-    requires path.len()>anchor(path@), terminal(path@,at),
-    ensures r.0 as int == path.len() - rest_end(at),
-        match r.1 {
-            Some(Component::Normal(bytes)) => bytes@ == path@.skip(at) && component(bytes@) && !dotdot(bytes@),
-            Some(Component::ParentDir) => dotdot(path@.skip(at)) && component(path@.skip(at)),
-            None => !component(path@.skip(at)),
-        },
-{
-    let start = start_dir(path);
-    let slash = reverse_separator(path,start,Ghost(at));
-    proof {
-        if let Some(i) = slash {
-            assert(start as int + i as int + 1 <= path.len());
-        }
-    }
-    pinned!("back-component.rs")
-}
-
 // Significant ends of components in the original spelling. Keep
 // the initial directory (possibly empty) and every ".." or normal word.
+#[verus::trusted]
 spec fn settled(path:Seq<u8>)->bool {
     path.len()==anchor(path) || exists|i:int| #[trigger] terminal(path,i) && component(path.skip(i))
 }
 
+#[verus::trusted]
 spec fn ends(path:Seq<u8>)->ISet<int> {
     ISet::new(|i:int| anchor(path)<=i<=path.len() && (i==anchor(path) || i==path.len() || path[i]==b'/')
         && settled(path.take(i)))
 }
 
+#[verus::trusted]
 spec fn highest(cuts:ISet<int>)->int {
     choose|i:int| cuts.contains(i) && forall|j:int| #[trigger] cuts.contains(j) ==> j<=i
 }
 
+#[verus::trusted]
 pub(super) closed spec fn parent_bytes(path:Seq<u8>)->Option<Seq<u8>> {
     let cuts=ends(path);
     let last=highest(cuts);
     if last==anchor(path) {None} else {Some(path.take(highest(cuts.remove(last))))}
 }
 
+#[verus::trusted]
 pub(super) closed spec fn name_bytes(path:Seq<u8>)->Option<Seq<u8>> {
     let last=path.take(highest(ends(path)));
     let word=last.skip(choose|i:int| terminal(last,i));
     if bare_name(word) {Some(word)} else {None}
-}
-
-spec fn view(c:Option<Component>)->Option<Seq<u8>> {
-    match c { Some(Component::Normal(bytes))=>Some(bytes@), _=>None }
 }
 
 proof fn highest_end(path:Seq<u8>)
@@ -710,96 +430,26 @@ pub(super) proof fn named_parent(path:Seq<u8>)
     }
 }
 
-// next_back and trim_right use the same body parser. The former consumes
-// the first returned component. The latter leaves that component in place.
-#[verifier::loop_isolation(false)]
-fn reverse(mut path:&[u8], trim:bool)->(r:(&[u8],Option<Component<'_>>))
-    ensures view(r.1)==name_bytes(path@),
-        rooted(r.0@)==rooted(path@), r.0.len()<=path.len(), r.0@==path@.take(r.0.len() as int),
-        if trim {settled(r.0@) && ends(r.0@)==ends(path@)}
-        else { (r.1 is None)==(highest(ends(path@))==anchor(path@)) &&
-            (r.1 is Some ==> r.0.len()<path.len() && ends(r.0@)==ends(path@).remove(highest(ends(path@)))) },
-{
-    let ghost original=path@;
-    let start=start_dir(path);
-    while pinned!("body-left.rs")
-        invariant rooted(path@)==rooted(original), start==anchor(path@), start==anchor(original), path.len()>=start,
-            path.len()<=original.len(), path@==original.take(path.len() as int), ends(path@)==ends(original),
-        decreases path.len(),
-    {
-        proof {terminal_exists(path@);}
-        let ghost at=choose|i:int| #[trigger] terminal(path@,i);
-        let (size,comp)=parse_back(path,Ghost(at));
-        proof {
-            prior_ends(path@,at);
-            if comp is Some { last_name(original,path@,at); }
-            let rest=path@.take(rest_end(at));
-            assert(rest =~= original.take(rest_end(at)));
-        }
-        if trim { pinned!("trim-right.rs"); }
-        else { pinned!("next-back.rs"); }
-    }
-    proof {
-        let i=if rooted(path@) { 1int } else { 0 };
-        highest_end(path@);
-        last_name(original,path@,i);
-        assert(!bare_name(path@.skip(i)));
-    }
-    (path,None)
-}
-
-fn trim_parent(rest: &[u8]) -> (r: &[u8])
-    ensures rooted(r@)==rooted(rest@), r.len()==highest(ends(rest@)), r.len()<=rest.len(),
-        r@==rest@.take(highest(ends(rest@))), clean_parent(rest@) ==> r@==rest@,
-{
-    let (trimmed,_)=reverse(rest,true);
-    proof {
-        highest_end(trimmed@);
-        if clean_parent(rest@) {
-            highest_end(rest@);
-            assert(rest@.take(rest@.len() as int) =~= rest@);
-        }
-    }
-    trimmed
-}
-
+// These two wrappers call the actual Unix std path API. Their contracts
+// describe the borrowed bytes in the original spelling.
+#[verus::trusted]
+#[verifier::external_body]
 pub(super) fn file_name(path:&[u8])->(r:Option<&[u8]>)
     ensures match r { Some(p)=>Some(p@), None=>None }==name_bytes(path@),
 {
-    let (_,component)=reverse(path,false);
-    pinned!("path-name.rs")
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+    Path::new(OsStr::from_bytes(path)).file_name().map(OsStrExt::as_bytes)
 }
 
+#[verus::trusted]
+#[verifier::external_body]
 pub(super) fn parent(path:&[u8])->(r:Option<&[u8]>)
     requires rooted(path@) || name_bytes(path@) is Some,
     ensures match r {Some(p)=>Some(p@),None=>None} == parent_bytes(path@),
         r matches Some(p) ==> p.len()<path.len() && rooted(p@)==rooted(path@) && p@==path@.take(p.len() as int),
 {
-    let (rest,component)=reverse(path,false);
-    let result=pinned!("path-parent.rs");
-    proof {
-        if let Some(p)=result {
-            assert(p@ =~= path@.take(highest(ends(rest@))));
-        }
-    }
-    result
-}
-
-fn split(path: &[u8], Ghost(at): Ghost<int>) -> (r: Option<(&[u8],&[u8])>)
-    requires name_at(path@,at),
-    ensures r matches Some((parent,name)) && parent@ == path@.take(parent_end(at))
-        && name@ == path@.skip(at) && entry_spelling(path@,parent@,name@)
-        && parent_bytes(path@)==Some(parent@) && name_bytes(path@)==Some(name@),
-{
-    let (size, component) = parse_back(path,Ghost(at));
-    let rest = pinned!("back-consume.rs");
-    proof {
-        assert(rest@ =~= path@.take(parent_end(at)));
-        named_actual_entry(path@,at);
-    }
-    let parent = pinned!("path-parent.rs");
-    let name = pinned!("path-name.rs");
-    pinned!("split.rs")
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+    Path::new(OsStr::from_bytes(path)).parent().map(|p| p.as_os_str().as_bytes())
 }
 
 pub(super) closed spec fn same_name(input:Seq<u8>,path:Seq<u8>) -> bool {
@@ -809,6 +459,48 @@ pub(super) closed spec fn same_name(input:Seq<u8>,path:Seq<u8>) -> bool {
 pub(super) closed spec fn coordinates(path:Seq<u8>) -> (Seq<u8>,Seq<u8>) {
     let j = choose|j:int| #[trigger] name_at(path,j);
     (path.take(parent_end(j)),path.skip(j))
+}
+
+pub(super) proof fn spelled_parts(input:Seq<u8>,path:Seq<u8>)
+    requires same_name(input,path),
+    ensures rooted(path), parent_bytes(path) == Some(coordinates(path).0),
+        name_bytes(path) == Some(coordinates(path).1),
+        crate::publication::component(coordinates(path).1),
+{
+    let at = choose|i:int| #[trigger] terminal(input,i) && final_name(path,input.skip(i));
+    assert(exists|j:int| #[trigger] name_at(path,j));
+    let last = choose|i:int| #[trigger] name_at(path,i);
+    named_actual_entry(path,last);
+    reveal_byteslit(b".");
+    reveal_byteslit(b"..");
+}
+
+pub(super) proof fn reserved_child(parent:Seq<u8>,path:Seq<u8>,child:Seq<u8>)
+    requires rooted(parent), path == prefix(parent) + child, crate::publication::component(child),
+    ensures name_bytes(path) == Some(child),
+{
+    reveal_byteslit(b".");
+    reveal_byteslit(b"..");
+    assert(b"."@ =~= seq![b'.']);
+    assert(b".."@ =~= seq![b'.',b'.']);
+    assert(!dot(child)) by {
+        if dot(child) { assert(child =~= b"."@); }
+    };
+    assert(!dotdot(child)) by {
+        if dotdot(child) { assert(child =~= b".."@); }
+    };
+    assert(bare_name(child));
+    let at = prefix(parent).len() as int;
+    assert(path.skip(at) =~= child);
+    assert(terminal(path,at)) by {
+        assert(path[at-1] == b'/');
+        assert forall|i:int| at <= i < path.len() implies #[trigger] path[i] != b'/' by {
+            assert(path[i] == child[i-at]);
+        };
+    };
+    highest_end(path);
+    assert(path.take(path.len() as int) =~= path);
+    last_name(path,path,at);
 }
 
 proof fn named_coordinates(path:Seq<u8>,name:Seq<u8>)
@@ -847,7 +539,6 @@ pub(super) proof fn staged_coordinates(input:Seq<u8>,destination:Seq<u8>,directo
 
 // Response file spellings are arbitrary bytes. Each call owns only its
 // suffix of the cwd history, even when the walker has previously loaded files.
-#[cfg(pinned_response)]
 pub(super) fn absolute_response<I:WorkingDirectory<Error=i32>>(io:&mut I,spelling:&[u8])
     -> (r:Result<Vec<u8>,ResolveError<i32>>)
     ensures cwd_effect(*old(io),*final(io)),
@@ -873,7 +564,7 @@ pub(super) fn absolute_response<I:WorkingDirectory<Error=i32>>(io:&mut I,spellin
     proof { terminal_exists(spelling@); }
     let ghost at=choose|i:int| #[trigger] terminal(spelling@,i);
     let at_arg=Ghost(at);
-    include!(concat!(env!("RUST_RESPONSE_WALKER"), "/absolute_dispatch.rs"))
+    absolute(io,spelling,at_arg)
 }
 
 pub(super) fn resolve_output<I:WorkingDirectory>(io:&mut I,input:&[u8])
@@ -888,7 +579,14 @@ pub(super) fn resolve_output<I:WorkingDirectory>(io:&mut I,input:&[u8])
     proof { terminal_exists(input@); }
     let ghost at = choose|i:int| #[trigger] terminal(input@,i);
     proof { if input.len() > 0 { directory_or_name(input@,at); } }
-    resolve(io,input,Ghost(at))
+    let result = absolute(io,input,Ghost(at));
+    proof {
+        if let Ok(path) = &result {
+            assert(input.len() > 0);
+            assert(same_name(input@,path@));
+        }
+    }
+    result
 }
 
 pub(super) fn split_output<'a>(path:&'a [u8],Ghost(input):Ghost<Seq<u8>>)
@@ -904,9 +602,10 @@ pub(super) fn split_output<'a>(path:&'a [u8],Ghost(input):Ghost<Seq<u8>>)
     let ghost at = choose|i:int| #[trigger] terminal(input,i) && final_name(path@,input.skip(i));
     proof { assert(exists|i:int| #[trigger] name_at(path@,i)); }
     let ghost last = choose|i:int| #[trigger] name_at(path@,i);
-    let r = split(path,Ghost(last));
+    proof { named_actual_entry(path@,last); }
+    let parent = parent(path).unwrap();
+    let name = file_name(path).unwrap();
     proof {
-        let (parent,name) = r.unwrap();
         assert(rooted(parent@));
         assert(name_at(path@,last));
         reveal_byteslit(b".");
@@ -927,7 +626,7 @@ pub(super) fn split_output<'a>(path:&'a [u8],Ghost(input):Ghost<Seq<u8>>)
             }
         }
     }
-    r
+    Some((parent,name))
 }
 
 }

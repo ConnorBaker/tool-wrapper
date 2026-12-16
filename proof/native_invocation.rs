@@ -11,7 +11,7 @@ use vstd::{
 pub(super) mod libc {
     #[allow(non_camel_case_types)]
     pub type c_int = std::ffi::c_int;
-    include!(concat!(env!("NATIVE_INVOCATION"), "/constants.rs"));
+    pub use crate::caller::abi::*;
 }
 use libc::SIGPIPE;
 
@@ -189,7 +189,7 @@ fn descriptor_flags<K: Linux>(kernel: &mut K, fd: i32) -> (raw: i32)
         final(kernel).errno_state() == Errno::Pending(libc::EBADF) ==> !old(kernel).image().0.contains_key(fd as u32),
         final(kernel).errno_state() == Errno::Pending(libc::EINTR) ==> final(kernel).interrupts() < old(kernel).interrupts(),
     no_unwind
-{ include!(concat!(env!("NATIVE_INVOCATION"), "/get.rs")) }
+{ fcntl(kernel,fd,libc::F_GETFD,0) }
 
 pub(super) open spec fn describes(image: Image, entry: (Probe,Reading)) -> bool {
     let (probe,r) = entry;
@@ -222,7 +222,18 @@ fn observe<K:Linux>(kernel:&mut K, probe:Probe) -> (r:Reading)
         final(kernel).errno_state() == if r.result < 0 { Errno::Read(r.errno) } else { Errno::Clear },
         r.result < 0 && r.errno == libc::EINTR ==> final(kernel).interrupts() < old(kernel).interrupts(),
     no_unwind
-{ include!(concat!(env!("NATIVE_INVOCATION"), "/query.rs")) }
+{
+    let (result,handler) = match probe {
+        Probe::Flags(fd) => (descriptor_flags(kernel,fd),0usize),
+        Probe::Pipe => {
+            let mut action = None;
+            let result = kernel.sigaction(SIGPIPE,None,&mut action);
+            (result,if result == 0 { handler_of(action) } else { 0 })
+        },
+    };
+    let errno = if result < 0 { kernel.errno() } else { 0 };
+    Reading { result,errno,handler }
+}
 
 struct StartupQueries<K:Linux> {
     kernel: K,
@@ -286,19 +297,19 @@ fn store(word:&AtomicU8, permission:&mut Tracked<PermissionU8>, bits:u8)
     no_unwind
 {
     let permission = Tracked(permission.borrow_mut());
-    include!(concat!(env!("NATIVE_INVOCATION"), "/save.rs"));
+    word.store(permission,bits);
 }
 
 pub(super) fn load(word:&AtomicU8, permission:Tracked<&PermissionU8>) -> (state:CallerState)
     requires word.id() == permission@.id(),
     ensures caller::decodes(permission@.value(),state),
-{ include!(concat!(env!("NATIVE_INVOCATION"), "/load.rs")) }
+{ caller::unpack(word.load(permission)) }
 
 // The no-hook path reads the actual static initializer before any save.
 pub(super) fn without_hook() -> (state:CallerState)
     ensures !caller::restore_needed(state),
 {
-    let (word,permission)=include!(concat!(env!("NATIVE_INVOCATION"),"/word.rs"));
+    let (word,permission)=AtomicU8::new(caller::INITIAL_INVOCATION);
     let state=load(&word,Tracked(permission.borrow()));
     assert(permission@.value()==0);
     assert(0u8 & 1==0 && 0u8 & 2==0 && 0u8 & 4==0 && 0u8 & 8==0) by(bit_vector);
@@ -364,11 +375,11 @@ pub(super) fn startup<K:Linux>(kernel:K) -> (r:(K, Saved))
         r.0.frame() == kernel.frame(),
         recorded(&kernel,&r.0,r.1.record()),
 {
-    let (word,permission) = include!(concat!(env!("NATIVE_INVOCATION"), "/word.rs"));
+    let (word,permission) = AtomicU8::new(caller::INITIAL_INVOCATION);
     let prior = Ghost(kernel.queries());
     proof { assert(kernel.queries() + Seq::<(Probe,Reading)>::empty() =~= kernel.queries()); }
     let mut io = StartupQueries { kernel, word, permission, prior, log:Ghost(Seq::empty()), saved:Ghost(false) };
-    include!(concat!(env!("NATIVE_INVOCATION"), "/capture.rs"));
+    caller::capture(&mut io,libc::SIG_IGN);
     proof {
         use_type_invariant(&io);
         assert(io.reads() == io.log@);
@@ -386,7 +397,7 @@ pub(super) fn last_error<K:Linux>(kernel:&mut K) -> (r:i32)
         final(kernel).marks()==old(kernel).marks(),
         final(kernel).pipe_calls() == old(kernel).pipe_calls(),
     no_unwind
-{ include!(concat!(env!("NATIVE_INVOCATION"), "/last_error.rs")) }
+{ kernel.errno() }
 
 // A failed request leaves the old disposition and returns its own errno.
 pub(super) open spec fn pipe_attempt<K:Linux>(before:&K,after:&K,action:usize,ok:bool) -> bool {
@@ -415,8 +426,10 @@ pub(super) fn default_pipe<K:Linux>(kernel:&mut K) -> (r:Result<(),i32>)
         exec_frame(final(kernel)) == exec_frame(old(kernel)), final(kernel).image().1 != libc::SIG_ERR,
     no_unwind
 {
-    assert(libc::SIG_DFL != libc::SIG_ERR) by (bit_vector);
-    include!(concat!(env!("RUST_EXEC_TAIL"), "/raw_reset.rs"));
+    assert(libc::SIG_DFL != libc::SIG_ERR);
+    if kernel.signal(libc::SIGPIPE,libc::SIG_DFL) == libc::SIG_ERR {
+        return Err(last_error(kernel));
+    }
     Ok(())
 }
 
@@ -495,7 +508,7 @@ fn set_descriptor_flags<K:Linux>(kernel:&mut K, fd:u32, flags:i32) -> (raw:i32)
             if raw == 0 { Ok(()) } else { Err(()) }), old(kernel).image().1),
         final(kernel).pipe_calls() == old(kernel).pipe_calls(),
     no_unwind
-{ include!(concat!(env!("NATIVE_INVOCATION"), "/set.rs")) }
+{ fcntl(kernel,fd as i32,libc::F_SETFD,flags) }
 
 fn mark<K:Linux>(kernel:&mut K,fd:u32) -> (r:Result<(),i32>)
     requires fd < 3, !(old(kernel).errno_state() is Pending),
@@ -514,7 +527,12 @@ fn mark<K:Linux>(kernel:&mut K,fd:u32) -> (r:Result<(),i32>)
         final(kernel).pipe_calls() == old(kernel).pipe_calls(),
     no_unwind
 {
-    let out = include!(concat!(env!("NATIVE_INVOCATION"), "/mark.rs"));
+    let out = if set_descriptor_flags(kernel,fd,libc::FD_CLOEXEC) == 0 {
+        Ok(())
+    } else {
+        let error = last_error(kernel);
+        if error == libc::EBADF { Ok(()) } else { Err(error) }
+    };
     proof { assert(final(kernel).image().0 =~= set_bit(old(kernel).image().0,fd,true,out)); }
     out
 }
@@ -538,8 +556,11 @@ pub(super) fn ignore_sigpipe<K:Linux>(kernel:&mut K) -> (r:Result<(),i32>)
         exec_frame(final(kernel)) == exec_frame(old(kernel)), final(kernel).image().1 != libc::SIG_ERR,
     no_unwind
 {
-    assert(libc::SIG_IGN != libc::SIG_ERR) by (bit_vector);
-    include!(concat!(env!("NATIVE_INVOCATION"), "/ignore.rs"))
+    assert(libc::SIG_IGN != libc::SIG_ERR);
+    if kernel.signal(libc::SIGPIPE,libc::SIG_IGN) == libc::SIG_ERR {
+        return Err(last_error(kernel));
+    }
+    Ok(())
 }
 
 struct Restore<K:Linux> {
@@ -609,7 +630,7 @@ impl<K:Linux> RestoreIo for Restore<K> {
 
     fn ignore_pipe(&mut self) -> Result<(),i32> {
         proof { use_type_invariant(&*self); }
-        let result = include!(concat!(env!("NATIVE_INVOCATION"), "/restore_pipe.rs"));
+        let result = ignore_sigpipe(&mut self.kernel);
         proof { if let Ok(unit) = result { assert(unit == ()); } }
         result
     }
@@ -629,7 +650,7 @@ fn restore<K:Linux>(kernel:K,state:CallerState) -> (r:(Restore<K>,Result<(),i32>
     assert(io.log() =~= Seq::<Mark>::empty());
     assert(io.kernel.marks() =~= io.prior@.1 + io.log());
     assert(io.confirmed() =~= Set::<u32>::empty());
-    let result = include!(concat!(env!("NATIVE_INVOCATION"), "/restore.rs"));
+    let result = caller::restore(&mut io,state);
     proof { use_type_invariant(&io); }
     (io,result)
 }

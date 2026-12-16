@@ -1,19 +1,11 @@
 //! Public reads, writes and rewrites share the admitted artifact's live state.
 
+use crate::artifact_storage::{FileStorage, PositionedRead, Storage};
 use crate::elf_exact_read::{self as exact, Allocator, pread::Scoped};
-use crate::file_bytes::{range_end, within};
-use crate::native_artifact::{self as artifact, Artifact, Error, Kernel, outside, transfer};
+use crate::native_artifact::{self as artifact, Artifact, Error, Kernel};
 use vstd::prelude::*;
 
-macro_rules! native {
-    ($file:literal) => {
-        include!(concat!(env!("NATIVE_ARTIFACT_READ"), "/", $file, ".rs"))
-    };
-}
-
 verus! {
-
-include!{concat!(env!("NATIVE_ARTIFACT_READ"), "/constant.rs")}
 
 impl<K:Kernel,A:Allocator> Artifact<'_,K,A> {
     // Borrowed storage needs a buffer allocator. A file already has one.
@@ -56,7 +48,13 @@ impl<K:Kernel,A:Allocator> Artifact<'_,K,A> {
                     _ => false,
                 }
             },
-    { native!("read") }
+    {
+        let mut reader = match self {
+            Self::Bytes(bytes) => Storage::Bytes(&**bytes),
+            Self::File(open) => Storage::File(FileStorage { file: &mut open.file, size: open.size }),
+        };
+        reader.read_range(allocator,offset,count)
+    }
 }
 
 spec fn magic() -> Seq<u8> { seq![0x7fu8, b'E', b'L', b'F'] }
@@ -73,19 +71,47 @@ fn is_elf<K:Kernel,A:Allocator>(output:&mut Artifact<'_,K,A>) -> (r:Result<bool,
             &&& r matches Err(e) ==> *old(output) is File && (e == Error::UnexpectedEof || e is Os)
             &&& match (*old(output),*final(output)) {
                 (Artifact::File(before),Artifact::File(after)) => {
-                    let status = match r { Ok(_) => Ok(()), Err(e) => Err(e) };
                     &&& before.file.allocator == after.file.allocator && before.file.operations == after.file.operations
                     &&& artifact::retains(&before.file.kernel,&after.file.kernel)
                     &&& artifact::readable(before.file.kernel,after.file.kernel) ==> r is Ok
-                    &&& exists|prefix:Seq<u8>| #[trigger] prefix.len() == 4 && (r is Ok ==> prefix == old(output).image().take(4))
-                        && artifact::read_attempt(before.file.kernel,after.file.kernel,0,prefix,status)
+                    &&& exists|prefix:Seq<u8>,status:Result<(),Error>| prefix.len() == 4 &&
+                        #[trigger] artifact::read_attempt(before.file.kernel,after.file.kernel,0,prefix,status) &&
+                        match status {
+                            Ok(()) => r == Ok(prefix == magic()) && prefix == old(output).image().take(4),
+                            Err(e) => r == Err(e),
+                        }
                 },
                 _ => true,
             }
         },
 {
-    assert(ELFMAG@ =~= magic());
-    native!("magic")
+    let magic = [0x7f, b'E', b'L', b'F'];
+    assert(magic@ =~= crate::artifact_read::magic());
+    let mut reader = match output {
+        Artifact::Bytes(bytes) => Storage::Bytes(&**bytes),
+        Artifact::File(open) => Storage::File(FileStorage { file: &mut open.file, size: open.size }),
+    };
+    let result = reader.starts_with(&magic);
+    proof {
+        let bytes = old(output).image();
+        if bytes.len() >= 4 {
+            assert(bytes.take(4) =~= bytes.subrange(0,4));
+        }
+        if let (Artifact::File(before),Storage::File(after)) = (&*old(output),&reader) {
+            if before.size >= 4 {
+                let (prefix,status) = choose|prefix:Seq<u8>,status:Result<(),Error>|
+                    prefix.len() == 4 &&
+                    #[trigger] <artifact::Backing<K,A> as PositionedRead>::exact_read(before.file,*after.file,0,prefix,status) &&
+                    match status {
+                        Ok(()) => result == Ok(prefix == magic@),
+                        Err(e) => result == Err(e),
+                    };
+                assert(artifact::read_attempt(before.file.kernel,after.file.kernel,0,prefix,status));
+                assert(status is Ok ==> prefix == bytes.take(4));
+            }
+        }
+    }
+    result
 }
 
 }

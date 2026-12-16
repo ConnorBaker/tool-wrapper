@@ -11,6 +11,11 @@ pub(crate) const DATE: usize = 16;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const MODE: usize = 40;
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) const MAGIC: [u8; 8] = *b"!<arch>\n";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) const THIN_MAGIC: [u8; 8] = *b"!<thin>\n";
+
 pub(crate) type Raw = [u8; LENGTH];
 
 /// A physical member header, including special members such as the symbol table.

@@ -1,11 +1,12 @@
 //! Track and edit the fresh output of a producer.
 
+use super::generated_state::{Error, Tracked};
 use super::{
     DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry, direct, open_nonblocking,
     quoted_path,
 };
 use crate::artifact::Artifact;
-use crate::file_identity::{Entry, Version};
+use crate::file_identity::Entry;
 use crate::process::{RunCompletion, RunReport, Tool};
 use rustix::fs::OFlags;
 use std::fmt;
@@ -20,10 +21,7 @@ use std::process::Command;
 /// The final path component must be absent or a regular file with one link.
 /// Keep the output path and its ancestors stable during editing and cleanup.
 /// A relative path requires the working directory to stay the same.
-pub struct GeneratedFile {
-    path: PathBuf,
-    before: Option<Version>,
-}
+pub struct GeneratedFile(Tracked<PathBuf>);
 
 fn output_metadata(path: &Path) -> io::Result<Option<Entry>> {
     match Entry::at(path) {
@@ -75,13 +73,7 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, Fil
 }
 
 /// The pathname of a failed direct edit and the observations made for that path.
-#[derive(Debug)]
-pub struct DirectEditError {
-    /// The output path used for this invocation.
-    pub path: PathBuf,
-    /// The original cause and any cleanup result.
-    pub cause: DirectEditCause,
-}
+pub type DirectEditError = Error<PathBuf, io::Error>;
 
 impl fmt::Display for DirectEditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -112,11 +104,8 @@ impl fmt::Display for DirectEditError {
 
 impl std::error::Error for DirectEditError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        use DirectEditCause::*;
-        match &self.cause {
-            BeforeEdit(e) | EditFailed { error: e, .. } | CloseFailed(e) => Some(e),
-            _ => None,
-        }
+        self.primary()
+            .map(|error| error as &(dyn std::error::Error + 'static))
     }
 }
 
@@ -146,10 +135,8 @@ impl GeneratedFile {
     /// Returns an error for an existing nonregular or multiply linked entry
     /// or a failed metadata lookup other than a missing path.
     pub fn new(path: PathBuf) -> Result<Self, DirectEditError> {
-        match direct::observe(output_metadata(&path)) {
-            Ok(before) => Ok(Self { path, before }),
-            Err(cause) => Err(DirectEditError { path, cause }),
-        }
+        let sample = output_metadata(&path);
+        Tracked::capture(path, sample).map(Self)
     }
 
     /// Apply an in-place edit to the generated output.
@@ -173,12 +160,7 @@ impl GeneratedFile {
         self,
         update: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
     ) -> Result<(), DirectEditError> {
-        direct::edit(&mut DirectOutput, &self.path, self.before, update).map_err(|cause| {
-            DirectEditError {
-                path: self.path,
-                cause,
-            }
-        })
+        self.0.edit(&mut DirectOutput, update)
     }
 
     /// Rewrite a fresh output if the editor returns replacement bytes.

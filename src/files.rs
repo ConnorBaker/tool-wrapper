@@ -10,6 +10,7 @@ pub mod direct_close_proof;
 mod native_direct;
 pub use direct::{DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry};
 mod generated;
+mod generated_state;
 pub(crate) use generated::edit_after;
 pub use generated::{DirectEditError, GeneratedFile};
 mod hook;
@@ -300,6 +301,19 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn reserve_failure_and_kernel_enomem_are_distinct() {
+        let reserve = Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err();
+        let reserve = io::Error::from(reserve);
+        let kernel = io::Error::from_raw_os_error(libc::ENOMEM);
+
+        assert_eq!(reserve.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(reserve.raw_os_error(), None);
+        assert!(reserve.get_ref().is_none());
+        assert_eq!(kernel.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(kernel.raw_os_error(), Some(libc::ENOMEM));
+    }
 
     #[test]
     fn quoted_diagnostic_keeps_path_bytes_and_stops_at_formatter_error() {

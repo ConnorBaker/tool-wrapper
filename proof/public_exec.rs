@@ -266,7 +266,7 @@ fn attempt<K:Kernel>(io:&mut Overlay<K>, command:NativeCommand) -> (r:Result<i32
         final(io).name@ == old(io).name@,
 {
     let ghost before = command;
-    let (error,command) = include!(concat!(env!("PUBLIC_EXEC"), "/exec.rs"))?;
+    let (error,command) = command_exec(&mut io.kernel, command)?;
     proof {
         assert(io.started@ == old(io).kernel);
         assert(exec_error(&io.started@,&io.kernel,&before,&command,error));
@@ -289,7 +289,8 @@ impl<K: Kernel> ExecFailure for Overlay<'_, K> {
 
     fn release(&mut self, command: Self::Command) -> (program: Vec<u8>) {
         let ghost before = command;
-        let program: Vec<u8> = include!(concat!(env!("PUBLIC_EXEC"), "/release.rs"));
+        let program = copy_word(command.program_word());
+        drop_command(&mut self.kernel,command);
         proof {
             self.dropped = Ghost(self.kernel);
             self.trace = Ghost(self.trace@.push(ExecEvent::Released(before,program@)));
@@ -305,7 +306,7 @@ impl<K: Kernel> ExecFailure for Overlay<'_, K> {
 
     fn report(&mut self, program: Vec<u8>, error: Self::Error) -> (r: ()) {
         let ghost guarded = self.kernel;
-        let receipt = include!(concat!(env!("PUBLIC_EXEC"), "/report.rs"));
+        let receipt = launch_failed(&mut self.kernel,self.name,program.as_slice(),&error);
         proof {
             diag::through_guard(&self.dropped@,&guarded,&self.kernel,text::<K,_>(self.name@,program@,error),receipt);
             self.receipt = Ghost(Some(receipt));
@@ -319,20 +320,11 @@ pub(super) fn launch_failed<K: Linux + FormatError<E>,E>(io: &mut K, name: &[u8]
     requires diag::returning_ready(old(io)),
     ensures diag::stderr_returned(old(io),final(io)), diag::printed(old(io),final(io),text::<K,_>(name@,program@,*error),r),
 {
-    let (after_name, after_program): (&[u8], &[u8]) = include!(concat!(env!("NATIVE_DIAGNOSTIC"), "/exec_text.rs"));
-    let parts = io.fragments(name,program,error,after_name,after_program);
+    let parts = io.fragments(name,program,error,b" wrapper: error: exec ",b": ");
     diag::write_fragments(io,parts.as_slice())
 }
 
-pub(super) struct Tool<F> {
-    pub(super) name: Vec<u8>,
-    pub(super) vendor: Vec<u8>,
-    pub(super) argv0: Vec<u8>,
-    pub(super) installed: Vec<u8>,
-    pub(super) launcher_options: Vec<Vec<u8>>,
-    pub(super) inputs: F,
-    pub(super) args: Vec<Vec<u8>>,
-}
+pub(super) use crate::tool::Tool;
 
 impl<F> Tool<F> {
     pub(super) fn exec<K: Kernel>(&self, kernel: K, command: NativeCommand)
@@ -343,15 +335,13 @@ impl<F> Tool<F> {
     {
         let ghost supplied = command;
         let mut io = Overlay::new(self.name.as_slice(),kernel);
-        let result = include!(concat!(env!("PUBLIC_EXEC"), "/tool_exec.rs"));
+        let result = attempt(&mut io,command);
         (io,result,Ghost(supplied))
     }
 
 }
 
 pub(super) type CommandTool = Tool<Owners<Arc<Lease>>>;
-
-#[cfg(pinned_response)]
 impl CommandTool {
     pub(crate) fn forward<'a, K: Kernel>(&'a self, kernel: K, word: &PAtomicU8,
         permission: Tracked<&PermissionU8>, identity:Ghost<int>)
@@ -363,7 +353,11 @@ impl CommandTool {
     {
         let ghost capture = permission@.value();
         let ghost words = word_bytes(self.args@);
-        include!(concat!(env!("PUBLIC_EXEC"), "/forward.rs"))
+        let image = command_words::command_slice(
+            self.vendor.as_slice(),self.argv0.as_slice(),native_invocation::load(word,permission),
+            &self.inputs,&self.args,
+        );
+        self.exec(kernel,self.finish_command(identity,Ghost(capture),Ghost(words),image))
     }
 }
 
@@ -384,7 +378,6 @@ proof fn rejected_forward<K:Kernel>(io:&Overlay<K>,cmd:NativeCommand)
 
 // Compose with_prepared_args and forward at the actual exec receipt. No
 // caller may substitute another argv or descriptor list using the same path.
-#[cfg(pinned_response)]
 pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
     prior:&Tool<Owners<Arc<Lease>>>,args:Vec<Vec<u8>>,owners:Owners<Arc<F>>,tool:&Tool<Owners<Arc<Lease>>>,
     capture:u8,identity:int,cmd:NativeCommand,io:&Overlay<K>,result:Result<i32,End<K::Error>>,
@@ -450,7 +443,7 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
 pub(super) fn inherit<C: HookTarget>(command: &mut C, inputs: &Owners<Arc<C::File>>)
     ensures final(command).captures() == if inputs.0.len() == 0 { old(command).captures() }
         else { old(command).captures().push(inputs.0@) },
-{ include!(concat!(env!("PUBLIC_EXEC"), "/attach.rs")); }
+{ inheritance::attach(command,&inputs.0); }
 
 // Rust destruction invokes this installed closure's Drop. The verified flag
 // pass describes this destructor alone, even in the presence of other hooks.
@@ -464,7 +457,7 @@ pub(super) fn installed_drop<D: DescriptorFlags>(hook: &mut Hook<D::File>, flags
             final(flags).calls().len() == old(hook).owners().len()
                 && inheritance::flag_pass(old(hook).owners(),old(flags).table(),final(flags).table(),final(flags).calls(),true,r)
         } else { *final(flags) == *old(flags) && r is Ok },
-{ include!(concat!(env!("PUBLIC_EXEC"), "/installed_drop.rs")) }
+{ hook.restore(flags) }
 
 } // verus!
 

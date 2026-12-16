@@ -22,6 +22,19 @@ pub enum ScratchRelease<E = std::io::Error> {
     RemovalFailed(E),
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(error =>
+    ensures error == match *report {
+        Some(ScratchRelease::RemovalFailed(e)) => Some(&e),
+        _ => None,
+    },
+))]
+pub(crate) fn removal_error<E>(report: &Option<ScratchRelease<E>>) -> Option<&E> {
+    match report {
+        Some(ScratchRelease::RemovalFailed(error)) => Some(error),
+        _ => None,
+    }
+}
+
 verus! {
     pub(super) type Tree = Set<Seq<Seq<u8>>>;
 

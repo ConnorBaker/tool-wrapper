@@ -1,18 +1,8 @@
 //! Connect the library producer wrappers to their checked operations.
 
-use crate::completion::{self, Completion, ExitIo, Resources};
-use crate::direct::{self, DirectEditOutcome, Output};
-use crate::generated_file::{DirectEditError, inner, public_result};
-use crate::producer::{self, RunResult, Runner};
+use crate::completion::{self, Completion};
+use crate::producer::{self, AfterCompletion, RunResult};
 use crate::unix_path;
-use vstd::prelude::*;
-
-#[cfg(pinned_response)]
-use std::sync::Arc;
-#[cfg(pinned_response)]
-use vstd::atomic::{PAtomicU8, PermissionU8};
-
-#[cfg(pinned_response)]
 use crate::{
     caller,
     child::{Outcome, WaitStatus},
@@ -34,7 +24,6 @@ use crate::{
     native_pipes::{Capture, Command as NativeCommand, Lease, captured_lease},
     native_signals,
     native_wait::Error,
-    producer::finish_gate,
     public_exec::Tool,
     scratch_lease::{
         completion::{
@@ -49,40 +38,18 @@ use crate::{
     staged::{OpenFile, Owners},
     supervision::Admission,
 };
+use std::sync::Arc;
+use vstd::atomic::{PAtomicU8, PermissionU8};
+use vstd::prelude::*;
 
 verus! {
-
-    pub(crate) fn complete<E,C: FnOnce() -> Result<(),E>>(callback: C) -> (result: Result<(),E>)
-        requires callback.requires(()),
-        ensures callback.ensures((),result),
-    {
-        include!(concat!(env!("PUBLIC_PRODUCER"), "/complete.rs"))
-    }
-
-    fn run_then<R: Runner, G: Completion<C, Scratch=R::Scratch, Error=R::Error>, I: ExitIo, C>(
-        runner: &mut R, resources: &mut G, exit: &mut I, command: R::Command, scratch: R::Scratch, complete: C,
-    ) -> (result: Result<i32,R::Error>)
-        requires old(runner).run() is None, old(resources).state() is Pending, old(exit).phase() is Ready, G::callable(complete),
-        ensures final(runner).run() matches Some((cmd,lease,report)) && cmd == command && lease == scratch
-            && completion::completed(report.result(),final(resources).state(),complete,final(exit).phase(),result),
-    {
-        include!(concat!(env!("PUBLIC_PRODUCER"), "/run-then.rs"))
-    }
-
-    #[cfg(pinned_response)]
     type Scratch = ProducerScratch;
-
-    #[cfg(pinned_response)]
     type NativeRun<K,S,C> = (
         CliResult<Error>,Ghost<K>,Ghost<(RunResult<Error>,ParentRelease<S,K>,ResourceCut<K,C>)>,
     );
-
-    #[cfg(pinned_response)]
     pub(crate) open spec fn selected_lease(scratch:Scratch) -> Option<Lease> {
         match scratch { Some(dir) => dir.held_file(), None => None }
     }
-
-    #[cfg(pinned_response)]
     pub(crate) closed spec fn supervised<K:StderrActor,S:signals::SignalIo<Mask=delivery::Mask,Child=native_signals::Action,Error=Error>>(
         before:&K, prior:&S, command:NativeCommand, scratch:Scratch, name:Option<&[u8]>,
         report:RunResult<Error>, release:ParentRelease<S,K>, after:&K,
@@ -90,24 +57,6 @@ verus! {
         &&& release.returned(before,&command,selected_lease(scratch),prior,report,after)
         &&& release.diagnosed::<StderrWriter>(native_parent::launch_message(name,release.command.line.program(),report))
     }
-
-    // Both output helpers must return launch errors without writing a diagnostic.
-    // Compose the actual gate and runner arguments before entering the silent path.
-    #[cfg(pinned_response)]
-    pub(crate) fn output_gate<'a>(command:NativeCommand,scratch:&'a Scratch,diagnose_launch:bool)
-        -> (r:(NativeCommand,Option<&'a Lease>))
-        requires scratch is None, !diagnose_launch,
-        ensures r==(command,None),
-    {
-        let (command,scratch,diagnose_launch) = include!(concat!(env!("PUBLIC_PRODUCER"),"/gate-inputs.rs"));
-        let scratch = *scratch;
-        let name = ();
-        let (command,lease,diagnostic) = include!(concat!(env!("PUBLIC_PRODUCER"),"/supervisor-inputs.rs"));
-        assert(diagnostic is None);
-        (command,lease)
-    }
-
-    #[cfg(pinned_response)]
     fn native_supervise<K,S,P,const MUSL:bool>(
         pipes:K, name:&[u8], command:NativeCommand, scratch:&Scratch, diagnose_launch:bool,
         signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
@@ -118,11 +67,10 @@ verus! {
         ensures supervised(&pipes,old(signals),command,*scratch,if diagnose_launch { Some(name) } else { None },r.0,r.1@,&r.2),
             *final(signals) == r.1@.restored, !(final(signals).phase() is Supervising),
     {
-        let (command,lease,diagnostic_name) = include!(concat!(env!("PUBLIC_PRODUCER"),"/supervisor-inputs.rs"));
+        let lease = match scratch { Some(value) => value.file_lease(), None => None };
+        let diagnostic_name = producer::launch_diagnostic(name, diagnose_launch);
         native_parent::run_command(pipes,command,lease,signals,process,target,&mut StderrWriter,diagnostic_name)
     }
-
-    #[cfg(pinned_response)]
     spec fn completed<S:Boundary,C,const MUSL:bool>(
         outcome:Result<Outcome<Error>,Error>,state:completion::CompletionState<C,Error>,callback:C,
         restored:&Signals<S,MUSL>,live:&Signals<S,MUSL>,receipt:ExitReceipt<S>,r:CliResult<Error>,
@@ -140,8 +88,6 @@ verus! {
             },
         }
     }
-
-    #[cfg(pinned_response)]
     fn native_finish<S:Boundary,G:Completion<C,Error=Error>,C,const MUSL:bool>(
         effects:&mut G, signals:&mut Signals<S,MUSL>, exit:&mut Ghost<ExitReceipt<S>>,
         report:RunResult<Error>, scratch:G::Scratch, callback:C,
@@ -150,16 +96,17 @@ verus! {
         ensures completed(report.result(),final(effects).state(),callback,old(signals),final(signals),final(exit)@,r),
             final(effects).origin() == old(effects).origin(),
     {
-        include!(concat!(env!("PUBLIC_PRODUCER"),"/native-finish.rs"))
+        assert(WaitStatus(0).cause() == super::child::Termination::Code(0)) by(compute_only);
+        match producer::complete_or_exit(effects, report, scratch, callback)? {
+            AfterCompletion::Completed => Ok(Some(0)),
+            AfterCompletion::Exited(status) => Ok(propagate_restored(signals, exit, status)),
+            AfterCompletion::LaunchFailed => Ok(Some(LAUNCH_FAILED)),
+        }
     }
-
-    #[cfg(pinned_response)]
     pub(crate) open spec fn separate<K:StderrActor>(command:&NativeCommand,scratch:Scratch) -> bool {
         selected_lease(scratch) matches Some(file) ==>
             K::borrowed(file.slot()) && command_drop::apart(command,file.slot())
     }
-
-    #[cfg(pinned_response)]
     #[verifier::prophetic]
     pub(crate) closed spec fn settled<K:StderrActor<Child=S>+CallbackEffects<C>,S:native_child::Kernel+Boundary,C:Invoke,const MUSL:bool>(
         before:&K, prior:&Signals<S,MUSL>, command:NativeCommand, scratch:Scratch, name:&[u8], callback:C,
@@ -180,14 +127,11 @@ verus! {
 
     // Cleanup can reap a zero too. Only an ordinary consuming wait in
     // this invocation can authorize completion.
-    #[cfg(pinned_response)]
     pub(crate) open spec fn primary_zero(start:nat,log:Seq<crate::wake::Observation>,i:int) -> bool {
         &&& start<=i<log.len()
         &&& crate::primary::terminal(log[i],WaitStatus(0))
         &&& log[i]->Wait_0.flags==11
     }
-
-    #[cfg(pinned_response)]
     pub(crate) proof fn settled_report<K:StderrActor<Child=S>+CallbackEffects<C>,S:native_child::Kernel+Boundary,C:Invoke,const MUSL:bool>(
         before:&K, prior:&Signals<S,MUSL>, command:NativeCommand, scratch:Scratch, name:&[u8], callback:C,
         signals:&Signals<S,MUSL>, exit:ExitReceipt<S>, r:NativeRun<K,Signals<S,MUSL>,C>,
@@ -234,8 +178,6 @@ verus! {
             }
         }
     }
-
-    #[cfg(pinned_response)]
     fn finish_retired<K,S,C:Invoke,const MUSL:bool>(
         actor:K, original:Ghost<(K,NativeCommand,Signals<S,MUSL>)>, release:Ghost<ParentRelease<Signals<S,MUSL>,K>>,
         name:&[u8], target:Target, signals:&mut Signals<S,MUSL>, exit:&mut Ghost<ExitReceipt<S>>,
@@ -262,8 +204,6 @@ verus! {
         }
         (result,Ghost(after),Ghost((report,release@,observed@)))
     }
-
-    #[cfg(pinned_response)]
     fn native_run<K,S,P,C:Invoke,const MUSL:bool>(
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
         name:&[u8], exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, callback:C,
@@ -276,10 +216,9 @@ verus! {
         ensures settled(&pipes,old(signals),command,scratch,name,callback,final(signals),final(exit)@,r),
     {
         let original = Ghost((pipes,command,*signals));
-        include!(concat!(env!("PUBLIC_PRODUCER"),"/native-run.rs"))
+        let (report,release,after) = native_supervise(pipes, name, command, &scratch, true, signals, process, target);
+        finish_retired(after, original, release, name, target, signals, exit, report, scratch, callback)
     }
-
-    #[cfg(pinned_response)]
     pub(crate) fn native_run_then<K,S,P,C:Invoke,const MUSL:bool>(
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
         name:&[u8], exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, complete:C,
@@ -293,18 +232,12 @@ verus! {
             r.2@.1.stage matches Stage::Spawned(admission,_,_) ==>
                 native_parent::launched(&pipes,&command,selected_lease(scratch),&r.2@.1,admission),
     {
-        include!(concat!(env!("PUBLIC_PRODUCER"),"/native-run-then.rs"))
+        native_run(pipes, signals, process, target, name, exit, command, scratch, complete)
     }
-
-    #[cfg(pinned_response)]
     type SupervisedTool = Tool<Owners<Arc<Lease>>>;
-
-    #[cfg(pinned_response)]
     pub(crate) open spec fn tool_captures(tool:&SupervisedTool) -> Seq<Seq<Arc<Lease>>> {
         if tool.inputs.0.len()==0 { Seq::empty() } else { seq![tool.inputs.0@] }
     }
-
-    #[cfg(pinned_response)]
     pub(crate) open spec fn tool_image(
         tool:&SupervisedTool, args:Seq<Seq<u8>>, capture:u8, identity:int, command:&NativeCommand,
     ) -> bool {
@@ -320,8 +253,6 @@ verus! {
         &&& exists|state:caller::CallerState| #[trigger] caller::decodes(capture,state)
             && command.tool_caller(if caller::restore_needed(state) {Some(state)} else {None})
     }
-
-    #[cfg(pinned_response)]
     pub(crate) open spec fn submitted(
         tool:&SupervisedTool,capture:u8,identity:int,admission:Admission,origin:ForkOrigin,lease:Option<Lease>,
     ) -> bool {
@@ -348,7 +279,6 @@ verus! {
 
     // The launch receipt is shared by the public report and completion paths.
     // A borrowed lease appends one fresh owner after the original Tool hooks.
-    #[cfg(pinned_response)]
     pub(crate) proof fn submit_tool<K:native_parent::ForkTimeline,S>(
         tool:&SupervisedTool,capture:u8,identity:int,cmd:&NativeCommand,before:&K,lease:Option<Lease>,
         release:&ParentRelease<S,K>,admission:Admission,
@@ -386,8 +316,6 @@ verus! {
             }
         }
     }
-
-    #[cfg(pinned_response)]
     impl Tool<Owners<Arc<Lease>>> {
         pub(crate) fn build_for_supervise(&self,word:&PAtomicU8,permission:&mut Tracked<PermissionU8>,
             args:&[Vec<u8>],identity:Ghost<int>,
@@ -454,7 +382,10 @@ verus! {
         {
             proof { no_scratch(&pipes); }
             let name = self.name.as_slice();
-            let result = include!(concat!(env!("PUBLIC_PRODUCER"),"/supervise.rs"));
+            let command = self.build_for_supervise(word, permission, &self.args, identity);
+            let ghost built = command;
+            let run = native_run_then(pipes, signals, process, target, name, exit, command, None, EmptyCompletion);
+            let result = (run, Ghost(built));
             proof {
                 assert(settled(&pipes,old(signals),result.1@,None,name,EmptyCompletion,signals,exit@,result.0));
                 let (report,release,cut) = result.0.2@;
@@ -469,27 +400,6 @@ verus! {
         }
     }
 
-    trait Command {
-        spec fn cwd(&self) -> Option<Seq<u8>>;
-
-        fn get_current_dir(&self) -> (dir: Option<&[u8]>)
-            ensures match dir { Some(view) => self.cwd() == Some(view@), None => self.cwd() is None };
-    }
-
-    type Edited<E> = DirectEditOutcome<RunResult<E>>;
-    type Edit<E> = Result<Edited<E>, DirectEditError<Vec<u8>,E>>;
-
-    fn edit_after<F,R,G,H,C,S>(fs: &mut F, runner: &mut R, resources: &mut G,
-        command: R::Command, path: Vec<u8>, editor: C) -> (result: Edit<R::Error>)
-        where R: Runner<Scratch=Option<S>>, F: Output<Vec<u8>,H,C,R::Error>,
-            G: for<'p> Resources<(&'p Vec<u8>,Option<crate::file_identity::Version>,C), Error=R::Error,Scratch=Option<S>>,
-        requires old(fs).events().len() == 0, old(fs).active(), old(runner).run() is None, old(resources).state() is Pending,
-        ensures public_result(path,inner(result),result),
-            direct::produced(final(fs).events(),path,command,None,editor,final(runner).run(),inner(result)),
-    {
-        include!(concat!(env!("PUBLIC_PRODUCER"), "/edit-after.rs"))
-    }
-
     spec fn coordinate(cwd: Option<Seq<u8>>, output: Seq<u8>) -> Seq<u8> {
         match cwd {
             Some(dir) if output.len() > 0 && output[0] != b'/' => unix_path::prefix(dir) + output,
@@ -497,23 +407,7 @@ verus! {
         }
     }
 
-    fn edit_output<F,R,G,H,C,S>(fs: &mut F, runner: &mut R, resources: &mut G,
-        command: R::Command, output: Vec<u8>, edit: C) -> (result: Edit<R::Error>)
-        where R: Runner<Scratch=Option<S>>, R::Command: Command, F: Output<Vec<u8>,H,C,R::Error>,
-            G: for<'p> Resources<(&'p Vec<u8>,Option<crate::file_identity::Version>,C), Error=R::Error,Scratch=Option<S>>,
-        requires old(fs).events().len() == 0, old(fs).active(), old(runner).run() is None, old(resources).state() is Pending,
-        ensures ({
-            let path = coordinate(command.cwd(), output@);
-            &&& result matches Err(error) ==> error.path@ == path
-            &&& final(fs).events().len() > 0
-            &&& final(fs).events()[0] matches direct::Event::Lookup(resolved, _) && resolved@ == path
-                && direct::produced(final(fs).events(),resolved,command,None,edit,final(runner).run(),inner(result))
-        }),
-    {
-        include!(concat!(env!("PUBLIC_PRODUCER"), "/edit-output.rs"))
-    }
-}
 
-#[cfg(all(pinned_response, pinned_elf))]
+}
 #[path = "public_producer_direct.rs"]
 mod direct_native;

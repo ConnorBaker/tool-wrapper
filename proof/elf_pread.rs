@@ -1,8 +1,8 @@
-//! Project the pinned Unix pread64 and errno conventions into logical positioned reads.
+//! Relate a returning FileExt exact read to its positioned Linux trace.
 
 use crate::elf_exact_read::{self as exact, Reader};
 use crate::staged::{OpenFile, same_descriptor};
-use crate::transfers::{self, History, READ_LIMIT, Raw, narrow, unsigned};
+use crate::transfers::{self, History, Raw};
 use vstd::iset::ISet;
 use vstd::prelude::*;
 
@@ -18,32 +18,19 @@ pub(crate) trait Kernel: OpenFile {
     spec fn allowed(&self) -> ISet<Seq<Call>>;
     spec fn calls(&self) -> Seq<Call>;
     spec fn errno_reads(&self) -> nat;
-    // A returning non-interruption may start a new finite retry sequence.
-    spec fn remaining_read_interruptions(&self) -> nat;
 
-    fn descriptor(&self) -> (fd: i32) ensures fd == self.fd();
-    fn pread64(&mut self, fd: i32, out: &mut [u8], count: usize, offset: i64) -> (raw: i64)
-        requires fd == old(self).fd(), count <= old(out).len(),
-        ensures final(self).fd() == old(self).fd(), same_descriptor(old(self), final(self)),
-            final(self).bytes() == old(self).bytes(), final(self).read_frame() == old(self).read_frame(),
-            final(self).allowed() == old(self).allowed(), final(self).allowed().contains(final(self).calls()),
-            raw > 0 ==> offset + raw <= old(self).bytes().len() &&
-                final(out)@.take(raw as int) == old(self).bytes().subrange(offset as int, offset + raw),
-            final(out).len() == old(out).len(),
-            final(self).calls() == old(self).calls().push(Call {buf: old(out).len(), fd,
-                count, offset, raw, errno: final(self).calls().last().errno}),
-            final(self).calls().last().interrupted() ==> final(self).remaining_read_interruptions() < old(self).remaining_read_interruptions(),
-            raw == -1 || (0 <= raw <= count && (raw > 0 ==> offset >= 0)),
-            final(self).errno_reads() == old(self).errno_reads();
-
-    fn last_os_error(&mut self) -> (errno: i32)
-        requires old(self).calls().len() > 0, old(self).calls().last().raw == -1,
-        ensures final(self).fd() == old(self).fd(), same_descriptor(old(self), final(self)),
-            final(self).bytes() == old(self).bytes(), final(self).read_frame() == old(self).read_frame(),
-            final(self).allowed() == old(self).allowed(), final(self).calls() == old(self).calls(),
-            final(self).remaining_read_interruptions() == old(self).remaining_read_interruptions(),
-            errno == old(self).calls().last().errno,
-            final(self).errno_reads() == old(self).errno_reads() + 1;
+    // The standard library reads consecutive suffixes at absolute offsets.
+    // Errno is sampled for each raw failure, including an interrupt.
+    fn read_exact_at(&mut self,out:&mut [u8],start:u64) -> (r:Result<(),exact::Error>)
+        requires start + old(out).len() <= u64::MAX, start + old(out).len() <= old(self).bytes().len(),
+        ensures final(self).fd()==old(self).fd(), same_descriptor(old(self),final(self)),
+            final(self).bytes()==old(self).bytes(), final(self).read_frame()==old(self).read_frame(),
+            final(self).allowed()==old(self).allowed(), final(self).allowed().contains(final(self).calls()),
+            final(out).len()==old(out).len(),
+            transfers::recorded((old(self).calls(),old(self).errno_reads()),(final(self).calls(),final(self).errno_reads()),
+                old(self).fd() as int,|n:usize| n as nat),
+            exact::read_receipt(start as int,project(old(self).fd(),old(self).calls()).len(),
+                project(final(self).fd(),final(self).calls()),old(self).bytes(),final(out)@,r);
 }
 
 pub(crate) open spec fn lift(c: Call) -> exact::Call {
@@ -52,6 +39,29 @@ pub(crate) open spec fn lift(c: Call) -> exact::Call {
 pub(crate) open spec fn project(fd: i32, trace: Seq<Call>) -> Seq<exact::Call> {
     trace.filter(|c: Call| c.fd == fd).map_values(|c: Call| lift(c))
 }
+proof fn project_extension(fd:i32,before:Seq<Call>,after:Seq<Call>)
+    requires before.is_prefix_of(after), forall|i:int| before.len()<=i<after.len() ==> (#[trigger] after[i]).fd==fd,
+    ensures project(fd,before).is_prefix_of(project(fd,after)),
+        project(fd,after).len() - project(fd,before).len() == after.len() - before.len(),
+    decreases after.len(),
+{
+    if before.len() < after.len() {
+        let last=after.last();
+        let earlier=after.drop_last();
+        assert(after =~= earlier.push(last));
+        assert(before.is_prefix_of(earlier));
+        assert(last==after[after.len()-1]);
+        assert forall|i:int| before.len()<=i<earlier.len() implies (#[trigger] earlier[i]).fd==fd by {
+            assert(earlier[i]==after[i]);
+        }
+        project_extension(fd,before,earlier);
+        earlier.lemma_filter_push(last,|c:Call| c.fd==fd);
+        assert(project(fd,after) =~= project(fd,earlier).push(lift(last)));
+    } else {
+        assert(before =~= after);
+    }
+}
+
 pub(crate) struct Scoped<K: Kernel>(pub(crate) K);
 
 pub(crate) proof fn progress<K:Kernel>(before:&Scoped<K>,after:&Scoped<K>,start:int,end:int,r:Result<(),exact::Error>)
@@ -93,43 +103,27 @@ impl<K: Kernel> exact::Reader for Scoped<K> {
         (self.0.slot(),self.0.description(),self.0.offset(),self.0.close_on_exec(),self.0.read_frame())
     }
     closed spec fn calls(&self) -> Seq<exact::Call> { project(self.0.fd(),self.0.calls()) }
-    closed spec fn read_interruptions(&self) -> nat { self.0.remaining_read_interruptions() }
     closed spec fn permitted_calls(&self) -> ISet<Seq<exact::Call>> {
         ISet::new(|s| exists|p: Seq<Call>| #[trigger] self.0.allowed().contains(p) &&
             s == project(self.0.fd(), p))
     }
 
-    fn read_at(&mut self, buf: &mut [u8], off: u64) -> Result<usize, exact::Error> {
-        let fd = self.0.descriptor();
-        let ghost old_events = self.0.calls();
-        let count = include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/read_count.rs"));
-        assert(READ_LIMIT == i64::MAX as usize);
-        let signed = #[verifier::truncate] (off as i64);
-        assert(off <= 0x7fff_ffff_ffff_ffffu64 <==> (off as i64) >= 0) by (bit_vector);
-        let kernel = &mut self.0;
-        let result = include!(concat!(env!("RUST_UNIX_FILE_EXT"), "/pread.rs"))
-            .map_err(|e: i32| -> (r: exact::Error) ensures r == exact::Error::Os(e), { exact::Error::Os(e) });
+    fn read_exact_at(&mut self,out:&mut [u8],start:u64) -> Result<(),exact::Error> {
+        let r=self.0.read_exact_at(out,start);
         proof {
-            let events = self.0.calls();
-            let c = events.last();
-            let logical = exact::Call { at: off, buf: buf.len(), reply: result };
-            assert(((off as i64) as u64) == off) by (bit_vector);
-            assert(unsigned(signed) == off);
-            assert(lift(c) == logical);
-            assert(events =~= old_events.push(c));
-            old_events.lemma_filter_push(c, |x: Call| x.fd == fd);
-            assert(project(fd, events) =~= project(fd, old_events).push(logical));
-            assert(self.0.allowed().contains(events));
-            assert forall|start:&Self| old(self).follows(start) implies #[trigger] self.follows(start) by {
-                transfers::append((start.0.calls(),start.0.errno_reads()),(old(self).0.calls(),old(self).0.errno_reads()),
-                    (events,self.0.errno_reads()),fd as int,|n:usize| n as nat);
+            let before=old(self).0.calls();
+            let after=self.0.calls();
+            assert forall|i:int| before.len()<=i<after.len() implies (#[trigger] after[i]).fd==self.0.fd() by {
+                assert(transfers::admitted(after[i],self.0.fd() as int,|n:usize| n as nat));
             }
+            project_extension(self.0.fd(),before,after);
+            assert(self.0.allowed().contains(after));
         }
-        result
+        r
     }
 }
 
-/// The existing exact loop runs against the permitted syscall outcomes, including any retry count.
+/// Read the specified range under the positioned transfer and reservation contracts.
 pub(crate) fn read_file<K: Kernel, A: exact::Allocator>(kernel: K, allocator: &mut A, at: u64, n: u64)
     -> (out: (Result<Vec<u8>, exact::Error>, Scoped<K>))
     requires kernel.allowed().contains(kernel.calls()),

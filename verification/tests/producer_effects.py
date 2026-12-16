@@ -28,6 +28,25 @@ def close_for_open(trace, before, handle):
     return closed
 
 
+def check_creation_refusal(root, shim):
+    target = root / "output"
+    target.write_bytes(b"previous")
+    trace = root / "trace"
+    result = subprocess.run(
+        ["strace", "-f", "-qq", "-e", "trace=/^mkdir,execve", "-e", "inject=/^mkdir:error=ENOSPC",
+         "-o", trace, shim, "input", "output"],
+        cwd=root, capture_output=True, text=True, timeout=10,
+    )
+    events = trace.read_text().splitlines()
+    assert result.returncode == 1 and not result.stdout, result
+    assert "create staging directory" in result.stderr and f"os error {errno.ENOSPC}" in result.stderr, result
+    attempt, = [event for event in events if re.search(r"\bmkdir(?:at)?\(", event)]
+    assert "ENOSPC" in attempt and attempt.endswith("(INJECTED)"), events
+    assert sum("execve(" in event for event in events) == 1, events
+    assert target.read_bytes() == b"previous"
+    assert not list(root.glob(".tool-wrapper-*"))
+
+
 def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing", unlink_error=False,
           interrupt_syncs=False, interrupt_closes=(), retry_creation=None):
     destination = root / "output"
@@ -373,6 +392,7 @@ sys.exit(int(os.environ["PRODUCER_EXIT"]))
             check(root, shim, inject="pwrite64", unlink_error=True)
             check(root, shim, inject=commit_call)
         if wrapper == "cp":
+            check_creation_refusal(root, shim)
             check(root, shim, retry_creation=errno.EEXIST)
             check(root, shim, retry_creation=errno.EADDRINUSE)
             staged_only = check(root, shim, inject="fsync")

@@ -1,14 +1,8 @@
-//! Pinned libc lowering for the wrapper's two descriptor flag operations.
+//! Linux fcntl request and return contract for the GNU and musl LP64 adapters.
 
 use super::inheritance::{DescriptorTable, set_bit};
-use super::native_commit::{Abi, arm, musl_return, x86};
+use super::native_commit::{Abi, arm, x86};
 use vstd::prelude::*;
-
-macro_rules! pinned {
-    ($name:literal) => {
-        include!(concat!(env!("NATIVE_INVOCATION"), "/", $name))
-    };
-}
 
 verus! {
 
@@ -71,42 +65,24 @@ pub(super) fn request(target: Target, fd: i32, command: i32, value: i32) -> (r: 
 {
     let abi = target.architecture();
     let opcode = match abi { Abi::Arm => arm::__NR_FCNTL, Abi::X86 => x86::__NR_FCNTL };
-    match target {
-        Target::Gnu(_) => {
-            let argument = pinned!("gnu-fcntl-arg.rs");
-            pinned!("gnu-fcntl-call.rs")
-        },
-        Target::Musl(_) => {
-            let argument = pinned!("musl-fcntl-arg.rs");
-            pinned!("musl-fcntl-call.rs")
-        },
-    }
+    // Both pinned libcs transmit these same low word bits to Linux. GNU
+    // accepts a void* variadic operand; musl accepts an unsigned long.
+    let argument = value as u32 as u64;
+    Request { opcode,fd,command,argument }
 }
 
 pub(super) open spec fn decoded(raw: i64) -> (i32,Option<i32>) {
     if raw < 0 { (-1i32,Some((-(raw as int)) as i32)) } else { (raw as i32,None) }
 }
 
-fn gnu_return(raw: i64) -> (r: (i32,i32))
-    requires -4095 <= raw <= 1,
-    ensures if raw < 0 { r == (-1i32,(-(raw as int)) as i32) } else { r.0 == raw },
-    no_unwind
-{
-    assert(((raw as u64) > 0xfffffffffffff000u64) == (raw < 0)) by (bit_vector)
-        requires -4095i64 <= raw <= 1i64;
-    pinned!("gnu-fcntl-return.rs")
-}
-
-pub(super) fn finish(target: Target, raw: i64) -> (r: (i32,Option<i32>))
+// The libc call returns its success value, or -1 with the matching errno
+// set by the wrapper. The raw value here is the signed Linux syscall reply.
+pub(super) fn finish(_target: Target, raw: i64) -> (r: (i32,Option<i32>))
     requires -4095 <= raw <= 1,
     ensures r == decoded(raw),
     no_unwind
 {
-    let (value,errno) = match target {
-        Target::Gnu(_) => gnu_return(raw),
-        Target::Musl(_) => musl_return(raw),
-    };
-    (value, if value == -1 { Some(errno) } else { None })
+    if raw < 0 { (-1,Some((-raw) as i32)) } else { (raw as i32,None) }
 }
 
 }

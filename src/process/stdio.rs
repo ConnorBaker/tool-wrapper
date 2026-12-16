@@ -58,6 +58,73 @@ verus! {
 }
 
 proof_trait! {
+    trait Reservation: Sized {
+        spec {
+            spec fn ready(&self, slot: u32) -> bool;
+            spec fn missing(origin: &Self, current: &Self, slot: u32) -> bool;
+            spec fn finished(origin: &Self, current: &Self, slot: u32,
+                result: Result<Option<Self::Owner>, Self::Error>) -> bool;
+            spec fn slot(owner: Self::Owner) -> i32;
+            spec fn vacant(error: &Self::Error) -> bool;
+        }
+        type Owner;
+        type Error;
+
+        fn probe(&mut self, slot: u32) -> (r: Result<(), Self::Error>) {
+            requires old(self).ready(slot),
+            ensures match r {
+                Ok(()) => Self::finished(old(self),final(self),slot,Ok(None)),
+                Err(error) if Self::vacant(&error) => Self::missing(old(self),final(self),slot),
+                Err(error) => Self::finished(old(self),final(self),slot,Err(error)),
+            },
+        }
+        fn open_root(&mut self, #[cfg(verus_keep_ghost)] slot: u32, #[cfg(verus_keep_ghost)] origin: Ghost<Self>) -> (r: Result<Self::Owner, Self::Error>) {
+            requires Self::missing(&origin@,old(self),slot),
+            ensures match r {
+                Ok(owner) => Self::slot(owner) == slot
+                    && Self::finished(&origin@,final(self),slot,Ok(Some(owner))),
+                Err(error) => Self::finished(&origin@,final(self),slot,Err(error)),
+            },
+        }
+        fn number(owner: &Self::Owner) -> (r: i32) {
+            ensures r == Self::slot(*owner),
+        }
+        fn is_missing(error: &Self::Error) -> (r: bool) {
+            ensures r == Self::vacant(error),
+        }
+        fn conflict(&mut self, owner: Self::Owner) -> (r: Self::Error) {
+            requires false,
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(io).ready(slot), slot < 3,
+    ensures R::finished(old(io),final(io),slot,r),
+))]
+pub(super) fn reserve_slot<R: Reservation>(
+    io: &mut R,
+    slot: u32,
+) -> Result<Option<R::Owner>, R::Error> {
+    proof_decl! { let ghost origin = *io; }
+    match io.probe(slot) {
+        Ok(()) => return Ok(None),
+        Err(error) if !R::is_missing(&error) => return Err(error),
+        Err(_) => {}
+    }
+    let owner = io.open_root(
+        #[cfg(verus_keep_ghost)]
+        slot,
+        #[cfg(verus_keep_ghost)]
+        verus_exec_expr!(Ghost(origin)),
+    )?;
+    if R::number(&owner) != slot as i32 {
+        return Err(io.conflict(owner));
+    }
+    Ok(Some(owner))
+}
+
+proof_trait! {
     trait Slots {
         spec {
             spec fn table(&self) -> DescriptorTable;
@@ -225,19 +292,7 @@ impl Slots for Native {
     type History = ();
 
     fn reserve(&mut self, slot: u32) -> io::Result<Option<OwnedFd>> {
-        if super::invocation::descriptor_flags(slot as i32) >= 0 {
-            return Ok(None);
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EBADF) {
-            return Err(error);
-        }
-        let owner = open(c"/", OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?;
-        if owner.as_raw_fd() != slot as i32 {
-            drop(owner);
-            return Err(io::Error::other(CONFLICT));
-        }
-        Ok(Some(owner))
+        reserve_slot(self, slot)
     }
 
     fn release(&mut self, owner: OwnedFd) {
@@ -246,5 +301,36 @@ impl Slots for Native {
 
     fn launch(&mut self, command: &mut Command) -> io::Result<Child> {
         command.spawn()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Reservation for Native {
+    type Owner = OwnedFd;
+    type Error = io::Error;
+
+    fn probe(&mut self, slot: u32) -> io::Result<()> {
+        if super::invocation::descriptor_flags(slot as i32) >= 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn open_root(&mut self) -> io::Result<OwnedFd> {
+        Ok(open(c"/", OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?)
+    }
+
+    fn number(owner: &OwnedFd) -> i32 {
+        owner.as_raw_fd()
+    }
+
+    fn is_missing(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(libc::EBADF)
+    }
+
+    fn conflict(&mut self, owner: OwnedFd) -> io::Error {
+        drop(owner);
+        io::Error::other(CONFLICT)
     }
 }
