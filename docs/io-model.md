@@ -276,12 +276,13 @@ reports its metadata. [Preparation driver](../src/scratch/prepare.rs)
 Recursive removal starts from a no-follow root sample. Success leaves the
 root absent, and failure can leave a partially pruned tree. Other names
 and caller descriptors stay intact. The standard library owns traversal and
-transient cleanup. Confinement requires working procfs, cooperating holders,
-local exclusive creation and locks, stable bindings, disjoint subtrees and
+transient cleanup. The contract covers returning calls. Confinement requires
+working procfs, cooperating holders, local exclusive creation and locks,
+stable bindings, disjoint subtrees and
 complete finite enumeration despite removals. Hard-link metadata and mount
 aliases are outside this result. Progress requires lock service and finitely
 many lost-binding retries. [Tree contracts](../proof/scratch_tree.rs)
-· [GNU and musl fault probes](../nix/directory-unwind.nix)
+· [Native release cases](../verification/tests/process_lifecycle.py)
 [Rust remove_dir_all](https://doc.rust-lang.org/std/fs/fn.remove_dir_all.html)
 
 Unlink preserves errno and open descriptors. Success removes exactly the

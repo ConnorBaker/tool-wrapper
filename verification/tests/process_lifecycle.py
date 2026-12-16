@@ -215,6 +215,28 @@ def pipe_admission(probe):
         assert int(fd) >= 3 and any(line.startswith(f"close({fd}) ") for line in trace[failed + 1:]), trace
 
 
+def scratch_release(probe):
+    with TemporaryDirectory() as directory:
+        outside = Path(directory) / "keep"
+        outside.write_bytes(b"untouched")
+        root = Path(directory) / "scratch"
+        command = [probe, "scratch-release", root]
+        success = subprocess.run(command, check=True, capture_output=True, text=True, timeout=TIMEOUT)
+        assert success.stdout == "removed\n" and not root.exists(), success
+
+        # The first unlink removes either the marker or the nested symlink.
+        failed = subprocess.run(
+            ["strace", "--kill-on-exit", "-qq", "-e", "trace=unlinkat",
+             "-e", "inject=unlinkat:error=EACCES:when=2", *command],
+            check=True, capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        assert failed.stdout == f"removal failed {errno.EACCES}\n", failed
+        assert any("EACCES" in line and "(INJECTED)" in line for line in failed.stderr.splitlines()), failed
+        leaf = root / "middle" / "leaf"
+        assert leaf.is_dir() and (root / "marker").exists() != (leaf / "link").is_symlink(), failed
+        assert outside.read_bytes() == b"untouched"
+
+
 def scratch_callback_order(probe):
     with TemporaryDirectory() as directory:
         for mode, expected in (("scratch-earlier-callback", 0), ("scratch-later-callback", 43)):
@@ -727,6 +749,8 @@ if __name__ == "__main__":
     interrupted_receive(sys.argv[2], musl=True)
     interrupted_wait(sys.argv[1])
     pipe_admission(sys.argv[1])
+    scratch_release(sys.argv[1])
+    scratch_release(sys.argv[2])
     scratch_callback_order(sys.argv[1])
     restoration(sys.argv[1])
     parent_hook_abi(sys.argv[1])

@@ -71,10 +71,13 @@ across unlink to distinguish unlink from undoing writes.
 
 ### Recursive directory stream ownership
 
-The [proof](../proof/scratch_tree.rs) confines returning removal to the
-admitted subtree and records the allowed partial result. [GNU and musl probes](../nix/directory-unwind.nix)
-observe retirement order and selected return, unwind and abort paths under
-the [directory cursor contract](io-model.md#directory-streams-during-recursive-removal).
+The [proof](../proof/scratch_tree.rs) assumes the standard library's
+[returning removal effects](io-model.md#directory-streams-during-recursive-removal).
+[GNU and musl probes](../verification/tests/process_lifecycle.py) exercise
+`ScratchDirectory::release` on success and after an injected unlink error.
+They check the reported errno, the partially removed tree, the outside
+symlink target and descriptor counts. Panic and abort inside the standard
+library remain outside this contract.
 
 ### Artifact layout and byte transforms
 

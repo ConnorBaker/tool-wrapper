@@ -178,7 +178,6 @@
                   ];
                 }
                 ''
-                  cat ${import ./nix/directory-unwind.nix { inherit pkgs; }}/receipt
                   bash ${./verification}/check-process.sh
                   touch "$out"
                 '';

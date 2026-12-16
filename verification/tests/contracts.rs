@@ -128,6 +128,7 @@ fn main() -> ExitCode {
                 }
                 Ok(0)
             }
+            b"scratch-release" => scratch_release(path.into()),
             b"scratch-earlier-callback" | b"scratch-later-callback" => scratch_callback_order(
                 &tool,
                 path.into(),
@@ -599,6 +600,29 @@ fn sibling_notifications(python: &std::ffi::OsStr, script: &std::ffi::OsStr) -> 
         assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
     }
     Ok(())
+}
+
+fn scratch_release(path: std::path::PathBuf) -> io::Result<i32> {
+    use std::{fs, os::unix::fs::symlink};
+    use tool_wrapper::scratch::{ScratchDirectory, ScratchRelease};
+
+    let open_descriptors =
+        || fs::read_dir("/proc/self/fd")?.try_fold(0, |count, entry| entry.map(|_| count + 1));
+    let before = open_descriptors()?;
+    let lease =
+        ScratchDirectory::acquire_with_marker(path.clone(), "marker").map_err(io::Error::other)?;
+    fs::create_dir_all(path.join("middle/leaf"))?;
+    symlink("../../../keep", path.join("middle/leaf/link"))?;
+    let result = lease.release();
+    assert_eq!(open_descriptors()?, before);
+    match result {
+        ScratchRelease::Removed => println!("removed"),
+        ScratchRelease::RemovalFailed(error) => {
+            println!("removal failed {}", error.raw_os_error().unwrap());
+        }
+        result => panic!("unexpected scratch release result {result:?}"),
+    }
+    Ok(0)
 }
 
 fn scratch_callback_order(
