@@ -1,7 +1,7 @@
-# Public API proof index
+# Public API evidence index
 
-Look up an API below to find its proof. The [verification inventory](verification.md#work-status-and-next-steps)
-connects each law to the production path, evidence and open obligations.
+The [verification inventory](verification.md#work-status-and-next-steps)
+connects public behavior to production paths, evidence and open obligations.
 
 ## Base library
 

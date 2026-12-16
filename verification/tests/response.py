@@ -260,5 +260,39 @@ os.execv(sys.argv[1], sys.argv[1:])
     failed_response(result, events, descriptor, f"(os error {errno.EIO})".encode())
 
 
+def check_expansion_bound(directory, ar):
+    (directory / "empty").write_bytes(b"")
+    (directory / "@").write_bytes(b"bare at sign")
+    response = directory / "budget"
+    archive = directory / "budget.a"
+    trace = directory / "budget.trace"
+    shim = directory / "ar"
+    vendor = directory / ".ar-wrapped"
+
+    # 1 root and 1,998 empty reads exhaust all successful attempts. The
+    # bare @ still denotes an ordinary word but consumes the next attempt.
+    accepted = b"crU budget.a " + b"@empty " * 1998 + b'"member one"'
+    for contents, status in ((accepted, 0), (accepted + b" @", 1)):
+        for command in ([ar, "@budget"], [shim, "@budget"]):
+            archive.unlink(missing_ok=True)
+            response.write_bytes(contents)
+            result = subprocess.run(
+                ["strace", "-qq", "-e", "trace=execve", "-o", trace, *command],
+                cwd=directory, env=dict(os.environ, LC_ALL="C"),
+                capture_output=True, timeout=10,
+            )
+            assert result.returncode == status, result
+            assert archive.exists() == (status == 0), result
+            if status:
+                assert b"too many @-files" in result.stderr, result
+            if command[0] == shim:
+                events = trace.read_text().splitlines()
+                assert len(events) == 2, events
+                assert events[-1].startswith(f'execve("{vendor}",'), events
+                assert "@/proc/self/fd/" in events[-1], events
+
+
 with tempfile.TemporaryDirectory() as scratch:
-    check(Path(scratch), *sys.argv[1:])
+    directory = Path(scratch)
+    check(directory, *sys.argv[1:])
+    check_expansion_bound(directory, sys.argv[2])

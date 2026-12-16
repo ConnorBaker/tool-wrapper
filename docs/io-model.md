@@ -80,12 +80,16 @@ It assumes standard borrowed error upcast, decimal display and formatter error
 propagation.
 [Traversal proof](../proof/response_walker.rs) · [Owner release and formatter cuts](../src/response/tests.rs) · [Rust Display](https://doc.rust-lang.org/std/fmt/trait.Display.html)
 
-For the C-locale GNU grammar, callback words match each finite expansion
+For the C-locale GNU grammar, callback words match the logical expansion
 agreeing with observed reads, up to the reached prefix on stop or failure.
-An expansion using only recorded reads leaves other includes literal. Replay
-requires stable files at unchanged occurrences and procfs reopening of each
-retained stage. Other grammars need their own correspondence.
-[GNU expansion](../proof/gnu_expansion.rs)
+That expansion leaves unobserved includes literal. Agreement with libiberty
+requires fewer than 2,000 attempts, counting each word beginning with `@`
+before lookup. Bare `@`, missing files and repeated empty files all count.
+The walker limits nesting and bytes read. It can stage and launch an
+invocation that the vendor rejects at its attempt limit. Replay also requires
+stable files at unchanged occurrences and procfs reopening of each retained
+stage. Other grammars need their own correspondence.
+[GNU expansion](../proof/gnu_expansion.rs) · [libiberty counter](https://codebrowser.dev/gcc/libiberty/argv.c.html#367) · [Native boundary case](../verification/tests/response.py)
 
 ### Working directory aliases
 
