@@ -10,8 +10,8 @@ wrap any tool that fits the adjacent-executable layout.
 Run `nix build` to build the generic `tool-wrapper` shim as a static musl
 executable on aarch64 or x86-64 Linux.
 
-Use `nix develop` for the Rust and verification toolchains and Git hooks, and
-`nix fmt` for formatting. The [verification commands](docs/verification.md#choice-of-verifier)
+Use `nix develop` for Nixpkgs' Rust toolchain, the pinned verifiers and Git
+hooks. Use `nix fmt` for formatting. The [verification commands](docs/verification.md#choice-of-verifier)
 run separately from the build.
 The [domain laws](docs/design.md#domain-laws) describe what callers can
 observe. The [verification inventory](docs/verification.md#work-status-and-next-steps)

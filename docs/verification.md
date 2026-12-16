@@ -341,13 +341,11 @@ support the library contract. They cover selected executions.
 
 - **ELF.** With [successful reads](io-model.md#artifact-source-offsets),
   [admission](../proof/elf_wire_admission.rs) succeeds exactly for the
-  [supported metadata](design.md#elf-sections). Each [64-byte row](../proof/elf_wire_tables.rs)
-  keeps its position even on rejected inputs. Repeating row zero would
-  make admission impossible and fails this proof. [Indexing](../proof/slice.rs)
-  keeps the original input or [cache](../src/artifact/metadata_cache.rs) allocation.
-  The [ELF adapter contracts](production-connections.md#elf-adapter-contracts)
-  bind vacant initialization, retained slot lookup and insertion, and the native
-  reborrow. [Kani](../proof/object_elf.rs) checks equal bytes at distinct offsets.
+  [supported metadata](design.md#elf-sections). The [object contract](../proof/elf_wire_tables.rs)
+  places each typed 64-byte row at its declared offset. The proof tracks which
+  original input or [cache allocation](../src/artifact/metadata_cache.rs) backs
+  each borrow. [Kani](../proof/object_elf.rs) checks native borrow positions,
+  including equal bytes at distinct offsets.
 
 - **ELF edits.** The original bytes, name, version policy and storage
   limits determine the [plan](../src/artifact/elf.rs). Under the [I/O assumptions](io-model.md#artifact-source-offsets),
@@ -441,7 +439,7 @@ and documented Linux terminal adapter contracts.
 | --- | --- |
 | **Library and static executable composition.** The [production map](production-connections.md) lists the maintained paths and evidence. | Establish the entry-point claims from the connected parts. Check that each compiled adapter satisfies its named contract through dispatch, error paths, cleanup and build selection. |
 | **Adjacent installation, tracked alongside the library and shim.** The [process gate](../verification/check-process.sh) runs the packaged hook with the pinned utility bindings. Its injected faults cover selected histories. | Compose the [installation law](design.md#adjacent-installation) with the Bash and command effect contracts for all admitted histories. |
-| **Two-target gates.** The [gate command](#choice-of-verifier) is shared by AArch64 and x86-64. | Record the four package test results on the final revision for each target. The current x86-64 run is outstanding. |
+| **Two-target gates.** All four [package tests](#choice-of-verifier) passed on AArch64 at `e879757`. | Verify the same suite on x86-64. |
 
 The [build checks](production-connections.md#build-selection) bind the
 Rustix Linux backend assumed by the process and descriptor proofs. The
@@ -598,19 +596,23 @@ comparison covers the tested inputs and versions.
   calls. A passing run establishes those cases only.
 
 The default `nix develop` supplies the pinned tools, including `cargo kani`.
-Ordinary Rust tests use Cargo. The native Rust probes are Cargo example
-targets backed by the files in `verification/tests`. The package process gate
-supplies the shipped shim, its pre-strip symbol image, GNU and musl probes
-and the external utilities.
-Its Python fixtures drive child processes, terminal sessions and injected
-Linux syscall failures. The installer fixture exercises the actual Bash hook.
+The shim, ordinary Cargo checks and native probes use Nixpkgs Rust. The
+prebuilt verifiers use their matching compiler builds. Verus uses Rust
+1.100.0 and Kani uses nightly-2026-08-21. The flake gets these two toolchains
+through rust-overlay's library. [Verifier pins](../nix/verification.nix)
+
+The native Rust probes are Cargo example targets in `verification/tests`.
+The process gate combines the shipped shim, its pre-strip symbol image,
+GNU probes, a static musl contract probe and external tools. Python drives
+child processes, terminals and syscall fault injection. The installer
+fixture exercises the packaged Bash hook.
 
 ```bash
 verus --crate-type lib --edition 2024 --no-cheating proof/lib.rs
 verification/check-kani.sh
 ```
 
-`cargo kani --lib --features publish -Z stubbing --cbmc-args --unwindset memcmp.0:9`
+`cargo kani --lib --features publish -Z stubbing -Z unstable-options --cbmc-args --unwindset memcmp.0:9`
 runs the library harnesses. The [full Kani runner](../verification/check-kani.sh)
 also links the ABI models separately and checks every reported cover.
 It accepts an optional report directory.

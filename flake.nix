@@ -44,7 +44,7 @@
         let
           verification = import ./nix/verification.nix {
             inherit pkgs;
-            inherit (pkgs.extend inputs.rust-overlay.overlays.default) rust-bin;
+            rust-bin = inputs.rust-overlay.lib.mkRustBin { } pkgs;
           };
           cargoSources =
             extra:
