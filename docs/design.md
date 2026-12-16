@@ -215,35 +215,39 @@ NUL-free fields. The identifier alone cannot establish ownership.
 
 ## Response-file reuse
 
-A [walk](../src/response.rs) visits effective words in order. Grouping sees
-the unedited suffix of the current argument list. An inline equals sign
-suppresses option lookahead even for an empty operand. Plain include fields
-select consecutive nonempty runs between separators. Load, decode and
-prepare each included file, then finish its children before requesting the
-next field. Repeated includes count separately. The defaults allow 15 active
-include levels and 64 MiB of file input.
+The [walk](../src/response.rs) counts each include occurrence separately.
+The defaults are 15 active include levels and 64 MiB of file input.
 
-A visitor observes words. Each rewrite callback receives an empty staging
-collection and can supply a replacement with its files. A chosen replacement
-counts even if its bytes are unchanged. Reject NUL before validating the
-full prefixed spelling. Keep the selected owners with the resulting
-arguments. Other callback effects remain with the caller.
+```mermaid
+flowchart TD
+    item{Next group or include field}
+    item -->|None| finish[Finish this level]
+    item -->|Word| callback[Call the visitor or editor]
+    item -->|Include| load["Load, decode and prepare the file"]
+    load --> child[Walk the child to completion]
+    child -->|Changed| stage[Stage the child and replace its include]
+    child -->|Unchanged| item
+    stage --> item
+    callback -->|Continue successfully| item
+```
 
-Preserve group positions and nested file boundaries. Stage changed files and
-their ancestors, rebasing unchanged relative references when relocation
-requires it. Check every final word in order through the first refusal. Only
-a fully accepted list reaches the encoder, once even for an empty list. For
-the supported [GNU grammar](../src/response/gnu.rs), decoding a rendered
-accepted list gives back its words. Agreement with the launched tool
-requires compatible syntax and stable files when it reopens them.
-
-The first failure keeps its phase, path when available, and original cause
-or refusal position. Earlier effects remain. Only the `until` variants can
-stop successfully before the end. A stopped visit reports the break. A
-stopped or unchanged rewrite returns `Ok(None)`. An error or break discards
-pending replacements and releases their owners. Diagnostics quote the
-reported Unix path when present. A failed write can leave a prefix.
-If the path cannot be printed, skip formatting the nested cause.
+- **Grouping.** Group the unedited suffix. Inline equals suppresses
+  lookahead even for empty operands. Plain include fields take consecutive
+  nonempty runs between separators.
+- **Replacement.** Each editor gets an empty staging collection. A selected
+  replacement counts even with identical bytes. Reject NUL before validating
+  the prefixed word. Transfer selected owners with the arguments.
+- **Replay.** Preserve group positions and file boundaries. Stage changed
+  files and ancestors. Rebase unchanged relative references on relocation.
+  Validate final words in order to the first refusal. Encode a fully accepted
+  list once, even if empty. The supported [GNU decoder](../src/response/gnu.rs)
+  recovers those words. Child replay needs compatible syntax and stable files.
+- **Stop or error.** Only `until` permits a successful break. Visits report
+  it. Stopped or unchanged rewrites return `Ok(None)`. Break or error
+  discards pending edits and releases their owners. Earlier callback effects
+  survive. A failed write can leave a prefix. The first failure keeps its
+  phase, available path and cause or refusal position. Format the cause
+  only after writing the quoted path, when present.
 
 ## Commands
 
@@ -357,51 +361,49 @@ exit nor signal status yields 1.
 
 ## Outputs
 
-Both routes require the producer to finish writing and give the editor
-exclusive access. Admission rechecks a regular file of the expected length
-without append mode. Rejecting the artifact skips the editor. Otherwise
-invoke the supplied editor once on that open file. Preserve its reply even
-if it replaces the mutable artifact or subsequent cleanup fails. An editor
-panic can leave earlier writes. Unwinding drops the descriptor and attempts
-staged cleanup. It skips direct unlink and staged rename.
+Both routes require finished writes and exclusive access. Admit a regular file
+of the expected length with append clear, then call the editor once. Preserve
+its reply through artifact replacement or cleanup failure. An editor panic
+can leave writes. Unwind drops the descriptor and attempts staged cleanup.
+Direct unlink and staged rename require a returning editor.
 
 ### Direct editing
 
 [GeneratedFile](../src/files/direct.rs) records absence or a singly linked
-regular file before production. For `edit_output`, relative names use the
-command's working directory. Require a new or changed version and an opened
-file matching it. After a successful edit, an interrupted close counts as
-release. Other close errors leave the path in place and return `CloseFailed`.
+regular file before production. `edit_output` resolves relative names in the
+command's cwd. Require a new or changed version and a matching opened file.
+After successful editing, an interrupted close counts as release. Other
+close errors return `CloseFailed` and keep the path.
 
-On editor error, keep the descriptor open through cleanup. Unlink only after
-a fresh lookup identifies the same singly linked regular file. This needs a
-stable binding between lookup and unlink. Preserve the primary error and
-cleanup result separately. Removing the name cannot undo changes visible
-through other handles.
+After editor error, keep the descriptor open. Unlink only if a fresh lookup
+finds the same singly linked regular file. Assume a stable binding from
+lookup to unlink. Report the primary error and cleanup separately. Existing
+handles may still see earlier writes after unlink.
 
 ### Deriving staged publication
 
-[PendingOutput](../src/output.rs) reserves a private sibling directory and
-retains the requested basename. Require a singly linked regular output.
-An initially absent destination requires create-only rename. An existing
-regular file permits replacement. Keep the staged name and destination
-parent stable. Sync the edited file and recheck its identity. Check the
-destination relative to the same open directory used for rename and the
-final sync.
+[PendingOutput](../src/output.rs) reserves a private sibling directory and keeps
+the destination basename. Require a singly linked regular output. Initial
+absence selects create-only rename. An existing regular file permits replacement.
+Use the same open parent for the destination check, rename and directory sync.
+Keep the staged entry and parent stable. [Filesystem assumptions](io-model.md#staged-output)
 
-Read `PublishReport.outcome` first. `PendingOutput::publish` skips the
-producer step and returns `Ok(())` on durable installation.
+```mermaid
+flowchart TD
+    prepare["Check, edit, sync the file and recheck bindings"]
+    prepare -->|Error| refused["NotPublished · rename was skipped"]
+    prepare -->|Success| rename[Rename]
+    rename -->|"Error, including EEXIST"| unknown["PublicationUnknown · installation is possible"]
+    rename -->|Success| sync[Sync the parent directory]
+    sync -->|Error| visible["PublishedDurabilityUnknown · rename succeeded"]
+    sync -->|Success| durable["PublishedDurably · both syncs succeeded"]
+```
 
-| Outcome | What the caller knows |
-| --- | --- |
-| `Ok(ProducerReturned(report))` | Publication skipped. Inspect the command and signal restoration results. |
-| `Err(NotPublished(cause))` | This invocation stopped before rename. |
-| `Err(PublicationUnknown(error))` | Rename reported failure. Installation is possible, even on `EEXIST`. |
-| `Err(PublishedDurabilityUnknown(error))` | Rename succeeded and directory sync failed. |
-| `Ok(PublishedDurably)` | File and directory sync succeeded. A later writer can still replace the file. |
-
-Check `cleanup` separately. Once reservation succeeds, report the staging
-removal attempt even if production or publication failed.
+Read `PublishReport.outcome` first. A declined producer gives
+`ProducerReturned(report)`. Direct `PendingOutput::publish` gives
+`Ok(())` on durable installation. Later writers can replace the file.
+Check `cleanup` independently. A returning call reports the removal attempt
+after every successful reservation.
 
 ## Adjacent installation
 

@@ -1,21 +1,14 @@
 # tool-wrapper
 
-A Rust library and binary for wrapping Linux executables. It provides direct
-execution, optional child supervision, anonymous inputs, response-file replay,
-locked scratch directories, and post-run artifact editing. The library can
-wrap any tool that fits the adjacent-executable layout.
+Rust library and shim for Linux executables. Forward or supervise a command,
+stage anonymous inputs, rewrite response files, lease scratch space, and
+edit or publish its outputs.
 
 ## Build with Nix
 
-Run `nix build` to build the generic `tool-wrapper` shim as a static musl
-executable on aarch64 or x86-64 Linux.
-
-Use `nix develop` for Nixpkgs' Rust toolchain, the pinned verifiers and Git
-hooks. Use `nix fmt` for formatting. The [verification commands](docs/verification.md#choice-of-verifier)
-run separately from the build.
-The [domain laws](docs/design.md#domain-laws) describe what callers can
-observe. The [verification inventory](docs/verification.md#work-status-and-next-steps)
-links each law to the code and records outstanding obligations.
+- `nix build` builds the static musl shim on AArch64 or x86-64 Linux.
+- `nix develop` provides Nixpkgs Rust, the pinned verifiers and Git hooks.
+- `nix fmt` formats the tree.
 
 ## Wrap an executable
 
@@ -25,10 +18,9 @@ Build the pass-through shim with Rust 1.98 or newer.
 cargo build --locked --release --features wrapper --bin tool-wrapper
 ```
 
-In your staged install tree, use the public name for the shim and
-`.<name>-wrapped` for the original executable. For example, install the shim
-as `bin/my-tool` and the executable as `bin/.my-tool-wrapped`. The shim
-replaces itself with the executable and forwards arguments byte for byte.
+In the staged install tree, put the shim at `bin/my-tool` and the original
+at `bin/.my-tool-wrapped`. The shim replaces itself with the original and
+forwards arguments byte for byte.
 
 To inspect arguments, supervise the child, or edit its output, define an
 adapter in Rust and enable the `wrapper` feature on the dependency.
@@ -38,41 +30,25 @@ adapter in Rust and enable the `wrapper` feature on the dependency.
 tool-wrapper = { path = "../tool-wrapper", features = ["wrapper"] }
 ```
 
-Call [`wrap_tool!`](./src/lib.rs) in the adapter's entry point and choose
-`Tool::exec`, `Tool::run_command`, or `Tool::edit_output` according to what the tool
-needs. The [wrapper guide](./docs/wrappers.md) covers process semantics and
-the Nix setup hook for installing shims.
-
-The `wrapper` feature enables the shim binary and the Linux process and
-descriptor APIs, which use `libc` and `rustix`. The `publish` feature adds
-atomic publication of fresh output files, using `tempfile` to stage each
-file in a private directory on the destination filesystem.
+Use `wrap_tool!` at the entry point. The `wrapper` feature enables the shim
+and Linux process and descriptor APIs. The `publish` feature adds atomic
+publication of fresh output files. [Adapter APIs, setup hook, and examples](docs/wrappers.md)
 
 ## Edit artifacts directly
 
-Use `tool-wrapper` with default features for byte-preserving path prefix
-maps, in-place edits to named, uncompressed sections in little-endian ELF64,
-and normalization of regular and thin `ar` archive dates and ownership. The
-artifact APIs run on Unix and accept mutable byte slices or open files.
+Use default features for byte-preserving path prefix maps, edits to named
+uncompressed sections in little-endian ELF64, and date and ownership
+normalization for regular and thin `ar` archives. The Unix artifact APIs
+accept mutable byte slices or open files.
 
 ## Source layout
 
-- [Artifact and archive editing](src/artifact.rs) owns the byte edits. The
-  [archive module](src/archive.rs) drives archive traversal over `object` readers.
-- [Files](src/files.rs) stages inputs and admits regular files for reading.
-  [Generated outputs](src/files/generated.rs) joins the direct-edit law to
-  native file operations. [Publication](src/output.rs) owns the separate
-  staging and rename protocol.
-- [Response arguments](src/response.rs) follows and rewrites tool-specific
-  argument files. [Scratch directories](src/scratch.rs) manages filesystem
-  leases that can outlive the launching process.
-- [Process](src/process.rs) exposes tool commands and reports. Its
-  [exec adapter](src/process/exec.rs) builds and replaces an image. Its
-  [Linux adapter](src/process/linux.rs) binds supervision to child handles,
-  process groups, signal state and waits. The [shim](src/bin/tool-wrapper.rs)
-  calls the library entry point.
-- [Production connections](docs/production-connections.md) maps these paths to
-  shared Rust proof bodies, boundary models in `proof/` and drivers in `verification/`.
+| Area | Source |
+| --- | --- |
+| Byte edits and `object` archive readers | [Artifacts](src/artifact.rs) · [Archives](src/archive.rs) |
+| Input staging, direct editing, and publication | [Files](src/files.rs) · [Outputs](src/output.rs) |
+| Argument expansion and directory leases | [Responses](src/response.rs) · [Scratch](src/scratch.rs) |
+| Command execution and supervision | [Process](src/process.rs) · [Shim](src/bin/tool-wrapper.rs) |
 
 ## Tests
 
@@ -83,6 +59,15 @@ cargo test --locked --lib
 cargo test --locked --all-features --all-targets
 ```
 
-Find an entry point in the [public API index](docs/public-coverage.md).
-The [verification guide](docs/verification.md) explains how to run the
-proofs and which guarantees depend on [Linux and caller behavior](docs/io-model.md).
+Run [formal verification](docs/verification.md#choice-of-verifier) separately
+from the build.
+
+## Documentation
+
+| Document | Use it to |
+| --- | --- |
+| [Wrapper guide](docs/wrappers.md) | Set up an adapter and find examples. |
+| [Domain laws](docs/design.md#domain-laws) | Determine what callers can observe. |
+| [Platform contracts](docs/io-model.md) | Check assumptions about Linux and dependencies. |
+| [Verification inventory](docs/verification.md#work-status-and-next-steps) | Trace laws to production code, proofs, and open obligations. |
+| [API index](docs/public-coverage.md) | Look up evidence by public symbol. |

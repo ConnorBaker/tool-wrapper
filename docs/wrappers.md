@@ -2,15 +2,14 @@
 
 ## Installed layout
 
-Install the shim at the public path and the vendor program beside it as
-`.<name>-wrapped`. The shim resolves `/proc/self/exe` and preserves the
-caller's `argv[0]`. Use `Tool::use_installed_name` to pass the public path
-instead, or `Tool::set_vendor` to select a different executable.
+Install the shim at the public path and the vendor beside it as
+`.<name>-wrapped`. The shim resolves `/proc/self/exe` and preserves
+`argv[0]`. Use `Tool::use_installed_name` to pass the public path as `argv[0]` or
+`Tool::set_vendor` to select another executable.
 
-For Nix packages, add `install-adjacent-wrapper-hook` from this flake to
-`nativeBuildInputs` and call `installAdjacentWrapper` with the installed
-vendor executable and prebuilt shim. The filesystem must support atomic
-rename exchange and directory sync. See [installation failure and recovery](design.md#adjacent-installation).
+For Nix packages, add this flake's `install-adjacent-wrapper-hook` to
+`nativeBuildInputs`. Installation requires atomic rename exchange and
+directory sync. [Installation and recovery](design.md#adjacent-installation)
 
 ```nix
 postInstall = ''
@@ -18,41 +17,37 @@ postInstall = ''
 '';
 ```
 
-Multiple launchers can share a runner built with
-`wrap_tool!(launcher => adapter)`. Put any private launcher options first,
-then the public launcher's absolute path, then the caller's arguments. Each
-private option is one argument beginning with `--`, so pass values in the
-same argument, for example `--backend=/some/bin`. The adapter reads these
-options through `Tool::launcher_options`. The runner consumes them and the
-absolute path, then locates the neighboring `.<name>-wrapped` executable.
-The remaining argument bytes and the original `argv[0]` follow the same
-rules as for a standalone shim.
+Multiple launchers can share a runner built with `wrap_tool!(launcher => adapter)`.
+Pass private `--` options first, then the absolute public launcher path,
+then the caller's arguments. Put any option value in the same word, such as
+`--backend=/some/bin`. `Tool::launcher_options` exposes the private options.
+The launcher path selects its neighboring vendor and the caller's argument
+bytes, including `argv[0]`, follow standalone rules.
 
 ## Writing an adapter
 
-Use `wrap_tool!` once in each wrapper executable. Use
-`wrap_tool!(Some("my-tool"), adapter)` to specify the name or
-`wrap_tool!(None, adapter)` to use the installed filename. The macro installs a
-startup hook that captures closed standard descriptors and the inherited
-`SIGPIPE` disposition before Rust initializes its runtime.
+Use `wrap_tool!` once in each wrapper. Pass `Some("my-tool")` to select a name
+or `None` to use the installed filename. The startup hook captures closed
+standard descriptors and the inherited `SIGPIPE` disposition before Rust
+runtime initialization.
 
-Choose the launch and editing APIs according to the tool's policy.
-
-| Use case | Adapter call site |
+| Task | API |
 | --- | --- |
-| Pass the caller's arguments through | Call `tool.forward()`. See the [pass-through shim](../src/bin/tool-wrapper.rs). |
-| Wait and relay exit status | Call `tool.supervise()` with the current arguments. Use `Tool::run_command` to inspect the outcome of a configured command or pass a scratch lease. See the [supervisor example](../examples/supervise.rs). |
-| Run custom post-processing after a successful exit | Call `Tool::run_then` with the configured command, optional scratch directory, and callback. |
-| Inspect or rewrite nested response files | Use `response::visit` or `response::rewrite` with the tool's grammar. See the [GNU ar response-file example](../examples/rewrite-ar.rs). |
-| Supply rewritten inputs | Stage bytes with `InputFiles::stage`, attach the descriptors to the argument list with `PreparedArgs`, then launch. See the [staged input example](../examples/stage-input.rs). |
-| Rewrite a regular input or fresh output | `InputFiles::stage_rewrite` and `GeneratedFile::rewrite_text` accept editors that return `Ok(None)` to keep the bytes, `Ok(Some(bytes))` to replace them, or an error. [`GeneratedFile::edit`](../src/files/generated.rs) documents cleanup after a failed output edit. |
-| Fill an input after inspecting the arguments | Call `InputFiles::reserve` for a path and a file handle. Fill the file through the handle before launch. |
-| Capture seekable output | Pass a clone of the file from `files::anonymous_file` to `Command::stdout`. After the child exits, rewind the original before reading. |
-| Normalize a generated file | Call `Tool::edit_output` with the command, expected output, and a callback. See the [archive example](../examples/normalize-ar.rs). |
-| Publish a fresh artifact atomically | Enable the `publish` feature and call `Tool::publish_output`. See the [atomic copy example](../examples/publish-output.rs). |
-| Normalize bytes returned by a compiler or linker API | Wrap the returned buffer in `Artifact::Bytes` and pass it to a format-specific helper. See the [artifact API](../src/artifact.rs). |
+| Forward the original arguments | `tool.forward()`. [Shim](../src/bin/tool-wrapper.rs) |
+| Wait and relay status | `tool.supervise()`. Use `Tool::run_command` for a configured command, optional lease, and raw report. [Supervisor example](../examples/supervise.rs) |
+| Post-process on successful completion | `Tool::run_then` with a command, optional scratch directory, and callback. |
+| Inspect or rewrite response files | `response::visit` or `response::rewrite` with the tool's grammar. [GNU ar example](../examples/rewrite-ar.rs) |
+| Stage rewritten inputs | `InputFiles::stage` and `PreparedArgs` to retain their descriptors. [Staged input example](../examples/stage-input.rs) |
+| Reserve an input for later filling | `InputFiles::reserve` returns the path and a handle. Fill it before launch. |
+| Capture seekable output | Pass a clone of the [anonymous file](../src/files.rs) to `Command::stdout`. Rewind the original after exit. |
+| Rewrite a regular input or generated output | `InputFiles::stage_rewrite` or `GeneratedFile::rewrite_text`. [Output error cleanup](../src/files/generated.rs) |
+| Edit a producer's file in place | `Tool::edit_output` with the command, output path, and editor. [Archive example](../examples/normalize-ar.rs) |
+| Publish a fresh file atomically | Enable `publish` and call `Tool::publish_output`. [Atomic copy example](../examples/publish-output.rs) |
+| Edit bytes returned by another API | Wrap the buffer in `Artifact::Bytes`. [Artifact API](../src/artifact.rs) |
 
-A supervised adapter can use the default command directly.
+`stage_rewrite` and `rewrite_text` editors return `Ok(None)` to keep bytes,
+`Ok(Some(bytes))` to replace them, or an error. This adapter supervises
+the default command.
 
 ```rust
 use std::process::ExitCode;
@@ -63,9 +58,8 @@ fn main() -> ExitCode {
 }
 ```
 
-The demos use `cat`, `cp`, GNU `ar`, and Clang from your PATH. Run the
-build commands from the repository root. The first block creates a
-temporary directory that the later demos reuse.
+Run the demos from the repository root with `cat`, `cp`, GNU `ar`, and Clang
+on `PATH`. Keep the demo directory for the later examples.
 
 ```sh
 cargo build --locked --release --features wrapper --examples
@@ -81,9 +75,8 @@ printf 'archive member\n' > "$demo/member"
 ar tv "$demo/example.a"
 ```
 
-The archive example handles `crU` to demonstrate output editing. GNU `ar`
-also provides its own deterministic mode through `D`.
-[GNU ar command-line reference](https://sourceware.org/binutils/docs/binutils/ar-cmdline.html)
+The example edits the archive after `ar crU`. GNU `ar` also offers
+deterministic mode with `D`. [GNU ar reference](https://sourceware.org/binutils/docs/binutils/ar-cmdline.html)
 
 For fixed flags and environment settings in a Nix package, `makeBinaryWrapper`
 can generate the executable wrapper during packaging.
@@ -91,20 +84,18 @@ can generate the executable wrapper during packaging.
 
 ## Response files
 
-Use `visit` to inspect arguments in expansion order. Pass the result of
-`rewrite` to `Tool::with_prepared_args`. A change stages the affected file
-and its ancestors. An unchanged invocation keeps its original arguments.
-The defaults allow 15 levels and 64 MiB of reads. Use regular files whose
-reported lengths agree with reading to EOF.
+Use `visit` for expansion order and pass prepared arguments from `rewrite`
+to `Tool::with_prepared_args`. Rewriting stages changed files and their
+ancestors. An unchanged invocation keeps its original arguments. The default
+limits are 15 levels and 64 MiB. Use regular files whose lengths agree with EOF.
 
-`visit_until` and `rewrite_until` accept `ControlFlow::Break(())` for cases
-such as `--version`. Breaking discards pending edits and stops further
-traversal. Each file is decoded and prepared in full before its first
-callback, so malformed syntax in that file can still prevent a break.
+Return `ControlFlow::Break(())` from `visit_until` or `rewrite_until` to stop
+and discard pending edits. Decoding and preparation cover the whole current
+file before its first callback. Malformed syntax there can prevent the break.
 
-A prepared command retains its inputs across launches and after the
-originating `Tool` is dropped. Staged descriptors are above stderr.
-The tool and its descendants must be able to read `/proc/self/fd` paths.
+Prepared commands keep inputs across launches and after the `Tool` drops.
+Staged slots are above stderr. The tool and its descendants need access to
+the inherited `/proc/self/fd` paths.
 
 ### Diagnosing a failure
 
@@ -117,38 +108,35 @@ Match [response::Error](../src/response/issue.rs) before formatting it.
 | `Callback` | The editor returned its own I/O error |
 | `Stage` | The encoder refused a word at a zero-based position or storage failed |
 
-Use `path()` for the filename and `io_error()` for the original cause when
-available. `response::Error::into_io_error` boxes the typed error. Read the
-errno from its cause. Different phases can have the same diagnostic.
+Use `path()` for the filename and `io_error()` for the cause and errno when
+available. `into_io_error` boxes the typed error. Phases can share diagnostics.
 
-For standalone reads keep the supplied path. Match `RewriteError` on
-`Read`, `Edit` or `Store` before converting it to an I/O error.
-`StoreError` retains the operation (`Create`, `Write` or `Duplicate`) and
-source. `reserve` never writes. Extracting only `source` loses the operation.
+For standalone reads keep the supplied path. Match `RewriteError` on `Read`,
+`Edit`, or `Store` before converting it. `StoreError` retains the operation
+(`Create`, `Write`, or `Duplicate`) and cause. `reserve` has only create and
+duplicate operations.
 [Storage failures](io-model.md#anonymous-input-failures)
 
 ### Choosing a grammar
 
-- `Gnu` resolves `@file` from the working directory. It rejects ambiguous
-  quoting and edits that turn ordinary words into includes. Use `./@name`
-  for a relative filename beginning with `@`.
-- For file-relative includes set `Syntax::FILE_RELATIVE`. Rewriting a
-  parent makes untouched include paths absolute. Handle other path syntax
-  in `prepare_file`. The [Clang example](../examples/rewrite-clang-config.rs)
-  expands `<CFGDIR>` before relocation.
-- `option_group` handles `--flag=value` and `--flag value` on the original
-  bytes. An empty word is a value. Missing operands return
-  `OptionError::MissingValue(name)`. The classifier's error is preserved.
-- A custom `next_file` returns the decoded name, replacement span and
-  next offset. Each file is visited before the next field is decoded.
-  `encode_file` must preserve the meaning of one field in context. The
-  walker keeps bytes outside edited spans. [Grammar API](../src/response.rs)
+- `Gnu` resolves `@file` from the working directory and rejects ambiguous
+  quoting and ordinary arguments edited into includes. Use `./@name` for
+  a relative filename starting with `@`.
+- `Syntax::FILE_RELATIVE` resolves includes from the containing file.
+  Untouched includes become absolute when their parent is rewritten.
+  Resolve special path syntax in `prepare_file`, such as Clang's `<CFGDIR>`.
+  [Clang example](../examples/rewrite-clang-config.rs)
+- `option_group` supports `--flag=value` and `--flag value` on original
+  bytes. An empty word is a value. A missing operand gives
+  `OptionError::MissingValue(name)`. Classifier errors retain their cause.
+- A custom `next_file` supplies the decoded name, span and next offset.
+  The visit precedes decoding the next field. `encode_file` preserves
+  field meaning in context. Edits preserve unselected bytes. [Grammar API](../src/response.rs)
 
 ### Examples
 
-To run the GNU response-file example, reuse the temporary directory and
-build from above. This shim changes the first effective `crU` operation to
-`crD`, selecting the tool's native deterministic mode.
+Reuse the demo directory above. This GNU shim rewrites the first effective
+`crU` to `crD` to select the vendor's deterministic mode.
 
 ```sh
 install -m 755 target/release/examples/rewrite-ar "$demo/ar"
@@ -158,7 +146,7 @@ printf '@operation.rsp "replayed archive.a" member\n' > "$demo/outer.rsp"
 ar tv "$demo/replayed archive.a"
 ```
 
-For a file-relative example, run the Clang shim against a nested config.
+The Clang shim resolves nested includes from their config file. This prints `1`.
 
 ```sh
 install -m 755 target/release/examples/rewrite-clang-config "$demo/clang"
@@ -170,33 +158,24 @@ printf 'WRAPPER_DEMO\n' |
   (cd "$demo" && ./clang --no-default-config --config=./config/root.cfg -E -P -x c -)
 ```
 
-The shim changes `-DWRAPPER_DEMO=0` to `-DWRAPPER_DEMO=1`, so the demo
-prints `1`. The [Clang comparison](../verification/tests/clang_config.py) covers
-explicit Unix config paths with default configs disabled. The shim
-rejects unsupported syntax such as backslash-newline continuation.
+The shim supports explicit Unix config paths with default configs disabled.
+It rejects backslash-newline continuation. [Clang comparison](../verification/tests/clang_config.py)
 
 ## Atomic output publishing
 
-Use `Tool::publish_output` when the producer can write a fresh file in
-a different directory and replacing the destination inode is acceptable.
-The builder receives the same basename in a private sibling directory.
-The producer must finish all writes, including those by descendants,
-before returning. Keep the staged path and destination parent stable.
-Use `PendingOutput` directly when no subprocess is needed.
+Use `Tool::publish_output` when the producer can write to the same basename
+in a private sibling directory and the destination inode may change. Finish
+all writes, including descendant writes, before returning. Keep the stage
+and destination parent stable. Use `PendingOutput` without a subprocess.
 
-If reservation sees no destination, publication uses `RENAME_NOREPLACE`.
-An existing regular destination allows replacement in rename order.
-The wrapper edits and syncs the file, renames it, then syncs the parent
-through the same directory descriptor used for rename.
+Absence at reservation selects create-only rename. An existing regular
+destination permits replacement. Check `outcome`, the destination, and
+`cleanup` before retrying. Any rename error, including `EEXIST`, leaves
+installation uncertain. Pathname recovery assumes a durably linked parent.
+[Publication outcomes](design.md#deriving-staged-publication)
 
-Read [the outcome](design.md#deriving-staged-publication) before retrying.
-Even `EEXIST` from rename leaves installation uncertain. Check the
-destination and inspect `cleanup` separately. Recovery by pathname
-assumes a durably linked parent.
-[Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html) · [Linux fsync](https://man7.org/linux/man-pages/man2/fsync.2.html)
-
-The [copy example](../examples/publish-output.rs) can publish a normalized GNU
-archive. Continue in the same demo directory after building the example.
+The [copy example](../examples/publish-output.rs) publishes a normalized GNU
+archive in the same demo directory.
 
 ```sh
 cargo build --locked --release --features publish --example publish-output
@@ -211,63 +190,56 @@ Remove the temporary directory with `rm -r -- "$demo"` after the demos.
 
 ## Invocation semantics
 
-Use `Tool::exec` when the vendor should replace the shim at the same PID.
-If it returns, **return its 127 immediately**. Hooks may already have
-changed the process. The wrapper attempts to restore close-on-exec on
-staged inputs. Standard descriptors closed at startup stay closed across
-ordinary exec, even if the adapter set up redirection for them.
+Use `Tool::exec` to replace the shim at the same PID. If it returns, **return
+its 127 immediately**. Hooks may already have changed the process.
+Close-on-exec restoration for staged inputs is attempted. Standard slots
+closed at startup close on ordinary exec, including after redirection.
 
-Use `Tool::run_command` when you need the raw outcome. It returns
-`RunReport` without issuing a launch diagnostic or propagating status.
-Inspect `restoration` even on failure. The report records signal restoration
-before dropping the command. Destructors on command captures may change
-process state afterward. For a CLI, `into_cli_status` and `supervise` use
-the following rules.
+`Tool::run_command` returns the raw `RunReport`. Inspect `restoration` even
+on failure. The report records restoration before the command drops.
+Capture destructors may change process state afterward. `into_cli_status` and
+`supervise` apply the following CLI rules.
 
 | Observation | CLI behavior |
 | --- | --- |
-| Setup or supervision failed | Return the original error, even if cleanup failed. |
-| Lease attachment or spawn failed | Attempt a diagnostic and return 127. |
-| Child exited | Return its code. After an exact zero wait word, a restoration failure returns the first error. |
-| Child died by signal | Attempt to re-raise it. Return `128 + signal` if execution continues. |
+| Setup or supervision error | Return the original error, even if cleanup failed. |
+| Lease attachment or spawn error | Attempt a diagnostic and return 127. |
+| Child exit | Return its code. If the wait word is zero and restoration failed, return the first restoration error. |
+| Child termination by signal | Attempt to re-raise it. Return `128 + signal` if execution continues. |
 
-`wrapper_main` uses the low byte of an adapter's successful result.
-Startup or adapter error triggers a diagnostic attempt and status 1.
-A child that exits 127 is distinct from a launch error in `RunReport`.
-A child hook can exit before exec, so a child status alone cannot establish
-that the vendor ran.
+`wrapper_main` uses the low byte of adapter success. Startup or adapter
+error attempts a diagnostic and returns 1. `RunReport` distinguishes exit
+127 from launch failure. A child hook can exit before the vendor runs.
 
 ### Before supervising
 
-- Run single-threaded. Own child reaping and blocked `SIGCHLD` consumption.
-  Installing the temporary action can discard pending notifications even
-  on failed launch. Siblings may remain waitable despite an inherited
-  `SIG_IGN` or `SA_NOCLDWAIT`. Restoring the mask may deliver pending
-  signals. Check `restoration_error()` before relying on restored state.
-- Redirect output to a file or supply a pipe writer with a concurrent
-  reader. Implicit stdout or stderr pipes trigger `InvalidInput` and
-  best-effort child cleanup. The supervisor closes implicit stdin.
-- Supervision selects the child process group, overriding a command's
-  group setting. Terminal jobs may share the caller's group. Group delivery
-  can cause duplicate signals. The wrapper mirrors a requested job-control
-  stop only after a matching child stop. A stopped process needs resumption.
-- Only the direct child is waited for. On a fatal error, inspect the
-  cleanup result before assuming the child is gone. Descendants can outlive
-  the wrapper and hold leases. See [signals, routing and reaping](io-model.md#process-effects).
+- Run single-threaded and own child reaping and blocked `SIGCHLD` consumption.
+  Temporary disposition changes can discard pending notifications even on
+  failed launch. Siblings may remain waitable despite inherited `SIG_IGN`
+  or `SA_NOCLDWAIT`. Restoring the mask may deliver pending signals. Check
+  `restoration_error()` before relying on restored state.
+- Use files or concurrently drained pipes for output. Implicit stdout or
+  stderr pipes give `InvalidInput` with best-effort cleanup. The supervisor
+  closes implicit stdin.
+- Supervision chooses the group and can share the caller's terminal group.
+  Group delivery may duplicate signals. A matching observed child stop
+  permits mirroring a requested stop. Stopped processes need resumption.
+- Supervision waits for the direct child. Check cleanup on fatal errors.
+  Descendants can outlive the wrapper and hold leases. [Signal and wait contracts](io-model.md#process-effects)
 
 ### Completion and output
 
-`Tool::run_then` releases the wrapper's scratch handle before calling the
-completion function. Only a zero wait word with successful restoration
-permits that call. A skipped callback is dropped before signal propagation.
-A child can keep a lease after the wrapper releases its own handle.
+`Tool::run_then` releases its scratch handle before completion. It calls
+the callback only for a zero wait word with successful restoration.
+A skipped callback drops before signal propagation. A child can retain
+its lease.
 
-Use `Tool::edit_output` for an in-place edit. Relative paths use the
-command's working directory. The starting path must be absent or a regular
-file with one link. Give concurrent invocations separate paths and keep
-the file and its ancestors stable through cleanup. `ProducerReturned`
-retains a skipped edit's report. `EditFailed` carries the editor error
-and cleanup observation. `CloseFailed` leaves the path in place.
+For `Tool::edit_output`, relative paths use the command's working directory.
+Start with an absent path or a singly linked regular file. Give concurrent
+invocations separate paths and keep the file and ancestors stable through
+cleanup. `ProducerReturned` retains the report for a skipped edit.
+`EditFailed` carries the editor error and cleanup result. `CloseFailed`
+leaves the path in place.
 
 See the [public API index](public-coverage.md) and
 [process lifecycle proof](verification.md#process-lifecycle).

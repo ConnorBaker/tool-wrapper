@@ -1,17 +1,9 @@
 # Public API proof index
 
-Find an entry point below, then follow its evidence. The [inventory](verification.md#work-status-and-next-steps)
-records the laws and [outstanding obligations](verification.md#remaining-proof-obligations).
-The [production map](production-connections.md) links each route to the actual
-build gates and adapter contracts. The [Linux model](io-model.md) explains
-what an OS reply, callback or successful sync lets a caller infer.
-Result types, trait implementations and drop behavior are listed with the
-operations that expose them. The [Kani runner](../verification/check-kani.sh)
-selects the Rust targets that contain the bounded harnesses.
+Look up an API below to find its proof. The [verification inventory](verification.md#work-status-and-next-steps)
+connects each law to the production path, evidence and open obligations.
 
 ## Base library
-
-[Production connections](production-connections.md#base-library)
 
 | API | What to check |
 | --- | --- |
@@ -30,8 +22,6 @@ selects the Rust targets that contain the bounded harnesses.
 
 ## Wrapper feature
 
-[Production connections](production-connections.md#wrapper-files-and-response-arguments)
-
 | API | What to check |
 | --- | --- |
 | `files::{descriptor_path,anonymous_file}`, `InputFiles::{default,stage,reserve,stage_rewrite}` | [Live descriptor, staged bytes and editor effects](../proof/public_files.rs) |
@@ -47,8 +37,6 @@ selects the Rust targets that contain the bounded harnesses.
 | `StableId::{new,push,finish}` | [Byte framing and identifier](../src/scratch/stable_id.rs) |
 
 ### Commands and the static executable
-
-[Production connections](production-connections.md#commands-and-the-static-executable)
 
 | API | What to check |
 | --- | --- |
@@ -66,14 +54,7 @@ selects the Rust targets that contain the bounded harnesses.
 
 ## Publish feature
 
-[Production connections](production-connections.md#output-editing-and-publication)
-
-`publish` enables `wrapper`. [PendingOutput](../proof/public_publication.rs)
-covers reservation, `path` and `publish`. [Tool::publish_output](../proof/native_parent.rs)
-connects the command to that protocol. [PublishReport and PublishOutcome](../src/output.rs)
-separate the publication outcome from staging cleanup. The
-[native history](../proof/native_publication_io.rs) records which file and
-directory were synced and whether the rename was acknowledged. The
-[publication proof](../proof/public_publication.rs) also checks the error
-projection from `PublishError`, `PublicationOperation`, `UnpublishedCause`
-and `StagingCleanup`.
+| API | What to check |
+| --- | --- |
+| `PendingOutput::{path,publish}`, `Tool::publish_output` | [Reservation, edit and producer admission](../proof/public_publication.rs) and [parent supervision](../proof/native_parent.rs) |
+| `PublishReport`, `PublishOutcome`, `PublishError`, `PublicationOperation`, `UnpublishedCause`, `StagingCleanup` | [Report and error projection](../proof/public_publication.rs), [native sync, rename and cleanup effects](../proof/native_publication_io.rs) |
