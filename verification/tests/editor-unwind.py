@@ -162,7 +162,7 @@ class Body:
         assert not cleanup, (self.name, block)
         temp, field = unique(
             (match.groups() for line in statements
-             if (match := re.fullmatch(rf"(_\d+) = move \(({owner})\.3: .*\);", line))),
+             if (match := re.fullmatch(rf"(_\d+) = move \(({owner})\.2: .*\);", line))),
             (self.name, "move of retained staging directory"),
         )
         actual = re.fullmatch(rf"(_\d+) = {operation}\((?:copy _4, )?move {temp}\) -> .*", call)
@@ -188,9 +188,8 @@ class Body:
 
 def reservation_drops(owner):
     return (
-        f"({owner}.0: <A as output::reservation::Reservation>::Path)",
-        f"({owner}.1: <A as output::reservation::Reservation>::Path)",
-        f"({owner}.3: <A as output::reservation::Reservation>::Directory)",
+        f"({owner}.0: output::publication::Staged<<A as output::reservation::Reservation>::Path>)",
+        f"({owner}.2: <A as output::reservation::Reservation>::Directory)",
     )
 
 
@@ -310,9 +309,8 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
         resume, reply = body.retirement(re.search(RETURN, exit)[1], re.escape(owner), "close_stage")
         body.staging_report(resume, reply)
         drops = (
-            f"({owner}.0: std::path::PathBuf)",
-            f"({owner}.1: std::path::PathBuf)",
-            f"({owner}.3: tempfile::TempDir)",
+            f"({owner}.0: output::publication::Staged<std::path::PathBuf>)",
+            f"({owner}.2: tempfile::TempDir)",
         )
 
     before = (">::snapshot(",) if signature.startswith(r"^file\(") else ()
@@ -352,7 +350,7 @@ def publication_retirement(mir):
     delegate = outer.call(r"publish_in_scope::<")
     _, (*statements, call) = outer.blocks[delegate]
     assert not statements, ("effects before the publication scope", statements)
-    assert re.match(r"_0 = publish_in_scope::<.*>\(copy _1, copy _2, copy _3, copy _4, (?:copy|move) _5\) ->", call), call
+    assert re.match(r"_0 = publish_in_scope::<.*>\(copy _1, copy _2, copy _3, (?:copy|move) _4\) ->", call), call
     resume = re.search(RETURN, call)[1]
     assert outer.blocks[resume] == (False, ["return;"]), ("effects after the publication scope", outer.name)
 
@@ -620,12 +618,20 @@ def check(path, abort):
     supervised_parent(mir, abort)
 
     build = reservation.call(r"Builder<<A as (?:reservation::)?Reservation>::Path>>::command\(")
-    _, (*statements, call) = reservation.blocks[build]
-    borrow, owner = unique(
-        ((ref[1], ref[2]) for line in statements
-         if (ref := re.fullmatch(r"(_\d+) = &\((_\d+)\.1: .*\);", line))),
+    call = reservation.blocks[build][1][-1]
+    project = reservation.call(r" = Staged::<.*>::path\(")
+    _, (*statements, projection) = reservation.blocks[project]
+    borrow, receiver = re.fullmatch(
+        rf"(_\d+) = Staged::<.*>::path\({PLACE}\) -> .*", projection
+    ).groups()
+    owner = unique(
+        (ref[1] for line in statements
+         if (ref := re.fullmatch(rf"{receiver} = &\((_\d+)\.0: output::publication::Staged<.*>\);", line))),
         (reservation.name, "borrow of the built output path"),
     )
+    assert re.search(RETURN, projection)[1] == build, projection
+    accessor = Body(mir, r"^publication::<impl at .*>::path\(_1: &Staged<P>\) -> &P$")
+    assert accessor.blocks["bb0"][1] == ["_0 = &((*_1).0: P);", "return;"]
     assert re.search(rf", (?:copy|move) {borrow}\) ->", call), call
     assert f"debug reserved => {owner};" in reservation.body, reservation.name
     # The reached builder owns the original builder argument and borrows
@@ -643,7 +649,8 @@ def check(path, abort):
         forbidden=("gate::<", "publish::<", "::retire(", *(f"drop({place})" for place in drops)),
     )
     result = re.match(r"(_\d+) = ", call)[1]
-    _, (discriminant, branch) = reservation.blocks[re.search(RETURN, call)[1]]
+    _, (*result_flags, discriminant, branch) = reservation.blocks[re.search(RETURN, call)[1]]
+    assert all(re.fullmatch(r"_\d+ = const false;", line) for line in result_flags), result_flags
     tag = re.fullmatch(rf"(_\d+) = discriminant\({result}\);", discriminant)[1]
     failed = re.fullmatch(rf"switchInt\((?:copy|move) {tag}\) -> \[0: bb\d+, 1: (bb\d+), .*\];", branch)[1]
     resume, reply = reservation.retirement(failed, owner, r"<G as Retire<.*>>::retire")

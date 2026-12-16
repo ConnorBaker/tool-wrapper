@@ -15,10 +15,9 @@ use crate::native_direct_output::{
 use crate::native_directory::{Physical, Slots, has_slot};
 use crate::native_fcntl::{self, Target};
 use crate::native_metadata::{describes, sampled};
-use crate::native_reservation::TempDir;
-use crate::path_coordinates::{coordinates, same_name, split_output};
-use crate::publication::{self, Event, Lookup, Publication, PublicationPath, RenameMode};
-use crate::reservation::Reserved;
+use crate::publication::{
+    self, Destination, Event, Lookup, Publication, PublicationPath, RenameMode,
+};
 use crate::supervised_command::safe_string;
 use vstd::prelude::*;
 
@@ -170,57 +169,6 @@ macro_rules! observe_call {
 }
 
 verus! {
-
-pub(super) trait NativePath: PublicationPath {
-    fn as_bytes(&self) -> (r:&[u8])
-        ensures r@ == self.bytes();
-}
-
-pub(super) struct OutputPath { bytes: Vec<u8> }
-
-impl OutputPath {
-    #[verifier::type_invariant]
-    spec fn admitted(&self) -> bool { same_name(self.bytes@,self.bytes@) }
-}
-
-impl PublicationPath for OutputPath {
-    closed spec fn bytes(&self) -> Seq<u8> { self.bytes@ }
-
-    closed spec fn parts(bytes:Seq<u8>) -> Option<(Seq<u8>,Seq<u8>)> {
-        if same_name(bytes,bytes) { Some(coordinates(bytes)) } else { None }
-    }
-
-    fn split(&self) -> Option<(&[u8],&[u8])> {
-        proof { use_type_invariant(self); }
-        split_output(self.bytes.as_slice(),Ghost(self.bytes@))
-    }
-}
-
-impl NativePath for OutputPath {
-    fn as_bytes(&self) -> &[u8] { self.bytes.as_slice() }
-}
-
-pub(super) open spec fn same_output_paths(
-    stage:Reserved<Vec<u8>,TempDir>,view:Reserved<OutputPath,TempDir>,
-) -> bool {
-    &&& view.destination.bytes() == stage.destination@
-    &&& view.staged.bytes() == stage.staged@
-    &&& OutputPath::parts(view.destination.bytes()) == Some(coordinates(stage.destination@))
-    &&& OutputPath::parts(view.staged.bytes()) == Some(coordinates(stage.staged@))
-    &&& view.mode == stage.mode && view._directory == stage._directory
-}
-
-pub(super) fn output_paths(stage:Reserved<Vec<u8>,TempDir>) -> (r:Reserved<OutputPath,TempDir>)
-    requires same_name(stage.destination@,stage.destination@), same_name(stage.staged@,stage.staged@),
-    ensures same_output_paths(stage,r),
-{
-    Reserved {
-        destination: OutputPath { bytes:stage.destination },
-        staged: OutputPath { bytes:stage.staged },
-        mode: stage.mode,
-        _directory: stage._directory,
-    }
-}
 
 type EditResult = Result<Result<(),Error>,Error>;
 type Report<P,C> = Event<P,File,C,Error>;
@@ -598,7 +546,7 @@ spec fn receipt_events<P,C:Editor>(receipts:Seq<Receipt<P,C>>) -> Seq<Report<P,C
     receipts.map_values(|receipt:Receipt<P,C>| receipt.event)
 }
 
-spec fn invalid<P:NativePath,C>(event:Report<P,C>) -> bool {
+spec fn invalid<P:PublicationPath,C>(event:Report<P,C>) -> bool {
     match event {
         Event::Open(path,r) => path.bytes().contains(0u8) && r == Err(Error::Os(22)),
         Event::Lookup(path,r) => path.bytes().contains(0u8) && r == Lookup::Failed(Error::Os(22)),
@@ -610,7 +558,7 @@ spec fn invalid<P:NativePath,C>(event:Report<P,C>) -> bool {
     }
 }
 
-spec fn observed<P:NativePath,C:Editor>(
+spec fn observed<P:PublicationPath,C:Editor>(
     abi:Abi, before:History, after:History, receipt:Receipt<P,C>,
 ) -> bool {
     let (_,reply) = after.last();
@@ -707,12 +655,12 @@ spec fn slot_step<I:Observations,P,C:Editor>(io:&I, from:int, receipt:Receipt<P,
     }
 }
 
-spec fn evidenced<I:Observations,P:NativePath,C:Editor>(io:&I,abi:Abi,from:int,receipt:Receipt<P,C>) -> bool {
+spec fn evidenced<I:Observations,P:PublicationPath,C:Editor>(io:&I,abi:Abi,from:int,receipt:Receipt<P,C>) -> bool {
     observed(abi,io.history().take(from),io.history().take(receipt.end),receipt)
         && slot_step(io,from,receipt)
 }
 
-spec fn journal<I:Observations,P:NativePath,C:Editor>(io:&I,abi:Abi,start:int,receipts:Seq<Receipt<P,C>>) -> bool {
+spec fn journal<I:Observations,P:PublicationPath,C:Editor>(io:&I,abi:Abi,start:int,receipts:Seq<Receipt<P,C>>) -> bool {
     let end = cursor(start,receipts,receipts.len() as int);
     &&& 0 <= start <= end <= io.history().len()
     &&& forall|i:int| 0 <= i < receipts.len() ==> {
@@ -723,7 +671,7 @@ spec fn journal<I:Observations,P:NativePath,C:Editor>(io:&I,abi:Abi,start:int,re
     }
 }
 
-proof fn carry_receipt<I:Observations,P:NativePath,C:Editor>(old:&I,new:&I,abi:Abi,from:int,receipt:Receipt<P,C>)
+proof fn carry_receipt<I:Observations,P:PublicationPath,C:Editor>(old:&I,new:&I,abi:Abi,from:int,receipt:Receipt<P,C>)
     requires 0 <= from <= receipt.end <= old.history().len(),
         crate::native_commit::retains(old,new), evidenced(old,abi,from,receipt),
     ensures evidenced(new,abi,from,receipt),
@@ -779,7 +727,7 @@ proof fn acquisition_at<P,C>(log:Seq<Report<P,C>>, owner:Option<Owner>, parent:b
     }
 }
 
-proof fn append_receipt<I:Observations,P:NativePath,C:Editor>(old:&I,new:&I,abi:Abi,start:int,prior:Seq<Receipt<P,C>>,receipt:Receipt<P,C>)
+proof fn append_receipt<I:Observations,P:PublicationPath,C:Editor>(old:&I,new:&I,abi:Abi,start:int,prior:Seq<Receipt<P,C>>,receipt:Receipt<P,C>)
     requires journal(old,abi,start,prior), crate::native_commit::retains(old,new),
         cursor(start,prior,prior.len() as int) == old.history().len(),
         receipt.end == new.history().len(), evidenced(new,abi,old.history().len() as int,receipt),
@@ -843,7 +791,7 @@ proof fn carry_close_observation<I:Observations>(before:&I, after:&I,abi:Abi,beg
     }
 }
 
-proof fn retain_receipts<I:Observations,P:NativePath,C:Editor>(
+proof fn retain_receipts<I:Observations,P:PublicationPath,C:Editor>(
     before:&I, after:&I, abi:Abi, start:int, receipts:Seq<Receipt<P,C>>,
 )
     requires crate::native_commit::retains(before,after), journal(before,abi,start,receipts),
@@ -857,7 +805,7 @@ proof fn retain_receipts<I:Observations,P:NativePath,C:Editor>(
 #[verifier::reject_recursive_types(I)]
 #[verifier::reject_recursive_types(P)]
 #[verifier::reject_recursive_types(C)]
-pub(super) struct Native<I:NativeIo,P:NativePath,C:Editor<Io=I>> {
+pub(super) struct Native<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> {
     io: Inspect<I>,
     target: Target,
     staged: Option<Owner>,
@@ -867,7 +815,7 @@ pub(super) struct Native<I:NativeIo,P:NativePath,C:Editor<Io=I>> {
     receipts: Ghost<Seq<Receipt<P,C>>>,
 }
 
-impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
+impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
     spec fn end(&self) -> int { cursor(self.start@,self.receipts@,self.receipts@.len() as int) }
 
     pub(super) closed spec fn native_receipts(&self) -> bool {
@@ -912,10 +860,10 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
 
     spec fn last(&self, i:int) -> (Call,Reply) { self.prefix(i+1).last() }
 
-    pub(super) closed spec fn native_commit(&self, staged:P, dest:P, mode:RenameMode) -> bool {
+    pub(super) closed spec fn native_commit(&self, staged:P, dest:Destination, mode:RenameMode) -> bool {
         let log = self.events();
-        log.len() >= 7 ==> (P::parts(dest.bytes()) matches Some((path,name))
-            && log[5] matches Event::Parent(_,Ok(file)) && {
+        let (path,name) = dest;
+        log.len() >= 7 ==> (log[5] matches Event::Parent(_,Ok(file)) && {
                 let fd = file.descriptor;
                 &&& self.last(5) == (directory(self.io.abi,path),Reply::Opened(fd))
                 &&& if name.contains(0u8) { self.prefix(6) == self.prefix(7) }
@@ -967,7 +915,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
         }
     }
 
-    pub(super) proof fn prove_native_commit(&self, staged:P, dest:P, mode:RenameMode)
+    pub(super) proof fn prove_native_commit(&self, staged:P, dest:Destination, mode:RenameMode)
         requires self.native_receipts(), publication::commit_operands(self.events(),staged,dest,mode),
         ensures self.native_commit(staged,dest,mode),
     {
@@ -1312,7 +1260,7 @@ impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Native<I,P,C> {
 }
 
 verus! {
-impl<I:NativeIo,P:NativePath,C:Editor<Io=I>> Publication<P,File,C,Error> for Native<I,P,C> {
+impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Publication<P,File,C,Error> for Native<I,P,C> {
     type Scope = (Target,History,Seq<Slots>);
 
     closed spec fn scope(&self) -> Self::Scope {

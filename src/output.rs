@@ -55,7 +55,7 @@ impl PendingOutput {
     /// Pass this path to the producer in place of the destination.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.0.staged
+        self.0.staged.path()
     }
 
     /// Edit, sync, and rename the produced file. The producer must finish its
@@ -212,6 +212,10 @@ impl std::error::Error for PublishError {
 }
 
 impl PublicationPath for PathBuf {
+    fn as_bytes(&self) -> &[u8] {
+        self.as_os_str().as_bytes()
+    }
+
     fn split(&self) -> Option<(&[u8], &[u8])> {
         Some((
             self.parent()?.as_os_str().as_bytes(),

@@ -58,7 +58,7 @@ cleanup after actual Rust drops.
 | Law | Production and proof | Distinguishing evidence |
 | --- | --- | --- |
 | Direct edit requires a new or changed, singly linked regular file matching the sampled entry. Cleanup rechecks identity and preserves the primary error. | [Generated state](../src/files/generated_state.rs), [direct driver](../src/files/direct.rs), [native open and status](../proof/native_direct_output.rs) and [producer proof](../proof/public_producer_direct.rs). | [Producer effects](../verification/tests/producer_effects.py) distinguish editor, unlink and late close errors. [Kani](../proof/direct_close.rs) checks close results. [Rust tests](../src/files/generated.rs) check typed errors and diagnostics. |
-| Publish after producer and editor admission. The report preserves what file sync, rename and parent sync establish, including uncertainty. | [Reservation](../src/output/reservation.rs), [publication driver](../src/output/publication.rs), [public proof](../proof/public_publication.rs) and [native history](../proof/native_publication_io.rs). | [Native faults](../verification/tests/producer_effects.py) and [Kani](../proof/native_publication.rs) distinguish pre-rename failure, unknown rename and unknown durability. [Rust tests](../src/output/tests.rs) check reports and cleanup. |
+| Publish after producer and editor admission. Use the coordinates captured at reservation. The report preserves what file sync, rename and parent sync establish, including uncertainty. | [Reservation](../src/output/reservation.rs), [publication driver](../src/output/publication.rs), [public proof](../proof/public_publication.rs) and [native history](../proof/native_publication_io.rs). | [Native faults](../verification/tests/producer_effects.py) and [Kani](../proof/native_publication.rs) distinguish pre-rename failure, unknown rename and unknown durability. [Rust tests](../src/output/tests.rs) check reports and cleanup. |
 | A scratch lease binds the resolved path, lock and marker. Release rechecks the binding and reports the first removal failure. | [Acquisition](../src/scratch/acquire.rs), [preparation](../src/scratch/prepare.rs), [release](../src/scratch/cleanup.rs), [lease proof](../proof/scratch_lease.rs) and [ID framing](../src/scratch/stable_id.rs). | [Native lease cases](../src/scratch.rs) distinguish unmarked contents, a changed binding, a competing holder and a lost directory observation. Stable IDs can collide. |
 
 ### Editor panic and descriptor scope
@@ -124,6 +124,27 @@ that handoff. Check that changing the handoff can fail the composed proof.
 | Store scan entry | Connect the [public file selection](../src/nix_store.rs) to the descriptor and sampled size used by the [positioned scan proof](../proof/store_scan.rs). Native tests exercise that call. |
 | Adjacent installer | Compose the [installation law](design.md#adjacent-installation) with Bash and utility effects for all admitted histories. Native faults cover selected histories. |
 | Target check | All four [suites](#choice-of-verifier) passed on AArch64 at `a59f9ed`. Verification of the current suite on x86-64 remains outstanding. |
+
+### Repeated fact discovery
+
+- [Publication ownership](../proof/native_publication_io.rs) recovers an open
+  description from the acquisition index and replays its lifetime. Carry the
+  binding from acquisition and preserve it as observations are recorded.
+- [Process supervision](../src/process/supervision.rs) repeats the wait
+  interpretation, and [completion](../src/process/producer.rs) classifies the
+  same report twice. Carry the consuming wait through to the report and
+  derive disposal order and CLI status from its outcome.
+- [ELF admission](../src/artifact/table_driver.rs) checks the program-table
+  extent before [planning](../src/artifact/elf.rs) checks it again. Keep the
+  checked extent and preserve table order for callbacks. Carry the
+  [cache result](../src/artifact/metadata_cache.rs) into the
+  [adapter proof](../proof/elf_wire_admission.rs) at the load.
+- [Thin archives](../src/archive/thin.rs) reclassify names from the
+  [physical header](../src/archive/header.rs). Carry the classification with
+  the record and preserve the point where malformed names are reported.
+- [Scratch acquisition](../proof/scratch_acquire.rs) presents lock and entry
+  observations in two proof timelines. Derive both views from one attempt
+  while keeping the separate samples before and after the blocking lock.
 
 ### Obligations by owner
 

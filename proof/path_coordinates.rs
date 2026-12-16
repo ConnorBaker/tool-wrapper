@@ -1,7 +1,7 @@
 //! Unix component coordinates for commands, response files and output adapters.
 
 use crate::{
-    reservation::{child_named, chosen, directory_spelling},
+    reservation::directory_spelling,
     unix_path::{entry_spelling, prefix},
 };
 use vstd::prelude::*;
@@ -268,34 +268,6 @@ verus! {
         }
     }
 
-    proof fn appended(base: Seq<u8>, name: Seq<u8>, out: Seq<u8>)
-        requires clean_root(base), component(name), out == prefix(base) + name,
-        ensures clean_parent(out), bare_name(name) ==> final_name(out,name),
-    {
-        root_bytes();
-        let at = prefix(base).len() as int;
-        assert(rooted(out));
-        assert(out.skip(at) =~= name);
-        assert(terminal(out,at)) by {
-            assert(out[at-1] == b'/');
-            assert forall|i:int| at <= i < out.len() implies #[trigger] out[i] != b'/' by {
-                assert(out[i] == name[i-at]);
-            }
-        }
-        assert(clean_parent(out));
-        if bare_name(name) {
-            if base == DOUBLE_ROOT@ || base.len() == 1 {
-                assert(out.take(parent_end(at)) =~= ROOT@);
-                assert(clean_parent(ROOT@));
-            } else {
-                let tail = choose|i:int| #[trigger] terminal(base,i) && component(base.skip(i));
-                assert(base[base.len()-1] != b'/');
-                assert(out.take(parent_end(at)) =~= base);
-            }
-            assert(name_at(out,at));
-        }
-    }
-
     proof fn terminal_unique(path: Seq<u8>, i: int, j: int)
         requires terminal(path,i), terminal(path,j),
         ensures i == j,
@@ -503,40 +475,6 @@ pub(super) proof fn reserved_child(parent:Seq<u8>,path:Seq<u8>,child:Seq<u8>)
     last_name(path,path,at);
 }
 
-proof fn named_coordinates(path:Seq<u8>,name:Seq<u8>)
-    requires final_name(path,name),
-    ensures same_name(path,path), coordinates(path).1 == name,
-        clean_parent(coordinates(path).0), bare_name(name),
-{
-    let at = choose|i:int| #[trigger] name_at(path,i) && name == path.skip(i);
-    assert(same_name(path,path)) by { assert(terminal(path,at) && final_name(path,path.skip(at))); }
-    let j = choose|i:int| #[trigger] name_at(path,i);
-    terminal_unique(path,at,j);
-}
-
-#[verifier::spinoff_prover]
-pub(super) proof fn staged_coordinates(input:Seq<u8>,destination:Seq<u8>,directory:Seq<u8>,staged:Seq<u8>)
-    requires same_name(input,destination),
-        child_named(directory,coordinates(destination).0,chosen(coordinates(destination).1)),
-        staged == prefix(directory) + coordinates(destination).1,
-    ensures same_name(destination,destination), same_name(staged,staged),
-        coordinates(staged) == (directory,coordinates(destination).1),
-{
-    let at = choose|i:int| #[trigger] terminal(input,i) && final_name(destination,input.skip(i));
-    named_coordinates(destination,input.skip(at));
-    let (parent,name) = coordinates(destination);
-    let child = directory.skip(prefix(parent).len() as int);
-    assert(chosen(name).len() >= 2);
-    assert(component(child));
-    appended(parent,child,directory);
-    appended(directory,name,staged);
-    named_coordinates(staged,name);
-    let j = choose|i:int| #[trigger] name_at(staged,i);
-    assert(directory.len() > 1 && directory.last() == child.last() && child.last() != b'/');
-    assert(j == directory.len() + 1);
-    assert(staged.take(parent_end(j)) =~= directory);
-}
-
 // Response file spellings are arbitrary bytes. Each call owns only its
 // suffix of the cwd history, even when the walker has previously loaded files.
 pub(super) fn absolute_response<I:WorkingDirectory<Error=i32>>(io:&mut I,spelling:&[u8])
@@ -587,46 +525,6 @@ pub(super) fn resolve_output<I:WorkingDirectory>(io:&mut I,input:&[u8])
         }
     }
     result
-}
-
-pub(super) fn split_output<'a>(path:&'a [u8],Ghost(input):Ghost<Seq<u8>>)
-    -> (r:Option<(&'a [u8],&'a [u8])>)
-    requires same_name(input,path@),
-    ensures r matches Some((parent,name))
-        && parent.len() > 0 && parent@[0] == b'/' && entry_spelling(path@,parent@,name@)
-        && (parent@,name@) == coordinates(path@)
-        && parent_bytes(path@)==Some(parent@) && name_bytes(path@)==Some(name@),
-        r matches Some((_,name)) ==> crate::publication::component(name@),
-        !path@.contains(0) ==> (r matches Some((parent,name)) && !parent@.contains(0) && !name@.contains(0)),
-{
-    let ghost at = choose|i:int| #[trigger] terminal(input,i) && final_name(path@,input.skip(i));
-    proof { assert(exists|i:int| #[trigger] name_at(path@,i)); }
-    let ghost last = choose|i:int| #[trigger] name_at(path@,i);
-    proof { named_actual_entry(path@,last); }
-    let parent = parent(path).unwrap();
-    let name = file_name(path).unwrap();
-    proof {
-        assert(rooted(parent@));
-        assert(name_at(path@,last));
-        reveal_byteslit(b".");
-        reveal_byteslit(b"..");
-        assert(b"."@ =~= seq![b'.']);
-        assert(b".."@ =~= seq![b'.',b'.']);
-        assert(crate::publication::component(name@));
-        if !path@.contains(0) {
-            if parent@.contains(0) {
-                let i = choose|i:int| 0 <= i < parent.len() && parent@[i] == 0;
-                assert(path@[i] == 0);
-                assert(path@.contains(0));
-            }
-            if name@.contains(0) {
-                let i = choose|i:int| 0 <= i < name.len() && name@[i] == 0;
-                assert(path@[last+i] == 0);
-                assert(path@.contains(0));
-            }
-        }
-    }
-    Some((parent,name))
 }
 
 }

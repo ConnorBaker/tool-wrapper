@@ -141,7 +141,61 @@ use PublicationError::{NotPublished, PublicationUnknown, PublishedDurabilityUnkn
 use PublicationOperation::*;
 use UnpublishedCause::*;
 
+/// The producer path also contains the exact destination directory and basename.
+pub(super) struct Staged<P: PublicationPath> {
+    path: P,
+    parent_end: usize,
+    name_start: usize,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<P: PublicationPath> Staged<P> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires parent_end <= name_start < path.bytes().len(),
+            component(path.bytes().skip(name_start as int)),
+        ensures *r.path_value() == path,
+            r.destination() == (path.bytes().take(parent_end as int), path.bytes().skip(name_start as int)),
+    ))]
+    pub(super) fn new(path: P, parent_end: usize, name_start: usize) -> Self {
+        Self {
+            path,
+            parent_end,
+            name_start,
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.path_value(),))]
+    pub(super) fn path(&self) -> &P {
+        &self.path
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures self.destination() == (r.0@,r.1@), component(r.1@),
+    ))]
+    fn parts(&self) -> (&[u8], &[u8]) {
+        proof! { use_type_invariant(self); }
+        let path = self.path.as_bytes();
+        (&path[..self.parent_end], &path[self.name_start..])
+    }
+}
+
 verus! {
+    pub(super) type Destination = (Seq<u8>, Seq<u8>);
+
+    impl<P: PublicationPath> Staged<P> {
+        #[verifier::type_invariant]
+        spec fn valid(&self) -> bool {
+            self.parent_end <= self.name_start < self.path.bytes().len()
+                && component(self.path.bytes().skip(self.name_start as int))
+        }
+
+        pub(super) closed spec fn path_value(&self) -> &P { &self.path }
+
+        pub(super) closed spec fn destination(&self) -> Destination {
+            (self.path.bytes().take(self.parent_end as int), self.path.bytes().skip(self.name_start as int))
+        }
+    }
+
     pub(super) open spec fn component(name: Seq<u8>) -> bool {
         name.len() > 0 && !name.contains(b'/') && name != (b".")@ && name != (b"..")@
     }
@@ -153,6 +207,7 @@ proof_trait! {
             spec fn bytes(&self) -> Seq<u8>;
             spec fn parts(bytes: Seq<u8>) -> Option<(Seq<u8>,Seq<u8>)>;
         }
+        fn as_bytes(&self) -> (r: &[u8]) { ensures r@ == self.bytes(), }
         fn split(&self) -> (r: Option<(&[u8], &[u8])>) {
             ensures match r {
                 None => Self::parts(self.bytes()) is None,
@@ -166,7 +221,7 @@ proof_trait! {
 // Bind each operation's observations to its parameters. This description
 // supplies both the live driver and the relation on complete return traces.
 macro_rules! publication_flow {
-    ($mode:ident $source:ident; $staged:ident, $parts:ident, $policy:ident, $editor:ident) => {
+    ($mode:ident $source:ident; $staged:ident, $directory:ident, $name:ident, $policy:ident, $editor:ident) => {
         effect_flow! {
             $mode $source;
             request file = open(@$staged) => |r| io(OpenStagedFile, r);
@@ -177,14 +232,10 @@ macro_rules! publication_flow {
             check () = io(EditArtifact, callback);
             request () = sync(&file) => |r| io(SyncStagedFile, r);
             request () = lookup(@$staged) => |seen| check_staged(entry, seen);
-            check (directory, name) = match $parts {
-                Some(parts) => Ok(parts),
-                None => Err(NotPublished(InvalidPath)),
-            };
-            request parent = parent(@directory) => |r| io(OpenDestinationDirectory, r);
-            request () = destination(&parent, @name) => |seen| authorize_destination($policy, seen);
+            request parent = parent(@$directory) => |r| io(OpenDestinationDirectory, r);
+            request () = destination(&parent, @$name) => |seen| authorize_destination($policy, seen);
             let exclusive = matches!($policy, RenameMode::Create);
-            request () = rename(@$staged, &parent, @name, =exclusive) => |r| match r {
+            request () = rename(@$staged, &parent, @$name, =exclusive) => |r| match r {
                 Ok(()) => Ok(()),
                 Err(e) => Err(PublicationUnknown(e)),
             };
@@ -198,11 +249,11 @@ macro_rules! publication_flow {
 }
 
 verus! {
-    pub(super) open spec fn finished<P:PublicationPath,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:P, mode:RenameMode, editor:C,
+    pub(super) open spec fn finished<P,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:Destination, mode:RenameMode, editor:C,
         result:Result<(),PublicationError<E>>) -> bool {
         let trace = crate::trace::start(log, result);
-        let parts = P::parts(dest.bytes());
-        publication_flow!(trace trace; staged, parts, mode, editor)
+        let (directory,name) = dest;
+        publication_flow!(trace trace; staged, directory, name, mode, editor)
     }
 }
 
@@ -246,9 +297,10 @@ verus! {
 
     // The namespace boundary takes the original source and a directory plus one
     // relative name. A rename's success licenses sync of that directory alone.
-    pub(super) open spec fn commit_operands<P:PublicationPath,H,C,E>(log: Seq<Event<P,H,C,E>>,
-        staged:P, dest:P, mode:RenameMode) -> bool {
-        log.len() > 5 ==> (P::parts(dest.bytes()) matches Some((directory,name)) && component(name) && {
+    pub(super) open spec fn commit_operands<P,H,C,E>(log: Seq<Event<P,H,C,E>>,
+        staged:P, dest:Destination, mode:RenameMode) -> bool {
+        let (directory,name) = dest;
+        log.len() > 5 ==> (component(name) && {
             &&& log[5] matches Event::Parent(bytes,opened) && bytes == directory && {
                 &&& log.len() > 6 ==> (opened matches Ok(parent) &&
                     log[6] matches Event::Destination(dir,basename,_) && dir == parent && basename == name)
@@ -268,8 +320,8 @@ verus! {
 
     /// A failed operation stops publication and retains the operation and its error.
     /// Installation uncertainty begins at rename, durability uncertainty after it.
-    pub(super) proof fn failure_attribution<P:PublicationPath,H,C,E>(
-        log:Seq<Event<P,H,C,E>>, staged:P, dest:P, mode:RenameMode, editor:C, result:Result<(),PublicationError<E>>,
+    pub(super) proof fn failure_attribution<P,H,C,E>(
+        log:Seq<Event<P,H,C,E>>, staged:P, dest:Destination, mode:RenameMode, editor:C, result:Result<(),PublicationError<E>>,
     )
         requires finished(log,staged,dest,mode,editor,result),
         ensures forall|i:int| 0 <= i < log.len() ==> {
@@ -291,7 +343,7 @@ verus! {
     {}
 
     /// Interpret the acknowledged commit effects independently of the returned report.
-    pub(super) proof fn publication_knowledge<P:PublicationPath,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:P,
+    pub(super) proof fn publication_knowledge<P,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:Destination,
         mode:RenameMode, editor:C, result:Result<(),PublicationError<E>>, world:ArtifactState)
         requires finished(log,staged,dest,mode,editor,result),
         ensures permits(result,world) == observations(log,world),
@@ -401,19 +453,18 @@ pub(super) fn io<T, E>(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(fs).active(), old(fs).events().len() == 0,
-    ensures finished(final(fs).events(),*staged,*destination,mode,editor,r),
-        commit_operands(final(fs).events(),*staged,*destination,mode),
+    ensures finished(final(fs).events(),*stage.path_value(),stage.destination(),mode,editor,r),
+        commit_operands(final(fs).events(),*stage.path_value(),stage.destination(),mode),
         owner_operands(final(fs).events()),
         final(fs).retired(), final(fs).scope() == old(fs).scope(),
 ))]
 pub(super) fn publish<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
     fs: &mut I,
-    staged: &P,
-    destination: &P,
+    stage: &Staged<P>,
     mode: RenameMode,
     editor: C,
 ) -> Result<(), PublicationError<E>> {
-    let report = publish_in_scope(fs, staged, destination, mode, editor);
+    let report = publish_in_scope(fs, stage, mode, editor);
     // A returning Rust scope drops its File owners before the caller resumes.
     #[cfg(verus_keep_ghost)]
     fs.close_scope();
@@ -422,18 +473,18 @@ pub(super) fn publish<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(fs).active(), old(fs).events().len() == 0,
-    ensures finished(final(fs).events(),*staged,*destination,mode,editor,r),
-        commit_operands(final(fs).events(),*staged,*destination,mode),
+    ensures finished(final(fs).events(),*stage.path_value(),stage.destination(),mode,editor,r),
+        commit_operands(final(fs).events(),*stage.path_value(),stage.destination(),mode),
         owner_operands(final(fs).events()),
         final(fs).active(), final(fs).scope() == old(fs).scope(),
 ))]
 fn publish_in_scope<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
     fs: &mut I,
-    staged: &P,
-    destination: &P,
+    stage: &Staged<P>,
     mode: RenameMode,
     editor: C,
 ) -> Result<(), PublicationError<E>> {
-    let parts = destination.split();
-    publication_flow!(run fs; staged, parts, mode, editor)
+    let staged = stage.path();
+    let (directory, name) = stage.parts();
+    publication_flow!(run fs; staged, directory, name, mode, editor)
 }

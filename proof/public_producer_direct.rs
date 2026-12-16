@@ -244,7 +244,7 @@ spec fn borrowed_input<K:EditIo>(end:&K,claim:Claim<K>,file:File,version:Version
         && retains(&at,end) && describes::<K>(current_slots(&at),file.descriptor,version.identity)
 }
 
-proof fn staged_editor<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>,P:native_publication_io::NativePath>(
+proof fn staged_editor<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>,P:crate::publication::PublicationPath>(
     end:&K,log:Seq<crate::publication::Event<P,File,User<K,F>,FileError>>,editor:User<K,F>,reply:Option<Result<(),FileError>>,
 )
     requires crate::public_publication::edited(end,log,editor,reply),

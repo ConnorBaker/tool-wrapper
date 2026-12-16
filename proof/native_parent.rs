@@ -1141,7 +1141,7 @@ spec fn publication_entry<K,V,C,S>(
     before:&K, prior:&S, built:(Reserved<V,TempDir>,Command), editor:C, target:crate::native_fcntl::Target,
     stage:&public_publication::EnteredStage<K,V,C>, report:Report<Error>, release:ParentRelease<S,K>,
 ) -> bool
-    where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo, V:crate::native_publication_io::NativePath,
+    where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo, V:crate::publication::PublicationPath,
         C:crate::native_publication_io::Editor<Io=K>, S:SignalIo<Mask=Mask,Child=Action,Error=Error>,
 {
     use crate::native_publication_io::Native;
@@ -1158,7 +1158,7 @@ spec fn completed_release<K,V,C,S>(before:&K,prior:&S,signals:&S,built:(Reserved
     target:crate::native_fcntl::Target, result:public_publication::RunResult<crate::native_artifact::Error,Error>,
     after:&K, receipt:StagedRun<K,V,C,S>,) -> bool
     where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo+crate::native_named_entry::CurrentRoot,
-        V:crate::native_publication_io::NativePath, C:public_publication::DiscardEditor<Io=K>,
+        V:crate::publication::PublicationPath, C:public_publication::DiscardEditor<Io=K>,
         S:SignalIo<Mask=Mask,Child=Action,Error=Error>,
 {
     let (report,release,entry,finished) = receipt;
@@ -1174,7 +1174,7 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
 ) -> (r:(Report<Error>,public_publication::EnteredStage<K,V,C>,Ghost<ParentRelease<Restored<S,MUSL>,K>>))
     where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_publication_io::NativeIo,
         S:native_child::Kernel, P:ProcessId<Task=K::Task>,
-        V:crate::native_publication_io::NativePath, C:crate::native_publication_io::Editor<Io=K>,
+        V:crate::publication::PublicationPath, C:crate::native_publication_io::Editor<Io=K>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(built.1.captures(),actor.table()),
         crate::native_task::matches_target::<K>(target,MUSL),
@@ -1199,7 +1199,7 @@ fn run_built_stage<K,S,P,V,C,const MUSL:bool>(
     where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_publication_io::NativeIo
         +public_publication::CleanupView,
         S:native_child::Kernel, P:ProcessId<Task=K::Task>,
-        V:crate::native_publication_io::NativePath, C:public_publication::DiscardEditor<Io=K>,
+        V:crate::publication::PublicationPath, C:public_publication::DiscardEditor<Io=K>,
     requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(built.1.captures(),actor.table()), crate::native_task::matches_target::<K>(target,MUSL),
         !built.0._directory.disable_cleanup, !built.0._directory.path@.contains(0u8),
@@ -1227,7 +1227,7 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
     input:&[u8], build:B, editor:C, signals:&mut Restored<S,MUSL>, process:&mut P,
     target:crate::native_fcntl::Target,
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
-    Ghost<(K,public_publication::Built<K,B,Error>,Option<StagedRun<K,crate::native_publication_io::OutputPath,C,Restored<S,MUSL>>>)>,crate::public_files::Cwd<D>,F))
+    Ghost<(K,public_publication::Built<K,B,Error>,Option<StagedRun<K,Vec<u8>,C,Restored<S,MUSL>>>)>,crate::public_files::Cwd<D>,F))
     where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_publication_io::NativeIo
         +public_publication::CleanupView+public_publication::BuilderWorld<MkdirScope=crate::scratch_lease::CoordinateScope>,
         D:crate::public_files::CwdKernel, F:crate::native_direct_output::PathIo,

@@ -389,9 +389,9 @@ verus! {
             run matches Some((_,_,observed)) ==> observed == report && launch::reported(stage,watched,L::pipe_diagnostic(),report),
         ensures log.len() > 0 ==> (target matches Ok(reserved) && {
             &&& reaped_status(stage,report,child::WaitStatus(0))
-            &&& build.prepared(reserved.staged) matches Ok(command) &&
+            &&& build.prepared(*reserved.staged.path_value()) matches Ok(command) &&
                 run == Some((command,scratch,report)) && report.result() == Ok(child::Outcome::Exited(child::WaitStatus(0)))
-            &&& log[0] matches publication::Event::Open(p,_) && p == reserved.staged
+            &&& log[0] matches publication::Event::Open(p,_) && p == *reserved.staged.path_value()
             &&& log.len() > 1 && (log[1] matches publication::Event::Stat(_,Ok(entry)) && entry.regular && entry.links == 1)
                 ==> log.len() > 2
             &&& log.len() > 2 && (log[2] matches publication::Event::Edit(_,_,_,Ok(Ok(())))) ==> log.len() > 3
@@ -409,9 +409,9 @@ verus! {
             })
             &&& result == Ok(publication::PublishOutcome::PublishedDurably) ==> (log.len() == 9 && (log.last() matches publication::Event::Sync(_,Ok(()))))
             &&& log.len() > 7 ==> (log[7] matches publication::Event::Rename(from,parent,name,exclusive,r) && {
-                &&& from == reserved.staged && exclusive == (reserved.mode is Create)
-                &&& P::parts(reserved.destination.bytes()) matches Some((directory,basename)) && name == basename &&
-                    log[5] == publication::Event::Parent(directory,Ok(parent))
+                &&& from == *reserved.staged.path_value() && exclusive == (reserved.mode is Create)
+                &&& name == reserved.staged.destination().1 &&
+                    log[5] == publication::Event::Parent(reserved.staged.destination().0,Ok(parent))
                 &&& log[0] matches publication::Event::Open(_,Ok(file)) && {
                     &&& log[1] matches publication::Event::Stat(h,Ok(opened)) && h == file && {
                         &&& opened.regular && opened.links == 1

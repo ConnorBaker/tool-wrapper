@@ -18,7 +18,7 @@ macro_rules! proof_decl {
 macro_rules! proof_trait {
     (trait $($declaration:tt)*) => { proof_trait!(pub(super) trait $($declaration)*); };
     (
-        $visibility:vis trait $name:ident $(<$($parameter:tt),+>)? $(: $parent:path)? {
+        $visibility:vis trait $name:ident $(<$($parameter:tt $(: $parameter_bound:path)?),+>)? $(: $parent:path)? {
             spec { $($spec:tt)* }
             $(type $assoc:ident $(<$life:lifetime>)? $(: $bound:path)?;)*
             $(
@@ -30,7 +30,7 @@ macro_rules! proof_trait {
     ) => {
         #[cfg(verus_keep_ghost)]
         ::vstd::prelude::verus! {
-            $visibility trait $name $(<$($parameter),+>)? $(: $parent)? {
+            $visibility trait $name $(<$($parameter $(: $parameter_bound)?),+>)? $(: $parent)? {
                 $($spec)*
                 $(type $assoc $(<$life>)? $(: $bound)?;)*
                 $(
@@ -42,7 +42,7 @@ macro_rules! proof_trait {
         }
 
         #[cfg(not(verus_keep_ghost))]
-        $visibility trait $name $(<$($parameter),+>)? $(: $parent)? {
+        $visibility trait $name $(<$($parameter $(: $parameter_bound)?),+>)? $(: $parent)? {
             $(type $assoc $(<$life>)? $(: $bound)?;)*
             $(fn $method $(<$generic>)? ($($args)*) -> $ret;)*
         }

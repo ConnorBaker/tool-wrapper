@@ -4,7 +4,7 @@
 use super::publication::StagingCleanup;
 use super::publication::{
     self, Lookup, PublicationError, PublicationOperation::*, PublicationPath, PublicationReport,
-    PublishOutcome, RenameMode, UnpublishedCause,
+    PublishOutcome, RenameMode, Staged, UnpublishedCause,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::process::{completion, producer};
@@ -19,9 +19,8 @@ use crate::{
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-pub(super) struct Reserved<P, D> {
-    pub destination: P,
-    pub staged: P,
+pub(super) struct Reserved<P: PublicationPath, D> {
+    pub staged: Staged<P>,
     pub mode: RenameMode,
     pub _directory: D,
 }
@@ -29,8 +28,8 @@ pub(super) struct Reserved<P, D> {
 impl<P: PublicationPath, D> Reserved<P, D> {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires old(fs).active(), old(fs).events().len() == 0,
-        ensures publication::finished(final(fs).events(),self.staged,self.destination,self.mode,editor,r),
-            publication::commit_operands(final(fs).events(),self.staged,self.destination,self.mode),
+        ensures publication::finished(final(fs).events(),*self.staged.path_value(),self.staged.destination(),self.mode,editor,r),
+            publication::commit_operands(final(fs).events(),*self.staged.path_value(),self.staged.destination(),self.mode),
             publication::owner_operands(final(fs).events()),
             final(fs).retired(), final(fs).scope() == old(fs).scope(),
     ))]
@@ -39,12 +38,12 @@ impl<P: PublicationPath, D> Reserved<P, D> {
         fs: &mut I,
         editor: C,
     ) -> Result<(), PublicationError<E>> {
-        publication::publish(fs, &self.staged, &self.destination, self.mode, editor)
+        publication::publish(fs, &self.staged, self.mode, editor)
     }
 }
 
 proof_trait! {
-    pub(super) trait Retire<P,D,C,E>: completion::Resources<(Reserved<P,D>,C),Error=E,Discarded=Result<(),E>> {
+    pub(super) trait Retire<P:PublicationPath,D,C,E>: completion::Resources<(Reserved<P,D>,C),Error=E,Discarded=Result<(),E>> {
         spec {
             spec fn closed(directory:D, result:Result<(),E>) -> bool;
             proof fn discarded_stage(capture:(Reserved<P,D>,C), result:Result<(),E>)
@@ -224,8 +223,8 @@ verus! {
                         let child = directory.skip(prefix(parent).len() as int);
                         &&& child_named(directory,parent,stem) && directory != path
                         &&& one_dot(child) != one_dot(name) && child != name
-                        &&& result matches Ok(reserved) && reserved.destination == destination && reserved.mode == rename_mode &&
-                            reserved._directory == d && reserved.staged.bytes() == prefix(directory) + name
+                        &&& result matches Ok(reserved) && reserved.staged.destination() == (parent,name) && reserved.mode == rename_mode &&
+                            reserved._directory == d && reserved.staged.path_value().bytes() == prefix(directory) + name
                         &&& end(t,result)
                     }))),
             }
@@ -258,22 +257,25 @@ pub(super) fn reserve<R: Reservation>(
     let stem = staging_prefix(basename);
     let directory = publication::io(CreateStagingDirectory, fs.create(parent, stem, 0o700))?;
     let mut staged = directory_prefix(R::directory_path(&directory));
+    let name_start = staged.len();
     staged.extend_from_slice(basename);
     proof! {
         let child = R::owned(directory).skip(prefix(parent@).len() as int);
         fixed_dots(stem@,child);
         assert(staged@ =~= prefix(R::owned(directory)) + basename@);
+        assert(prefix(R::owned(directory)).len() == name_start);
+        assert(staged@.take(parent.len() as int) =~= parent@);
+        assert(staged@.skip(name_start as int) =~= basename@);
     }
     Ok(Reserved {
-        destination,
-        staged: R::from_bytes(staged),
+        staged: Staged::new(R::from_bytes(staged), parent.len(), name_start),
         mode,
         _directory: directory,
     })
 }
 
 verus! {
-    pub(super) open spec fn reports_cleanup<P,D,C,E,G:Retire<P,D,C,E>>(
+    pub(super) open spec fn reports_cleanup<P:PublicationPath,D,C,E,G:Retire<P,D,C,E>>(
         target:ReservationResult<P,D,E>, cleanup:StagingCleanup<E>,
     ) -> bool {
         match target {
@@ -289,8 +291,8 @@ verus! {
     ) -> bool {
         if report.result() == Ok(Outcome::Exited(WaitStatus(0))) {
             match outcome {
-                Ok(PublishOutcome::PublishedDurably) => publication::finished(log,reserved.staged,reserved.destination,reserved.mode,editor,Ok(())),
-                Err(e) => publication::finished(log,reserved.staged,reserved.destination,reserved.mode,editor,Err(e)),
+                Ok(PublishOutcome::PublishedDurably) => publication::finished(log,*reserved.staged.path_value(),reserved.staged.destination(),reserved.mode,editor,Ok(())),
+                Err(e) => publication::finished(log,*reserved.staged.path_value(),reserved.staged.destination(),reserved.mode,editor,Err(e)),
                 _ => false,
             }
         } else {
@@ -307,7 +309,7 @@ verus! {
         let idle = run is None && state is Pending && log.len() == 0;
         match target {
             Err(e) => idle && e is NotPublished && result == Err(e),
-            Ok(reserved) => match build.prepared(reserved.staged) {
+            Ok(reserved) => match build.prepared(*reserved.staged.path_value()) {
                 Err(e) => idle && result == Err(PublicationError::NotPublished(UnpublishedCause::Io(BuildProducerCommand,e))),
                 Ok(command) => match run {
                     Some((c,lease,outcome)) => {
@@ -342,7 +344,7 @@ verus! {
         if let Ok(reserved) = target {
             if log.len() > 0 {
             let published = match result { Err(e) => Err(e), _ => Ok(()) };
-            publication::publication_knowledge(log,reserved.staged,reserved.destination,reserved.mode,editor,published,world);
+            publication::publication_knowledge(log,*reserved.staged.path_value(),reserved.staged.destination(),reserved.mode,editor,published,world);
             }
         }
     }
@@ -386,7 +388,7 @@ where
     let target = reserve(reservation, input);
     let report = match target {
         Err(e) => publication::unreserved(e),
-        Ok(reserved) => match build.command(&reserved.staged) {
+        Ok(reserved) => match build.command(reserved.staged.path()) {
             Err(e) => publication::remove_attempt(
                 Err(PublicationError::NotPublished(UnpublishedCause::Io(
                     BuildProducerCommand,

@@ -391,9 +391,10 @@ handles may still see earlier writes after unlink.
 
 ### Deriving staged publication
 
-[PendingOutput](../src/output.rs) reserves a private sibling directory and keeps
-the destination basename. Require a singly linked regular output. Initial
-absence selects create-only rename. An existing regular file permits replacement.
+[PendingOutput](../src/output.rs) inspects the full resolved destination
+spelling during reservation. It retains the validated parent and basename
+for the commit. Require a singly linked regular output. Initial absence
+selects create-only rename. An existing regular file permits replacement.
 Use the same open parent for the destination check, rename and directory sync.
 Keep the staged entry and parent stable. [Filesystem assumptions](io-model.md#staged-output)
 

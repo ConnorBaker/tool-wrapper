@@ -12,7 +12,7 @@ use crate::{
     native_publication_io::{initial, initial_observation, initially_examined},
     path_coordinates::{
         ResolveError, WorkingDirectory, coordinates, cwd_effect, file_name, name_bytes, parent,
-        parent_bytes, resolve_output, resolved_bytes, same_name, spelled_parts, staged_coordinates,
+        parent_bytes, resolve_output, resolved_bytes, same_name, spelled_parts,
     },
     publication::{
         self, Lookup, PublicationError, PublicationOperation::*, PublicationPath, UnpublishedCause,
@@ -311,10 +311,10 @@ pub(super) closed spec fn reserved(input:Seq<u8>, target:Target,
                         Ok(value) => {
                             let dir = value._directory;
                             &&& created(attempts,parent,chosen(name),target,0o700,Ok(dir))
-                            &&& value.mode == mode && value.destination@ == path && dir.path@ != path
+                            &&& value.mode == mode && value.staged.destination() == (parent,name) && dir.path@ != path
                             &&& !dir.path@.contains(0)
                             &&& child_named(dir.path@,parent,chosen(name))
-                            &&& value.staged@ == prefix(dir.path@) + name
+                            &&& value.staged.path_value()@ == prefix(dir.path@) + name
                         },
                         _ => false,
                     },
@@ -325,17 +325,13 @@ pub(super) closed spec fn reserved(input:Seq<u8>, target:Target,
     }
 }
 
-pub(super) proof fn reserved_paths(
+pub(super) proof fn reserved_owner(
     input:Seq<u8>,target:Target,cwd:Seq<Result<Seq<u8>,i32>>,stat:Seq<(StatCall,StatReply)>,
     attempts:Seq<Call>,stage:Reserved<Vec<u8>,TempDir>,
 )
     requires reserved(input,target,cwd,stat,attempts,Ok(stage)),
     ensures !stage._directory.disable_cleanup, !stage._directory.path@.contains(0u8),
-        same_name(stage.destination@,stage.destination@), same_name(stage.staged@,stage.staged@),
-        coordinates(stage.staged@) == (stage._directory.path@,coordinates(stage.destination@).1),
-{
-    staged_coordinates(input,stage.destination@,stage._directory.path@,stage.staged@);
-}
+{}
 
 pub(super) proof fn reserved_binding<M:Create>(
     input:Seq<u8>, target:Target, cwd:Seq<Result<Seq<u8>,i32>>, stat:Seq<(StatCall,StatReply)>,
@@ -355,6 +351,15 @@ pub(super) proof fn reserved_binding<M:Create>(
 {}
 
 impl PublicationPath for Vec<u8> {
+    fn as_bytes(&self) -> (bytes: &[u8])
+        ensures bytes@ == self@,
+    {
+        let bytes = self.as_slice();
+        assert(self.bytes() == self@);
+        assert(bytes@ =~= self@);
+        bytes
+    }
+
     closed spec fn bytes(&self) -> Seq<u8> { self@ }
     closed spec fn parts(bytes:Seq<u8>) -> Option<(Seq<u8>,Seq<u8>)> {
         match (parent_bytes(bytes),name_bytes(bytes)) {
