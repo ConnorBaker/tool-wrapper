@@ -7,7 +7,7 @@ build gates and source projections. The [Linux model](io-model.md) explains
 what an OS reply, callback or successful sync lets a caller infer.
 Result types, trait implementations and drop behavior are listed with the
 operations that expose them. Proof-only `cfg(kani)` entry points are listed
-in the [harness manifest](../nix/kani-cases.json).
+in the [harness manifest](../verification/kani-cases.json).
 
 ## Base library
 
@@ -53,7 +53,7 @@ in the [harness manifest](../nix/kani-cases.json).
 | API | What to check |
 | --- | --- |
 | `wrap_tool!`, `save_invocation`, `caller_state`, `CallerState::restore` | [Startup capture](../proof/native_invocation.rs) and [command hooks](../proof/pre_exec.rs) |
-| `set_descriptor_flags` (hidden export) | [Argument and result projection](../proof/native_fcntl.rs) and [source binding](../nix/native-invocation.nix) |
+| `set_descriptor_flags` (hidden export) | [Argument and result projection](../proof/native_fcntl.rs) and [source binding](../verification/projections/native-invocation.sh) |
 | `Invocation`, `forward_main`, `wrapper_main`, [shim](../src/bin/tool-wrapper.rs) | [Launch arguments](../proof/library_entry.rs), [static forwarding](../proof/exec_runtime.rs) and [exit](../proof/static_exit.rs) |
 | `Tool` name, launcher options, installed path, argv0 and vendor accessors | [Byte-preserving values and overrides](../proof/tool_values.rs) |
 | `Argument`, `Arguments`, `PreparedArgs::new`, `Tool::{with_prepared_args,command,command_from}` | [Captured inputs](../proof/command_materialization.rs) and [owner release](../proof/command_drop.rs) |

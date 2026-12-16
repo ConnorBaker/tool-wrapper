@@ -34,11 +34,11 @@ for an end-to-end claim.
   callback supplies the low exit byte. On error the wrapper attempts one
   [diagnostic](../proof/native_diagnostic.rs) on the current stderr and returns 1.
 
-- **Public entry.** The [macro check](../nix/library-entry.nix) checks
+- **Public entry.** The [macro check](../verification/projections/library-entry.sh) checks
   all invocation arms in order. An earlier matching arm or an early
   return from initialization fails the check.
 
-- **Static shim.** The [image check](../nix/tests/linked-startup.rs)
+- **Static shim.** The [image check](../verification/tests/linked-startup.rs)
   reads the shipped executable using symbols from the same link. The
   [startup contract](io-model.md#startup) gives the wrapper proof its
   initial state and includes CPU feature initialization.
@@ -52,7 +52,7 @@ for an end-to-end claim.
   [shutdown](../proof/static_exit.rs). The shim uses the library's
   [command builder](../proof/command_materialization.rs) with empty inputs.
   Using a fresh [caller-state cell](../proof/native_invocation.rs) or dropping
-  argument zero fails. The [source check](../nix/native-diagnostic.nix)
+  argument zero fails. The [source check](../verification/projections/native-diagnostic.sh)
   rejects a second lookup or a startup diagnostic on success.
 
 - **Direct exec.** [Forwarding](../proof/public_exec.rs) and
@@ -60,17 +60,17 @@ for an end-to-end claim.
   program, arguments, working directory, environment, streams and hook
   order through [libc lookup](../proof/execvp.rs). On returning failure,
   the wrapper copies the failed command's program before
-  [release](../nix/public-exec.nix), attempts to restore close-on-exec on
-  staged files and yields 127. The [Linux test](../nix/tests/descriptor_effects.py)
+  [release](../verification/projections/public-exec.sh), attempts to restore close-on-exec on
+  staged files and yields 127. The [Linux test](../verification/tests/descriptor_effects.py)
   injects a failed restoration and checks which slot stays enabled.
 
 ### Process lifecycle
 
 - **Launch.** [Parent setup](../proof/native_parent.rs) saves the signal
   state, selects the process group and registers the supervisor after the
-  existing hooks and optional lease. [Registration](../nix/native-parent.nix)
+  existing hooks and optional lease. [Registration](../verification/projections/native-parent.sh)
   rejects an extra environment change. The [stdio guard](../proof/native_stdio_guard.rs)
-  reserves missing slots before spawning. The [source check](../nix/native-pipes.nix)
+  reserves missing slots before spawning. The [source check](../verification/projections/native-pipes.sh)
   rejects a spawn outside the guard. [Launch](../proof/launch_channel.rs) ties the
   error packet or child to one fork. Filtering out [parent PID 1](../proof/pre_exec.rs)
   breaks the proof. A [traced stop](../proof/launch_channel.rs) distinguishes
@@ -90,7 +90,7 @@ for an end-to-end claim.
   [job control](../proof/job.rs) pair sends and suspension attempts with
   received signals and child stops. The proof rejects a wrong process group,
   a skipped suspension or forwarding a shared-group continue without a fresh poll.
-  [Terminal tests](../nix/tests/supervision.py) exercise actual shell jobs.
+  [Terminal tests](../verification/tests/supervision.py) exercise actual shell jobs.
 
 - **Process-group selection.** [Terminal observations](../proof/native_group.rs)
   select the inherited group when the controlling terminal opens, the
@@ -98,7 +98,7 @@ for an end-to-end claim.
   `tcgetpgrp` reports a positive group for a standard stream. Otherwise
   the child leads its group.
   The [policy](../src/process/group.rs) stops when it has enough observations.
-  [Complete adapter checks](../nix/native-group.nix) bind the calls the
+  [Complete adapter checks](../verification/projections/native-group.sh) bind the calls the
   observation proof substitutes and check the terminal flag on both ABIs.
 
 - **Wait and recovery.** The [caller proof](../proof/primary.rs) orders
@@ -106,7 +106,7 @@ for an end-to-end claim.
   waitable child, no further signal service is allowed. At most one wait
   consumes its full terminal word. [Cleanup](../src/process/reap.rs) preserves
   the supervision error. A zero exit during cleanup cannot authorize an edit.
-  [Linux tests](../nix/tests/process_lifecycle.py) exercise rejection of
+  [Linux tests](../verification/tests/process_lifecycle.py) exercise rejection of
   implicit output pipes and failed restoration.
 
 - **Completion.** [RunReport](../src/process/launch.rs) keeps the primary
@@ -179,8 +179,8 @@ hooks must preserve any binding the application relies on.
   completion. [Child replay](../proof/response_walker.rs) after a rewrite
   requires direct exec without shell fallback. Unchanged includes must reopen
   the same file with stable bytes. Staged includes use the retained slot.
-  [GNU](../nix/tests/response.py)
-  and [Clang](../nix/tests/clang_config.py) fixtures cover concrete invocations.
+  [GNU](../verification/tests/response.py)
+  and [Clang](../verification/tests/clang_config.py) fixtures cover concrete invocations.
 
 - **Failure reports.** [Input errors](../src/files/read_error.rs) and
   [response diagnostics](../proof/response_diagnostic.rs) preserve the
@@ -198,7 +198,7 @@ hooks must preserve any binding the application relies on.
 - **Direct edits.** [Generated files and producers](../proof/public_producer_direct.rs)
   require a new or changed, singly linked regular entry matching the open file.
   [Cleanup](../src/files/direct.rs) checks its identity again before
-  unlinking on editor failure. The [Linux fixture](../nix/tests/producer_effects.py)
+  unlinking on editor failure. The [Linux fixture](../verification/tests/producer_effects.py)
   distinguishes the editor's error, a failed unlink and a late close
   error. A version change alone cannot identify the writer.
 
@@ -220,7 +220,7 @@ hooks must preserve any binding the application relies on.
 
 ### Editor panic and descriptor scope
 
-The [compiler check](../nix/tests/editor-unwind.py) follows the unwind paths
+The [compiler check](../verification/tests/editor-unwind.py) follows the unwind paths
 of direct and staged editors. The borrowed file drops before staging removal.
 A panicking byte editor cannot reach the resize. Abort has no such cleanup
 edge. The [staging tests](../src/output/tests.rs) retain an open handle to
@@ -234,7 +234,7 @@ Rust's drop semantics and completing cleanup.
 descriptor or losing a close on error breaks the proof. Acquisition needs
 finitely many binding races and cooperating lockers. Removal needs a stable
 finite tree and can leave a partial tree on failure.
-[Cleanup tests](../nix/tests/directory-unwind.py) cover exceptional paths.
+[Cleanup tests](../verification/tests/directory-unwind.py) cover exceptional paths.
 
 ### Artifact layout and byte transforms
 
@@ -251,7 +251,7 @@ finite tree and can leave a partial tree on failure.
   keeps its position even on rejected inputs. Repeating row zero would
   make admission impossible and fails this proof. [Indexing](../proof/slice.rs)
   keeps the original input or [cache](../proof/once/index.rs) allocation.
-  [Cache adapters](../nix/elf-editor.nix) bind the empty initializer, retained
+  [Cache adapters](../verification/projections/elf-editor.sh) bind the empty initializer, retained
   slot lookup and insertion, and conversion to the native borrowed slice.
   [Kani](../proof/object_elf.rs) checks equal bytes at distinct offsets.
 
@@ -260,10 +260,10 @@ finite tree and can leave a partial tree on failure.
   [rejection](../proof/elf_wire_admission.rs) returns the first error with
   no edits. Success visits [all matches](../src/artifact/sections.rs) in order
   with [original bytes](../proof/elf_callbacks.rs). Skipping an empty match
-  or swallowing a write error breaks the proof. The [adapters](../nix/elf-editor.nix)
+  or swallowing a write error breaks the proof. The [adapters](../verification/projections/elf-editor.sh)
   must preserve the caller’s name and version policy.
 
-- **Byte search.** The [pinned loops](../nix/memchr-search.nix) return
+- **Byte search.** The [pinned loops](../verification/projections/memchr-search.sh) return
   the first matching index or no match. The [proof](../proof/archive_search.rs)
   rejects a wrong alignment mask or an offset from a different allocation.
 
@@ -301,9 +301,9 @@ words. These checks give no global memory, stack or runtime bound.
 The [hook](../nix/install-adjacent-wrapper.sh) compares the staged shim
 before the exchange that switches the public and hidden names. The
 [comparison proof](../proof/installer_compare.rs) catches same-length
-corruption. [Shell control-flow checks](../nix/tests/installer-proof.py)
-enumerate a finite model of name bindings and replies. [CBMC](../nix/proof.nix)
-checks selected utility branches. The [Linux fixture](../nix/tests/install-adjacent-wrapper.sh)
+corruption. [Shell control-flow checks](../verification/tests/installer-proof.py)
+enumerate a finite model of name bindings and replies. [CBMC](../verification/check-kani.sh)
+checks selected utility branches. The [Linux fixture](../verification/tests/install-adjacent-wrapper.sh)
 exercises failed copy, sync and exchange.
 
 ## Remaining proof obligations
@@ -319,27 +319,27 @@ of the packaged build's inputs.
 
 | Production obligation | Rejected change |
 | --- | --- |
-| [Group selection](../src/process/linux.rs) uses the observed policy before spawn. | Returning child-led before running the policy. [Source check](../nix/native-group.nix) |
-| [Terminal open](../src/process/linux.rs) opens `/dev/tty` read-only with `O_NOCTTY` and reports the result. | Returning `None` before the open. [Source check](../nix/native-group.nix) |
-| [Current group](../src/process/linux.rs) supplies the observed group, including zero. | Returning zero without calling `getpgrp`. [Source check](../nix/native-group.nix) |
-| [Foreground group](../src/process/linux.rs) probes the opened terminal and maps its reply. | Returning `None` without the probe. [Source check](../nix/native-group.nix) |
-| [Descriptor flags](../src/process/invocation.rs) performs the requested `F_GETFD` or `F_SETFD` and returns its reply. | Reporting success before calling `fcntl`. [Source check](../nix/native-invocation.nix) |
-| [ELF cache initialization](../src/artifact/object_elf.rs) starts with vacant slots and no pending error. | Preloading an error or a slot. [Source check](../nix/elf-editor.nix) |
-| [ELF cache slot adapters](../src/artifact/metadata_cache.rs) retain the observed record and expose its borrowed bytes. | Hiding a hit, changing the stored offset, or substituting an empty borrow. [Source check](../nix/elf-editor.nix) |
-| [File rewrite](../src/artifact.rs) snapshots, resizes and writes through the opened file. | Returning before snapshot, resize or write violates the proof's effect law. [Complete projected bodies](../nix/artifact-mutation.nix) |
-| [Artifact admission](../src/artifact.rs) checks append mode and hands the inspected file and length to its editor. | Skipping the flag read or shortening the editor's reported length. [Source check](../nix/artifact-mutation.nix) |
-| [Scratch acquisition](../src/scratch.rs) keeps the resolved path and the iterator's observed entry. | Changing the resolved path after success or discarding a returned entry. [Source projection and check](../nix/scratch-lease.nix) |
-| [Path diagnostics](../src/files.rs) use the original path's quoted byte spelling. | Panicking on an empty path before constructing its display value. [Source check](../nix/native-diagnostic.nix) |
+| [Group selection](../src/process/linux.rs) uses the observed policy before spawn. | Returning child-led before running the policy. [Source check](../verification/projections/native-group.sh) |
+| [Terminal open](../src/process/linux.rs) opens `/dev/tty` read-only with `O_NOCTTY` and reports the result. | Returning `None` before the open. [Source check](../verification/projections/native-group.sh) |
+| [Current group](../src/process/linux.rs) supplies the observed group, including zero. | Returning zero without calling `getpgrp`. [Source check](../verification/projections/native-group.sh) |
+| [Foreground group](../src/process/linux.rs) probes the opened terminal and maps its reply. | Returning `None` without the probe. [Source check](../verification/projections/native-group.sh) |
+| [Descriptor flags](../src/process/invocation.rs) performs the requested `F_GETFD` or `F_SETFD` and returns its reply. | Reporting success before calling `fcntl`. [Source check](../verification/projections/native-invocation.sh) |
+| [ELF cache initialization](../src/artifact/object_elf.rs) starts with vacant slots and no pending error. | Preloading an error or a slot. [Source check](../verification/projections/elf-editor.sh) |
+| [ELF cache slot adapters](../src/artifact/metadata_cache.rs) retain the observed record and expose its borrowed bytes. | Hiding a hit, changing the stored offset, or substituting an empty borrow. [Source check](../verification/projections/elf-editor.sh) |
+| [File rewrite](../src/artifact.rs) snapshots, resizes and writes through the opened file. | Returning before snapshot, resize or write violates the proof's effect law. [Complete projected bodies](../verification/projections/artifact-mutation.sh) |
+| [Artifact admission](../src/artifact.rs) checks append mode and hands the inspected file and length to its editor. | Skipping the flag read or shortening the editor's reported length. [Source check](../verification/projections/artifact-mutation.sh) |
+| [Scratch acquisition](../src/scratch.rs) keeps the resolved path and the iterator's observed entry. | Changing the resolved path after success or discarding a returned entry. [Source projection and check](../verification/projections/scratch-lease.sh) |
+| [Path diagnostics](../src/files.rs) use the original path's quoted byte spelling. | Panicking on an empty path before constructing its display value. [Source check](../verification/projections/native-diagnostic.sh) |
 | The packaged shim and Rust gates use the Rustix backend checked by the descriptor and process proofs. | Enabling Rustix's `use-libc` Cargo feature. [Build check](../flake.nix) |
-| The installer gate takes its shell function from the packaged hook and checks the programs invoked by name. | A shadow function that returns success without installing the shim. [Process gate](../flake.nix) |
+| The installer gate takes its shell function from the packaged hook and checks the programs invoked by name. | A shadow function that returns success without installing the shim. [Process gate](../verification/check-process.sh) |
 
 ### Open connections
 
 | Open work | What closes it |
 | --- | --- |
 | **Library and static executable composition.** The [production map](production-connections.md) lists the maintained paths and evidence. | Audit each listed route against its law, including dispatch, error paths, cleanup and build selection. Account for each source substitution with a refinement or a named contract. Then establish the entry-point claims from those connected parts. |
-| **Adjacent installation, tracked alongside the library and shim.** The byte comparison has a proof. The installed shell flow is finite-model checked and selected utility branches are bounded. The [process gate](../flake.nix) checks that the package and proof select the same shell source and utilities. | A whole-program claim for the installer also needs the shell interpretation and each utility's full effect connected to the [installation law](design.md#adjacent-installation) for all admitted histories. |
-| **Two-target gates.** The [gate command](#choice-of-verifier) is shared by AArch64 and x86-64. | Record all six gate results on the final revision for each target. The current x86-64 run is outstanding. |
+| **Adjacent installation, tracked alongside the library and shim.** The byte comparison has a proof. The installed shell flow is finite-model checked and selected utility branches are bounded. The [process gate](../verification/check-process.sh) checks that the package and proof select the same shell source and utilities. | A whole-program claim for the installer also needs the shell interpretation and each utility's full effect connected to the [installation law](design.md#adjacent-installation) for all admitted histories. |
+| **Two-target gates.** The [gate command](#choice-of-verifier) is shared by AArch64 and x86-64. | Record the four package test results on the final revision for each target. The current x86-64 run is outstanding. |
 
 The [build checks](production-connections.md#build-selection) bind the
 Rustix Linux backend assumed by the process and descriptor proofs. The
@@ -385,7 +385,7 @@ These contracts apply on `aarch64-linux` and `x86_64-linux`.
   needs the pinned POD layout and contiguous initialized bytes.
   [Deduplication](../proof/archive_hash_provider.rs) needs equal hashes for
   equal seeded inputs. Review changed source,
-  configuration and ABI when [pins](../nix/rust-sources.sha256) move.
+  configuration and ABI when [pins](../verification/rust-sources.sha256) move.
   The [installer contract](io-model.md#installer-effects) assumes shell
   interpretation, utility effects, stable bindings and atomic exchange.
 
@@ -402,22 +402,32 @@ comparison covers the tested inputs and versions.
 ## Choice of verifier
 
 - **[Verus](../proof/lib.rs)** checks the production Rust functions and
-  source-derived adapters under their contracts. The [proof build](../nix/proof.nix)
+  source-derived adapters under their contracts. The [verification command](../verification/check.sh)
   runs with `--no-cheating`. Its counts refer to functions and lemmas.
 
 - **Kani** checks Rust within each harness’s input and loop bounds,
-  using the specified stubs. The [result check](../nix/kani-results.jq) requires every
-  [listed harness and cover](../nix/kani-cases.json), including witnesses
+  using the specified stubs. The [result check](../verification/kani-results.jq) requires every
+  [listed harness and cover](../verification/kani-cases.json), including witnesses
   for error paths.
 
 - **[Rust and Linux checks](../flake.nix)** compile feature configurations,
   inspect compiler output and the release image, and exercise actual Linux
   calls. A passing run establishes those cases only.
 
-Run the six gates on the current host from Bash.
+The default `nix develop` puts `verus` and `kani` on PATH and supplies
+the pinned inputs. These commands run the repository suites and accept an
+optional output directory for their reports.
 
 ```bash
-system=$(nix eval --impure --raw --expr builtins.currentSystem)
+verification/check.sh verus
+verification/check.sh kani
+```
+
+Nix exposes the same commands and the Rust and process suites as
+`tool-wrapper.passthru.tests`. Request them separately from the release build.
+Formatting and pre-commit checks remain available through `nix flake check`.
+
+```bash
 nix build --option builders "" --no-link --keep-going -L \
-  ".#checks.$system."{verus,kani,rust,process,treefmt,pre-commit}
+  .#tool-wrapper.tests.{verus,kani,rust,process}
 ```

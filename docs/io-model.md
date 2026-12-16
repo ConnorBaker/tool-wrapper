@@ -283,7 +283,7 @@ alone. Direct success promises no sync.
 An editor panic keeps earlier writes. During unwinding a direct edit drops
 the file and skips the cleanup lookup and unlink. Staged publication drops
 the file and attempts to remove the private directory without renaming. These
-[cleanup paths](../nix/tests/editor-unwind.py) require Rust unwinding and
+[cleanup paths](../verification/tests/editor-unwind.py) require Rust unwinding and
 returning destructors. Abort can leave the stage in place.
 
 ## Process effects
@@ -309,7 +309,7 @@ preserves the snapshot and inherited state except for the standard slot
 and `SIGPIPE` changes above. It completes and calls the wrapper entry with
 valid arguments. The shim reads the saved byte when it builds the command
 after resolving the executable. A startup rejection skips that read.
-The [linked-image check](../nix/tests/linked-startup.rs) checks the packaged
+The [linked-image check](../verification/tests/linked-startup.rs) checks the packaged
 initializer binding and selected entry instructions.
 
 The exec hook marks each captured closed slot close-on-exec, tolerates an
@@ -416,7 +416,7 @@ The [report](../src/process/launch.rs) keeps both results separately from
 the primary outcome. Unmasking can deliver pending signals before return.
 Restoration does not undo arrivals, consumption or discarded notifications.
 
-During [unwinding](../nix/tests/editor-unwind.py), an owned child handle drops
+During [unwinding](../verification/tests/editor-unwind.py), an owned child handle drops
 before the armed guard. Dropping the handle neither kills nor waits. An armed
 guard attempts the saved pair from the beginning, discards errors and supplies
 no report. A panic before arming can leave setup effects. A second panic
@@ -500,8 +500,8 @@ and a failed claim supplies no authority to unlink a competing entry.
 | Claim and unlink | A successful hard link retains the staged inode under the hidden name without replacement. Unlink affects only its named entry. Cleanup can fail or lose its reply. |
 | Directory sync and exchange | A successful sync persists the reached bindings. Exchange atomically swaps the public and hidden entries. An unsuccessful or lost reply may follow a completed exchange. |
 
-The [shell model](../nix/tests/installer-proof.py) checks the possible
-prefixes under these effects. The [utility checks](../nix/proof.nix) cover
+The [shell model](../verification/tests/installer-proof.py) checks the possible
+prefixes under these effects. The [utility checks](../nix/verification.nix) cover
 selected source branches. The remaining [installer obligation](verification.md#open-connections)
 is to establish these contracts for the other admitted Bash and utility paths.
 

@@ -10,8 +10,10 @@ wrap any tool that fits the adjacent-executable layout.
 Run `nix build` to build the generic `tool-wrapper` shim as a static musl
 executable on aarch64 or x86-64 Linux.
 
-Use `nix develop` for the Rust toolchain and Git hooks, `nix fmt` for
-formatting and `nix flake check` for the [checks](docs/verification.md#choice-of-verifier).
+Use `nix develop` for the Rust and verification toolchains and Git hooks, and
+`nix fmt` for formatting. Run verification separately from the build with
+`verification/check.sh verus` or `verification/check.sh kani` in the development shell.
+Nix can also build a result for each [out-of-band test](docs/verification.md#choice-of-verifier).
 The [domain laws](docs/design.md#domain-laws) describe what callers can
 observe. The [verification inventory](docs/verification.md#work-status-and-next-steps)
 links each law to the code and records outstanding obligations.
@@ -71,7 +73,7 @@ artifact APIs run on Unix and accept mutable byte slices or open files.
   process groups, signal state and waits. The [shim](src/bin/tool-wrapper.rs)
   calls the library entry point.
 - [Production connections](docs/production-connections.md) maps these paths to
-  shared Rust proof bodies, boundary models in `proof/` and check drivers in `nix/`.
+  shared Rust proof bodies, boundary models in `proof/` and drivers in `verification/`.
 
 ## Tests
 

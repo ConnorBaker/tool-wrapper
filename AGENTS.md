@@ -8,6 +8,8 @@ Give facts one semantic representation. Derive each required view from it. When 
 
 When a law or its scope changes, update the [verification inventory](docs/verification.md#work-status-and-next-steps). Link its production refinement and the check that distinguishes an incorrect implementation. Record unresolved obligations and external assumptions there so future work starts from the current contract.
 
+Keep formal verification out of the production build. Put proof preparation and verification commands in `verification/`. Nix supplies pinned tools and dependencies in the default development shell and exposes optional verification results through package `passthru.tests`.
+
 ## Local workspace housekeeping
 
 Track disposable worktrees, temporary branches, test fixtures, build outputs and background processes from creation through cleanup. When an experiment finishes, preserve the small results or patch needed for review and remove its disposable resources. Verify ownership and active use before removing older artifacts. Preserve open PR heads, other sessions’ work and shared dependencies. Under heavy system load, limit concurrent builds and record load and core placement when interpreting timings.

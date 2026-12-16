@@ -170,7 +170,7 @@ printf 'WRAPPER_DEMO\n' |
 ```
 
 The shim changes `-DWRAPPER_DEMO=0` to `-DWRAPPER_DEMO=1`, so the demo
-prints `1`. The [Clang comparison](../nix/tests/clang_config.py) covers
+prints `1`. The [Clang comparison](../verification/tests/clang_config.py) covers
 explicit Unix config paths with default configs disabled. The shim
 rejects unsupported syntax such as backslash-newline continuation.
 
