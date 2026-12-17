@@ -1,8 +1,8 @@
 //! Acquire the lock on the expected private directory before preparing its contents.
 
-use super::prepare::{self, Entries, ScratchFailure};
+use super::prepare::{self, ScratchFailure};
 use crate::file_identity::{FileIdentity, same_identity};
-use crate::staged::{OpenFile, slot_path};
+use crate::staged::OpenFile;
 #[cfg(verus_keep_ghost)]
 use crate::{
     inheritance::{Descriptor, DescriptorTable},
@@ -180,7 +180,6 @@ proof_trait! {
     trait Acquire: Sized {
         spec {
             type Actor:native_commit::Observations;
-            // While the stream owns the actor this is the cut before its open.
             spec fn physical(&self) -> Self::Actor;
             spec fn consistent(&self) -> bool;
             spec fn place(&self) -> Place;
@@ -195,7 +194,6 @@ proof_trait! {
             spec fn identity(h: Self::Handle) -> FileIdentity;
             spec fn locked(&self) -> Option<Self::Handle>;
             spec fn candidate(&self) -> Option<Self::Handle>;
-            spec fn listing_cursor(&self) -> Option<<Self::Listing as Entries>::Cursor>;
             spec fn listed(actor: &Self::Actor, directory: Self::Handle, listing: prepare::Listing<Self::Error>) -> bool;
             // Count lost bindings, never successful acquisitions. An open can
             // race immediately. A later mismatch retries only after close.
@@ -204,22 +202,20 @@ proof_trait! {
         }
         type Handle: OpenFile;
         type Error;
-        type Listing: Entries<Error = Self::Error>;
 
         fn anchor(&mut self) -> (r: Result<(),ScratchFailure<Self::Error>>) {
             requires old(self).consistent(), old(self).fresh(), !old(self).place().anchored,
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
                 final(self).consistent(), final(self).place().original==old(self).place().original, final(self).place().anchored == (r is Ok), final(self).candidate() == old(self).candidate(),
-                final(self).descriptors()==old(self).descriptors(), final(self).listing_cursor()==old(self).listing_cursor(),
+                final(self).descriptors()==old(self).descriptors(),
                 r matches Err(e) ==> final(self).place().spelling == old(self).place().spelling && (e is InvalidDirectoryPath || e is Io),
         }
 
         fn open(&mut self) -> (result: Result<Option<Self::Handle>, Self::Error>) {
-            requires old(self).consistent(), old(self).place().anchored, old(self).candidate() is None, old(self).listing_cursor() is None,
+            requires old(self).consistent(), old(self).place().anchored, old(self).candidate() is None,
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
                 final(self).consistent(), final(self).place().original==old(self).place().original, final(self).place().anchored, final(self).place().spelling==old(self).place().spelling, final(self).locked() is None,
                 final(self).candidate() == match result { Ok(h) => h, Err(_) => None },
-                final(self).listing_cursor()==old(self).listing_cursor(),
                 match final(self).candidate() {
                     None=>final(self).descriptors()==old(self).descriptors(),
                     Some(h)=> !old(self).descriptors().contains_key(h.slot()) &&
@@ -234,7 +230,7 @@ proof_trait! {
 
         fn discard(&mut self, h: Self::Handle,
             #[cfg(verus_keep_ghost)] retry: Ghost<Option<(Self::Actor,Self::Actor,Self::Actor,Option<FileIdentity>)>>) -> (r: ()) {
-            requires old(self).consistent(), old(self).candidate() == Some(h), old(self).listing_cursor() is None,
+            requires old(self).consistent(), old(self).candidate() == Some(h),
                 retry@ matches Some((origin,opened,locked,binding)) ==> {
                     let spelling=old(self).place().spelling;
                     &&& Self::opened(spelling,h,&origin,&opened) && native_commit::retains(&opened,&locked)
@@ -248,68 +244,54 @@ proof_trait! {
                     Self::rebindings(&origin,old(self).place().spelling),
                 final(self).descriptors()==old(self).descriptors().remove(h.slot()),
                 Self::retired(h,&old(self).physical(),&final(self).physical()),
-                final(self).listing_cursor()==old(self).listing_cursor(),
         }
 
         fn metadata(&mut self, h: &Self::Handle) -> (result: Result<Directory, Self::Error>) {
-            requires old(self).consistent(), old(self).candidate() == Some(*h), old(self).listing_cursor() is None,
+            requires old(self).consistent(), old(self).candidate() == Some(*h),
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
                 final(self).consistent(), final(self).place()==old(self).place(),
                 final(self).candidate()==old(self).candidate(), final(self).descriptors()==old(self).descriptors(),
                 Self::sampled(*h,result,&old(self).physical(),&final(self).physical()),
                 result matches Ok(d) ==> d.identity==Self::identity(*h),
-                final(self).listing_cursor()==old(self).listing_cursor(),
                 final(self).locked() == old(self).locked(),
         }
 
         fn lock(&mut self, h: &Self::Handle) -> (result: Result<(), Self::Error>) {
-            requires old(self).consistent(), old(self).candidate()==Some(*h), old(self).locked() is None, old(self).listing_cursor() is None,
+            requires old(self).consistent(), old(self).candidate()==Some(*h), old(self).locked() is None,
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
                 final(self).consistent(), final(self).place()==old(self).place(),
                 final(self).candidate()==old(self).candidate(), final(self).descriptors()==old(self).descriptors(),
                 Self::flocked(*h,result,&old(self).physical(),&final(self).physical()),
-                final(self).listing_cursor()==old(self).listing_cursor(),
                 result is Ok ==> final(self).locked() == Some(*h),
         }
 
         fn path_identity(&mut self) -> (result: Result<Option<FileIdentity>, Self::Error>) {
-            requires old(self).consistent(), old(self).listing_cursor() is None,
+            requires old(self).consistent(),
                 old(self).locked() is Some,
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
                 final(self).consistent(), final(self).place()==old(self).place(),
                 final(self).candidate()==old(self).candidate(), final(self).descriptors()==old(self).descriptors(),
                 final(self).locked()==old(self).locked(),
-                final(self).listing_cursor()==old(self).listing_cursor(),
                 Self::looked_up(old(self).place().spelling,old(self).locked().unwrap(),result,&old(self).physical(),&final(self).physical()),
         }
 
-        fn entries(&mut self, path: Vec<u8>, owner: u32, marker: &[u8],
-            #[cfg(verus_keep_ghost)] h: &Self::Handle,
-            #[cfg(verus_keep_ghost)] checked: Ghost<(Self::Actor,Directory)>) -> (result: Result<Self::Listing, Self::Error>) {
-            requires old(self).consistent(), old(self).locked() == Some(*h), old(self).listing_cursor() is None,
+        fn prepare_locked(&mut self, h: &Self::Handle, owner: u32, marker: &[u8],
+            #[cfg(verus_keep_ghost)] checked: Ghost<(Self::Actor,Directory)>,
+            #[cfg(verus_keep_ghost)] receipt: &mut Ghost<Option<Preparation<Self::Error,Self::Actor>>>,
+        ) -> (result: Result<(),ScratchFailure<Self::Error>>) {
+            requires old(self).consistent(), old(self).locked() == Some(*h),
                 checked@.1.identity==Self::identity(*h) && permitted(&checked@.1,owner), prepare::component(marker@),
                 Self::looked_up(old(self).place().spelling,*h,Ok(Some(checked@.1.identity)),&checked@.0,&old(self).physical()),
-                crate::staged::names_slot(path@, h.slot()),
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
                 final(self).consistent(), final(self).place()==old(self).place(),
                 final(self).candidate()==old(self).candidate(), final(self).descriptors()==old(self).descriptors(),
                 final(self).locked()==old(self).locked(),
-                final(self).listing_cursor()==match result {Ok(list)=>Some(list.cursor()),Err(_)=>None},
-                result matches Ok(list) ==> list.connected() && list.failed() is None &&
-                    list@.context.directory == Self::identity(*h) &&
-                    list@.context.marker_name == marker@ && list@.context.owner == owner && list@.selected is None &&
-                    list@.removals.len() == 0 && Self::listed(&old(self).physical(),*h,list@),
-        }
-
-        fn finish_entries(&mut self, list:Self::Listing) -> (r:()) {
-            requires old(self).consistent(), list.connected(), old(self).listing_cursor()==Some(list.cursor()),
-                old(self).locked() is Some,
-            ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
-                final(self).consistent(), final(self).place()==old(self).place(),
-                final(self).candidate()==old(self).candidate(), final(self).descriptors()==old(self).descriptors(),
-                final(self).listing_cursor() is None,
-                final(self).locked()==old(self).locked(),
-                Self::listed(&final(self).physical(),old(self).locked().unwrap(),list@),
+                match final(receipt)@ {
+                    Some(p) => p.after==final(self).physical() && p.result==result &&
+                        p.listing.context.owner==owner && prepared(p,Self::identity(*h),marker@) &&
+                        Self::listed(&old(self).physical(),*h,p.initial) && Self::listed(&p.after,*h,p.listing),
+                    None => result matches Err(ScratchFailure::Io(_)),
+                },
         }
     }
 }
@@ -462,7 +444,7 @@ verus! {
         &&& receipt.len()>0 ==> (last.binding matches Some((_,Err(e))) ==> result==Err(ScratchFailure::Io(e)))
         &&& after.consistent() && after.place().original==before.place().original
         &&& after.candidate()==match result {Ok(h)=>Some(h),Err(_)=>None}
-        &&& after.listing_cursor() is None && retained::<A>(before.descriptors(),after.descriptors(),after.candidate())
+        &&& retained::<A>(before.descriptors(),after.descriptors(),after.candidate())
         &&& result matches Ok(h) ==> receipt.len()>0 && last.handle==h && after.place().anchored && after.locked()==Some(h)
             && (check matches Ok(d) && last.matches_binding() && permitted(&d,owner)
                 && (prep matches Some(p) && p.after==after.physical() && p.result is Ok && prepared(p,d.identity,marker)))
@@ -479,7 +461,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(receipt)@ == empty::<A>(), old(io).candidate() is None, old(io).listing_cursor() is None,
+    requires old(receipt)@ == empty::<A>(), old(io).candidate() is None,
         !old(io).place().anchored, old(io).fresh(), old(io).consistent(),
     ensures acquired(*old(io),*final(io),owner,marker@,result,final(receipt)@),
 ))]
@@ -497,7 +479,7 @@ pub(super) fn acquire<A: Acquire>(
         invariant scoped::<A>(old(io).physical(),io.physical(),owner,io.place().spelling,receipt@),
             receipt@.len()>0 ==> receipt@.last().retirement is Some && receipt@.last().displaced(),
             io.consistent(), io.place().original==old(io).place().original,
-            io.listing_cursor() is None, io.descriptors()==old(io).descriptors(),
+            io.descriptors()==old(io).descriptors(),
             io.place().anchored, prepare::component(marker@), io.candidate() is None,
         decreases A::rebindings(&io.physical(),io.place().spelling),
     ))]
@@ -554,7 +536,7 @@ pub(super) fn acquire<A: Acquire>(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).consistent(), old(io).place().anchored, old(io).locked() is None,
-        old(io).candidate()==Some(*dir), old(io).listing_cursor() is None,
+        old(io).candidate()==Some(*dir),
         prepare::component(marker@),
         A::opened(old(io).place().spelling,*dir,&origin@,&old(io).physical()),
         native_commit::retains(&origin@,&old(io).physical()),
@@ -575,7 +557,7 @@ pub(super) fn acquire<A: Acquire>(
             && (seen.preparation matches Some(p) ==> seen.verdict(owner) matches Ok(d) &&
                 p.listing.context.owner==owner && prepared(p,d.identity,marker@) &&
                 match r { Ok(_) => p.result is Ok, Err(e) => p.result == Err(e) }),
-        final(io).descriptors()==old(io).descriptors(), final(io).listing_cursor() is None,
+        final(io).descriptors()==old(io).descriptors(),
         r != Err(ScratchFailure::InvalidMarkerName) && r != Err(ScratchFailure::InvalidDirectoryPath),
         r == Err(ScratchFailure::InvalidMarker) || r == Err(ScratchFailure::UnmarkedContents)
             ==> final(observed)@.unwrap().preparation is Some,
@@ -631,26 +613,22 @@ fn prepare_candidate<A: Acquire>(
     if !same_identity(metadata.identity, binding) {
         return Ok(false);
     }
-    let mut entries = io.entries(
-        slot_path(dir.raw_slot()),
+    #[cfg(verus_keep_ghost)]
+    let mut receipt = verus_exec_expr!(Ghost(None));
+    let result = io.prepare_locked(
+        dir,
         owner,
         marker,
         #[cfg(verus_keep_ghost)]
-        dir,
-        #[cfg(verus_keep_ghost)]
         verus_exec_expr!(Ghost((observed@.unwrap().after,metadata))),
-    )?;
-    proof_decl! { let ghost initial = entries@; }
-    let result = prepare::prepare(&mut entries, marker, owner);
-    proof_decl! { let ghost listing = entries@; let ghost before_close = io.physical(); }
-    io.finish_entries(entries);
+        #[cfg(verus_keep_ghost)]
+        &mut receipt,
+    );
     proof! {
-        let after = io.physical();
         let seen = observed@.unwrap();
-        native_commit::retain(&seen.checked(),&before_close,&after);
-        native_commit::retain(&seen.origin,&seen.checked(),&after);
-        native_commit::retain(&old(io).physical(),&seen.checked(),&after);
-        *observed = Ghost(Some(Examined{preparation:Some(Preparation{initial,listing,result,after}),..seen}));
+        native_commit::retain(&seen.origin,&seen.checked(),&io.physical());
+        native_commit::retain(&old(io).physical(),&seen.checked(),&io.physical());
+        *observed = Ghost(Some(Examined{preparation:receipt@,..seen}));
     }
     result?;
     Ok(true)

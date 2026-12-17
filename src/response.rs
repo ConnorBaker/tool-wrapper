@@ -130,8 +130,8 @@ pub trait Syntax {
 
     /// Check whether a replacement for an ordinary word preserves its role.
     ///
-    /// This receives the final spelling, including any group prefix. The
-    /// walker calls it for replacements in argv and in response files.
+    /// The walker calls this once with the final NUL-free spelling, including
+    /// any group prefix, for replacements in argv and in response files.
     ///
     /// # Errors
     ///
@@ -183,11 +183,9 @@ pub fn visit<S: Syntax>(
     args: &[Argument],
     syntax: S,
     limits: Limits,
-    mut visit: impl FnMut(S::Word<'_>) -> ControlFlow<()>,
+    visit: impl FnMut(S::Word<'_>) -> ControlFlow<()>,
 ) -> Result<ControlFlow<()>, Error> {
-    replay::visited(walk(args, syntax, limits, false, move |word, _| {
-        replay::observe_word(crate::invoke::one(&mut visit, word))
-    }))
+    replay::visited(walk(args, syntax, limits, replay::Visit(visit)))
 }
 
 /// Edit effective arguments, staging only the changed files and their ancestors.
@@ -210,22 +208,20 @@ pub fn rewrite<S: Syntax>(
     limits: Limits,
     edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<Edit>,
 ) -> Result<Option<PreparedArgs>, Error> {
-    replay::rewritten(walk(args, syntax, limits, true, edit))
+    replay::rewritten(walk(args, syntax, limits, replay::Rewrite(edit)))
 }
 
 fn walk<S: Syntax>(
     args: &[Argument],
     syntax: S,
     limits: Limits,
-    replay: bool,
-    edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<Edit>,
+    edit: impl replay::Editor<std::fs::File, io::Error, S>,
 ) -> Result<ControlFlow<(), Option<PreparedArgs>>, Error> {
     let depth = limits.depth;
     let walker = Walker {
         syntax,
         limits,
         files: InputFiles::default(),
-        replay,
         edit,
     };
     let frame = Frame {
@@ -243,11 +239,14 @@ fn walk<S: Syntax>(
 pub type Error = Cause<io::Error, io::Error, io::Error, io::Error>;
 type Halt = replay::Failure<Error>;
 
+impl<S: Syntax> replay::WordFamily for S {
+    type Word<'a> = <S as Syntax>::Word<'a>;
+}
+
 struct Walker<S, F> {
     syntax: S,
     limits: Limits,
     files: InputFiles,
-    replay: bool,
     edit: F,
 }
 
@@ -271,7 +270,7 @@ impl Frame<'_> {
 impl<'a, S, F> replay::Traversal<Frame<'a>> for Walker<S, F>
 where
     S: Syntax,
-    F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<Edit>,
+    F: replay::Editor<std::fs::File, io::Error, S>,
 {
     type Error = Halt;
     type File = std::fs::File;
@@ -304,7 +303,7 @@ where
         word: S::Word<'_>,
         prefix: &[u8],
     ) -> Result<Option<Argument>, Halt> {
-        let (offered, decision) = replay::propose(&mut self.edit, word);
+        let (offered, decision) = self.edit.invoke(word);
         replay::apply_edit(
             &mut LinuxDescriptors,
             &mut self.files,
@@ -325,7 +324,7 @@ where
     }
 
     fn replaying(&self, _frame: &Frame<'a>) -> bool {
-        self.replay
+        matches!(self.edit.mode(), replay::Route::Rewrite)
     }
 
     fn next_file(
@@ -397,7 +396,7 @@ where
 impl<'a, S, F> replay::Session<Frame<'a>, Error> for Walker<S, F>
 where
     S: Syntax,
-    F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<Edit>,
+    F: replay::Editor<std::fs::File, io::Error, S>,
 {
     fn into_argv(frame: Frame<'a>) -> Arguments {
         replay::args_owned(frame.args)

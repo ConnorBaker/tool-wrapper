@@ -9,7 +9,7 @@ use crate::native_directory;
 use crate::native_invocation::Running;
 use crate::native_wait::Error as ProcessError;
 use crate::response_diagnostic::{Category, IoDiagnostic, Literal, literal};
-use crate::response_input::response_open::{Namespace, Os};
+use crate::response_open::{Namespace, Os};
 use crate::staged::{self, Duplicate, OpenFile, Storage, StoreError, StoreOperation};
 use pwrite::Kernel as _;
 use vstd::prelude::*;
@@ -24,19 +24,17 @@ pub(super) const LINUX_FCNTL: u32 = 72;
 
 // A successful Rustix allocation transfers the live slot. A refused
 // allocation carries the kernel's errno into the public I/O adapter.
-pub(super) open spec fn opened<F:OpenFile>(r:Result<F,Error>) -> bool {
+pub(super) open spec fn opened<F:OpenFile>(r:Result<F,i32>) -> bool {
     match r {
         Ok(file) => file.slot() <= i32::MAX,
-        Err(Error::Os(errno)) => 1 <= errno <= 4095,
-        Err(_) => false,
+        Err(errno) => 1 <= errno <= 4095,
     }
 }
 
-pub(super) open spec fn slot_word<F:OpenFile>(r:Result<F,Error>) -> i64 {
+pub(super) open spec fn slot_word<F:OpenFile>(r:Result<F,i32>) -> i64 {
     match r {
         Ok(file) => file.slot() as i64,
-        Err(Error::Os(errno)) => (-errno) as i64,
-        Err(_) => arbitrary(),
+        Err(errno) => -(errno as int) as i64,
     }
 }
 
@@ -47,11 +45,10 @@ pub(super) open spec fn descriptor_table<K:Observations + ?Sized>(io:&K) -> Desc
 pub(super) trait Fcntl<F: OpenFile>: Observations {
     type DuplicateFrame;
     spec fn duplicate_frame(&self) -> Self::DuplicateFrame;
-    spec fn duplicated(&self, nr:u32, fd:u32, cmd:u32, min:i32, r:Result<F,Error>) -> bool;
 
-    fn fcntl(&mut self, nr:u32, fd:&F, cmd:u32, min:i32) -> (r:Result<F,Error>)
+    fn fcntl(&mut self, nr:u32, fd:&F, cmd:u32, min:i32) -> (r:Result<F,i32>)
         requires nr == LINUX_FCNTL, cmd == 1030, min == 3,
-        ensures opened(r), old(self).duplicated(nr,fd.slot(),cmd,min,r),
+        ensures opened(r),
             r matches Ok(copy) ==> staged::duplicate_of(fd,&copy)
                 && fd.slot() <= i32::MAX
                 && inheritance::first_vacancy(descriptor_table(old(self)),min as u32,copy.slot())
@@ -75,21 +72,20 @@ pub(super) open spec fn fd_error<N:Namespace>(e:Os<N>) -> bool {
     code matches Some(n) && 1<=n<=4095 && e==N::os_error(n)
 }
 
-pub(super) open spec fn raw<N:Namespace,T>(r:Result<T,Os<N>>)->Result<T,Error> {
+pub(super) open spec fn raw<N:Namespace,T>(r:Result<T,Os<N>>)->Result<T,i32> {
     match r {
         Ok(file) => Ok(file),
-        Err(e) => Err(Error::Os(e.raw_errno()->Some_0)),
+        Err(e) => Err(e.raw_errno()->Some_0),
     }
 }
 
-fn descriptor<N:Namespace,T>(reply:Result<T,Error>) -> (r:Result<T,Os<N>>)
-    requires reply matches Err(error) ==> (error matches Error::Os(e) && 1<=e<=4095),
+fn descriptor<N:Namespace,T>(reply:Result<T,i32>) -> (r:Result<T,Os<N>>)
+    requires reply matches Err(e) ==> 1<=e<=4095,
     ensures raw::<N,_>(r)==reply, r matches Err(e) ==> fd_error::<N>(e),
 {
     match reply {
         Ok(file) => Ok(file),
-        Err(Error::Os(errno)) => Err(N::from_raw_os_error(errno)),
-        _ => { proof { assert(false); } verus_exec_expr! { unreachable!() } },
+        Err(errno) => Err(N::from_raw_os_error(errno)),
     }
 }
 
@@ -151,7 +147,7 @@ pub(super) open spec fn appended<K:Observations>(
 
 pub(super) trait Kernel: Namespace + Sized + Fcntl<Self::File> {
     type File: pwrite::Kernel;
-    fn memfd(&mut self, name:&[u8]) -> (r:Result<Self::File,Error>)
+    fn memfd(&mut self, name:&[u8]) -> (r:Result<Self::File,i32>)
         ensures opened(r),
             r matches Ok(file) ==> file.bytes().len() == 0 && file.offset() == 0 && file.close_on_exec()
                 && file.buffered()
@@ -169,19 +165,14 @@ pub(super) trait Kernel: Namespace + Sized + Fcntl<Self::File> {
 
 pub(super) struct LinuxDescriptors<K>(pub(super) K);
 
-pub(super) open spec fn copied<F: OpenFile,K: Fcntl<F>>(io: &K, file: F, r: Result<F,Error>) -> bool {
-    io.duplicated(LINUX_FCNTL,file.slot(),1030,3,r)
-}
-
 pub(super) open spec fn copy_call(slot:u32) -> Call {
     Call::Duplicate(LINUX_FCNTL,slot as i32,1030,3)
 }
 
-pub(super) open spec fn copy_reply<F:OpenFile>(reply:Result<F,Error>) -> native_commit::Reply {
+pub(super) open spec fn copy_reply<F:OpenFile>(reply:Result<F,i32>) -> native_commit::Reply {
     match reply {
         Ok(file) => native_commit::Reply::Opened(file.slot() as i32),
-        Err(Error::Os(errno)) => native_commit::Reply::Error(errno),
-        _ => arbitrary(),
+        Err(errno) => native_commit::Reply::Error(errno),
     }
 }
 
@@ -197,9 +188,9 @@ pub(super) open spec fn copy_slots<K:Observations,F:OpenFile,E>(
     }
 }
 
-pub(super) fn above_stdio<F: OpenFile,K: Fcntl<F>>(io: &mut K, file:&F) -> (r: Result<F,Error>)
-    ensures copied(old(io),*file,r), r matches Ok(copy) ==> staged::duplicate_of(file,&copy),
-        r matches Err(error) ==> (error matches Error::Os(e) && 1 <= e <= 4095),
+pub(super) fn above_stdio<F: OpenFile,K: Fcntl<F>>(io: &mut K, file:&F) -> (r: Result<F,i32>)
+    ensures r matches Ok(copy) ==> staged::duplicate_of(file,&copy),
+        r matches Err(e) ==> 1 <= e <= 4095,
         final(io).duplicate_frame() == old(io).duplicate_frame(),
         native_commit::retains(old(io),final(io)),
         final(io).history() == old(io).history().push((
@@ -348,10 +339,6 @@ impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
     open spec fn descriptor_actor(&self) -> Self::Native { self.0 }
     type File = K::File;
     type Error = Os<K>;
-
-    closed spec fn duplicates(&self, file:Self::File, r:Result<Self::File,Os<K>>) -> bool {
-        copied(&self.0,file,raw::<K,_>(r))
-    }
 
     open spec fn table(&self) -> DescriptorTable { descriptor_table(&self.0) }
     open spec fn duplicate_scope(&self, after: &Self, file:&Self::File, result:Result<Self::File,Os<K>>) -> bool {

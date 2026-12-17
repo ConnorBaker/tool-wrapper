@@ -1,7 +1,7 @@
 //! Returning Linux opens establish the live owner used by filesystem operations.
 
 use rustix::{
-    fs::{MemfdFlags, Mode, OFlags},
+    fs::{AtFlags, CWD, MemfdFlags, Mode, OFlags, unlinkat},
     io::{self as rx, retry_on_intr},
 };
 use std::{
@@ -12,6 +12,9 @@ use std::{
     path::Path,
 };
 
+#[cfg(any(feature = "publish", verus_keep_ghost))]
+use rustix::fs::{RenameFlags, renameat, renameat_with};
+
 #[cfg(not(verus_keep_ghost))]
 use super::direct;
 
@@ -20,9 +23,9 @@ use crate::{
     direct,
     native_commit::{
         Abi, Call, Reply, allocated, borrowed, directory, finished, memfd_call, open_call,
-        released, sync_call,
+        released, rename_call, sync_call, unit_reply,
     },
-    native_direct_output::{close_call, direct_open},
+    native_direct_output::{close_call, direct_open, unlink_call},
     native_directory::{Slot, Slots, has_slot},
     native_fcntl::Target,
     std_path::spelling,
@@ -34,14 +37,32 @@ use {
     vstd::prelude::*,
 };
 
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
-const OUTPUT: OFlags = OFlags::RDWR.union(OFlags::NOFOLLOW).union(OFlags::NOCTTY);
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
-const PARENT: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY);
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
-const INPUT: OFlags = OFlags::RDONLY.union(OFlags::NOCTTY);
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
-const BASE: OFlags = OFlags::NONBLOCK.union(OFlags::CLOEXEC);
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures bits(OUTPUT) == if cfg!(target_arch = "aarch64") {0o100402u32} else {0o400402u32},))]
+const OUTPUT: OFlags = {
+    proof! {
+        assert(((2u32 | 0o100000u32) | 0o400u32) == 0o100402u32) by (bit_vector);
+        assert(((2u32 | 0o400000u32) | 0o400u32) == 0o400402u32) by (bit_vector);
+    }
+    OFlags::RDWR.union(OFlags::NOFOLLOW).union(OFlags::NOCTTY)
+};
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures bits(PARENT) == if cfg!(target_arch = "aarch64") {0o40000u32} else {0o200000u32},))]
+const PARENT: OFlags = {
+    proof! {
+        assert((0u32 | 0o40000u32) == 0o40000u32) by (bit_vector);
+        assert((0u32 | 0o200000u32) == 0o200000u32) by (bit_vector);
+    }
+    OFlags::RDONLY.union(OFlags::DIRECTORY)
+};
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures bits(INPUT) == 0o400u32,))]
+const INPUT: OFlags = {
+    proof! { assert((0u32 | 0o400u32) == 0o400u32) by (bit_vector); }
+    OFlags::RDONLY.union(OFlags::NOCTTY)
+};
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures bits(BASE) == 0o2004000u32,))]
+const BASE: OFlags = {
+    proof! { assert((0o4000u32 | 0o2000000u32) == 0o2004000u32) by (bit_vector); }
+    OFlags::NONBLOCK.union(OFlags::CLOEXEC)
+};
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const EINTR: i32 = 4;
@@ -119,6 +140,27 @@ verus! {
 
     #[verus::trusted]
     pub uninterp spec fn bits(flags:OFlags) -> u32;
+
+    #[verus::trusted]
+    mod flag_values {
+        use super::*;
+
+        pub assume_specification[OFlags::RDONLY] -> (r:OFlags) ensures bits(r) == 0;
+        pub assume_specification[OFlags::RDWR] -> (r:OFlags) ensures bits(r) == 2;
+        pub assume_specification[OFlags::APPEND] -> (r:OFlags)
+            ensures bits(r) == crate::native_artifact::APPEND;
+        pub assume_specification[OFlags::contains](flags:&OFlags,other:OFlags) -> (present:bool)
+            ensures present == (bits(*flags) & bits(other) == bits(other));
+        pub assume_specification[OFlags::NOCTTY] -> (r:OFlags) ensures bits(r) == 0o400;
+        pub assume_specification[OFlags::NONBLOCK] -> (r:OFlags) ensures bits(r) == 0o4000;
+        pub assume_specification[OFlags::CLOEXEC] -> (r:OFlags) ensures bits(r) == 0o2000000;
+        pub assume_specification[OFlags::NOFOLLOW] -> (r:OFlags)
+            ensures bits(r) == if cfg!(target_arch = "aarch64") {0o100000u32} else {0o400000u32};
+        pub assume_specification[OFlags::DIRECTORY] -> (r:OFlags)
+            ensures bits(r) == if cfg!(target_arch = "aarch64") {0o40000u32} else {0o200000u32};
+        pub assume_specification[OFlags::union](left:OFlags,right:OFlags) -> (r:OFlags)
+            ensures bits(r) == bits(left) | bits(right);
+    }
 
     #[verus::trusted]
     pub assume_specification[<File as From<OwnedFd>>::from](fd: OwnedFd) -> (r:File)
@@ -218,31 +260,133 @@ verus! {
     pub(super) open spec fn convert<T>(result:io::Result<T>) -> Result<T,i32> {
         match result { Ok(file) => Ok(file), Err(error) => Err(io_errno(&error).unwrap()) }
     }
+
+    #[verus::trusted]
+    type RelativeName = (i32, Seq<u8>, bool);
+
+    #[verus::trusted]
+    type EntryChange = Option<(Seq<u8>, Option<RelativeName>)>;
+
+    #[verus::trusted]
+    pub(super) open spec fn entry_change(source:Seq<u8>,dest:Option<RelativeName>) -> EntryChange {
+        if source.contains(0u8) || (dest matches Some((_,name,_)) && name.contains(0u8)) {
+            None
+        } else {
+            Some((source,dest))
+        }
+    }
+
+    pub(super) open spec fn entry_call(abi:Abi,change:EntryChange) -> Option<Call> {
+        match change {
+            Some((path,None)) => Some(unlink_call(abi,-100i32,path,0)),
+            Some((path,Some((fd,name,exclusive)))) => Some(rename_call(abi,-100i32,path,fd,name,
+                if exclusive { Some(1u32) } else { None })),
+            None => None,
+        }
+    }
+
+    pub(super) open spec fn changed_entry(abi:Abi,source:Seq<u8>,dest:Option<RelativeName>,
+        before:Seq<(Call,Reply)>,after:Seq<(Call,Reply)>,result:Result<(),i32>) -> bool {
+        match entry_call(abi,entry_change(source,dest)) {
+            None => after == before && result == Err(22),
+            Some(call) => after == before.push((call,unit_reply(result))),
+        }
+    }
+
+    proof fn record_entry(tracked state:&mut State,receipt:EntryChange,answer:rx::Result<()>)
+        requires well_formed(*old(state)),
+        ensures stable_slots(*old(state),*final(state)),
+            match entry_call(abi(),receipt) {
+                None => *final(state) == *old(state),
+                Some(call) => final(state).0 == old(state).0.push((call,match answer {
+                    Ok(()) => Reply::Done, Err(error) => Reply::Error(errno(error)),
+                })),
+            },
+    {
+        if let Some(request) = entry_call(abi(),receipt) {
+            let reply = match answer { Ok(()) => Reply::Done, Err(error) => Reply::Error(errno(error)) };
+            let slots = state.1.last();
+            record(state,request,0,reply,slots);
+        }
+    }
 }
 
-#[inline]
-#[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures bits(r) == if cfg!(target_arch = "aarch64") {0o100402u32} else {0o400402u32},))]
-fn output_flags() -> OFlags {
-    OUTPUT
+// Each Rustix call returns EINVAL without a syscall when its path conversion fails.
+// The receipt distinguishes that case from a kernel error and identifies the request.
+macro_rules! entry_primitive {
+    ($(#[$cfg:meta])* fn $name:ident($path:ident $(, $arg:ident: $ty:ty)*) => $destination:expr, $call:expr) => {
+        $(#[$cfg])*
+        #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+        #[cfg_attr(verus_keep_ghost, verus::trusted)]
+        #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+            with -> receipt: Ghost<EntryChange>
+            ensures receipt@ == entry_change($path@,$destination),
+                if receipt@ is None { r matches Err(e) && errno(e) == 22 } else { true },
+        ))]
+        #[inline]
+        fn $name($path: &[u8], $($arg: $ty),*) -> rx::Result<()> {
+            proof_decl! { let ghost receipt = entry_change($path@,$destination); }
+            proof_with! { |= Ghost(receipt) }
+            $call
+        }
+    };
 }
 
-#[inline]
-#[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures bits(r) == 0o400u32,))]
-fn input_flags() -> OFlags {
-    INPUT
-}
+entry_primitive!(
+    #[cfg(any(feature = "publish", verus_keep_ghost))]
+    fn replace_entry(path, parent: &File, name: &[u8]) => Some((slot(parent), name.view(), false)),
+    renameat(CWD, path, parent, name)
+);
+entry_primitive!(
+    #[cfg(any(feature = "publish", verus_keep_ghost))]
+    fn claim_entry(path, parent: &File, name: &[u8]) => Some((slot(parent), name.view(), true)),
+    renameat_with(CWD, path, parent, name, RenameFlags::NOREPLACE)
+);
+entry_primitive!(fn remove_entry(path) => None, unlinkat(CWD, path, AtFlags::empty()));
 
-#[inline]
-#[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures bits(r) == if cfg!(target_arch = "aarch64") {0o40000u32} else {0o200000u32},))]
 #[cfg(any(feature = "publish", verus_keep_ghost))]
-fn parent_flags() -> OFlags {
-    PARENT
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires well_formed(old(state)@),
+    ensures r matches Err(e) ==> io_errno(&e) is Some,
+        stable_slots(old(state)@,final(state)@),
+        changed_entry(abi(),path@,Some((slot(parent),name@,exclusive)),old(state)@.0,final(state)@.0,convert(r)),
+))]
+#[inline]
+pub(crate) fn rename_file(
+    path: &[u8],
+    parent: &File,
+    name: &[u8],
+    exclusive: bool,
+    #[cfg(verus_keep_ghost)] state: &mut Tracked<State>,
+) -> io::Result<()> {
+    proof_decl! { let ghost mut receipt:EntryChange = None; }
+    let answer = if exclusive {
+        proof_with! { => Ghost(receipt) }
+        claim_entry(path, parent, name)
+    } else {
+        proof_with! { => Ghost(receipt) }
+        replace_entry(path, parent, name)
+    };
+    proof! { record_entry(state.borrow_mut(),receipt,answer); }
+    answer.map_err(io::Error::from)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires well_formed(old(state)@),
+    ensures r matches Err(e) ==> io_errno(&e) is Some,
+        stable_slots(old(state)@,final(state)@),
+        changed_entry(abi(),path@,None,old(state)@.0,final(state)@.0,convert(r)),
+))]
+#[inline]
+pub(crate) fn unlink_file(
+    path: &[u8],
+    #[cfg(verus_keep_ghost)] state: &mut Tracked<State>,
+) -> io::Result<()> {
+    proof_decl! { let ghost mut receipt:EntryChange = None; }
+    proof_with! { => Ghost(receipt) }
+    let answer = remove_entry(path);
+    proof! { record_entry(state.borrow_mut(),receipt,answer); }
+    answer.map_err(io::Error::from)
 }
 
 // Rustix retries identical native opens; its receipt records the absorbed
@@ -251,22 +395,19 @@ fn parent_flags() -> OFlags {
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    with live: Ghost<Slots> -> receipt: Ghost<(nat, Option<Slot>)>
+    requires bits(flags) & 0o2000000u32 != 0,
     ensures match r {
-        Ok(fd) => final(receipt)@.1 matches Some(entry) && !spelling(path).contains(0u8)
+        Ok(fd) => receipt@.1 matches Some(entry) && !spelling(path).contains(0u8)
             && slot(&fd) >= 0 && !live@.contains_key(slot(&fd) as u32)
             && entry.descriptor.description == description(&fd) && entry.descriptor.close_on_exec
             && forall|i:u32| #[trigger] live@.contains_key(i) ==> live@[i].descriptor.description != description(&fd),
-        Err(error) => final(receipt)@.1 is None && errno(error) != 4
-            && (spelling(path).contains(0u8) ==> final(receipt)@.0 == 0 && errno(error) == 22),
+        Err(error) => receipt@.1 is None && errno(error) != 4
+            && (spelling(path).contains(0u8) ==> receipt@.0 == 0 && errno(error) == 22),
     },
 ))]
-fn returning_open(
-    path: &Path,
-    flags: OFlags,
-    #[cfg(verus_keep_ghost)] live: Ghost<Slots>,
-    #[cfg(verus_keep_ghost)] receipt: &mut Ghost<(nat, Option<Slot>)>,
-) -> rx::Result<OwnedFd> {
-    let flags = flags | BASE;
+fn returning_open(path: &Path, flags: OFlags) -> rx::Result<OwnedFd> {
+    proof_with! { |= Ghost((0nat, None)) }
     retry_on_intr(|| rustix::fs::open(path, flags, Mode::empty()))
 }
 
@@ -281,33 +422,31 @@ fn open_owned(
     flags: OFlags,
     #[cfg(verus_keep_ghost)] state: &mut Tracked<State>,
 ) -> rx::Result<OwnedFd> {
-    #[cfg(verus_keep_ghost)]
-    let mut receipt = verus_exec_expr!(Ghost((0, None)));
-    #[cfg(verus_keep_ghost)]
-    let before = verus_exec_expr!(Ghost(state@.1.last()));
-    let result = returning_open(
-        path,
-        flags,
-        #[cfg(verus_keep_ghost)]
-        before,
-        #[cfg(verus_keep_ghost)]
-        &mut receipt,
-    );
+    proof_decl! { let ghost before = state@.1.last(); }
+    let request_flags = flags.union(BASE);
+    proof! {
+        let from = bits(flags);
+        let requested = bits(request_flags);
+        assert((requested & 0o2000000u32) != 0) by (bit_vector)
+            requires requested == from | 0o2004000u32;
+    }
+    proof_with! { Ghost(before) => Ghost(receipt) }
+    let result = returning_open(path, request_flags);
     proof! {
         if !spelling(path).contains(0u8) {
-            let request = open_call(abi(),spelling(path),bits(flags)|0o2004000u32,0);
+            let request = open_call(abi(),spelling(path),bits(request_flags),0);
             let answer = match &result { Ok(fd) => Reply::Opened(slot(fd)), Err(e) => Reply::Error(errno(*e)) };
-            let next = match (&result,receipt@.1) {
-                (Ok(fd),Some(entry)) => before@.insert(slot(fd) as u32,entry),
-                _ => before@,
+            let next = match (&result,receipt.1) {
+                (Ok(fd),Some(entry)) => before.insert(slot(fd) as u32,entry),
+                _ => before,
             };
             let word = bits(flags);
             assert(((word | 0o2004000u32 | 0o400000u32) & 0o2000000u32) != 0) by (bit_vector);
             assert(((word | 0o2004000u32 | 0o100000u32) & 0o2000000u32) != 0) by (bit_vector);
-            assert(allocated(before@,next,request,answer));
+            assert(allocated(before,next,request,answer));
             let start = state@.0.len();
-            record(state.borrow_mut(),request,receipt@.0,answer,next);
-            assert(state@.0.len() == start + receipt@.0 + 1);
+            record(state.borrow_mut(),request,receipt.0,answer,next);
+            assert(state@.0.len() == start + receipt.0 + 1);
         }
     }
     result
@@ -325,10 +464,10 @@ pub(crate) fn open_file(
     #[cfg(verus_keep_ghost)] state: &mut Tracked<State>,
 ) -> io::Result<File> {
     let flags = match mode {
-        OpenMode::Input => input_flags(),
-        OpenMode::Generated => output_flags(),
+        OpenMode::Input => INPUT,
+        OpenMode::Generated => OUTPUT,
         #[cfg(any(feature = "publish", verus_keep_ghost))]
-        OpenMode::Directory => parent_flags(),
+        OpenMode::Directory => PARENT,
     };
     proof! {
         assert((0o400u32|0o2004000u32)==0o2004400u32) by (bit_vector);
@@ -351,20 +490,18 @@ pub(crate) fn open_file(
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    with before: Ghost<Slots> -> receipt: Ghost<Option<Slot>>
     ensures match r {
-        Ok(fd) => final(receipt)@ matches Some(entry)
+        Ok(fd) => receipt@ matches Some(entry)
             && slot(&fd) >= 0 && !before@.contains_key(slot(&fd) as u32)
             && entry.descriptor.description == description(&fd) && entry.descriptor.close_on_exec
             && entry.directory is None
             && forall|i:u32| #[trigger] before@.contains_key(i) ==> before@[i].descriptor.description != description(&fd),
-        Err(error) => final(receipt)@ is None && 1 <= errno(error) <= 4095,
+        Err(error) => receipt@ is None && 1 <= errno(error) <= 4095,
     },
 ))]
-fn returning_memfd(
-    name: &CStr,
-    #[cfg(verus_keep_ghost)] before: Ghost<Slots>,
-    #[cfg(verus_keep_ghost)] receipt: &mut Ghost<Option<Slot>>,
-) -> rx::Result<OwnedFd> {
+fn returning_memfd(name: &CStr) -> rx::Result<OwnedFd> {
+    proof_with! { |= Ghost(None) }
     rustix::fs::memfd_create(name, MemfdFlags::CLOEXEC)
 }
 
@@ -384,22 +521,14 @@ pub(crate) fn memfd_file(
     name: &CStr,
     #[cfg(verus_keep_ghost)] state: &mut Tracked<State>,
 ) -> io::Result<File> {
-    #[cfg(verus_keep_ghost)]
-    let before = verus_exec_expr!(Ghost(state@.1.last()));
-    #[cfg(verus_keep_ghost)]
-    let mut receipt = verus_exec_expr!(Ghost(None));
-    let result = returning_memfd(
-        name,
-        #[cfg(verus_keep_ghost)]
-        before,
-        #[cfg(verus_keep_ghost)]
-        &mut receipt,
-    );
+    proof_decl! { let ghost before = state@.1.last(); }
+    proof_with! { Ghost(before) => Ghost(receipt) }
+    let result = returning_memfd(name);
     proof! {
         let reply = match &result { Ok(fd) => Reply::Opened(slot(fd)), Err(error) => Reply::Error(errno(*error)) };
-        let next = match (&result,receipt@) {
-            (Ok(fd),Some(entry)) => before@.insert(slot(fd) as u32,entry),
-            _ => before@,
+        let next = match (&result,receipt) {
+            (Ok(fd),Some(entry)) => before.insert(slot(fd) as u32,entry),
+            _ => before,
         };
         assert((1u32 & 1u32) == 1u32) by (bit_vector);
         record(state.borrow_mut(),memfd_call(abi(),label(name)),0,reply,next);
@@ -413,13 +542,12 @@ pub(crate) fn memfd_file(
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    with -> attempts: Ghost<nat>
     ensures r matches Err(error) ==> io_errno(&error) matches Some(code) && code != 4,
 ))]
 #[cfg(any(feature = "publish", verus_keep_ghost))]
-fn returning_sync(
-    file: &File,
-    #[cfg(verus_keep_ghost)] attempts: &mut Ghost<nat>,
-) -> io::Result<()> {
+fn returning_sync(file: &File) -> io::Result<()> {
+    proof_with! { |= Ghost(0nat) }
     file.sync_all()
 }
 
@@ -436,18 +564,13 @@ pub(crate) fn sync_file(
     file: &File,
     #[cfg(verus_keep_ghost)] state: &mut Tracked<State>,
 ) -> io::Result<()> {
-    #[cfg(verus_keep_ghost)]
-    let mut attempts = verus_exec_expr!(Ghost(0));
-    let reply = returning_sync(
-        file,
-        #[cfg(verus_keep_ghost)]
-        &mut attempts,
-    );
+    proof_with! { => Ghost(attempts) }
+    let reply = returning_sync(file);
     proof! {
         let end = state@.1.last();
         let start = state@.0.len();
-        record(state.borrow_mut(),sync_call(abi(),slot(file)),attempts@,crate::native_commit::unit_reply(convert(reply)),end);
-        assert(state@.0.len() == start + attempts@ + 1);
+        record(state.borrow_mut(),sync_call(abi(),slot(file)),attempts,crate::native_commit::unit_reply(convert(reply)),end);
+        assert(state@.0.len() == start + attempts + 1);
     }
     reply
 }
@@ -456,15 +579,13 @@ pub(crate) fn sync_file(
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures occupied@ <==> final(error)@ != Some(9),
-        final(error)@ matches Some(code) ==> 1 <= code <= 4095,
+    with occupied: Ghost<bool> -> error: Ghost<Option<i32>>
+    ensures occupied@ <==> error@ != Some(9),
+        error@ matches Some(code) ==> 1 <= code <= 4095,
 ))]
-fn drop_file(
-    file: File,
-    #[cfg(verus_keep_ghost)] occupied: Ghost<bool>,
-    #[cfg(verus_keep_ghost)] error: &mut Ghost<Option<i32>>,
-) {
-    drop(file);
+fn drop_file(file: File) {
+    proof_with! { |= Ghost(None) }
+    drop(file)
 }
 
 #[inline]
@@ -476,20 +597,13 @@ fn drop_file(
         final(state)@.0.last().1 matches Reply::Error(code) ==> 1 <= code <= 4095,
 ))]
 pub(crate) fn retire_file(file: File, #[cfg(verus_keep_ghost)] state: &mut Tracked<State>) {
-    #[cfg(verus_keep_ghost)]
-    let fd = verus_exec_expr!(Ghost(slot(&file)));
-    #[cfg(verus_keep_ghost)]
-    let occupied = verus_exec_expr!(Ghost(has_slot(state@.1.last(),fd@)));
-    #[cfg(verus_keep_ghost)]
-    let mut error = verus_exec_expr!(Ghost(None));
-    drop_file(
-        file,
-        #[cfg(verus_keep_ghost)]
-        occupied,
-        #[cfg(verus_keep_ghost)]
-        &mut error,
-    );
-    proof! { record_close(state.borrow_mut(),fd@,error@); }
+    proof_decl! {
+        let ghost fd = slot(&file);
+        let ghost error: Option<i32>;
+    }
+    proof_with! { Ghost(has_slot(state@.1.last(),fd)) => Ghost(error) }
+    drop_file(file);
+    proof! { record_close(state.borrow_mut(),fd,error); }
 }
 
 // The linked libc reports the physical close errno. Musl absorbs EINTR.
@@ -497,19 +611,16 @@ pub(crate) fn retire_file(file: File, #[cfg(verus_keep_ghost)] state: &mut Track
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures occupied@ <==> final(observed)@ != Some(9),
-        match final(observed)@ {
+    with occupied: Ghost<bool>, musl: Ghost<bool> -> observed: Ghost<Option<i32>>
+    ensures occupied@ <==> observed@ != Some(9),
+        match observed@ {
             None => r == Ok(()),
             Some(4) if musl@ => r == Ok(()),
             Some(code) => r matches Err(error) && io_errno(&error) == Some(code),
         },
 ))]
-fn close_descriptor(
-    fd: i32,
-    #[cfg(verus_keep_ghost)] occupied: Ghost<bool>,
-    #[cfg(verus_keep_ghost)] musl: Ghost<bool>,
-    #[cfg(verus_keep_ghost)] observed: &mut Ghost<Option<i32>>,
-) -> io::Result<()> {
+fn close_descriptor(fd: i32) -> io::Result<()> {
+    proof_with! { |= Ghost(None) }
     // SAFETY: The caller consumed the unique File and transferred its descriptor.
     if unsafe { libc::close(fd) } < 0 {
         Err(io::Error::last_os_error())
@@ -537,22 +648,9 @@ pub(crate) fn close_output(
     #[cfg(verus_keep_ghost)] state: &mut Tracked<State>,
 ) -> direct::Close<io::Error> {
     let fd = file.into_raw_fd();
-    #[cfg(verus_keep_ghost)]
-    let occupied = verus_exec_expr!(Ghost(has_slot(state@.1.last(),fd)));
-    #[cfg(verus_keep_ghost)]
-    let musl = verus_exec_expr!(Ghost(target@ is Musl));
-    #[cfg(verus_keep_ghost)]
-    let mut observed = verus_exec_expr!(Ghost(None));
-    let reply = close_descriptor(
-        fd,
-        #[cfg(verus_keep_ghost)]
-        occupied,
-        #[cfg(verus_keep_ghost)]
-        musl,
-        #[cfg(verus_keep_ghost)]
-        &mut observed,
-    );
-    proof! { record_close(state.borrow_mut(),fd,observed@); }
+    proof_with! { Ghost(has_slot(state@.1.last(),fd)), Ghost(target@ is Musl) => Ghost(observed) }
+    let reply = close_descriptor(fd);
+    proof! { record_close(state.borrow_mut(),fd,observed); }
     match reply {
         Ok(()) => direct::Close::Released,
         Err(error) if error.raw_os_error() == Some(EINTR) => direct::Close::Interrupted,

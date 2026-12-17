@@ -32,10 +32,9 @@ use crate::{
         },
     },
     signals::{self, SignalIo},
-    staged::{OpenFile, Owners},
+    staged::OpenFile,
     supervision::Admission,
 };
-use std::sync::Arc;
 use vstd::atomic::{PAtomicU8, PermissionU8};
 use vstd::prelude::*;
 
@@ -178,72 +177,70 @@ verus! {
         );
         finish_retired(after, original, release, name, target, signals, exit, report, scratch, complete)
     }
-    type SupervisedTool = Tool<Owners<Arc<Vec<Lease>>>>;
-    pub(crate) open spec fn tool_captures(tool:&SupervisedTool) -> Seq<Seq<Lease>> {
-        if tool.inputs.0.len()==0 { Seq::empty() } else { seq![files::batch_owners(tool.inputs.0@)] }
+    pub(crate) open spec fn tool_captures(owners:Seq<Lease>) -> Seq<Seq<Lease>> {
+        if owners.len()==0 { Seq::empty() } else { seq![owners] }
     }
     pub(crate) open spec fn tool_image(
-        tool:&SupervisedTool, args:Seq<Seq<u8>>, capture:u8, identity:int, command:&NativeCommand,
+        tool:&Tool, owners:Seq<Lease>, args:Seq<Seq<u8>>, capture:u8, identity:int, command:&NativeCommand,
     ) -> bool {
         let image = materialization::expected(tool.vendor_bytes(),tool.argv0_bytes(),args);
         &&& command.line.readable() && command.line.program()==image.program
         &&& command.line.argv()==seq![image.argv0]+image.arguments
         &&& command.saw_nul==(image.error is Some)
         &&& command.line.rejects() == command.saw_nul
-        &&& command.identity@==identity && command.captures()==tool_captures(tool)
+        &&& command.identity@==identity && command.captures()==tool_captures(owners)
         &&& crate::supervised_command::environment(&command.env,None)
-        &&& command.pgroup is None && command.cwd is None
+        &&& command.pgroup() is None && command.cwd is None
         &&& command.credentials.uid is None && command.credentials.gid is None
         &&& command.stdin is None && command.stdout is None && command.stderr is None
         &&& exists|state:caller::CallerState| #[trigger] caller::decodes(capture,state)
             && command.tool_caller(if caller::restore_needed(state) {Some(state)} else {None})
     }
     pub(crate) open spec fn submitted(
-        tool:&SupervisedTool,capture:u8,identity:int,admission:Admission,origin:ForkOrigin,lease:Option<Lease>,
+        tool:&Tool,owners:Seq<Lease>,args:Seq<Seq<u8>>,capture:u8,identity:int,admission:Admission,origin:ForkOrigin,lease:Option<Lease>,
     ) -> bool {
         let hooks = origin.1.1;
         let prefix = if lease is Some { hooks.drop_last().drop_last() } else { hooks.drop_last() };
         &&& origin.0 == (admission.handle,admission.pid)
         &&& origin.1.0 == (identity,Some(admission.group.configured()))
-        &&& origin.1.2 == (tool.vendor_bytes(),seq![tool.argv0_bytes()] + tool.args@.map_values(|w:Vec<u8>|w@))
+        &&& origin.1.2 == (tool.vendor_bytes(),seq![tool.argv0_bytes()] + args)
         &&& origin.4 is None && origin.1.3.cwd is None
         &&& origin.1.3.credentials.uid is None && origin.1.3.credentials.gid is None
-        &&& files::captured_bindings(tool_captures(tool),origin.2)
+        &&& files::captured_bindings(tool_captures(owners),origin.2)
         &&& hooks.len() > 0 && hooks.last() is Supervisor && native_parent::no_callers(hooks)
         &&& exists|state:caller::CallerState| #[trigger] caller::decodes(capture,state) && {
             let first = if caller::restore_needed(state) {seq![Capture::Restore(state)]} else {Seq::empty()};
-            let inputs = if tool.inputs.0.len() == 0 {Seq::empty()} else {seq![Capture::Lease(files::batch_owners(tool.inputs.0@))]};
+            let inputs = if owners.len() == 0 {Seq::empty()} else {seq![Capture::Lease(owners)]};
             prefix == first + inputs
         }
         &&& lease matches Some(file) ==> captured_lease(hooks,1) matches Some(extra) && {
             &&& extra.len() == 1 && crate::staged::duplicate_of(&file,&extra[0])
             &&& files::marked(extra[0],origin.2,true)
-            &&& !files::captured(files::batch_owners(tool.inputs.0@),extra[0].slot())
+            &&& !files::captured(owners,extra[0].slot())
         }
     }
 
     // The launch receipt is shared by the public report and completion paths.
     // A borrowed lease appends one fresh owner after the original Tool hooks.
     pub(crate) proof fn submit_tool<K:native_parent::ForkTimeline,S>(
-        tool:&SupervisedTool,capture:u8,identity:int,cmd:&NativeCommand,before:&K,lease:Option<Lease>,
+        tool:&Tool,owners:Seq<Lease>,words:Seq<Seq<u8>>,capture:u8,identity:int,cmd:&NativeCommand,before:&K,lease:Option<Lease>,
         release:&ParentRelease<S,K>,admission:Admission,
     )
-        requires tool_image(tool,tool.args@.map_values(|w:Vec<u8>|w@),capture,identity,cmd),
+        requires tool_image(tool,owners,words,capture,identity,cmd),
             native_parent::launched(before,cmd,lease,release,admission),
         ensures crate::native_stdio_guard::last_origin(&release.retiring) matches Some(origin)
-            && submitted(tool,capture,identity,admission,origin,lease),
+            && submitted(tool,owners,words,capture,identity,admission,origin,lease),
     {
         crate::supervised_command::accepted_input(cmd.saw_nul,&cmd.env);
         let origin = crate::native_stdio_guard::last_origin(&release.retiring)->Some_0;
         crate::supervised_command::inherited_only(&cmd.env,origin.4);
-        let words = tool.args@.map_values(|w:Vec<u8>| w@);
         assert(materialization::expected(tool.vendor_bytes(),tool.argv0_bytes(),words).arguments =~= words);
         let state = choose|s:caller::CallerState| #[trigger] caller::decodes(capture,s)
             && cmd.tool_caller(if caller::restore_needed(s) {Some(s)} else {None});
         assert(cmd.captures().map_values(|files:Seq<Lease>| Capture::Lease(files)) =~=
-            if tool.inputs.0.len() == 0 {Seq::empty()} else {seq![Capture::Lease(files::batch_owners(tool.inputs.0@))]});
+            if owners.len() == 0 {Seq::empty()} else {seq![Capture::Lease(owners)]});
         if lease is Some {
-            let all = files::batch_owners(tool.inputs.0@);
+            let all = owners;
             let actual = release.command.captures();
             let extra = actual.last();
             assert(origin.1.1.drop_last().last() == origin.1.1[origin.1.1.len()-2]);
@@ -252,7 +249,7 @@ verus! {
                 (#[trigger] all[j]).slot() != extra[0].slot() by {
                 assert(cmd.captures()[0][j] == all[j]);
             }
-            if tool.inputs.0.len() > 0 { assert(actual[0] == cmd.captures()[0]); }
+            if owners.len() > 0 { assert(actual[0] == cmd.captures()[0]); }
         }
         let hooks = origin.1.1;
         assert forall|i:int| 0 <= i < hooks.len() implies !(#[trigger] hooks[i] is Caller) by {
@@ -262,34 +259,34 @@ verus! {
             }
         }
     }
-    impl Tool<Owners<Arc<Vec<Lease>>>> {
+    impl Tool {
         pub(crate) fn build_for_supervise(&self,word:&PAtomicU8,permission:&mut Tracked<PermissionU8>,
             args:&[Vec<u8>],identity:Ghost<int>,
         ) -> (command:NativeCommand)
             requires word.id() == old(permission)@.id(),
             ensures word.id() == final(permission)@.id(),
-                tool_image(self,args@.map_values(|w:Vec<u8>| w@),old(permission)@.value(),identity@,&command),
+                tool_image(self,Seq::empty(),args@.map_values(|w:Vec<u8>| w@),old(permission)@.value(),identity@,&command),
         {
             let image:Physical<Lease> = self.command(word,permission,args);
-            self.finish_command(identity,Ghost(old(permission)@.value()),args,image)
+            self.finish_command(identity,Ghost(old(permission)@.value()),Ghost(Seq::empty()),args,image)
         }
 
         // Both the in-place and the supervised paths consume the same Unix command.
-        pub(crate) fn finish_command(&self, identity:Ghost<int>, capture:Ghost<u8>, args:&[Vec<u8>],
+        pub(crate) fn finish_command(&self, identity:Ghost<int>, capture:Ghost<u8>, owners:Ghost<Seq<Lease>>, args:&[Vec<u8>],
             image:Physical<Lease>) -> (command:NativeCommand)
             requires exists|s:caller::CallerState| #[trigger] caller::decodes(capture@,s)
-                && image.matches(self.vendor_bytes(),self.argv0_bytes(),s,self.inputs,args@.map_values(|w:Vec<u8>| w@)),
-            ensures tool_image(self,args@.map_values(|w:Vec<u8>| w@),capture@,identity@,&command),
+                && image.matches(self.vendor_bytes(),self.argv0_bytes(),s,owners@,args@.map_values(|w:Vec<u8>| w@)),
+            ensures tool_image(self,owners@,args@.map_values(|w:Vec<u8>| w@),capture@,identity@,&command),
                 crate::supervised_command::admissible_native(&command),
                 command.line.restores(image.caller_snapshot()),
         {
             let ghost words = args@.map_values(|w:Vec<u8>| w@);
             let ghost state = choose|state:caller::CallerState| #[trigger] caller::decodes(capture@,state)
-                && image.matches(self.vendor_bytes(),self.argv0_bytes(),state,self.inputs,words);
+                && image.matches(self.vendor_bytes(),self.argv0_bytes(),state,owners@,words);
             let rejected = materialization::contains_nul(self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),args);
             let command = image.into_native(identity,rejected);
             proof {
-                assert(tool_image(self,words,capture@,identity@,&command));
+                assert(tool_image(self,owners@,words,capture@,identity@,&command));
                 crate::supervised_command::tool_admissible(&command,self.vendor_bytes(),self.argv0_bytes(),words,state);
             }
             command
@@ -305,16 +302,16 @@ verus! {
             requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
                 crate::native_task::matches_target::<K>(target,MUSL), old(exit)@ is None,
                 word.id() == old(permission)@.id(),
-                files::captured_bindings(tool_captures(self),pipes.table()),
+
             ensures word.id() == final(permission)@.id(),
-                tool_image(self,self.args@.map_values(|w:Vec<u8>| w@),old(permission)@.value(),identity@,&r.1@),
+                tool_image(self,Seq::empty(),self.args@.map_values(|w:Vec<u8>| w@),old(permission)@.value(),identity@,&r.1@),
                 exists|name:&[u8]| name@ == self.name_bytes()
                     && #[trigger] settled(&pipes,old(signals),r.1@,None,name,EmptyCompletion,final(signals),final(exit)@,r.0),
                 !(r.0.2@.1.stage is LeaseFailed),
                 r.0.2@.1.stage is Spawned ==> native_parent::original_image(&r.0.2@.1.retiring,r.1@.image()),
                 r.0.2@.1.stage matches Stage::Spawned(admission,_,_) ==>
                     crate::native_stdio_guard::last_origin(&r.0.2@.1.retiring) matches Some(origin)
-                    && submitted(self,old(permission)@.value(),identity@,admission,origin,None),
+                    && submitted(self,Seq::empty(),self.args@.map_values(|w:Vec<u8>|w@),old(permission)@.value(),identity@,admission,origin,None),
                 r.0.1@ == r.0.2@.2.command_retired,
                 match r.0.2@.0.result() {
                     Err(error) => r.0.0 == Err(error),
@@ -334,7 +331,8 @@ verus! {
                 assert(settled(&pipes,old(signals),result.1@,None,name,EmptyCompletion,signals,exit@,result.0));
                 let (report,release,cut) = result.0.2@;
                 if let Stage::Spawned(admission,_,_) = release.stage {
-                    submit_tool(self,old(permission)@.value(),identity@,&result.1@,&pipes,None,&release,admission);
+                    submit_tool(self,Seq::empty(),self.args@.map_values(|w:Vec<u8>| w@),
+                        old(permission)@.value(),identity@,&result.1@,&pipes,None,&release,admission);
                 }
                 no_scratch_cut(cut.scratch);
                 assert(physical::ordered(cut.command_retired,None,result.0.1@,cut.state,Some(cut.scratch)));

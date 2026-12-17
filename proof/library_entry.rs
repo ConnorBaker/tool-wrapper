@@ -26,9 +26,7 @@ pub enum Error<E> {
     InvalidName,
 }
 
-// The public entry creates an empty collection; later prepared calls retain
-// their actual shared file owners on this same Tool representation.
-use crate::public_exec::CommandTool as Tool;
+use crate::tool::Tool;
 
 use crate::path_coordinates::name_bytes;
 

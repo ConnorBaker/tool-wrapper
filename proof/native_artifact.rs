@@ -14,7 +14,8 @@ use vstd::prelude::*;
 verus! {
 
 pub(crate) const F_GETFL: u32 = 3;
-pub(crate) const APPEND: u32 = 0o2000;
+#[verus::trusted]
+pub const APPEND: u32 = 0o2000;
 pub(crate) const KIND: u32 = 0o170000;
 pub(crate) const REGULAR: u32 = 0o100000;
 
@@ -33,6 +34,7 @@ pub(crate) enum Error {
     InvalidSize,
     EmptyDestination,
     StagingPath { source: crate::native_mkdir::Error, path: Ghost<Seq<u8>> },
+    Cleanup(Ghost<std::io::Error>),
     StagingNamesExhausted { parent: Ghost<Seq<u8>> },
     Other(u64),
 }

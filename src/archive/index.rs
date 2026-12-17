@@ -18,7 +18,7 @@ pub(super) type Name<'a> = &'a [u8];
 #[cfg(verus_keep_ghost)]
 pub(super) use crate::metadata_cache::Slice as Name;
 #[cfg(verus_keep_ghost)]
-use crate::{metadata_cache::Placement, slice::VecViews};
+use crate::bytes::borrowed::allocation;
 
 // In the proof the vector distinguishes owners with equal header bytes.
 #[cfg(not(verus_keep_ghost))]
@@ -27,7 +27,7 @@ pub(super) type Headers = [Indexed];
 pub(super) type Headers = Vec<Indexed>;
 
 verus! {
-    pub(super) trait NameStorage: VecViews {
+    pub(super) trait NameStorage {
         spec fn header(headers:&Headers, i:int) -> *const u8;
     }
 
@@ -360,44 +360,26 @@ verus! {
 }
 
 verus! {
-    pub(super) open spec fn table_origin<P:NameStorage>(table:&Table,offset:int) -> Origin {
-        (P::allocation(&table.bytes), offset)
+    pub(super) open spec fn table_origin(table:&Table,offset:int) -> Origin {
+        (allocation(&table.bytes), offset)
     }
 
     pub(super) open spec fn origin<P:NameStorage>(headers:&Headers,i:int,table:&Table) -> Origin {
         match headers@[i].path {
-            Some(NameMode::Table(end) | NameMode::Nested(end)) => table_origin::<P>(table,table_offset(headers@[i],end)),
+            Some(NameMode::Table(end) | NameMode::Nested(end)) => table_origin(table,table_offset(headers@[i],end)),
             _ => (P::header(headers,i),0),
         }
     }
 }
 
-// A checked range borrows from the same allocation at its start offset.
-macro_rules! loan {
-    ($bytes:expr,$range:expr) => {{
-        #[cfg(not(verus_keep_ghost))]
-        {
-            &$bytes[$range]
-        }
-        #[cfg(verus_keep_ghost)]
-        {
-            <S::Placement as crate::slice::MemoryViews<'_>>::subslice($bytes, $range)
-        }
-    }};
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r matches Some(name) ==> borrowed(name,table_origin::<S::Placement>(table,at as int)),
+    ensures r matches Some(name) ==> borrowed(name,table_origin(table,at as int)),
         table_entry(table.bytes@,at) == match r {Some(name) => Some(name@),None => None},
         r matches Some(name) ==> name@.len() > 0 && !name@.contains(0) &&
             forall|image:Seq<u8>| #[trigger] located(image,table.start as int,table.bytes@) ==>
                 located(image,table.start + at,name@),
 ))]
-fn table_path<'a, #[cfg(verus_keep_ghost)] S: TableIo>(
-    table: &'a Table,
-    at: u64,
-    #[cfg(verus_keep_ghost)] _source: Ghost<&S>,
-) -> Option<Name<'a>> {
+fn table_path(table: &Table, at: u64) -> Option<Name<'_>> {
     let start = usize::try_from(at).ok()?;
     if start >= table.bytes.len()
         || (start != 0
@@ -411,11 +393,11 @@ fn table_path<'a, #[cfg(verus_keep_ghost)] S: TableIo>(
         return None;
     }
     // Borrow directly from the retained table at the validated coordinate.
-    #[cfg(verus_keep_ghost)]
-    let bytes = S::Placement::shared_vec(&table.bytes);
+    let name = crate::bytes::borrowed::Slice::from_vec_range(
+        &table.bytes, start..start + (end - 1),
+    );
     #[cfg(not(verus_keep_ghost))]
-    let bytes = table.bytes.as_slice();
-    let name = loan!(bytes, start..start + (end - 1));
+    let name = name.bytes();
     proof! { assert(name@ =~= suffix@.take(end-1)); }
     if spelling(name).contains(&0) {
         return None;
@@ -544,12 +526,7 @@ pub(super) fn path<'a, O: Members<'a>, #[cfg(verus_keep_ghost)] S: TableIo>(
         broadcast use vstd::seq::lemma_seq_subrange_composition;
         assert(digits@ =~= table_digits(*entry,end as u8));
     }
-    let name = table_path(
-        table,
-        crate::decimal::parse(digits)?,
-        #[cfg(verus_keep_ghost)]
-        source,
-    )?;
+    let name = table_path(table, crate::decimal::parse(digits)?)?;
     match candidate {
         Some(value) if !crate::bytes::equal(spelling(name), spelling(value)) => None,
         _ => Some(name),

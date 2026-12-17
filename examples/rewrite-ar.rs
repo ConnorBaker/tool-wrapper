@@ -19,6 +19,6 @@ fn main() -> ExitCode {
             })
         })
         .map_err(tool_wrapper::response::Error::into_io_error)?;
-        Ok(tool.with_prepared_args(rewritten).forward())
+        Ok(tool.exec(tool.command_prepared(rewritten)))
     })
 }

@@ -222,9 +222,11 @@ description, any preparation through that descriptor, and its retirement
 if acquisition continues or fails. A refused mode or owner ends the checks
 at that observation. Accept an unmarked directory only if empty. Inspect the
 marker entry itself. It must be a regular empty file with the same owner and
-one link. A valid marker allows clearing old entries. Progress requires
-eventual lock acquisition and a stable binding. Failure may leave partial
-cleanup or a new marker.
+one link. A valid marker allows clearing old entries in enumeration order.
+Read each selected entry's type before removing it. A type error leaves that
+entry untouched. A removal error returns the original cause and can leave a
+pruned subtree. Progress requires eventual lock acquisition and stable
+bindings. A metadata failure after creation can leave the new marker.
 
 Release may remove the tree only after acquiring an independent lock and
 matching the reopened directory to the anchored entry. A descendant can keep
@@ -312,13 +314,14 @@ caller-supplied formatter can act during the attempt.
 [Diagnostic effects](io-model.md#reporting-and-completion)
 
 Tool keeps the vendor path, installed path and argument zero distinct.
-Prepared arguments replace the words and add their owners. A
-command uses the selected program, argument zero and supplied words in
-order. `forward` calls the same command builder with the stored words.
-Successful exec replaces the image
-at the same PID. A returning exec failure retains completed hook effects,
-guards the diagnostic by ignoring `SIGPIPE` and returns 127. A failed guard
-suppresses that diagnostic.
+`command_prepared` takes the replacement words and owners for that command,
+or uses the Tool's current words if the replacement is absent. The built command
+keeps its files for repeated spawn attempts. Each new prepared command supplies
+its own owners. Every command uses the selected program, argument zero and
+argument bytes in order. `forward` supplies the Tool's current words.
+Successful exec replaces the image at the same PID. A returning exec failure
+retains completed hook effects, guards the diagnostic by ignoring `SIGPIPE`
+and returns 127. A failed guard suppresses that diagnostic.
 
 The [static shim](../src/bin/tool-wrapper.rs) captures argv before one
 `/proc/self/exe` lookup. The absolute target supplies the parent and
@@ -344,11 +347,14 @@ and transfer. This keeps a spawn error channel usable until exec. Restore an
 observed ignored `SIGPIPE` after the slot checks.
 
 [Staged inputs](../src/files/inheritance.rs) must retain their open
-descriptions across exec. A failed overlay attempts to restore close-on-exec
-on all captures of an armed hook. A borrowed scratch lease adds a separate
-command-owned duplicate above stderr. Command retirement releases its copy.
-A child can retain another. These laws assume later hooks preserve the
-required bindings.
+descriptions across exec. On returning overlay failure, the armed hook
+attempts to restore close-on-exec for every staged owner, then the command
+closes the staged slots in order. Those closes precede later capture
+destructors, the SIGPIPE guard and any diagnostic. When launch rejects the
+command before its hook runs, it closes the slots directly. A borrowed
+scratch lease adds a separate command-owned duplicate above stderr. A child
+or another owner can retain an alias after command retirement. These laws
+assume later hooks preserve the required bindings.
 
 ### Deriving native signal state
 

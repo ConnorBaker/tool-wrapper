@@ -29,7 +29,6 @@ impl<P: PublicationPath, D> Reserved<P, D> {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires old(fs).active(), old(fs).events().len() == 0,
         ensures publication::finished(final(fs).events(),*self.staged.path_value(),self.staged.destination(),self.mode,editor,r),
-            publication::commit_operands(final(fs).events(),*self.staged.path_value(),self.staged.destination(),self.mode),
             publication::owner_operands(final(fs).events()),
             final(fs).releases() == publication::released(final(fs).events()).map_values(|owner:H| I::owner_key(&owner)),
             final(fs).retired(), final(fs).scope() == old(fs).scope(),

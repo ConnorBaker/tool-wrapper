@@ -410,13 +410,15 @@ impl<'b> Code<'_, 'b> {
                         return page + u64::from((load >> 10) & 0xfff) == cell;
                     }
                     let word = self.a64(def);
-                    // Only cross loads without writeback to the page register.
-                    let preserves_base = word & 31 != base
-                        && match word & 0xffc00000 {
-                            0xf9400000 => true,                      // ldr xN, [xM, #off]
-                            0xa9400000 => (word >> 10) & 31 != base, // ldp xN, xO, [xM, #off]
-                            _ => false,
-                        };
+                    let stack_store = word & 0xffc003e0 == 0xf90003e0 // str xN, [sp, #off]
+                        || word & 0xffe00fe0 == 0xf80003a0; // stur xN, [x29, #off]
+                    let preserves_base = stack_store
+                        || word & 31 != base
+                            && match word & 0xffc00000 {
+                                0xf9400000 => true,                      // ldr xN, [xM, #off]
+                                0xa9400000 => (word >> 10) & 31 != base, // ldp xN, xO, [xM, #off]
+                                _ => false,
+                            };
                     if !preserves_base {
                         break;
                     }
@@ -904,7 +906,7 @@ impl<'b> Code<'_, 'b> {
         );
         assert_eq!(self.a64(call + 4), argument);
         let drop_tool = self.role(SymbolKind::Text, |name| {
-            name.contains("drop_glueINtNtNt") && name.contains("_12tool_wrapper7process4tool4Tool")
+            name.contains("drop_glueNtNtNt") && name.contains("_12tool_wrapper7process4tool4Tool")
         });
         self.a64_branch(call + 8, 0x94000000, drop_tool.address());
         let status = call + 12;

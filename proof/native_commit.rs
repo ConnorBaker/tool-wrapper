@@ -21,18 +21,14 @@ pub(super) mod arm {
         pub const O_LARGEFILE:u32 = 131072;
         pub const O_CLOEXEC:u32 = 524288;
         pub const AT_SYMLINK_NOFOLLOW:u32 = 256;
-        pub const RENAME_NOREPLACE:u32 = 1;
         pub const S_IFMT:u32 = 61440;
         pub const S_IFREG:u32 = 32768;
         pub const __NR_FCNTL:u32 = 25;
-        pub const __NR_UNLINKAT:u32 = 35;
-        pub const __NR_RENAMEAT:u32 = 38;
         pub const __NR_OPENAT:u32 = 56;
         pub const __NR_CLOSE:u32 = 57;
         pub const __NR_NEWFSTATAT:u32 = 79;
         pub const __NR_FSTAT:u32 = 80;
         pub const __NR_FSYNC:u32 = 82;
-        pub const __NR_RENAMEAT2:u32 = 276;
     }
 }
 pub(super) mod x86 {
@@ -47,18 +43,14 @@ pub(super) mod x86 {
         pub const O_LARGEFILE:u32 = 32768;
         pub const O_CLOEXEC:u32 = 524288;
         pub const AT_SYMLINK_NOFOLLOW:u32 = 256;
-        pub const RENAME_NOREPLACE:u32 = 1;
         pub const S_IFMT:u32 = 61440;
         pub const S_IFREG:u32 = 32768;
         pub const __NR_FCNTL:u32 = 72;
-        pub const __NR_UNLINKAT:u32 = 263;
-        pub const __NR_RENAMEAT:u32 = 264;
         pub const __NR_OPENAT:u32 = 257;
         pub const __NR_CLOSE:u32 = 3;
         pub const __NR_NEWFSTATAT:u32 = 262;
         pub const __NR_FSTAT:u32 = 5;
         pub const __NR_FSYNC:u32 = 74;
-        pub const __NR_RENAMEAT2:u32 = 316;
         pub const __NR_OPEN:u32 = 2;
     }
 }
@@ -94,6 +86,7 @@ pub(super) enum Call {
     // A completed caller invocation. Done acknowledges the checkpoint.
     BuilderReturned(Seq<u8>, bool),
     UnusedBuilderDropped,
+    StageCleanup(Seq<u8>),
     CallerDropped(int, bool),
     GrammarReturned(nat,crate::observations::Reply),
     ImageReturned(nat, nat, Option<Seq<u8>>),
@@ -132,13 +125,6 @@ pub(super) fn errno(raw: i64) -> (r: i32)
     no_unwind
 {
     (-raw) as i32
-}
-
-pub(super) fn rustix_unit(raw: i64) -> (r: Result<(),i32>)
-    requires -4095 <= raw <= 0,
-    ensures unit_reply(r) == unit_word(raw),
-{
-    if raw < 0 { Err(errno(raw)) } else { Ok(()) }
 }
 
 pub(super) fn musl_return(raw: i64) -> (r: (i32,i32))
@@ -280,16 +266,6 @@ pub(super) proof fn frame_slots<I:Observations>(before:&I, during:&I, after:&I)
     }
 }
 
-pub(super) trait Linux: Observations + Sized {
-    fn rename(&mut self, opcode: u32, start: i32, path: &[u8], parent: i32, name: &[u8], flags: Option<u32>)
-        -> (r: i64)
-        ensures -4095 <= r <= 0,
-            final(self).history() == old(self).history().push(
-                (Call::Rename(opcode,start,path@,parent,name@,flags),unit_word(r))),
-            unchanged_slots(old(self),final(self));
-
-}
-
 pub(super) open spec fn retry_attempt<I:Observations>(before:&I, after:&I, call:Call, reply:Reply) -> bool {
     &&& after.history() == before.history().push((call,reply))
     &&& reply == Reply::Error(4) ==> after.interruptions_left(call) < before.interruptions_left(call)
@@ -377,23 +353,6 @@ pub(super) fn architecture(target:Target) -> (r:Abi)
     ensures r == target.abi(),
 {
     match target { Target::Gnu(abi) | Target::Musl(abi) => abi }
-}
-
-pub(super) fn rename<I:Linux>(io:&mut I, abi:Abi, from:&[u8], parent:&File, name:&[u8], exclusive:bool)
-    -> (r:Result<(),i32>)
-    requires !from@.contains(0u8), !name@.contains(0u8),
-    ensures final(io).history() == old(io).history().push(
-        (rename_call(abi,-100i32,from@,parent.descriptor,name@,if exclusive {Some(1)} else {None}),unit_reply(r))),
-        unchanged_slots(old(io),final(io)),
-{
-    let (opcode,flags) = match (abi,exclusive) {
-        (Abi::Arm,false) => (arm::__NR_RENAMEAT,None),
-        (Abi::Arm,true) => (arm::__NR_RENAMEAT2,Some(arm::RENAME_NOREPLACE)),
-        (Abi::X86,false) => (x86::__NR_RENAMEAT,None),
-        (Abi::X86,true) => (x86::__NR_RENAMEAT2,Some(x86::RENAME_NOREPLACE)),
-    };
-    rustix_unit(io.rename(opcode,-100,from,parent.descriptor,name,flags))
-
 }
 
 }

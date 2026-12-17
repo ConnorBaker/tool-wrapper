@@ -10,7 +10,7 @@ use object::LittleEndian;
 use object::elf::{FileHeader64, ProgramHeader64, SectionHeader64};
 use object::read::ReadRef;
 use object::read::elf::{FileHeader, SectionHeader};
-use std::cell::{Cell, OnceCell};
+use std::cell::Cell;
 use std::io;
 use std::ops::Range;
 
@@ -22,7 +22,7 @@ mod kani_proofs;
 // section header table and the section-name table. Returning a slice
 // already stored in a cell lets object borrow it through later reads.
 pub(super) struct Cache {
-    blocks: [OnceCell<(u64, Vec<u8>)>; metadata_cache::SLOTS],
+    blocks: metadata_cache::CacheSlots,
     read_error: Cell<Option<io::Error>>,
 }
 
@@ -35,7 +35,7 @@ struct Metadata<'a, 'file> {
 impl Cache {
     pub(super) const fn new() -> Self {
         Self {
-            blocks: [const { OnceCell::new() }; metadata_cache::SLOTS],
+            blocks: metadata_cache::CacheSlots::vacant(),
             read_error: Cell::new(None),
         }
     }

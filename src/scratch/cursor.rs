@@ -1,7 +1,7 @@
 //! Native directory listing operations used by scratch preparation.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{DirEntry, Metadata, ReadDir};
+use std::fs::{self, DirEntry, Metadata, ReadDir};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use super::prepare::MarkerFile;
 
 #[cfg(verus_keep_ghost)]
-use super::prepare::component;
+use super::prepare::{Listing, Node, Removal, allowed, component, confined, removed};
 #[cfg(verus_keep_ghost)]
 use crate::{
     std_os_str::{os_bytes, os_owned_bytes},
@@ -101,6 +101,22 @@ verus! {
         pub assume_specification[ DirEntry::path ](entry: &DirEntry) -> (r: PathBuf)
             ensures path_bytes(&r) == prefix(entry_origin(entry)) + entry_name(entry),
         ;
+
+        #[verifier::external_type_specification]
+        #[verifier::external_body]
+        pub struct ExFileType(std::fs::FileType);
+
+        pub uninterp spec fn directory_entry(entry: &DirEntry) -> bool;
+        pub uninterp spec fn directory_type(kind: &std::fs::FileType) -> bool;
+        pub uninterp spec fn type_observed(entry: &DirEntry, reply: io::Result<std::fs::FileType>) -> bool;
+
+        pub assume_specification[DirEntry::file_type](entry: &DirEntry)
+            -> (r: io::Result<std::fs::FileType>)
+            ensures type_observed(entry,r), r matches Ok(kind) ==> directory_type(&kind) == directory_entry(entry);
+
+        pub assume_specification[std::fs::FileType::is_dir](kind: &std::fs::FileType) -> (r: bool)
+            ensures r == directory_type(kind);
+
     }
 }
 
@@ -135,12 +151,110 @@ pub(super) fn next(cursor: &mut ReadDir) -> io::Result<Option<(DirEntry, Vec<u8>
     }
 }
 
+verus! {
+    #[verus::trusted]
+    pub(super) type Child = (Seq<u8>, Seq<u8>, bool);
+    #[verus::trusted]
+    pub(super) type Subtree = Set<Seq<Seq<u8>>>;
+
+    #[verus::trusted]
+    pub(super) open spec fn addressed(path:&PathBuf, child:Child) -> bool {
+        component(child.1) && path_bytes(path) == prefix(child.0) + child.1
+    }
+}
+
+// Stable local bindings confine std's effect to this child.
 #[inline]
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-    path_bytes(&r) == prefix(entry_origin(entry)) + entry_name(entry),
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires addressed(&path, child@), child@.2,
+    ensures final(left)@ matches Some(tree) ==> r is Err && tree.subset_of(before@),
 ))]
-pub(super) fn entry_path(entry: &DirEntry) -> PathBuf {
-    entry.path()
+fn remove_tree(
+    path: PathBuf,
+    #[cfg(verus_keep_ghost)] child: Ghost<Child>,
+    #[cfg(verus_keep_ghost)] before: Ghost<Subtree>,
+    #[cfg(verus_keep_ghost)] left: &mut Ghost<Option<Subtree>>,
+) -> io::Result<()> {
+    fs::remove_dir_all(path)
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires addressed(&path, child@), !child@.2,
+    ensures final(left)@ matches Some(tree) ==> r is Err && tree == before@,
+))]
+fn unlink(
+    path: PathBuf,
+    #[cfg(verus_keep_ghost)] child: Ghost<Child>,
+    #[cfg(verus_keep_ghost)] before: Ghost<Subtree>,
+    #[cfg(verus_keep_ghost)] left: &mut Ghost<Option<Subtree>>,
+) -> io::Result<()> {
+    fs::remove_file(path)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires entry_origin(&entry) == root@,
+        component(entry_name(&entry)),
+        allowed(old(state)@, old(state)@.context.directory, entry_name(&entry), directory_entry(&entry)),
+    ensures type_observed(&entry, final(kind)@), match final(kind)@ {
+        Err(error) => r == Err(error) && final(state)@ == old(state)@,
+        Ok(_) => removed(old(state)@,final(state)@,old(state)@.context.directory,entry_name(&entry),directory_entry(&entry),r),
+    },
+))]
+pub(super) fn clear(
+    entry: DirEntry,
+    #[cfg(verus_keep_ghost)] root: Ghost<Seq<u8>>,
+    #[cfg(verus_keep_ghost)] state: &mut Ghost<Listing<io::Error>>,
+    #[cfg(verus_keep_ghost)] kind: &mut Ghost<io::Result<fs::FileType>>,
+) -> io::Result<()> {
+    let observed = entry.file_type();
+    proof! { *kind = Ghost(observed); }
+    let recursive = observed?.is_dir();
+    let path = entry.path();
+    #[cfg(verus_keep_ghost)]
+    let child = verus_exec_expr!(Ghost((root@,entry_name(&entry),directory_entry(&entry))));
+    #[cfg(verus_keep_ghost)]
+    let before = verus_exec_expr!(Ghost(state@.contents[child@.1].descendants));
+    #[cfg(verus_keep_ghost)]
+    let mut left = verus_exec_expr!(Ghost(None));
+    let reply = if recursive {
+        remove_tree(
+            path,
+            #[cfg(verus_keep_ghost)]
+            child,
+            #[cfg(verus_keep_ghost)]
+            before,
+            #[cfg(verus_keep_ghost)]
+            &mut left,
+        )
+    } else {
+        unlink(
+            path,
+            #[cfg(verus_keep_ghost)]
+            child,
+            #[cfg(verus_keep_ghost)]
+            before,
+            #[cfg(verus_keep_ghost)]
+            &mut left,
+        )
+    };
+    proof! {
+        let view = state@;
+        let name = child@.1;
+        let event = Removal { parent: view.context.directory, name, recursive, result: reply };
+        let contents = match left@ {
+            Some(descendants) => view.contents.insert(name, Node { directory: recursive, descendants }),
+            None => view.contents.remove(name),
+        };
+        assert(contents.insert(name,view.contents[name]) =~= view.contents);
+        assert(confined(recursive,reply,view.contents[name],contents.get(name)));
+        *state = Ghost(Listing { contents, selected: None, removals: view.removals.push(event), ..view });
+    }
+    reply
 }
 
 verus! {

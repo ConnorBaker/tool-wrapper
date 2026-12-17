@@ -30,7 +30,7 @@ pub use invocation::{Invocation, caller_state, save_invocation, wrapper_main};
 
 use crate::artifact::Artifact;
 use crate::diagnostic;
-use crate::files::{InputBatches, InputFiles};
+use crate::files::InputFiles;
 use crate::scratch::ScratchDirectory;
 use exec::{LinuxExec, launch_failed};
 use linux::LinuxExit;
@@ -92,8 +92,8 @@ impl<E: std::fmt::Display> std::fmt::Display for ChildCleanup<E> {
     }
 }
 
-/// The installed wrapper, vendor executable, caller arguments, and staged inputs.
-pub type Tool = tool::Tool<InputBatches>;
+/// The installed wrapper, vendor executable, and caller arguments.
+pub use tool::Tool;
 
 impl Tool {
     /// Private options supplied before the installed path by a shared launcher.
@@ -103,8 +103,7 @@ impl Tool {
         &self.launcher_options
     }
 
-    /// Prepare a command with inherited standard I/O and the staged files
-    /// required by the arguments. Descriptors closed at wrapper startup are
+    /// Prepare a command with inherited standard I/O. Descriptors closed at wrapper startup are
     /// absent after ordinary exec, even if the command redirects them.
     pub fn command(&self, args: &[Argument]) -> Command {
         self.command_from(command_words::borrowed(args))
@@ -113,6 +112,23 @@ impl Tool {
     /// Configure a command from borrowed argument bytes. This accepts
     /// composed iterators without copying the arguments into a temporary list.
     pub fn command_from<'a>(&self, args: impl IntoIterator<Item = &'a [u8]>) -> Command {
+        self.command_with_inputs(args, InputFiles::default())
+    }
+
+    /// Prepare one command from replacement arguments and transfer their files to it.
+    /// Without a replacement, use the current arguments.
+    #[must_use]
+    pub fn command_prepared(&self, prepared: Option<PreparedArgs>) -> Command {
+        self.prepared_command(prepared, |args, owners| {
+            self.command_with_inputs(command_words::borrowed(args), owners)
+        })
+    }
+
+    fn command_with_inputs<'a>(
+        &self,
+        args: impl IntoIterator<Item = &'a [u8]>,
+        inputs: InputFiles,
+    ) -> Command {
         let state = caller_state();
         let (command, (), ()) = command_words::command(
             self.vendor().as_os_str().as_bytes(),
@@ -123,7 +139,7 @@ impl Tool {
                 (command, ())
             },
             |mut command| {
-                crate::files::inheritance::attach(&mut command, &self.inputs.0);
+                crate::files::inheritance::attach(&mut command, inputs.0);
                 (command, ())
             },
         );
@@ -153,8 +169,8 @@ impl Tool {
     /// Replace the wrapper with the configured command.
     ///
     /// On failure, drops this command and returns 127. If its staged-input
-    /// hook ran, dropping it attempts to restore close-on-exec on each
-    /// descriptor it captured. Pre-exec hooks may have already changed the
+    /// hook ran, dropping it attempts to restore close-on-exec before closing
+    /// its staged files. Pre-exec hooks may have already changed the
     /// wrapper's standard-descriptor flags and signal dispositions. Return the
     /// status from the adapter so the wrapper exits with it.
     #[must_use = "return the failed-exec status from the adapter"]

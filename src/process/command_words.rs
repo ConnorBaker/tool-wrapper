@@ -228,7 +228,7 @@ fn borrowed_word(word: &[u8]) -> &OsStr {
         words.produces().all(|p| p),
         final(hooks)@ matches Some((bare, restored, inherited)) && {
             &&& words_of(&bare, vendor@, argv0@, Seq::empty())
-            &&& unix::callbacks(&bare).len() == 0
+            &&& unix::callbacks(&bare).len() == 0 && unix::process_group(&bare) is None
             &&& unix::callbacks(&r.0) == unix::callbacks(&inherited)
             &&& unix::process_group(&r.0) == unix::process_group(&inherited)
             &&& restore.ensures((bare,), (restored, r.1))

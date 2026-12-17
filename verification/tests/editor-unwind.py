@@ -556,24 +556,22 @@ def staged_rewrite(mir, abort):
 
 
 def response_retirement(mir, abort):
-    # A borrowed capture drops the actual callback in the outer function,
-    # after discard. Both routes transfer the callback to the walker.
-    visit = Body(mir, r"^response::visit\(")
-    assignment, call = visit.blocks["bb0"][1]
-    owner = re.fullmatch(r"(_\d+) = \{closure@.*\} \{ visit: move _4 \};", assignment)
-    assert owner and "= response::walk::<" in call and f", move {owner[1]}) ->" in call, visit.name
-
-    rewrite = Body(mir, r"^rewrite\(")
-    call, = rewrite.blocks["bb0"][1]
-    assert "= response::walk::<" in call and re.search(r", (?:move|copy) _4\) ->", call), rewrite.name
+    # Both entry points move their adapter and its original callback to
+    # the walker. Walker retirement then drops that adapter exactly once.
+    for name, adapter in (("response::visit", "Visit"), ("rewrite", "Rewrite")):
+        entry = Body(mir, rf"^{name}\(")
+        assignment, call = entry.blocks["bb0"][1]
+        owner = re.fullmatch(rf"(_\d+) = {adapter}::<.*>\((?:move|copy) _4\);", assignment)
+        assert owner and f"= response::walk::<S, {adapter}<" in call, entry.name
+        assert f", move {owner[1]}) ->" in call, call
 
     # Follow the actual normal edges of the partial move and discard.
     take = Body(mir, r"^response::<impl .*>::into_files\(_1: Walker<S, F>\)")
     take.returning(
         r"_0 = move \(_1\.2: staged::Owners<.*>\); drop\(\(_1\.0: S\)\)",
-        r"drop\(\(_1\.4: F\)\)",
+        r"drop\(\(_1\.3: F\)\)",
     )
-    take.check_unwind_edge(take.blocks["bb0"][1][-1], {}, abort, ("(_1.4: F)",))
+    take.check_unwind_edge(take.blocks["bb0"][1][-1], {}, abort, ("(_1.3: F)",))
     discard = Body(mir, r"^response::<impl .*>::discard\(_1: Walker<S, F>\)")
     detach = r"<Walker<S, F> as Session<.*>>::into_files\((?:copy|move) _1\)"
     _, preparation, detached = discard.site(detach, rf"^(_\d+) = {detach} ->")

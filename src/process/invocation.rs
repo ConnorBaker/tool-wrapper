@@ -343,20 +343,35 @@ mod tests {
     }
 
     #[test]
-    fn replacing_arguments_keeps_each_prepared_input_alive() -> io::Result<()> {
-        let mut tool = Tool::named(Path::new("/bin/shim"), None, None, Vec::new(), Vec::new())
-            .ok_or_else(invalid_name)?;
-        let mut paths = Vec::new();
-        for contents in [b"first".as_slice(), b"second"] {
-            let mut inputs = InputFiles::default();
-            let word = inputs.stage(c"prepared", contents).map_err(|e| e.source)?;
-            paths.push(PathBuf::from(OsStr::from_bytes(&word)));
-            tool = tool.with_prepared_args(Some(PreparedArgs::new(vec![word.clone()], inputs)));
-            tool = tool.with_prepared_args(None);
-            assert_eq!(tool.args, [word]);
-        }
-        assert_eq!(fs::read(&paths[0])?, b"first");
-        assert_eq!(fs::read(&paths[1])?, b"second");
+    fn replacement_words_belong_only_to_the_prepared_command() -> io::Result<()> {
+        let tool = Tool::named(
+            Path::new("/bin/shim"),
+            None,
+            None,
+            Vec::new(),
+            vec![b"original".to_vec()],
+        )
+        .ok_or_else(invalid_name)?;
+        let mut inputs = InputFiles::default();
+        let word = inputs.stage(c"prepared", b"first").map_err(|e| e.source)?;
+        let path = Path::new(OsStr::from_bytes(&word));
+        let original = tool.command_prepared(None);
+        let prepared = tool.command_prepared(Some(PreparedArgs::new(vec![word.clone()], inputs)));
+        assert!(
+            original
+                .get_args()
+                .map(OsStrExt::as_bytes)
+                .eq([b"original"])
+        );
+        assert!(
+            prepared
+                .get_args()
+                .map(OsStrExt::as_bytes)
+                .eq([word.as_slice()])
+        );
+        assert_eq!(fs::read(path)?, b"first");
+        drop(prepared);
+        assert!(!path.exists());
         Ok(())
     }
 

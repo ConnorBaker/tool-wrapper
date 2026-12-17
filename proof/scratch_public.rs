@@ -31,7 +31,7 @@ verus! {
     impl<H> ScratchDirectory<H> {
         pub(super) fn acquire_with_marker<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<acquire::Receipt<A>>,
             observed:&mut Ghost<Option<Record<H,A::Error>>>,marker:&[u8])->(r:Result<Self,ScratchAcquireError<A::Error>>)
-            requires old(receipt)@ == acquire::empty::<A>(), old(location).candidate() is None, old(location).listing_cursor() is None, !old(location).place().anchored, old(location).consistent(), old(location).fresh(),
+            requires old(receipt)@ == acquire::empty::<A>(), old(location).candidate() is None, !old(location).place().anchored, old(location).consistent(), old(location).fresh(),
             ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),marker@,raw,final(receipt)@,r),
         {
             let result = acquire::acquire(location, uid.geteuid(), marker, receipt);
@@ -43,7 +43,7 @@ verus! {
         }
         pub(super) fn acquire<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<acquire::Receipt<A>>,
             observed:&mut Ghost<Option<Record<H,A::Error>>>)->(r:Result<Self,ScratchAcquireError<A::Error>>)
-            requires old(receipt)@ == acquire::empty::<A>(), old(location).candidate() is None, old(location).listing_cursor() is None, !old(location).place().anchored, old(location).consistent(), old(location).fresh(),
+            requires old(receipt)@ == acquire::empty::<A>(), old(location).candidate() is None, !old(location).place().anchored, old(location).consistent(), old(location).fresh(),
             ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),b".tool-wrapper"@,raw,final(receipt)@,r),
         { Self::acquire_with_marker(location,uid,receipt,observed,acquire::default_marker()) }
         fn path(&self)->(r:&Vec<u8>) ensures *r==self.path,

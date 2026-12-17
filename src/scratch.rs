@@ -15,6 +15,7 @@ pub use stable_id::StableId;
 use crate::diagnostic;
 use crate::file_identity::FileIdentity;
 use crate::files::{file_identity, quoted_path};
+use crate::staged::{OpenFile, slot_path};
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::retry_on_intr;
 use std::ffi::OsStr;
@@ -151,17 +152,8 @@ impl prepare::Entries for DirectoryEntries {
         cursor::next(&mut self.entries)
     }
 
-    fn is_directory(&mut self, entry: &fs::DirEntry) -> io::Result<bool> {
-        Ok(entry.file_type()?.is_dir())
-    }
-
-    fn remove(&mut self, entry: fs::DirEntry, recursive: bool) -> io::Result<()> {
-        let path = cursor::entry_path(&entry);
-        if recursive {
-            fs::remove_dir_all(path)
-        } else {
-            fs::remove_file(path)
-        }
+    fn clear(&mut self, entry: fs::DirEntry) -> io::Result<()> {
+        cursor::clear(entry)
     }
 
     fn create(&mut self, marker: &[u8]) -> io::Result<prepare::MarkerFile> {
@@ -212,7 +204,6 @@ impl acquire::CandidateDirectory for ScratchPath {
 impl acquire::Acquire for ScratchPath {
     type Handle = File;
     type Error = io::Error;
-    type Listing = DirectoryEntries;
 
     fn anchor(&mut self) -> Result<(), ScratchFailure> {
         let entry = acquire::directory_entry(self.0.as_os_str().as_bytes())
@@ -246,13 +237,14 @@ impl acquire::Acquire for ScratchPath {
         path_identity(&self.0)
     }
 
-    fn entries(&mut self, path: Vec<u8>, _: u32, _: &[u8]) -> io::Result<DirectoryEntries> {
-        let (entries, directory) = cursor::open(path)?;
-        Ok(DirectoryEntries { entries, directory })
-    }
-
-    fn finish_entries(&mut self, list: DirectoryEntries) {
-        drop(list);
+    fn prepare_locked(
+        &mut self,
+        lease: &File,
+        owner: u32,
+        marker: &[u8],
+    ) -> Result<(), ScratchFailure> {
+        let (entries, directory) = cursor::open(slot_path(lease.raw_slot()))?;
+        prepare::prepare(&mut DirectoryEntries { entries, directory }, marker, owner)
     }
 }
 
@@ -314,7 +306,6 @@ mod tests {
         impl Acquire for Handoff {
             type Handle = File;
             type Error = io::Error;
-            type Listing = DirectoryEntries;
             fn anchor(&mut self) -> Result<(), ScratchFailure> {
                 self.0.anchor()
             }
@@ -334,16 +325,13 @@ mod tests {
             fn path_identity(&mut self) -> io::Result<Option<FileIdentity>> {
                 self.0.path_identity()
             }
-            fn entries(
+            fn prepare_locked(
                 &mut self,
-                path: Vec<u8>,
+                handle: &File,
                 owner: u32,
                 marker: &[u8],
-            ) -> io::Result<DirectoryEntries> {
-                self.0.entries(path, owner, marker)
-            }
-            fn finish_entries(&mut self, list: DirectoryEntries) {
-                self.0.finish_entries(list);
+            ) -> Result<(), ScratchFailure> {
+                self.0.prepare_locked(handle, owner, marker)
             }
         }
         let temp = tempfile::tempdir()?;

@@ -1,7 +1,7 @@
 //! Refine the shared reader's file effects to the Linux adapter contract.
 
 use crate::file_identity::StatusSource;
-use super::{File, Kernel};
+use crate::regular_file::{FromReadError,RegularFile};
 use crate::file_identity::{Entry, Version};
 use crate::native_commit::{
     Abi, Call, Observations, Reply, allocated, carrying_close, current_slots, finished, open_call,
@@ -23,18 +23,15 @@ use vstd::prelude::*;
 verus! {
 
 pub(crate) trait Namespace: PathIo {
-    type Handle: Kernel;
+    type Error: IoDiagnostic + FromReadError;
 
-    // An unconstrained source of returning stream calls, without ownership.
-    fn stream(&self) -> Self::Handle;
-
-    spec fn os_error(errno: i32) -> <Self::Handle as Kernel>::Error;
-    fn from_raw_os_error(errno: i32) -> (e: <Self::Handle as Kernel>::Error)
+    spec fn os_error(errno: i32) -> Self::Error;
+    fn from_raw_os_error(errno: i32) -> (e: Self::Error)
         ensures e == Self::os_error(errno), e.raw_errno() == Some(errno);
 
 }
 
-pub(crate) type Os<N> = <<N as Namespace>::Handle as Kernel>::Error;
+pub(crate) type Os<N> = <N as Namespace>::Error;
 
 spec fn refused<N:Namespace,T>(r:Result<T,Os<N>>,errno:i32) -> bool {
     r == Err(N::os_error(errno)) && r->Err_0.raw_errno() == Some(errno)
@@ -131,7 +128,7 @@ pub(crate) struct RegularInput<N:Namespace> {
     native:N,
     start:Ghost<N>,
     log:Ghost<Seq<Event<N>>>,
-    retired:Ghost<Option<File<N::Handle>>>,
+    retired:Ghost<Option<RegularFile<Os<N>>>>,
 }
 
 impl<N: Namespace> RegularInput<N> {
@@ -148,7 +145,7 @@ impl<N: Namespace> RegularInput<N> {
         self.retired = Ghost(None);
     }
 
-    pub(crate) closed spec fn retired(&self) -> Option<File<N::Handle>> { self.retired@ }
+    pub(crate) closed spec fn retired(&self) -> Option<RegularFile<Os<N>>> { self.retired@ }
 
     // The descriptor is live from the successful open through fstat and
     // every seek/read. Closing consumes this same owner on either outcome.
@@ -228,8 +225,7 @@ impl<N: Namespace> RegularInput<N> {
             &&& before==after
             &&& result matches Err(ReadError::TooLarge{measured,remaining}) && measured==image.len() && remaining==before
             &&& self.retired() matches Some(file) && file.state() is AtEnd &&
-                file.endpoint().read_calls()==file.initial().read_calls() &&
-                file.endpoint().seek_calls().len()==file.initial().seek_calls().len()+1
+                file.reads().len()==0 && file.seeks().len()==1
         }
     }
 
@@ -360,7 +356,6 @@ impl<N: Namespace> RegularInput<N> {
             assert(last.history()[last.history().len()-2]==prior.history().last());
             assert(last.slots_at(last.history().len()-2)==current_slots(&acquired));
             assert(last.slots_at(last.history().len()-1)==current_slots(&prior));
-            self.retired@->Some_0.bind();
             assert(current_slots(&last) =~= slots);
             assert(slots.submap_of(current_slots(&acquired)));
         } else if log.len() == 2 {
@@ -405,7 +400,7 @@ impl<N: Namespace> RegularInput<N> {
 }
 
 impl<N: Namespace> RegularFiles for RegularInput<N> {
-    type File = File<N::Handle>;
+    type File = RegularFile<Os<N>>;
     type Error = Os<N>;
     type Metadata = Version;
 
@@ -438,8 +433,7 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
         let ghost event=FileEvent::Open(path@,match &opened {Ok(f)=>Ok(slot(f) as int),Err(e)=>Err(*e)});
         self.append(Ghost(*old(self)),Ghost(event));
         let owner=opened?;
-        let inner=self.native.stream();
-        Ok(File {owner,initial:Ghost(inner),inner,observation:Ghost(ReadState::Open)})
+        Ok(RegularFile::new(owner))
     }
 
     fn stat(&mut self, file: &Self::File) -> Result<(Self::Metadata,bool),Self::Error> {

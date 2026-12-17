@@ -1,15 +1,19 @@
 //! Compose the reservation law with returning directory operations.
 
 use crate::unix_path::{file_name, parent};
+use std::os::unix::ffi::OsStrExt;
+pub(super) use tempfile::TempDir;
 use crate::{
     native_artifact::Error,
     native_commit::{self, Abi, Call as StatCall, Reply as StatReply},
     native_direct_output::PathIo,
     native_dirstream::DirectoryScope,
     native_fcntl::Target,
-    native_metadata::Stat,
     native_mkdir,
-    native_named_entry::{self, CurrentRoot},
+    native_named_entry,
+    native_path_status::{self, History},
+    native_unlink::Namespace,
+    installed_tempdir::{Removal, cleanup_enabled, owner_path},
     native_publication_io::{initial, initial_observation, initially_examined},
     path_coordinates::{
         ResolveError, WorkingDirectory, coordinates, cwd_effect, name_bytes, parent_bytes,
@@ -22,15 +26,10 @@ use crate::{
         self, DOUBLE_DOT_PREFIX, Event, Reservation, Reserved, child_named, chosen,
         directory_spelling,
     },
-    scratch_lease::{named_admitted, named_outside, named_tree, run_named},
+    scratch_lease::{CoordinateScope, named_admitted, named_outside, named_tree},
     unix_path::{directory_prefix, prefix},
 };
 use vstd::prelude::*;
-
-pub(super) struct TempDir {
-    pub(super) path: Vec<u8>,
-    pub(super) disable_cleanup: bool,
-}
 
 verus! {
     const MAX_CANDIDATES:u32 = 65536;
@@ -93,7 +92,7 @@ verus! {
         &&& match result {
             Err(Error::StagingNamesExhausted { parent: base }) =>
                 base@ == parent && calls.len() == MAX_CANDIDATES && retry(calls.last().raw),
-            Ok(owner) => owner.path@ == calls.last().path && !owner.disable_cleanup && calls.last().raw == 0,
+            Ok(owner) => owner_path(&owner) == calls.last().path && cleanup_enabled(&owner) && calls.last().raw == 0,
             Err(Error::StagingPath { source,path }) => path@ == calls.last().path
                 && native_mkdir::result(calls.last().raw) == Err(source) && !retry(calls.last().raw),
             _ => false,
@@ -111,103 +110,67 @@ pub(super) fn join(base: &[u8], name: &[u8]) -> Vec<u8> {
 
 verus! {
 
+// The pinned removal implementation first checks the final pathname component.
+// The cut preserves the observations and namespace before recursive effects.
+pub(super) trait CleanupScope: History + Namespace<Scope=CoordinateScope> {}
+impl<I:History+Namespace<Scope=CoordinateScope>> CleanupScope for I {}
+
 pub(super) struct NativeCleanup<K> {
     pub observed: K,
-    // The lookup failure ends removal. Success keeps both observations.
-    pub result: Result<(Stat,Result<(),i32>),i32>,
+    pub removal: Removal,
 }
 
-pub(super) open spec fn cleanup_result<K>(path:Seq<u8>, attempt:NativeCleanup<K>)
-    -> Result<(),crate::native_artifact::Error> {
-    match attempt.result {
-        Ok((_,Ok(()))) => Ok(()),
-        Ok((_,Err(errno))) | Err(errno) => Err(Error::StagingPath { source:native_mkdir::Error::Os(errno), path:Ghost(path) }),
+pub(super) open spec fn cleanup_result<K>(attempt:NativeCleanup<K>) -> Result<(),Error> {
+    match attempt.removal.returned {
+        Ok(()) => Ok(()),
+        Err(error) => Err(Error::Cleanup(Ghost(error))),
     }
 }
 
-pub(super) closed spec fn cleaned<K:CurrentRoot>(
+pub(super) closed spec fn cleaned<K:CleanupScope>(
     before:&K, after:&K, target:Target, path:Seq<u8>, attempt:NativeCleanup<K>,
 ) -> bool {
-    let r = match attempt.result { Ok((s,_)) => Ok(s), Err(e) => Err(e) };
-    &&& native_named_entry::received(before,&attempt.observed,target,path,r)
+    let observed = &attempt.observed;
+    let status = before.status_history();
+    let lookup = observed.status_history().last().report;
+    &&& attempt.removal.path == path
+    &&& native_commit::unchanged_history(before,observed)
+    &&& observed.slots() == before.slots() && observed.allocations() == before.allocations()
+    &&& before.frame().entries == observed.frame().entries
+    &&& before.frame().unlinks == observed.frame().unlinks
+    &&& observed.status_history() == status.push(native_path_status::Observation {
+        subject: native_path_status::Subject::NoFollowPath(path), report: lookup,
+    })
+    &&& observed.status_history().is_prefix_of(after.status_history())
     &&& native_commit::retains(before,after)
+    &&& after.history() == before.history().push((StatCall::StageCleanup(path),native_commit::unit_reply(attempt.removal.raw)))
     &&& after.slots() == before.slots() && after.allocations() == before.allocations()
-    &&& after.frame().unlinks.take(before.frame().unlinks.len() as int) == before.frame().unlinks
-    &&& match attempt.result {
-        Err(_) => *after == attempt.observed,
-        Ok((info,r)) => {
-            &&& native_named_entry::current_binding(&attempt.observed,path,info)
-            &&& named_admitted(&attempt.observed,path)
-            &&& named_outside(after) == named_outside(&attempt.observed)
-            &&& crate::cleanup::pruned(named_tree(&attempt.observed).unwrap(),named_tree(after),r)
+    &&& after.returning_context() == observed.returning_context()
+    &&& after.frame().scope == observed.frame().scope
+    &&& after.frame().stable == observed.frame().stable
+    &&& after.frame().entries.submap_of(before.frame().entries)
+    &&& before.frame().unlinks.is_prefix_of(after.frame().unlinks)
+    &&& match lookup {
+        Err(errno) => {
+            &&& attempt.removal.raw == Err(errno)
+            &&& after.frame() == observed.frame()
+            &&& after.status_history() == observed.status_history()
+        },
+        Ok(info) => {
+            &&& native_named_entry::current_binding(observed,path,info)
+            &&& named_admitted(observed,path)
+            &&& named_outside(after) == named_outside(observed)
+            &&& crate::cleanup::pruned(named_tree(observed).unwrap(),named_tree(after),attempt.removal.raw)
         },
     }
 }
 
-pub(super) proof fn cleanup_retains<K:CurrentRoot>(
+pub(super) proof fn cleanup_retains<K:CleanupScope>(
     before:&K, after:&K, target:Target, path:Seq<u8>, attempt:NativeCleanup<K>,
 )
     requires cleaned(before,after,target,path,attempt),
-    ensures native_commit::retains(before,after),
+    ensures native_commit::retains(before,after), after.slots() == before.slots(),
 {}
-
-
-fn remove_staged<K:CurrentRoot>(mut io:K,target:Target,path:&[u8]) -> (r:(K,Result<(),i32>,Ghost<NativeCleanup<K>>))
-    requires !path@.contains(0u8), io.represents_root(path@),
-    ensures cleaned(&io,&r.0,target,path@,r.2@),
-        r.1 == match r.2@.result { Err(e) => Err(e), Ok((_,reply)) => reply },
-{
-    let ghost before = io;
-    let result = native_named_entry::probe(&mut io,target,path);
-    let ghost observed = io;
-    assert(native_named_entry::received(&before,&observed,target,path@,result));
-    match result {
-        Err(e) => {
-            assert(observed.frame().unlinks.take(before.frame().unlinks.len() as int) =~= before.frame().unlinks);
-            (io,Err(e),Ghost(NativeCleanup { observed, result:Err(e) }))
-        },
-        Ok(s) => {
-            proof { native_named_entry::admit_current(&before,&observed,target,path@,s); }
-            let (io,reply) = run_named(io,target,path,Ok(s));
-            proof { native_commit::retain(&before,&observed,&io); }
-            (io,reply,Ghost(NativeCleanup { observed, result:Ok((s,reply)) }))
-        },
-    }
-}
-
-impl TempDir {
-    pub(super) fn path(&self) -> (r: &[u8]) ensures r@ == self.path@, { self.path.as_slice() }
-
-    pub(super) fn drop_native<K:CurrentRoot>(self,io:K,target:Target)
-        -> (r:(K,Ghost<Option<NativeCleanup<K>>>))
-        requires self.disable_cleanup || (!self.path@.contains(0u8) && io.represents_root(self.path@)),
-        ensures r.0.slots() == io.slots(),
-            if self.disable_cleanup { r.0 == io && r.1@ is None } else {
-                r.1@ matches Some(attempt) && cleaned(&io,&r.0,target,self.path@,attempt)
-            },
-    {
-        if self.disable_cleanup {
-            (io,Ghost(None))
-        } else {
-            let (after,_,attempt) = remove_staged(io,target,self.path());
-            (after,Ghost(Some(attempt@)))
-        }
-    }
-
-    pub(super) fn close_native<K:CurrentRoot>(self,io:K,target:Target)
-        -> (r:(K,Result<(),crate::native_artifact::Error>,Ghost<NativeCleanup<K>>))
-        requires !self.path@.contains(0u8), io.represents_root(self.path@),
-        ensures cleaned(&io,&r.0,target,self.path@,r.2@), r.0.slots() == io.slots(),
-            r.1 == cleanup_result(self.path@,r.2@),
-    {
-        let (after,raw,attempt) = remove_staged(io,target,self.path());
-        let reply = match raw {
-            Ok(()) => Ok(()),
-            Err(errno) => Err(Error::StagingPath { source:native_mkdir::Error::Os(errno), path:Ghost(self.path@) }),
-        };
-        (after,reply,attempt)
-    }
-}
 
 }
 
@@ -217,8 +180,8 @@ impl TempDir {
         final(io).native_target() == old(io).native_target(),
         native_commit::unchanged_history(old(io),final(io)),
         r is Ok ==> native_mkdir::at_latest(final(io)),
-        r matches Ok(owner) ==> !owner.disable_cleanup && !owner.path@.contains(0) &&
-            child_named(owner.path@,parent@,stem@),)]
+        r matches Ok(owner) ==> cleanup_enabled(&owner) && !owner_path(&owner).contains(0) &&
+            child_named(owner_path(&owner),parent@,stem@),)]
 pub(super) fn create<I: Create>(
     io: &mut I,
     parent: &[u8],
@@ -228,7 +191,7 @@ pub(super) fn create<I: Create>(
     let result = io.reserve_directory(parent, stem, mode);
     proof! {
         if let Ok(ref owner) = result {
-            let path = owner.path@;
+            let path = owner_path(owner);
             let root = prefix(parent@);
             assert(candidate(path,parent@,stem@));
             assert(path =~= root + path.skip(root.len() as int));
@@ -237,9 +200,9 @@ pub(super) fn create<I: Create>(
     result
 }
 
-#[verus_spec(r => ensures r@ == directory.path@,)]
+#[verus_spec(r => ensures r@ == owner_path(directory),)]
 fn directory_path(directory: &TempDir) -> &[u8] {
-    directory.path()
+    directory.path().as_os_str().as_bytes()
 }
 
 verus! {
@@ -292,10 +255,10 @@ pub(super) closed spec fn reserved(input:Seq<u8>, target:Target,
                         Ok(value) => {
                             let dir = value._directory;
                             &&& created(attempts,parent,chosen(name),target,0o700,Ok(dir))
-                            &&& value.mode == mode && value.staged.destination() == (parent,name) && dir.path@ != path
-                            &&& !dir.path@.contains(0)
-                            &&& child_named(dir.path@,parent,chosen(name))
-                            &&& value.staged.path_value()@ == prefix(dir.path@) + name
+                            &&& value.mode == mode && value.staged.destination() == (parent,name) && owner_path(&dir) != path
+                            &&& !owner_path(&dir).contains(0)
+                            &&& child_named(owner_path(&dir),parent,chosen(name))
+                            &&& value.staged.path_value()@ == prefix(owner_path(&dir)) + name
                         },
                         _ => false,
                     },
@@ -311,7 +274,7 @@ pub(super) proof fn reserved_owner(
     attempts:Seq<Call>,stage:Reserved<Vec<u8>,TempDir>,
 )
     requires reserved(input,target,cwd,stat,attempts,Ok(stage)),
-    ensures !stage._directory.disable_cleanup, !stage._directory.path@.contains(0u8),
+    ensures cleanup_enabled(&stage._directory), !owner_path(&stage._directory).contains(0u8),
 {}
 
 pub(super) proof fn reserved_binding<M:Create>(
@@ -322,11 +285,11 @@ pub(super) proof fn reserved_binding<M:Create>(
         native_mkdir::at_latest(io), io.mkdirs().last().local,
     ensures ({
         let mkdir = io.mkdirs().last();
-        &&& mkdir.path == stage._directory.path@
+        &&& mkdir.path == owner_path(&stage._directory)
         &&& mkdir.request == native_mkdir::arguments(target.abi(),0o700)
         &&& native_mkdir::inserted(mkdir)
         &&& mkdir.after == io.frame().entries
-        &&& io.frame().scope.root(stage._directory.path@) == Some((mkdir.path,mkdir.selected.unwrap()))
+        &&& io.frame().scope.root(owner_path(&stage._directory)) == Some((mkdir.path,mkdir.selected.unwrap()))
         &&& io.frame().scope.directories().contains(mkdir.after[mkdir.selected.unwrap()])
     }),
 {}
@@ -383,7 +346,7 @@ impl<W:WorkingDirectory<Error=i32>,S:PathIo,M:Create> Reservation for Adapter<W,
 
     closed spec fn origin(&self) -> (W,M) { self.origin@ }
     closed spec fn events(&self) -> Seq<Event<Vec<u8>,TempDir,Error>> { self.log@ }
-    closed spec fn owned(directory:TempDir) -> Seq<u8> { directory.path@ }
+    closed spec fn owned(directory:TempDir) -> Seq<u8> { owner_path(&directory) }
 
     closed spec fn recorded(&self) -> bool {
         let log = self.log@;
@@ -447,17 +410,17 @@ impl<W:WorkingDirectory<Error=i32>,S:PathIo,M:Create> Reservation for Adapter<W,
             native_commit::carry_slots(&self.origin@.1,&prior,&self.mkdir);
             if let Ok(directory) = &result {
                 let parent = parent_path@;
-                let child = directory.path@.skip(prefix(parent).len() as int);
+                let child = owner_path(directory).skip(prefix(parent).len() as int);
                 reservation::fixed_dots(stem@,child);
-                crate::path_coordinates::reserved_child(parent,directory.path@,child);
-                crate::path_coordinates::named_parent(directory.path@);
+                crate::path_coordinates::reserved_child(parent,owner_path(directory),child);
+                crate::path_coordinates::named_parent(owner_path(directory));
             }
         }
         self.log = Ghost(self.log@.push(Event::Create(parent_path@,stem@,mode,result)));
         result
     }
 
-    fn directory_path(directory:&TempDir) -> &[u8] { directory.path() }
+    fn directory_path(directory:&TempDir) -> &[u8] { directory_path(directory) }
     fn from_bytes(bytes:Vec<u8>) -> Vec<u8> { bytes }
 }
 

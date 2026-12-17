@@ -11,7 +11,7 @@ fn main() -> ExitCode {
             .map_err(|e| e.source)?;
         let mut args = tool.args.clone();
         args.push(path);
-        tool.with_prepared_args(Some(PreparedArgs::new(args, inputs)))
-            .supervise()
+        let command = tool.command_prepared(Some(PreparedArgs::new(args, inputs)));
+        tool.run_then(command, None, || Ok(()))
     })
 }

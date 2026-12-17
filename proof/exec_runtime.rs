@@ -27,7 +27,8 @@ use crate::path_coordinates::{name_bytes, rooted};
 use crate::native_pipes::Command;
 use crate::native_stdio_guard::LaunchError;
 use crate::child::WaitError;
-use crate::public_exec::{self, CommandTool, Overlay};
+use crate::public_exec::{self, Overlay};
+use crate::tool::Tool;
 use crate::supervised_command::{self as native, ChildState, Effect, End, ImageState, InPlace};
 use crate::entry::ExecFailure;
 use crate::execvp::Observed;
@@ -124,7 +125,7 @@ verus! {
             image.4 == entry.1 && same_stdio(image.3,entry.0)
     }
 
-    spec fn plan_words(plan:CommandTool) -> Seq<Seq<u8>> {
+    spec fn plan_words(plan:Tool) -> Seq<Seq<u8>> {
         seq![plan.argv0_bytes()] + plan.args@.map_values(|w:Vec<u8>| w@)
     }
 
@@ -319,7 +320,7 @@ verus! {
     type Arguments = (Option<Vec<u8>>, Vec<Vec<u8>>);
     type InstalledPath = Result<PathBuf,i32>;
     type StartupLaunch = (Option<Vec<u8>>, LauncherArgs);
-    type StartupEvent = entry::Event<StartupLaunch,CommandTool,(),StartupError<()>,CommandTool>;
+    type StartupEvent = entry::Event<StartupLaunch,Tool,(),StartupError<()>,Tool>;
     type StartupReport = (Option<i32>, WriteResult);
 
     impl LaunchSource for Option<InstalledPath> {
@@ -363,11 +364,11 @@ verus! {
     impl<K:diag::Linux + Formatter> entry::Startup<()> for PackagedStartup<K> {
         type Frame = (K,Arguments,InstalledPath);
         type Launch = StartupLaunch;
-        type Tool = CommandTool;
+        type Tool = Tool;
         type Error = StartupError<()>;
         // The callback is an overlay continuation. A successful image transfer
         // never delivers a returning adapter status.
-        type Complete = CommandTool;
+        type Complete = Tool;
 
         closed spec fn frame(&self) -> Self::Frame { self.frame@ }
         closed spec fn events(&self) -> Seq<StartupEvent> { self.events@ }
@@ -390,7 +391,7 @@ verus! {
         #[verifier::prophetic]
         closed spec fn callable(callback:()) -> bool { true }
         #[verifier::prophetic]
-        closed spec fn called(callback:(), tool:CommandTool, result:Result<CommandTool,StartupError<()>>) -> bool {
+        closed spec fn called(callback:(), tool:Tool, result:Result<Tool,StartupError<()>>) -> bool {
             result == Ok(tool)
         }
 
@@ -404,7 +405,7 @@ verus! {
             result
         }
 
-        fn prepare(&mut self, launch:StartupLaunch) -> (result:Result<CommandTool,StartupError<()>>) {
+        fn prepare(&mut self, launch:StartupLaunch) -> (result:Result<Tool,StartupError<()>>) {
             let ghost input = launch;
             let (first,launch) = launch;
             let result = library_entry::prepare::<()>(&launch.path,None,first,launch.options,launch.arguments);
@@ -412,7 +413,7 @@ verus! {
             result
         }
 
-        fn invoke(&mut self, ():(), tool:CommandTool) -> (result:Result<CommandTool,StartupError<()>>) {
+        fn invoke(&mut self, ():(), tool:Tool) -> (result:Result<Tool,StartupError<()>>) {
             self.events = Ghost(self.events@.push(entry::Event::Called(tool,(),Ok(tool))));
             Ok(tool)
         }
@@ -502,7 +503,6 @@ verus! {
             public_exec::observed_overlay(&overlay,command@,report);
             let restore = if caller::restore_needed(input) { Some(input) } else { None };
             assert(native::plain(&command@,restore)) by {
-                assert(plan.inputs.0.len() == 0);
                 let image = crate::command_runtime::materialization::expected(plan.vendor_bytes(),plan.argv0_bytes(),
                     byte_words(plan.args@));
                 assert(image.arguments =~= byte_words(plan.args@));

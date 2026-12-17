@@ -212,7 +212,7 @@ verus! {
 }
 
 observed_trait! {
-    trait Output<P,H,C,E> observes Event scope active {
+    trait Output<P,H,C,E> observes Event scope #[verifier::prophetic] active {
         fn lookup(path: borrowed P) -> Result<Option<Entry>,E> => Lookup;
         fn open(path: borrowed P) -> Result<(H,Entry),E> => Open;
         fn update(file: borrowed H, size: owned u64, editor: owned C) -> Result<Result<(),E>,E> => Edit;

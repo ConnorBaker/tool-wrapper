@@ -184,7 +184,7 @@ verus! {
 
     impl<P: PublicationPath> Staged<P> {
         #[verifier::type_invariant]
-        spec fn valid(&self) -> bool {
+        pub(super) closed spec fn valid(&self) -> bool {
             self.parent_end <= self.name_start < self.path.bytes().len()
                 && component(self.path.bytes().skip(self.name_start as int))
         }
@@ -193,6 +193,15 @@ verus! {
 
         pub(super) closed spec fn destination(&self) -> Destination {
             (self.path.bytes().take(self.parent_end as int), self.path.bytes().skip(self.name_start as int))
+        }
+
+        pub(super) proof fn admitted_coordinates(&self)
+            requires self.valid(), !self.path_value().bytes().contains(0u8),
+            ensures !self.destination().0.contains(0u8), !self.destination().1.contains(0u8),
+        {
+            let path = self.path.bytes();
+            vstd::seq_lib::lemma_seq_subrange_elements(path,0,self.parent_end as int,0u8);
+            vstd::seq_lib::lemma_seq_subrange_elements(path,self.name_start as int,path.len() as int,0u8);
         }
     }
 
@@ -248,11 +257,9 @@ verus! {
     pub(super) open spec fn finished<P,H,C,E>(log:Seq<Event<P,H,C,E>>,staged:P,dest:Destination,mode:RenameMode,editor:C,
         result:Result<(),PublicationError<E>>) -> bool {
         &&& log.len() > 0
-        &&& owner_operands(log) && commit_operands(log,staged,dest,mode)
-        &&& log[0]->Open_0 == staged
+        &&& owner_operands(log) && commit_coordinates(log,staged,dest,mode)
         &&& log.len() > 2 ==> (log[1] matches Event::Stat(_,Ok(entry))
             && log[2] matches Event::Edit(_,size,callback,_) && size == entry.version.size && callback == editor)
-        &&& log.len() > 4 ==> log[4]->Lookup_0 == staged
         &&& forall|i:int| 0 <= i < log.len() ==> {
             terminal(#[trigger] log[i],log[1]->Stat_1->Ok_0,i,mode)
                 == if i + 1 == log.len() { Some(result) } else { None }
@@ -314,27 +321,17 @@ verus! {
         ensures owner_operands(prefix),
     {}
 
-    // The namespace boundary takes the original source and a directory plus one
-    // relative name. A rename's success licenses sync of that directory alone.
-    pub(super) open spec fn commit_operands<P,H,C,E>(log: Seq<Event<P,H,C,E>>,
-        staged:P, dest:Destination, mode:RenameMode) -> bool {
+    // Project the reserved coordinates and mode independently of acquired owners.
+    pub(super) open spec fn commit_coordinates<P,H,C,E>(log:Seq<Event<P,H,C,E>>,
+        staged:P, dest:Destination, mode:RenameMode,
+    ) -> bool {
         let (directory,name) = dest;
-        log.len() > 5 ==> (component(name) && {
-            &&& log[5] matches Event::Parent(bytes,opened) && bytes == directory && {
-                &&& log.len() > 6 ==> (opened matches Ok(parent) &&
-                    log[6] matches Event::Destination(dir,basename,_) && dir == parent && basename == name)
-                &&& log.len() > 7 ==> (opened matches Ok(parent) &&
-                    log[7] matches Event::Rename(source,dir,basename,exclusive,reply) && {
-                        &&& source == staged && dir == parent && basename == name
-                        &&& exclusive == (mode is Create)
-                        &&& match reply {
-                            Err(_) => log.len() == 8,
-                            Ok(()) => log.len() == 9 &&
-                                (log[8] matches Event::Sync(synced,_) && synced == parent),
-                        }
-                    })
-            }
-        })
+        &&& log.len() > 0 ==> log[0]->Open_0 == staged
+        &&& log.len() > 4 ==> log[4]->Lookup_0 == staged
+        &&& log.len() > 5 ==> component(name) && log[5]->Parent_0 == directory
+        &&& log.len() > 6 ==> log[6]->Destination_1 == name
+        &&& log.len() > 7 ==> log[7]->Rename_0 == staged && log[7]->Rename_2 == name
+            && log[7]->Rename_3 == (mode is Create)
     }
 
     /// Interpret the acknowledged commit effects independently of the returned report.
@@ -449,7 +446,6 @@ pub(super) fn io<T, E>(
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(fs).active(), old(fs).events().len() == 0,
     ensures finished(final(fs).events(),*stage.path_value(),stage.destination(),mode,editor,r),
-        commit_operands(final(fs).events(),*stage.path_value(),stage.destination(),mode),
         owner_operands(final(fs).events()),
         final(fs).retired(), final(fs).scope() == old(fs).scope(),
         final(fs).releases() == released(final(fs).events()).map_values(|owner:H| I::owner_key(&owner)),

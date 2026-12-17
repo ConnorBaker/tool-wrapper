@@ -22,7 +22,7 @@ mod table_driver;
 pub mod elf_allocation_proof;
 
 use crate::archive::header;
-use rustix::fs::{OFlags, fcntl_getfl};
+use positioned_file::appends;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -229,13 +229,6 @@ fn admission_error(error: admission::Rejection<io::Error>) -> io::Error {
         admission::Rejection::ChangedLength => {
             io::Error::other("the artifact length changed before editing")
         }
-    }
-}
-
-fn appends(file: &File) -> io::Result<bool> {
-    match fcntl_getfl(file) {
-        Ok(flags) => Ok(flags.contains(OFlags::APPEND)),
-        Err(error) => Err(error.into()),
     }
 }
 

@@ -714,7 +714,7 @@ spec fn staged<T:Execution>(t:Seq<Effect>,command:&Command,env:Option<Env>,resul
 
 spec fn after_cwd<T:Execution>(t:Seq<Effect>,command:&Command,env:Option<Env>,result:Result<(),i32>) -> bool {
     let hooks = command.hooks.len();
-    let group = command.pgroup;
+    let group = command.pgroup();
     &&& t.len() > 0
     &&& match t[0] {
         Effect::BeforeHooks(pgroup,Err(e),None) => pgroup is Some && pgroup == group && t.len() == 1 && result == Err(e),
@@ -753,7 +753,7 @@ pub(super) closed spec fn ready_for_hooks(prefix:Seq<Effect>,command:&Command) -
     &&& prefix.len() == if command.cwd_bytes() is Some { 3nat } else { 2nat }
     &&& prefix[0] matches Effect::Credentials(log,Ok(()))
         && command_setup::completed(command.credentials,log,Ok(()))
-    &&& prefix.last() == Effect::BeforeHooks(command.pgroup,Ok(()),Some(Ok(())))
+    &&& prefix.last() == Effect::BeforeHooks(command.pgroup(),Ok(()),Some(Ok(())))
     &&& command.cwd_bytes() matches Some(path) ==> (prefix[1] matches
         Effect::ChangeDirectory(p,Ok(_)) && p == path)
 }
@@ -877,7 +877,6 @@ fn after_preparation<C: DirectTail>(mut io:C, command:Command, env:Option<&Env>,
                 && caller_receipt(&command,r.0.trace(),r.0.hook_end())),
         r.2 matches Err(StageError::Native(_)) ==> !(r.0.trace().last() is Hook),
 {
-    hide(crate::inheritance::batch_owners);
     let ghost start = start@;
     let ghost original = command;
     let ready = Ghost(io.trace());
@@ -1089,7 +1088,7 @@ pub(crate) proof fn early_nul<L:InPlace>(before:&L,after:&L,command:Command,
 pub(super) open spec fn plain(command:&Command, restore:Option<crate::caller::CallerState>) -> bool {
     &&& !rejected(*command)
     &&& command.stdin is None && command.stdout is None && command.stderr is None
-    &&& command.cwd is None && command.pgroup is None
+    &&& command.cwd is None && command.pgroup() is None
     &&& command.credentials.uid is None && command.credentials.gid is None
     &&& environment(&command.env,None)
     &&& command.tool_caller(restore) && command.captures().len() == 0

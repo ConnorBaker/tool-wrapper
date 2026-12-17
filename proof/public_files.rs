@@ -2,10 +2,7 @@
 
 use crate::inputs::RewriteError;
 use crate::read_budget::{ReadSource, RegularFiles};
-use crate::response_input::{
-    self,
-    response_open::{Namespace, Os, RegularInput, read_regular},
-};
+use crate::response_open::{self, Namespace, Os, RegularInput, read_regular};
 use crate::response_stage::{self, Kernel, LinuxDescriptors, appended, descriptor_table};
 use crate::{
     file_identity::{Entry, FileIdentity, same_identity},
@@ -47,7 +44,6 @@ fn open_regular<N:Namespace>(io:&mut RegularInput<N>, path:&[u8]) -> (r:read_bud
 {
     let result=read_budget::open(io,path);
     proof {
-        if let Ok((file,_))=&result { file.bind(); }
         io.finish_open(path@,match &result { Ok((h,m))=>Ok((h.handle(),*m)), Err(e)=>Err(*e) });
     }
     result

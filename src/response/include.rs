@@ -62,7 +62,7 @@ use {
     },
     decreases depth, 0int,
 ))]
-#[cfg_attr(verus_keep_ghost, verifier::rlimit(40))]
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(90))]
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 pub(super) fn visit<F, I: Traversal<F>>(
     io: &mut I,

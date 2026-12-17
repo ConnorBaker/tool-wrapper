@@ -173,7 +173,6 @@ pub(super) struct Command {
     pub(super) stdin: Option<Stdio>,
     pub(super) stdout: Option<Stdio>,
     pub(super) stderr: Option<Stdio>,
-    pub(super) pgroup: Option<i32>,
     pub(super) hooks: Vec<CommandHook>,
     pub(super) identity: Ghost<int>,
 }
@@ -198,7 +197,7 @@ impl HookTarget for Command {
         (image.0.push(Capture::Lease(owners)),image.1,image.2)
     }
 
-    open spec fn invocation(&self) -> (int,Option<i32>) { (self.identity@,self.pgroup) }
+    open spec fn invocation(&self) -> (int,Option<i32>) { (self.identity@,self.pgroup()) }
 
     closed spec fn captures(&self) -> Seq<Seq<Lease>> {
         self.hooks@.filter(|h: CommandHook| h is Lease).map_values(|h: CommandHook| h->Lease_0.owners())
@@ -224,6 +223,7 @@ impl HookTarget for Command {
 }
 
 impl Command {
+    pub(super) open spec fn pgroup(&self) -> Option<i32> { self.line.pgroup() }
     pub(super) open spec fn tool_caller(&self,restore:Option<crate::caller::CallerState>) -> bool {
         let first = match restore { Some(state) => seq![Capture::Restore(state)], None => Seq::empty() };
         self.fork_fields().1 == first + self.captures().map_values(|files:Seq<Lease>| Capture::Lease(files))
@@ -234,7 +234,7 @@ impl Command {
         restore:Option<crate::caller::CallerState>, staged:Option<Hook<Lease>>, identity:Ghost<int>,
     ) -> (r:Self)
         ensures r.line == line, r.saw_nul == saw_nul, r.identity@ == identity@,
-            supervised_command::environment(&r.env,None), r.pgroup is None && r.cwd is None,
+            supervised_command::environment(&r.env,None), r.pgroup() == line.pgroup() && r.cwd is None,
             r.credentials.uid is None && r.credentials.gid is None,
             r.stdin is None && r.stdout is None && r.stderr is None,
             r.tool_caller(restore),
@@ -262,7 +262,7 @@ impl Command {
         }
         let result = Self { line, env:supervised_command::Environment::inherited(), saw_nul,
             credentials:crate::command_setup::Credentials { uid:None,gid:None },
-            cwd:None,stdin:None,stdout:None,stderr:None,pgroup:None,hooks,identity };
+            cwd:None,stdin:None,stdout:None,stderr:None,hooks,identity };
         proof {
             let prefix = match restore { Some(state) => seq![Capture::Restore(state)], None => Seq::empty() };
             assert(result.fork_fields().1 =~=

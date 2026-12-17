@@ -11,7 +11,7 @@ use crate::{
     quoting::{gnu_represents, tujob_gnu as lexer},
     read_budget::{self as read, FileEvent, RegularFiles},
     replay::{self, prefix},
-    response_input::response_open::{self, Namespace, Os, RegularInput},
+    response_open::{self, Namespace, Os, RegularInput},
     staged::OpenFile,
 };
 use vstd::prelude::*;

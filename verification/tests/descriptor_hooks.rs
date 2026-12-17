@@ -29,7 +29,7 @@ pub(super) fn probe(mut tool: Tool, missing: &Path) -> io::Result<i32> {
             .parse()
             .unwrap();
         assert!(slot >= 3 && slot != writer.as_raw_fd());
-        // SAFETY: files owns this registered slot until the Tool below is dropped.
+        // SAFETY: files owns this registered slot until it transfers them to the command below.
         let retained = unsafe { BorrowedFd::borrow_raw(slot) };
         assert_eq!(
             rustix::io::fcntl_getfd(&writer)?,
@@ -43,16 +43,15 @@ pub(super) fn probe(mut tool: Tool, missing: &Path) -> io::Result<i32> {
         assert_eq!(rustix::fs::tell(retained)?, 19);
         slots.push(slot);
     }
-    tool = tool.with_prepared_args(Some(PreparedArgs::new(Vec::new(), files)));
     tool.set_vendor(missing.to_owned());
-    let mut command = tool.command(&[]);
+    let mut command = tool.command_prepared(Some(PreparedArgs::new(Vec::new(), files)));
     let error = command.exec();
     drop(command);
     print!("exec {}", error.raw_os_error().unwrap());
     for slot in slots {
-        // SAFETY: tool still owns every registered slot in this single-threaded process.
-        let retained = unsafe { BorrowedFd::borrow_raw(slot) };
-        print!(" {}", rustix::io::fcntl_getfd(retained)?.bits());
+        // SAFETY: F_GETFD reports a closed slot as EBADF.
+        assert_eq!(unsafe { libc::fcntl(slot, libc::F_GETFD) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
     }
     println!();
     Ok(0)

@@ -76,7 +76,7 @@ pub(super) open spec fn admissible(
     &&& native_pipes::prepared_fork(input.command,input.config.ours@,*input.config.child)
     &&& guarded(input.config.original@,table)
     &&& (input.command.cwd_bytes() matches Some(path) ==> !supervised_command::nul(path))
-    &&& (input.command.pgroup matches Some(pgid) && pgid >= 0)
+    &&& (input.command.pgroup() matches Some(pgid) && pgid >= 0)
 }
 
 }

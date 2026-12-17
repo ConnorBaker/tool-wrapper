@@ -1,4 +1,7 @@
-//! Shared byte searches for archive names and command arguments.
+//! Shared byte searches and byte loans.
+
+#[path = "bytes/borrowed.rs"]
+pub(crate) mod borrowed;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

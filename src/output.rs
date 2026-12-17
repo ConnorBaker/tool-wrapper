@@ -2,10 +2,9 @@
 
 use crate::artifact::Artifact;
 use crate::file_identity::{Entry, StatusSource, status};
-use crate::files::{OpenMode, open_file, retire_file, sync_file};
+use crate::files::{OpenMode, open_file, rename_file, retire_file, sync_file};
 use crate::process::{RunReport, Tool, completion};
 use crate::scratch::ScratchDirectory;
-use rustix::fs::{CWD, RenameFlags, renameat, renameat_with};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
 use std::io;
@@ -15,8 +14,10 @@ use std::path::{Path, PathBuf, absolute};
 use std::process::Command;
 use tempfile::{Builder, TempDir};
 
+mod directory;
 mod publication;
 mod reservation;
+use directory::close_stage;
 use publication::{Lookup, PublicationError, PublicationPath};
 pub use publication::{PublicationOperation, StagingCleanup, UnpublishedCause};
 /// `PublishedDurably` means both syncs and the installation succeeded.
@@ -113,10 +114,6 @@ pub(crate) fn produce(
 }
 
 struct OutputCompletion;
-
-fn close_stage(directory: TempDir) -> io::Result<()> {
-    directory.close()
-}
 
 impl<C> completion::Resources<(reservation::Reserved<PathBuf, TempDir>, C)> for OutputCompletion {
     type Scratch = Option<ScratchDirectory>;
@@ -296,13 +293,7 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
         name: &[u8],
         exclusive: bool,
     ) -> io::Result<()> {
-        let name = OsStr::from_bytes(name);
-        if exclusive {
-            renameat_with(CWD, from, parent, name, RenameFlags::NOREPLACE)
-        } else {
-            renameat(CWD, from, parent, name)
-        }
-        .map_err(io::Error::from)
+        rename_file(from.as_os_str().as_bytes(), parent, name, exclusive)
     }
 }
 

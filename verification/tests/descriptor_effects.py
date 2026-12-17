@@ -12,7 +12,7 @@ import tempfile
 
 def trace(probe, directory, inject=None):
     path = directory / "trace"
-    observer = ["strace", "-qq", "-e", "trace=memfd_create,fcntl", "-o", str(path)]
+    observer = ["strace", "-qq", "-e", "trace=memfd_create,fcntl,close", "-o", str(path)]
     if inject:
         observer.extend(["-e", f"inject={inject}"])
     run = subprocess.run(
@@ -22,19 +22,23 @@ def trace(probe, directory, inject=None):
     )
     counts = Counter()
     effects = []
-    for line in path.read_text().splitlines():
+    lines = path.read_text().splitlines()
+    for line in lines:
         match = re.match(r"^(memfd_create|fcntl)\((.*?)\)\s+=\s+(\S+)(?: ([A-Z]\w+))?", line)
         if match:
             syscall, args, result, error = match.groups()
             counts[syscall] += 1  # strace injects by syscall ordinal, including F_GETFD.
             if syscall == "memfd_create" or "F_GETFD" not in args:
                 effects.append((syscall, args, int(result, 0), error, counts[syscall]))
-    return effects, run.stdout.strip()
+    last_mark = max((i for i, line in enumerate(lines) if "F_SETFD" in line), default=-1)
+    closes = [int(match[1]) for line in lines[last_mark + 1:]
+              if (match := re.match(r"^close\((\d+)\)\s+=\s+0", line))]
+    return effects, run.stdout.strip(), closes
 
 
 def check(probe, directory):
-    events, output = trace(probe, directory)
-    assert output == f"exec {errno.ENOENT} 1 1 1", output
+    events, output, closes = trace(probe, directory)
+    assert output == f"exec {errno.ENOENT}", output
     assert len(events) == 12, events
     slots = []
     for i, name in enumerate(["hook-a", "hook-b", "hook-c"]):
@@ -45,6 +49,7 @@ def check(probe, directory):
         assert duplicate[2] >= 3 and duplicate[2] != create[2] and duplicate[3] is None, duplicate
         slots.append(duplicate[2])
     assert len(set(slots)) == 3, slots
+    assert [fd for fd in closes if fd in slots] == slots, closes
     expected = [("fcntl", f"{fd}, F_SETFD, {flag}", 0, None)
                 for flag in ["0", "FD_CLOEXEC"] for fd in slots]
     assert [event[:4] for event in events[6:]] == expected, events
@@ -52,19 +57,21 @@ def check(probe, directory):
     # A failed reserve stops before another owner or hook can be registered.
     # The same errno can arise on either operation.
     # Enable stops on its first failure. Drop attempts every restoration even
-    # after an error; the failed slot's flag stays clear.
+    # after an error, before the staged files close.
     for index, error, kept, reply in [
         (2, "ENOMEM", range(3), f"reserve Create {errno.ENOMEM}"),
         (2, "EMFILE", range(3), f"reserve Create {errno.EMFILE}"),
         (3, "EMFILE", range(4), f"reserve Duplicate {errno.EMFILE}"),
-        (7, "EACCES", [*range(8), 9, 10, 11], f"exec {errno.EACCES} 1 1 1"),
-        (10, "EIO", range(12), f"exec {errno.ENOENT} 1 0 1"),
+        (7, "EACCES", [*range(8), 9, 10, 11], f"exec {errno.EACCES}"),
+        (10, "EIO", range(12), f"exec {errno.ENOENT}"),
     ]:
         syscall, _, _, _, ordinal = events[index]
-        observed, output = trace(probe, directory, f"{syscall}:error={error}:when={ordinal}")
+        observed, output, closes = trace(probe, directory, f"{syscall}:error={error}:when={ordinal}")
         wanted = [(*events[j][:2], -1, error) if j == index else events[j][:4] for j in kept]
         assert [e[:4] for e in observed] == wanted, (error, observed, wanted)
         assert output == reply, (error, output, reply)
+        if reply.startswith("exec"):
+            assert [fd for fd in closes if fd in slots] == slots, closes
 
 
 def check_lease_launch(probe, directory):

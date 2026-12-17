@@ -85,7 +85,7 @@ can generate the executable wrapper during packaging.
 ## Response files
 
 Use `visit` for expansion order and pass prepared arguments from `rewrite`
-to `Tool::with_prepared_args`. Rewriting stages changed files and their
+to `Tool::command_prepared`. Rewriting stages changed files and their
 ancestors. An unchanged invocation keeps its original arguments. The default
 limits are 15 levels and 64 MiB. Use regular files whose lengths agree with EOF.
 
@@ -94,7 +94,8 @@ return `Edit::Keep`, `Edit::Replace` or `Edit::Stop`. Stopping a rewrite
 discards its pending edits. Decoding and preparation cover the whole current
 file before its first callback. Malformed syntax there can prevent the break.
 
-Prepared commands keep inputs across launches and after the `Tool` drops.
+Each prepared command keeps its inputs across launches and releases them when
+the command drops.
 Staged slots are above stderr. The tool and its descendants need access to
 the inherited `/proc/self/fd` paths.
 

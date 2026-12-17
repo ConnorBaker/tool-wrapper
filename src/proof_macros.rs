@@ -12,6 +12,10 @@ macro_rules! proof {
 macro_rules! proof_decl {
     ($($tokens:tt)*) => {};
 }
+#[cfg(not(verus_keep_ghost))]
+macro_rules! proof_with {
+    ($($tokens:tt)*) => {};
+}
 
 #[cfg(all(not(verus_keep_ghost), feature = "wrapper"))]
 macro_rules! verus_exec_expr {
@@ -62,15 +66,15 @@ macro_rules! proof_trait {
 // Each primitive contributes one event containing its arguments and its reply.
 #[cfg(any(verus_keep_ghost, feature = "wrapper"))]
 macro_rules! observed_trait {
-    (trait $trait:ident <$($parameter:ident),+> observes $event:ident $(scope $active:ident $($retired:ident $finish:ident ($owner:ident))?)? {
+    (trait $trait:ident <$($parameter:ident),+> observes $event:ident $(scope $(#[$activity:meta])? $active:ident $($retired:ident $finish:ident ($owner:ident))?)? {
         $(fn $fn:ident($($arg:ident: $pass:ident $ty:ty),*) -> $reply:ty => $variant:ident;)*
     }) => {
-        observed_trait!(@spec [$($active $($retired $finish ($owner))?)?] [$($active $($owner)?)?]
+        observed_trait!(@spec [$($(#[$activity])? $active $($retired $finish ($owner))?)?] [$($active $($owner)?)?]
             trait $trait <$($parameter),+> observes $event {
             $(fn $fn($($arg: $pass $ty),*) -> $reply => $variant;)*
         });
     };
-    (@spec [$($active:ident $($retired:ident $finish:ident ($owner:ident))?)?] $guard:tt
+    (@spec [$($(#[$activity:meta])? $active:ident $($retired:ident $finish:ident ($owner:ident))?)?] $guard:tt
         trait $trait:ident <$($parameter:ident),+> observes $event:ident {
         $(fn $fn:ident($($arg:ident: $pass:ident $ty:ty),*) -> $reply:ty => $variant:ident;)*
     }) => {
@@ -83,7 +87,7 @@ macro_rules! observed_trait {
                     spec fn events(&self) -> Seq<$event <$($parameter),+>>;
                     $(type Scope;
                       spec fn scope(&self) -> Self::Scope;
-                      spec fn $active(&self) -> bool;
+                      $(#[$activity])? spec fn $active(&self) -> bool;
                       $(spec fn $retired(&self) -> bool;
                       spec fn releasing(&self) -> bool;
                       type OwnerKey;

@@ -157,18 +157,18 @@ verus! {
         type Listing: prepare::Entries<Error = Error, Cursor = ListingKey<Self>>;
 
         fn read_directory(self, target:Target, dir:&Owner, path:&[u8], owner:u32, marker:&[u8])
-            -> (r:(Option<Self>, Result<Self::Listing,Error>))
+            -> (r:Result<Self::Listing,(Self,Error)>)
             requires
                 live(descriptor_view(&self), *dir), crate::staged::names_slot(path@, dir.slot()),
                 self.returning_context(),
                 prepare::component(marker@),
-            ensures match r.1 {
-                Ok(list) => r.0 is None && list.connected() && list.failed() is None &&
+            ensures match r {
+                Ok(list) => list.connected() && list.failed() is None &&
                     list@.context.directory == crate::file_identity::inode(dir.description()) &&
                     list@.context.owner == owner && list@.context.marker_name == marker@ &&
                     list@.selected is None && list@.removals.len() == 0 &&
                     list.cursor() == (target, self) && directory_listing(&self, *dir, list@),
-                Err(_) => r.0 matches Some(after) &&
+                Err((after,_)) =>
                     native_commit::retains(&self, &after) &&
                     after.slots() == self.slots() && after.allocations() == self.allocations() &&
                     after.returning_context() == self.returning_context(),
@@ -275,11 +275,8 @@ verus! {
         Locked(Owner),
     }
 
-    // One Linux actor moves into the active ReadDir. The cursor retains
-    // the candidate table without the transient stream until its destructor.
     struct NativeScratch<K:Linux,C> {
         path:ScratchPath<Option<K>>, cwd:Cwd<C>, target:Target,
-        cursor:Ghost<Option<ListingKey<K>>>,
         anchor:Ghost<Option<(Seq<u8>,Result<(),Reason<i32>>)>>,
         candidate:Ghost<Candidate>,
     }
@@ -288,20 +285,16 @@ verus! {
         for NativeScratch<K,C> {
         type Error=Error;
         type Handle=Owner;
-        type Listing=K::Listing;
         type Actor=K;
 
         closed spec fn physical(&self)->K {
-            match self.path.1 {Some(io)=>io,None=>self.cursor@.unwrap().1}
+            self.path.1.unwrap()
         }
 
         closed spec fn consistent(&self)->bool {
             &&& self.candidate() matches Some(f) ==> self.place().anchored && !self.path.0@.contains(0u8) &&
                 live(self.descriptors(),f)
-            &&& match self.path.1 {
-                Some(io)=>self.cursor@ is None && io.returning_context(),
-                None=>self.cursor@ matches Some((target,_)) && target==self.target,
-            }
+            &&& self.path.1 matches Some(io) && io.returning_context()
             &&& C::libc()==self.target
             &&& self.cwd.first_capture()
             &&& match self.anchor@ {
@@ -341,7 +334,6 @@ verus! {
         closed spec fn candidate(&self)->Option<Owner> {
             match self.candidate@ {Candidate::Open(h)|Candidate::Locked(h)=>Some(h),Candidate::Vacant=>None}
         }
-        closed spec fn listing_cursor(&self)->Option<ListingKey<K>> {self.cursor@}
         closed spec fn listed(actor:&K,dir:Owner,listing:prepare::Listing<Error>)->bool {
             directory_listing(actor,dir,listing)
         }
@@ -401,24 +393,29 @@ verus! {
             binding(self.path.1.as_mut().unwrap(),self.target,&self.path.0)
         }
 
-        fn entries(&mut self,path:Vec<u8>,owner:u32,marker:&[u8],dir:&Owner,checked:Ghost<(K,acquire::Directory)>)->Result<K::Listing,Error> {
+        fn prepare_locked(&mut self,dir:&Owner,owner:u32,marker:&[u8],
+            checked:Ghost<(K,acquire::Directory)>,
+            receipt:&mut Ghost<Option<acquire::Preparation<Error,K>>>,
+        )->Result<(),Reason<Error>> {
             let actor = self.path.1.take().unwrap();
-            let (idle, result) = actor.read_directory(self.target, dir, &path, owner, marker);
-            self.path.1 = idle;
-            proof {
-                if let Ok(list) = &result {
-                    self.cursor = Ghost(Some(list.cursor()));
+            let path=crate::staged::slot_path(dir.raw_slot());
+            match actor.read_directory(self.target, dir, &path, owner, marker) {
+                Err((after,error)) => {
+                    self.path.1=Some(after);
+                    proof { *receipt=Ghost(None); }
+                    Err(Reason::Io(error))
+                }
+                Ok(mut list) => {
+                    let ghost initial=list@;
+                    let result=prepare::prepare(&mut list,marker,owner);
+                    let ghost listing=list@;
+                    let after=K::close_read_directory(list,Ghost(*dir));
+                    self.path.1=Some(after);
+                    proof { *receipt=Ghost(Some(acquire::Preparation{initial,listing,result,after})); }
+                    result
                 }
             }
-            result
         }
-
-        fn finish_entries(&mut self,list:K::Listing) {
-            let dir = Ghost(self.locked().unwrap());
-            self.path.1 = Some(K::close_read_directory(list,dir));
-            proof { self.cursor = Ghost(None); }
-        }
-
     }
 
     impl<K:Rebindings+ReadDirectory,C:CwdKernel> super::public::Location
@@ -431,7 +428,7 @@ verus! {
         fn acquire_with_marker<U:Credentials>(&mut self,uid:&U,
             receipt:&mut Ghost<acquire::Receipt<Self>>,observed:&mut Ghost<Option<public::Record<Owner,Error>>>,marker:&[u8])
             ->(r:Result<ScratchDirectory<Owner>,ScratchAcquireError<Error>>)
-            requires old(receipt)@ == acquire::empty::<Self>(), old(self).consistent(), old(self).fresh(), old(self).candidate() is None, old(self).listing_cursor() is None,
+            requires old(receipt)@ == acquire::empty::<Self>(), old(self).consistent(), old(self).fresh(), old(self).candidate() is None,
             ensures
                 final(observed)@ matches Some(raw) && public::acquisition(*old(self),*final(self),uid.effective(),marker@,raw,final(receipt)@,r),
                 r matches Ok(dir) ==> public::holds_owner(&final(self).path.1.unwrap(),Some(dir)) && public::release_spelling(Some(dir)),
@@ -444,7 +441,7 @@ verus! {
         fn acquire<U:Credentials>(&mut self,uid:&U,
             receipt:&mut Ghost<acquire::Receipt<Self>>,observed:&mut Ghost<Option<public::Record<Owner,Error>>>)
             ->(r:Result<ScratchDirectory<Owner>,ScratchAcquireError<Error>>)
-            requires old(receipt)@ == acquire::empty::<Self>(), old(self).consistent(), old(self).fresh(), old(self).candidate() is None, old(self).listing_cursor() is None,
+            requires old(receipt)@ == acquire::empty::<Self>(), old(self).consistent(), old(self).fresh(), old(self).candidate() is None,
             ensures
                 final(observed)@ matches Some(raw) && public::acquisition(*old(self),*final(self),uid.effective(),b".tool-wrapper"@,raw,final(receipt)@,r),
                 r matches Ok(dir) ==> public::holds_owner(&final(self).path.1.unwrap(),Some(dir)) && public::release_spelling(Some(dir)),

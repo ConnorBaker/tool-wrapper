@@ -5,7 +5,7 @@ use vstd::prelude::*;
 verus! {
 
 pub(crate) const READ_LIMIT: usize = i64::MAX as usize;
-pub(crate) mod libc { pub(crate) const EINTR: i32 = 4; }
+pub(crate) mod libc { pub const EINTR: i32 = 4; }
 
 #[verus::trusted]
 pub(crate) struct Raw<B> {

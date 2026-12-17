@@ -29,24 +29,31 @@ seek position and close-on-exec bit.
   even if the path changed. Embedded NUL fails before lookup. Rustix retries
   interrupted opens, transfers a fresh owner to `File` on success and
   preserves errno through `io::Error`. A standalone open returns the owner
-  and sampled version. [Open contract](../proof/response_open.rs)
+  and sampled version. The installed open selects and combines the flags
+  before invoking Rustix. [Installed open](../src/files/open.rs) · [Open contract](../proof/response_open.rs)
 - `File` makes one seek per measurement or rewind and preserves the kernel
-  error. `take(measured + 1).read_to_end` uses the same file. A positive request
+  error. The installed measurement requests `SEEK_END(0)` and the rewind
+  requests `SEEK_SET(0)`. They use the same owner as
+  `take(measured + 1).read_to_end`. A positive request
   fits the remaining cap. A short positive read continues, `EINTR` can retry,
   and zero from a positive request ends collection. Success below the cap needs
   that EOF observation, even at the expected count.
-  [Collection contract](../proof/response_take.rs) · [Rust Seek](https://doc.rust-lang.org/std/io/trait.Seek.html#method.rewind) · [Rust Read](https://doc.rust-lang.org/std/io/trait.Read.html#method.read_to_end) · [Rust Take](https://doc.rust-lang.org/std/io/struct.Take.html)
+  [Installed File](../src/files/regular_file.rs) · [Collection contract](../proof/response_take.rs) · [Pinned Unix seek](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/fs/unix.rs#L1427-L1436) · [Pinned Take](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/library/alloc/src/io/util.rs#L217-L287)
 - Pinned std maps failed vector reservation to `OutOfMemory` without errno,
   distinct from kernel `ENOMEM`. Rewind and collection errors retain the
   measurement. Failure can consume a prefix without transferring a buffer
-  or spending budget. The helper releases its slot and a late close failure
-  preserves the read error.
+  or spending budget. A terminal read error leaves the final offset unspecified.
+  The helper releases its slot and a late close failure preserves the read error.
+  The collector contract covers returning calls. Other threads and callbacks,
+  including a custom allocator, preserve the live slot and stream position.
+  Allocation can abort.
   [Read outcomes](design.md#regular-inputs) · [Error type](../src/files/read_error.rs) · [Reservation test](../src/files.rs)
 
-With stable consecutive bytes, zero on a positive request only at EOF, a correct
-measurement, successful metadata checks, seeks and allocation, and finitely
-many `EINTR` replies per open or read as the only transient failures, a fitting
-file returns whole. An oversized file reports its length after one seek and no
+With a representable image, stable consecutive bytes, zero on a positive request
+only at EOF, a correct
+measurement, successful metadata checks, a rewind that returns offset zero,
+successful allocation, and finitely many `EINTR` replies per open or read as
+the only transient failures, a fitting file returns whole. An oversized file reports its length after one seek and no
 read. Concurrent edits can keep the length and change the image.
 [Read driver](../src/files/read_budget.rs)
 
@@ -82,10 +89,12 @@ Store an encoded child on the descriptor table left by the encoder. Custom
 syntax, callbacks and destructors can change unrelated slots. Returning
 `PreparedArgs` transfers changed argv and retained owners.
 
-The editor may import batches from its own state. Its typed word and empty
-batch grant no access to an earlier internal stage's `File` owner. Sound Rust
-file ownership and exclusive control of wrapper-owned slots preserve the
-original binding and close-on-exec flag until retirement. Opening its procfs
+The shared adapter reborrows the original mutable callback for each typed
+word. A rewrite lends an empty batch, so the editor may import genuine
+owners from its own state. This loan cannot reach earlier private stages.
+Returning callbacks stay in the same task and descriptor table. Sound file
+ownership and exclusive control of private slots preserve those bindings and
+close-on-exec flags through the call. Opening its procfs
 name gives a separate slot and may allow writes to the underlying bytes.
 Child replay additionally requires stable file contents.
 
@@ -143,7 +152,7 @@ opening process and keeps no owner alive.
 transfer the reported slot or preserve the original errno in `io::Error`.
 The installed memfd open records one attempt, including a returned EINTR.
 Its standard-library owner conversion keeps the slot and description.
-Stage duplicates a new standard slot above stderr and releases the low slot.
+Stage registers the duplicate above stderr before releasing the low slot.
 `reserve` always retains the duplicate and returns the empty original writer.
 Stage writes at offset zero using the positioned-write contract, including the
 zero-write error, and preserves the shared cursor. The write law assumes
@@ -165,25 +174,21 @@ on failure.
 
 ### Retiring a batch
 
-An open input has one File owner. A command retains the ordered batches
-adopted by its tool when the command was built. Each successful Arc clone
-retains the same immutable batch allocation. The decrement with no other
-outstanding strong reference drops the initialized Files in their vector
-order. Every other decrement causes no File close. An outstanding reference
-leaked by the caller still counts. A scratch lease uses a separate
-command-owned slot. [Command destruction](../proof/command_drop.rs)
+A staged input has one File owner. Preparing a command transfers its ordered
+owners into the callback. On retirement the callback restores every staged
+flag if armed, then drops its initialized Files in order. A scratch lease
+uses a separate command-owned slot. Returning overlay failure releases the
+command and its owners before the SIGPIPE guard and diagnostic attempt.
+Supervision samples signal restoration and prepares the report before
+command retirement. An optional launch diagnostic runs with the command
+still live. A returning caller receives the report after retirement.
+`Tool::exec` can accept a command built by another Tool.
 
-The proof assumes the pinned [Arc decrement](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/sync.rs#L2738-L2744)
-and [Vec destruction](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/vec/mod.rs#L4193-L4206).
-A distinct strong reference held across a decrement preserves the batch.
-This includes any later entry for the same batch in the retiring vector.
-Two live private batches that share a File slot in one descriptor table
-share the allocation because that live slot has one closing File owner.
-This inference requires the common live interval and the capture's
-provenance. `Tool::exec` can accept a command built by a different Tool.
-The table at return also depends on whether another thread concurrently
-retires the batch. The modeled ordered close suffix assumes other threads
-do not interleave unobserved descriptor effects with that suffix.
+Later caller-supplied capture destructors can observe that the staged slots
+are already closed. Other owners can keep an open file description live after
+its staged slot closes. A one-element slice lets the same flag walk borrow a
+scratch lease. The ordered close suffix assumes exclusive control of the slots.
+[std slice view](https://doc.rust-lang.org/std/slice/fn.from_ref.html) · [Pinned Vec destruction](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/vec/mod.rs#L4193-L4206) · [Command destruction](../proof/command_drop.rs)
 
 The response walker transfers offered owners on replacement before validation
 and releases the rest. Its affine release consumes the File owners in order.
@@ -247,8 +252,8 @@ The retention and offset proofs compose the following library contracts.
 | Boundary | Contract |
 | --- | --- |
 | `Vec::try_reserve_exact`, `Vec::resize`, and mutable slice | Reservation gives sufficient capacity and an in-capacity resize keeps the allocation. The initialized slice exposes that storage to the read. [Owned read](../src/artifact/owned_read.rs) · [Allocation failure before I/O](../proof/elf_allocation.rs) |
-| `OnceCell` and `Cell` | Slots start vacant and the error cell empty. `get` observes the retained block and `get_or_init` installs the supplied block in a vacant slot. Its borrow survives visits to other slots. `Cell::take` and `set` carry the pending error through a returning, non-reentrant read. [Cache prefix and first containing block](../src/artifact/metadata_cache.rs) · [Slot witness](../proof/elf_cache_witness.rs) |
-| `Vec::as_slice` and shared windows | Each valid range keeps the allocation and lifetime and starts at the requested offset, including an empty range. [Checked arithmetic](../src/file_bytes.rs) · [Borrow contract](../proof/slice.rs) |
+| `OnceCell` and `Cell` | Slots start vacant and the error cell empty. `get` observes the retained block and `get_or_init` installs the supplied block in a vacant slot. Its borrow survives visits to other slots. `Cell::take` and `set` carry the pending error through a returning, non-reentrant read. [Cache prefix and first containing block](../src/artifact/metadata_cache.rs) · [Installed slots and insertion authority](../src/artifact/metadata_cache/slot.rs) |
+| `Vec::as_ptr` and shared windows | One vector owner identifies its allocation. A valid range borrows that allocation at the requested offset for the source lifetime, including an empty range. The erased receipt keeps the pointer beside the borrowed bytes. [Checked arithmetic](../src/file_bytes.rs) · [Pinned standard-library borrows](../src/bytes/borrowed.rs) |
 
 Kani checks the order and extent of both possible section requests, including a
 failure injected at either callback. It also checks admission before table I/O,
@@ -275,6 +280,13 @@ then completes scanning and reservations before writing. A write failure stops l
 [ELF law](design.md#elf-sections) · [Archive law](design.md#archives) · [Archive borrowing](../src/archive/index.rs) · [Normalization proof](../proof/archive_metadata.rs) · [Pinned inline name](https://github.com/gimli-rs/object/blob/b94077c46c165929c399471056105e21d18698cf/src/read/archive.rs#L477-L496)
 
 ## Scratch directory contents
+
+A successful binding check admits one preparation under a borrow of the locked
+directory. It admits opening a single stream through that handle, inspecting
+the marker before the first entry, and returning after retiring the stream
+even when the marker check or traversal fails. A failed stream open owns no
+stream and changes no directory contents. The caller can observe the ordered
+mutations made before a later failure.
 
 `acquire` validates the directory spelling and marker name before mutation.
 The same anchored path is used for nonrecursive mkdir with requested mode
@@ -342,11 +354,19 @@ This contract covers internal `statx` probes, caches and fallbacks.
 Preparation enumerates the held directory via procfs. A successful cursor
 returns all remaining entries in a finite enumeration despite removals.
 Iteration can fail. The [native cursor calls](../src/scratch/cursor.rs) carry
-the opened path and each copied name to selection and removal. The cursor and
-each live entry retain the descriptor. The last owner retires it. Completeness
-during removal is a filesystem assumption.
-Create-new creates the marker in that directory, releases its handle and
-reports its metadata. [Preparation driver](../src/scratch/prepare.rs)
+the opened path and each copied name to selection and removal. The cursor and each live entry retain the descriptor. The last owner retires
+it. Completeness during removal is a filesystem assumption. The installed
+clear operation consumes the selected entry. A type-read failure leaves the
+entry untouched. The pinned type read uses the entry's saved type or a
+no-follow status lookup. GNU uses the live stream and name for that lookup.
+Musl uses the stored procfd spelling and name. A directory selects recursive
+removal and every other type selects unlink of the same name. The result
+keeps the returned error and any partial subtree removal. These contracts
+assume stable bindings and disjoint subtrees. A failed unlink can leave
+the selected name present or absent. Create-new creates the marker in that
+directory, releases its handle and reports its metadata.
+[Preparation driver](../src/scratch/prepare.rs) · [Installed clear](../src/scratch/cursor.rs)
+· [Pinned entry implementation](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/fs/unix.rs#L1009-L1101)
 [Rust ReadDir](https://doc.rust-lang.org/std/fs/struct.ReadDir.html)
 [Rust DirEntry](https://doc.rust-lang.org/std/fs/struct.DirEntry.html)
 
@@ -403,9 +423,11 @@ the private sibling directory in mode `0700`. Tempfile attempts at most
 65,536 nonrecursive creates with the supplied prefix and six ASCII
 alphanumeric bytes. Only collision or address-in-use permits retry. Other
 errors retain the attempted name and underlying error. Success creates one
-cleanup owner. Drop attempts recursive removal. Explicit close returns the
-cleanup result and disarms drop. [Reservation](../src/output/reservation.rs)
-· [Tempfile contract](../proof/native_reservation.rs)
+cleanup owner. Drop attempts recursive removal and discards its error. A
+returning close attempts removal once and disarms drop even on failure.
+Its error keeps the original kind and adds the attempted path. Its outer
+I/O error has no raw OS code. [Reservation](../src/output/reservation.rs)
+· [Tempfile boundary](../src/output/directory.rs)
 
 Reservation failure skips the builder. Otherwise `publish_output` calls it
 once. A failed builder may already have changed files and descriptors.
@@ -425,7 +447,7 @@ description. The standard library's Linux `File::sync_all` calls libc
 `fsync` on the borrowed file's descriptor and retries the same request on
 `EINTR`. Neither the result nor an interruption changes the descriptor
 table. The actor lends the same erased history and slot timeline to open,
-status, sync and retirement. Rustix `fstat` samples the open description
+status, sync, namespace changes and retirement. Rustix `fstat` samples the open description
 at the borrowed `File`'s live slot. `statat` samples a pathname binding
 relative to the held directory or the working directory, with the caller's
 follow mode. An embedded NUL returns `EINVAL` before a syscall. Both status
@@ -434,8 +456,17 @@ Rustix status has private ABI padding. Its public fields supply the one
 runtime `Entry`. The proof uses an erased view of the needed status fields.
 The [Kani status fixtures](../proof/native_direct.rs) check the `Entry`
 projection. Staged identity compares descriptor and pathname samples.
-Artifact admission's second status sample retains its own error position.
-Rename's outcome and possible visibility use the filesystem contract.
+Artifact admission reads `F_GETFL` on the same borrowed open description.
+It rejects `O_APPEND` and preserves the original errno if the flag sample
+fails. The shared check records the exact Linux reply on the owner history.
+[Artifact descriptor boundary](../src/artifact/positioned_file.rs)
+A successful open admits the staged path and both destination slices for
+the kernel. A reached final lookup or rename issues one exact syscall.
+`PublicationUnknown` means the rename syscall reported failure. The
+filesystem contract determines its possible namespace effects. Rustix
+uses `renameat` or `renameat2(RENAME_NOREPLACE)`. Direct cleanup uses
+`unlinkat`. At the raw boundary, a byte operand with NUL returns `EINVAL`
+before a syscall. These operations preserve every descriptor slot.
 [Publisher](../src/output/publication.rs)
 · [Installed file operations](../src/files/open.rs)
 · [Installed status](../src/file_identity.rs)
@@ -445,8 +476,12 @@ Rename's outcome and possible visibility use the filesystem contract.
 On return, retire the acquired parent before the staged file. The native
 proof reads this suffix from the close calls for those same owners. If
 initial inspection rejects the staged file, retire it before dropping the
-unused editor. Unwinding releases the lexical owners. Cleanup resolves
-the private directory again and can leave a partial tree. `NoOwner` versus
+unused editor. Unwinding releases the lexical owners under Rust Drop and
+the pinned TempDir contract. On return the cleanup observation follows
+those releases on the same history and preserves the live descriptor
+table. It resolves the private directory again without following the
+final symlink and can leave a partial tree. The namespace law assumes
+stable coordinates during removal. `NoOwner` versus
 `Attempted` distinguishes preflight and final-lookup `InvalidDestination`.
 Keep the parent and staged entry bound to their intended objects. Durability
 assumes a preexisting durable parent and storage that honors successful
@@ -828,8 +863,8 @@ hook effects use the separate [process model](../proof/supervised_command.rs).
   [Native environment fixture](../verification/tests/inherited-environment.py)
 - The [command builder](../src/process/command_words.rs) samples caller state
   before converting the iterator and registers restoration before the
-  owned-input hook. [Prepared arguments](../src/process/tool.rs) retain
-  old and new owners in order. On failure retain the Rust error and copy
+  owned-input hook. [Prepared arguments](../src/process/tool.rs) transfer
+  their ordered owners into that command. On failure retain the Rust error and copy
   `Command::get_program` as bytes before dropping the command, callbacks and
   stdio under the [ownership contract](#retiring-a-batch). Reporting
   requires a successful [`SIGPIPE` guard](../proof/diagnostic_exit.rs).

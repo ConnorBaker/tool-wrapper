@@ -5,13 +5,12 @@ use crate::file_identity::{Entry, StatusSource};
 use crate::installed_open::{self as installed, OpenMode, description, slot};
 use crate::native_artifact::Error;
 use crate::native_commit::{
-    Abi, Call, File, Linux, Reply, allocated, arm, borrowed, carrying_close, current_slots, finished,
-    opening, retain, retains, rustix_unit, unchanged_slots, unit_reply,
-    unit_word, x86,
+    Abi, Call, File, Observations, Reply, allocated, borrowed, carrying_close, current_slots, finished,
+    opening, retain, retains, unchanged_slots,
 };
 use crate::native_metadata::{Stat, describes, sampled};
 use crate::native_publication_io::installed_files::{open_installed, retire_installed, status_installed};
-use crate::{native_fcntl::Target, native_publication_io::NativeIo};
+use crate::native_fcntl::Target;
 use std::{fs::File as Owner, os::fd::AsRawFd};
 use vstd::prelude::*;
 
@@ -37,18 +36,10 @@ pub(super) open spec fn close_call(abi: Abi, fd: i32) -> Call {
     Call::Close(if matches!(abi, Abi::Arm) { 57 } else { 3 },fd)
 }
 
-pub(super) trait PathIo: Linux {
+pub(super) trait PathIo: Observations + Sized {
     fn file_trace(&mut self) -> (r:&mut Tracked<installed::State>)
         ensures crate::native_publication_io::installed_files::trace_agrees(old(self),r@),
             crate::native_publication_io::installed_files::trace_agrees(final(self),final(r)@);
-
-    fn unlinkat(&mut self, opcode:u32, dir:i32, path:&[u8], flags:u32) -> (raw:i64)
-        ensures -4095 <= raw <= 0,
-            final(self).history() == old(self).history().push(
-                (Call::Unlink(opcode,dir,path@,flags),unit_word(raw))),
-            unchanged_slots(old(self),final(self));
-
-
 }
 
 type PathReply = Result<Option<Entry>,i32>;
@@ -187,7 +178,7 @@ proof fn rejected_open<I:PathIo>(
     assert(current_slots(after) =~= current_slots(baseline));
 }
 
-pub(super) fn open<I:NativeIo>(io:&mut I,target:Target,path:&[u8]) -> (r:Result<(Owner,Entry),Error>)
+pub(super) fn open<I:PathIo>(io:&mut I,target:Target,path:&[u8]) -> (r:Result<(Owner,Entry),Error>)
     requires target.abi() == installed::abi(),
     ensures opened(target.abi(),path@,old(io),final(io),r), retains(old(io),final(io)),
 {
@@ -212,31 +203,6 @@ pub(super) fn open<I:NativeIo>(io:&mut I,target:Target,path:&[u8]) -> (r:Result<
             Ok((file,entry))
         },
     }
-}
-
-fn unlinkat<I:PathIo>(io:&mut I, abi:Abi, dir:i32, path:&[u8], flags:u32) -> (r:Result<(),i32>)
-    requires !path@.contains(0u8),
-    ensures final(io).history() == old(io).history().push((unlink_call(abi,dir,path@,flags),unit_reply(r))),
-        unchanged_slots(old(io),final(io)),
-{
-    let opcode = if matches!(abi,Abi::Arm) { arm::__NR_UNLINKAT } else { x86::__NR_UNLINKAT };
-    rustix_unit(io.unlinkat(opcode,dir,path,flags))
-}
-
-pub(super) open spec fn unlinked<I:PathIo>(
-    before:&I,after:&I,abi:Abi,path:Seq<u8>,r:Result<(),i32>,
-) -> bool {
-    &&& unchanged_slots(before,after)
-    &&& if path.contains(0u8) { after.history() == before.history() && r == Err(22) }
-        else { after.history() == before.history().push((unlink_call(abi,-100i32,path,0),unit_reply(r))) }
-}
-
-pub(super) fn unlink<I:PathIo>(io:&mut I, abi:Abi, path:&[u8], _open_file:&Owner) -> (r:Result<(),i32>)
-    ensures retains(old(io),final(io)), unlinked(old(io),final(io),abi,path@,r),
-{
-    if path.contains(&0) { return Err(22); }
-    let cwd = if matches!(abi, Abi::Arm) { arm::AT_FDCWD } else { x86::AT_FDCWD };
-    unlinkat(io,abi,cwd,path,0)
 }
 
 } // verus!

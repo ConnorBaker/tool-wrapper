@@ -17,10 +17,12 @@ mod hook;
 pub(crate) mod inheritance;
 mod inputs;
 mod open;
+mod regular_file;
 pub use inputs::RewriteError;
-#[cfg(feature = "publish")]
-pub(crate) use open::sync_file;
 pub(crate) use open::{OpenMode, open_file, retire_file};
+#[cfg(feature = "publish")]
+pub(crate) use open::{rename_file, sync_file};
+use regular_file::RegularFile;
 #[cfg(kani)]
 #[path = "../proof/response_owners.rs"]
 mod response_owners;
@@ -42,13 +44,12 @@ use std::env;
 use std::ffi::{CStr, OsStr, OsString};
 use std::fmt;
 use std::fs::{File, Metadata};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 
 pub(crate) fn quoted_path(path: &Path) -> impl fmt::Display + '_ {
     // Keep quotes and escapes, including for paths with non-UTF-8 bytes.
@@ -73,9 +74,8 @@ pub fn anonymous_file(name: &CStr) -> io::Result<File> {
 }
 
 /// Owns anonymous files named in arguments. Commands prepared by
-/// `Tool::command` inherit them and keep their descriptor paths valid.
+/// `Tool::command_prepared` inherit them and keep their descriptor paths valid.
 pub type InputFiles = staged::Owners<File>;
-pub(crate) type InputBatches = staged::Owners<Arc<Vec<File>>>;
 
 impl InputFiles {
     /// Store the contents and return the inherited file's path as argument bytes.
@@ -228,12 +228,13 @@ pub fn special_file(path: &Path) -> bool {
 /// A pathname containing a NUL byte returns `EINVAL` before lookup.
 pub fn open_regular(path: impl AsRef<Path>) -> Result<(File, FileVersion), ReadError> {
     read_budget::open(&mut RegularInput, path.as_ref().as_os_str().as_bytes())
+        .map(|(file, version)| (file.owner, version))
 }
 
 pub(crate) struct RegularInput;
 
 impl read_budget::RegularFiles for RegularInput {
-    type File = File;
+    type File = RegularFile;
     type Error = io::Error;
     type Metadata = FileVersion;
 
@@ -241,17 +242,17 @@ impl read_budget::RegularFiles for RegularInput {
         Ok(status(StatusSource::Path(None, path, true))?.regular)
     }
 
-    fn open(&mut self, path: &[u8]) -> io::Result<File> {
-        open_file(Path::new(OsStr::from_bytes(path)), OpenMode::Input)
+    fn open(&mut self, path: &[u8]) -> io::Result<RegularFile> {
+        open_file(Path::new(OsStr::from_bytes(path)), OpenMode::Input).map(RegularFile::new)
     }
 
-    fn stat(&mut self, file: &File) -> io::Result<(FileVersion, bool)> {
-        let entry = status(StatusSource::Descriptor(file))?;
+    fn stat(&mut self, file: &RegularFile) -> io::Result<(FileVersion, bool)> {
+        let entry = status(StatusSource::Descriptor(&file.owner))?;
         Ok((entry.version, entry.regular))
     }
 
-    fn close(&mut self, file: File) {
-        retire_file(file);
+    fn close(&mut self, file: RegularFile) {
+        retire_file(file.owner);
     }
 }
 
@@ -265,28 +266,11 @@ pub fn read_regular(path: &OsStr, remaining: &mut usize) -> Result<Vec<u8>, Read
     read_budget::regular(&mut RegularInput, path.as_bytes(), remaining)
 }
 
-impl read_budget::ReadSource for File {
-    type Error = io::Error;
-
-    fn seek_end(&mut self) -> io::Result<u64> {
-        self.seek(SeekFrom::End(0))
-    }
-
-    fn rewind(&mut self) -> io::Result<()> {
-        Seek::rewind(self)
-    }
-
-    fn read_capped(&mut self, limit: u64) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        self.take(limit).read_to_end(&mut bytes)?;
-        Ok(bytes)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::{Seek, SeekFrom};
     use std::os::unix::fs::symlink;
 
     #[test]

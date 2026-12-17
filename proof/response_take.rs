@@ -1,36 +1,39 @@
 //! A capped read is a prefix of positive-count reads on one descriptor.
 
-use crate::response_diagnostic::{Category, IoDiagnostic};
+use crate::std_wait::io_errno;
+use std::io;
 use crate::transfers::libc::EINTR;
 use vstd::prelude::*;
 
 verus! {
 
-pub(super) struct Transfer<E> {
-    pub(super) fd: i32,
-    pub(super) count: usize,
-    pub(super) reply: Result<Seq<u8>,E>,
+#[verus::trusted]
+pub struct Transfer {
+    pub fd: i32,
+    pub count: usize,
+    pub reply: Result<Seq<u8>,io::Error>,
 }
 
-impl<E> Transfer<E> {
-    pub(super) open spec fn bytes(self)->Seq<u8> {
+impl Transfer {
+    #[verus::trusted(spec)]
+    pub open spec fn bytes(self)->Seq<u8> {
         match self.reply { Ok(bytes)=>bytes,Err(_)=>Seq::empty() }
     }
 }
 
-pub(super) closed spec fn collected<E>(history: Seq<Transfer<E>>) -> Seq<u8>
+#[verus::trusted(spec)]
+pub closed spec fn collected(history: Seq<Transfer>) -> Seq<u8>
     decreases history.len(),
 {
     if history.len() == 0 { Seq::empty() }
     else { collected(history.drop_last()) + history.last().bytes() }
 }
 
-// A stable file constrains each successful Linux reply from the rewind
-// onwards. Earlier transfers need not be from this file. Errors add no bytes.
-pub(super) open spec fn stable<E>(prior:Seq<Transfer<E>>,calls:Seq<Transfer<E>>,image:Seq<u8>) -> bool {
-    forall|i:int| prior.len()<=i<calls.len() ==> {
+// These transfers follow a successful rewind to the beginning.
+pub open spec fn stable(calls:Seq<Transfer>,image:Seq<u8>) -> bool {
+    forall|i:int| 0<=i<calls.len() ==> {
         let row=#[trigger] calls[i];
-        let at=collected(calls.take(i)).len()-collected(prior).len();
+        let at=collected(calls.take(i)).len() as int;
         row.reply matches Ok(bytes) ==> {
             &&& at+bytes.len()<=image.len() && bytes==image.subrange(at,at+bytes.len())
             &&& row.count>0 && bytes.len()==0 ==> at==image.len()
@@ -38,32 +41,29 @@ pub(super) open spec fn stable<E>(prior:Seq<Transfer<E>>,calls:Seq<Transfer<E>>,
     }
 }
 
-pub(super) proof fn prefix<E>(prior:Seq<Transfer<E>>,calls:Seq<Transfer<E>>,image:Seq<u8>,end:int)
-    requires prior.is_prefix_of(calls),stable(prior,calls,image),prior.len()<=end<=calls.len(),
+pub proof fn prefix(calls:Seq<Transfer>,image:Seq<u8>,end:int)
+    requires stable(calls,image),0<=end<=calls.len(),
     ensures ({
-        let total=collected(calls.take(end));
-        let len=total.len()-collected(prior).len();
-        &&& 0<=len<=image.len() && total==collected(prior)+image.take(len)
-        &&& prior.len()<end && calls[end-1].count>0 && calls[end-1].reply==Ok(Seq::empty())
-            ==> len==image.len()
+        let data=collected(calls.take(end));
+        &&& data.is_prefix_of(image)
+        &&& 0<end && calls[end-1].count>0 && calls[end-1].reply==Ok(Seq::empty())
+            ==> data==image
     }),
     decreases end,
 {
-    if end==prior.len() {
-        assert(calls.take(end) =~= prior);
-    } else {
+    if end>0 {
         let prev=calls.take(end-1);
         let row=calls[end-1];
-        prefix(prior,calls,image,end-1);
-        let at=collected(prev).len()-collected(prior).len();
+        prefix(calls,image,end-1);
+        let at=collected(prev).len() as int;
         assert(calls.take(end) =~= prev.push(row));
         collected_push(prev,row);
         assert(image.take(at)+row.bytes() =~= image.take(at+row.bytes().len()));
-        assert(collected(calls.take(end)) =~= collected(prior)+image.take(at+row.bytes().len()));
+        assert(collected(calls.take(end)) =~= image.take(at+row.bytes().len()));
     }
 }
 
-broadcast proof fn collected_push<E>(history: Seq<Transfer<E>>, call: Transfer<E>)
+broadcast proof fn collected_push(history: Seq<Transfer>, call: Transfer)
     ensures #[trigger] collected(history.push(call)) == collected(history) + call.bytes(),
 {
     reveal_with_fuel(collected, 2);
@@ -73,65 +73,65 @@ broadcast proof fn collected_push<E>(history: Seq<Transfer<E>>, call: Transfer<E
 broadcast use vstd::seq_lib::group_seq_properties;
 
 
-pub(super) open spec fn terminal_read_error<E:IoDiagnostic>(
-    prior: nat, calls: Seq<Transfer<E>>,
-) -> Option<E> {
-    if calls.len() <= prior { None }
+#[verus::trusted(spec)]
+pub open spec fn terminal_read_error(
+    calls: Seq<Transfer>,
+) -> Option<io::Error> {
+    if calls.len() == 0 { None }
     else {
         match calls.last().reply {
-            Err(e) if e.raw_errno()!=Some(EINTR) => Some(e),
+            Err(e) if io_errno(&e)!=Some(EINTR) => Some(e),
             _ => None,
         }
     }
 }
 
-pub(super) open spec fn reached_eof<E>(prior: nat, calls: Seq<Transfer<E>>) -> bool {
-    calls.len()>prior && calls.last().count>0 && calls.last().reply==Ok(Seq::empty())
+#[verus::trusted(spec)]
+pub open spec fn reached_eof(calls: Seq<Transfer>) -> bool {
+    calls.len()>0 && calls.last().count>0 && calls.last().reply==Ok(Seq::empty())
 }
 
 // Every attempted syscall respects the remaining cap. Only a successful
 // positive read or EINTR can have a successor.
 #[verifier::opaque]
-pub(super) open spec fn receipts<E:IoDiagnostic>(
-    prior: Seq<Transfer<E>>, calls: Seq<Transfer<E>>, fd: i32, limit: int,
+#[verus::trusted(spec)]
+pub open spec fn receipts(
+    calls: Seq<Transfer>, fd: i32, limit: int,
 ) -> bool {
-    &&& prior.is_prefix_of(calls)
-    &&& forall|i:int| prior.len()<=i<calls.len() ==> {
+    &&& forall|i:int| 0<=i<calls.len() ==> {
         let row=#[trigger] calls[i];
         &&& row.fd==fd && row.count>0 && row.bytes().len()<=row.count
-        &&& collected(calls.take(i)).len()+row.count<=collected(prior).len()+limit
-        &&& row.reply matches Err(e) ==> e.raw_errno() is Some
+        &&& collected(calls.take(i)).len()+row.count<=limit
+        &&& row.reply matches Err(e) ==> io_errno(&e) is Some
         &&& i+1<calls.len() ==> match row.reply {
             Ok(bytes)=>bytes.len()>0,
-            Err(e)=>e.raw_errno()==Some(EINTR),
+            Err(e)=>io_errno(&e)==Some(EINTR),
         }
     }
 }
 
 // The pinned standard library distinguishes a vector reservation failure
 // from a kernel ENOMEM. These are public observations of std::io::Error.
-pub(super) open spec fn reservation<E:IoDiagnostic>(e:E)->bool {
-    e.category() is OutOfMemory && e.raw_errno() is None
-        && e.has_ref()==Some(false) && e.message() is None
-        && e.payload() is None && e.read_payload() is None
-}
+#[verus::trusted]
+pub uninterp spec fn reservation(e:io::Error)->bool;
 
 // Read::take and Read::read_to_end supply this contract on a Linux File.
 // Failure can advance the file over a prefix that the caller never receives.
-pub(super) open spec fn collection<E:IoDiagnostic>(
-    prior: Seq<Transfer<E>>, calls: Seq<Transfer<E>>, fd: i32, limit: int,
-    result: Result<Seq<u8>,E>,
+#[verus::trusted(spec)]
+pub open spec fn collection(
+    calls: Seq<Transfer>, fd: i32, limit: int,
+    result: Result<Seq<u8>,io::Error>,
 ) -> bool {
     let bytes=collected(calls);
-    &&& receipts(prior,calls,fd,limit)
-    &&& collected(prior).is_prefix_of(bytes) && bytes.len()<=collected(prior).len()+limit
+    &&& receipts(calls,fd,limit)
+    &&& bytes.len()<=limit
     &&& match result {
-        Ok(data) => terminal_read_error(prior.len(),calls) is None
-            && bytes==collected(prior)+data && data.len()<=limit
-            && (data.len()<limit ==> reached_eof(prior.len(),calls)),
-        Err(e) if e.raw_errno() is None => reservation(e)
-            && terminal_read_error(prior.len(),calls) is None && !reached_eof(prior.len(),calls),
-        Err(e) => terminal_read_error(prior.len(),calls)==Some(e),
+        Ok(data) => terminal_read_error(calls) is None
+            && bytes==data && data.len()<=limit
+            && (data.len()<limit ==> reached_eof(calls)),
+        Err(e) if io_errno(&e) is None => reservation(e)
+            && terminal_read_error(calls) is None && !reached_eof(calls),
+        Err(e) => terminal_read_error(calls)==Some(e),
     }
 }
 

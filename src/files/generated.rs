@@ -1,7 +1,7 @@
 //! Track and edit the fresh output of a producer.
 
 use super::generated_state::{Error, Tracked};
-use super::open::close_output;
+use super::open::{close_output, unlink_file};
 use super::{
     DirectCleanup, DirectEditCause, DirectEditOutcome, OpenMode, RejectedEntry, direct, open_file,
     quoted_path,
@@ -60,8 +60,7 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, Fil
 
     fn unlink(&mut self, path: &PathBuf, _open_file: &File) -> io::Result<()> {
         // Borrow the still-open descriptor so the edited inode stays alive.
-        rustix::fs::unlinkat(rustix::fs::CWD, path, rustix::fs::AtFlags::empty())
-            .map_err(Into::into)
+        unlink_file(path.as_os_str().as_bytes())
     }
 }
 

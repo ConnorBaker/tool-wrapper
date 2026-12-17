@@ -140,7 +140,6 @@ proof_trait! {
         spec {
             type Native: Observations;
             spec fn descriptor_actor(&self) -> Self::Native;
-            spec fn duplicates(&self, file: Self::File, result: Result<Self::File,Self::Error>) -> bool;
             spec fn duplicate_scope(&self, after: &Self, file: &Self::File, result: Result<Self::File,Self::Error>) -> bool;
             spec fn table(&self) -> DescriptorTable;
         }
@@ -148,7 +147,7 @@ proof_trait! {
         type Error;
         fn above_stdio(&mut self, file: &Self::File) -> (r: Result<Self::File, Self::Error>) {
             ensures retains(&old(self).descriptor_actor(),&final(self).descriptor_actor()),
-                old(self).duplicates(*file,r), r matches Ok(copy) ==> duplicate_of(file,&copy),
+                r matches Ok(copy) ==> duplicate_of(file,&copy),
                 old(self).duplicate_scope(final(self),file,r),
                 duplicated_table(old(self).table(),final(self).table(),file,r),
         }
@@ -214,7 +213,7 @@ verus! {
     pub(crate) open spec fn copied<D:Duplicate + ?Sized>(
         before:&D, after:&D, file:&D::File, result:Result<D::File,D::Error>,
     ) -> bool {
-        &&& before.duplicates(*file,result) && before.duplicate_scope(after,file,result)
+        &&& before.duplicate_scope(after,file,result)
         &&& duplicated_table(before.table(),after.table(),file,result)
         &&& result matches Ok(copy) ==> duplicate_of(file,&copy)
     }
@@ -392,27 +391,31 @@ pub(super) fn create_input<N, D: Storage<N>>(
     }
 }
 
-type DuplicatedInput<F, E> = Result<(F, F), StoreError<E>>;
+pub(super) type ReservedInput<F, E> = Result<(Vec<u8>, F), StoreError<E>>;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires file.slot() <= i32::MAX, old(storage).table().contains_key(file.slot()),
         old(storage).table()[file.slot()].description == file.description(),
     ensures retains(&old(storage).descriptor_actor(),&final(storage).descriptor_actor()),
         match r {
-            Ok((original, retained)) => original == file
-                && copied(old(storage),final(storage),&file,Ok(retained)),
+            Ok((path, original)) => original == file
+                && final(files)@ == old(files)@.push(final(files)@.last())
+                && names_slot(path@,final(files)@.last().slot())
+                && copied(old(storage),final(storage),&file,Ok(final(files)@.last())),
             Err(StoreError { operation:StoreOperation::Duplicate,source }) =>
-                final(storage).table() == old(storage).table().remove(file.slot())
+                final(files)@ == old(files)@
+                && final(storage).table() == old(storage).table().remove(file.slot())
                 && copy_then_release::<N,D>(old(storage),final(storage),file,Err(source)),
             _ => false,
         },
 ))]
-pub(super) fn duplicate_input<N, D: Storage<N>>(
+pub(super) fn register_duplicate<N, D: Storage<N>>(
     storage: &mut D,
+    files: &mut Vec<D::File>,
     file: D::File,
-) -> DuplicatedInput<D::File, D::Error> {
+) -> ReservedInput<D::File, D::Error> {
     match storage.above_stdio(&file) {
-        Ok(retained) => Ok((file, retained)),
+        Ok(retained) => Ok((register(files, retained), file)),
         Err(source) => {
             proof! { assert(copied(old(storage),storage,&file,Err(source))); }
             storage.release(file);
@@ -446,25 +449,16 @@ pub(super) fn store<N, D: Storage<N>>(
             source,
         });
     }
+    if file.raw_slot() >= 3 {
+        return Ok(register(files, file));
+    }
     proof_decl! { let ghost filled = file; }
-    let (retained, replaced) = if file.raw_slot() < 3 {
-        let copied = duplicate_input::<N, D>(storage, file);
-        proof! {
-            if let Err(error) = &copied {
-                assert(storage.table() =~= old(storage).table());
-                assert(store_error(old(storage),storage,name,Some(contents@),*error));
-            }
-        }
-        let (original, retained) = copied?;
-        (retained, Some(original))
-    } else {
-        (file, None)
-    };
-    let path = register(files, retained);
-    if let Some(file) = replaced {
-        proof! { assert(copied(&made,storage,&filled,Ok(files@.last()))); }
-        storage.release(file);
-        proof! { assert(copy_then_release::<N,D>(&made,storage,filled,Ok(files@.last()))); }
+    let registered = register_duplicate::<N, D>(storage, files, file);
+    proof! { if registered is Err { assert(storage.table() =~= old(storage).table()); } }
+    let (path, original) = registered?;
+    storage.release(original);
+    proof! {
+        assert(copy_then_release::<N,D>(&made,storage,filled,Ok(files@.last())));
     }
     Ok(path)
 }

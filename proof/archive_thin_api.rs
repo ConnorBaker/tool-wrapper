@@ -3,7 +3,7 @@ use crate::archive_read::{Archive, MAGIC_SIZE};
 use crate::header::THIN_MAGIC;
 use crate::index::Members as _;
 use crate::index::{Indexed, Reader as _, Request, Table};
-use crate::{header, index, layout, slice::MemoryViews, thin};
+use crate::{bytes::borrowed::{allocation, destination}, header, index, layout, thin};
 use std::collections::HashSet;
 use vstd::prelude::*;
 
@@ -79,8 +79,8 @@ trait Allocation: index::NameStorage {
     // A Vec's mutable slice keeps the allocation across one reader call.
     fn request(at:u64, data:&mut Vec<u8>) -> (r:(u64,&mut [u8]))
         ensures r.0 == at, r.1@ == old(data)@, final(r.1)@ == final(data)@,
-            Self::destination(r.1) == Self::allocation(old(data)),
-            Self::allocation(old(data)) == Self::allocation(final(data));
+            destination(r.1) == allocation(old(data)),
+            allocation(old(data)) == allocation(final(data));
 }
 
 #[verifier::prophetic]
@@ -107,7 +107,7 @@ spec fn call<R:FnMut(u64,&mut [u8])->Result<(),E>,E,A:Allocation>(
         match (raw,reply) {
             (Ok(()),Ok(())) => final(buf)@.len() == len && index::located(image,at as int,final(buf)@) &&
                 (table matches Some(bytes) ==> final(buf)@ == bytes@ &&
-                    A::destination(buf) == A::allocation(&bytes)),
+                    destination(buf) == allocation(&bytes)),
             (Err(e),Err(Error::Read(returned))) => returned == e,
             _ => false,
         }
@@ -219,7 +219,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
             final(self).archive.size == old(self).archive.size, final(self).archive.thin == old(self).archive.thin,
             final(self).resources_available() == old(self).resources_available(),
             final(self).states == old(self).states, final(self).reliable == old(self).reliable,
-            A::allocation(old(buf)) == A::allocation(final(buf)),
+            allocation(old(buf)) == allocation(final(buf)),
             final(self).history() == old(self).history().push(index::Read::Table(at,old(buf).len() as u64,
                 match r {Ok(()) => Ok(*final(buf)),Err(e) => Err(Error::Read(e))})),
             old(self).reliable@ ==> r is Ok,
@@ -231,7 +231,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
         proof {
             let (cb,slot) = choose|cb:&mut R,slot:&mut[u8]| #[trigger] cb.ensures((at,slot),result)
                 && *cb == before && *final(cb) == self.archive.read
-                && slot@ == old(buf)@ && final(slot)@ == buf@ && A::destination(slot) == A::allocation(buf);
+                && slot@ == old(buf)@ && final(slot)@ == buf@ && destination(slot) == allocation(buf);
             assert(stable(self.states@,self.image(),self.reliable@));
             assert(self.states@.contains(*cb));
             assert(at as int + slot@.len() <= self.image().len());

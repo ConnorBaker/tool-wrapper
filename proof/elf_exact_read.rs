@@ -1,5 +1,5 @@
 //! Positioned read and reservation laws for the artifact cache.
-use crate::metadata_cache::{self as cache, Placement};
+use crate::metadata_cache::{self as cache, allocation};
 use crate::owned_read;
 use crate::staged::{OpenFile, same_descriptor};
 use crate::transfers;
@@ -83,7 +83,6 @@ pub(super) type Reservation = (usize, Option<*const u8>);
 // The retained cache observes the same allocation as the reservation.
 pub(super) trait Allocator {
     type Failure;
-    type Placement: Placement;
     spec fn capacity(bytes: &Vec<u8>) -> usize;
     open spec fn is_fresh(bytes: &Vec<u8>) -> bool { bytes.len() == 0 }
     fn fresh() -> (bytes: Vec<u8>) ensures Self::is_fresh(&bytes), bytes.len() == 0;
@@ -94,7 +93,7 @@ pub(super) trait Allocator {
         ensures final(bytes)@ == old(bytes)@,
             r is Ok ==> count <= Self::capacity(final(bytes)),
             final(self).reservations() == old(self).reservations().push((
-                count, if r is Ok { Some(Self::Placement::allocation(final(bytes))) } else { None },
+                count, if r is Ok { Some(allocation(final(bytes))) } else { None },
             )),
             final(self).permitted_reservations() == old(self).permitted_reservations(),
             final(self).permitted_reservations().contains(final(self).reservations());
@@ -104,19 +103,19 @@ pub(super) trait Allocator {
     fn resize(bytes: &mut Vec<u8>, count: usize)
         requires old(bytes).len() == 0, count <= Self::capacity(old(bytes)),
         ensures final(bytes).len() == count,
-            Self::Placement::allocation(final(bytes)) == Self::Placement::allocation(old(bytes));
+            allocation(final(bytes)) == allocation(old(bytes));
 
     // DerefMut exposes elements. The borrower cannot alter the Vec header.
     fn destination(bytes: &mut Vec<u8>) -> (r: &mut [u8])
         ensures r@ == old(bytes)@, final(r)@ == final(bytes)@,
-            Self::Placement::allocation(final(bytes)) == Self::Placement::allocation(old(bytes));
+            allocation(final(bytes)) == allocation(old(bytes));
 }
 
 fn alloc_error<T>(_: T) -> (e: Error) ensures e == Error::Allocation { Error::Allocation }
 
 pub(super) fn reserve_bytes<A: Allocator>(allocator: &mut A, count: usize) -> (r: Result<Vec<u8>, Error>)
     ensures final(allocator).reservations() == old(allocator).reservations().push((
-            count, match r { Ok(bytes) => Some(A::Placement::allocation(&bytes)), Err(_) => None },
+            count, match r { Ok(bytes) => Some(allocation(&bytes)), Err(_) => None },
         )),
         final(allocator).permitted_reservations() == old(allocator).permitted_reservations(),
         final(allocator).permitted_reservations().contains(final(allocator).reservations()),
@@ -153,7 +152,7 @@ pub(super) open spec fn exact_effect<R:Reader,A:Allocator>(
         &&& final_alloc.reservations() == initial.reservations().push(event)
         &&& event.0 == n
         &&& match result {
-            Ok(bytes) => event.1 == Some(A::Placement::allocation(&bytes)) &&
+            Ok(bytes) => event.1 == Some(allocation(&bytes)) &&
                 bytes@ == before.bytes().subrange(at as int, at+n),
             Err(e) => (event.1 is None) == (e == Error::Allocation),
         }

@@ -817,11 +817,10 @@ fn object_elf64_native_name_origin() {
 #[kani::unwind(7)]
 fn native_cache_step_retains_the_first_allocation() {
     use super::metadata_cache::{SLOTS, bytes_at};
-    use std::cell::OnceCell;
 
     let occupied = usize::from(kani::any::<u8>());
     kani::assume(occupied <= SLOTS);
-    let cells: [OnceCell<(u64, Vec<u8>)>; SLOTS] = Default::default();
+    let cells = super::metadata_cache::CacheSlots::vacant();
     let mut expected = [None; SLOTS];
     let mut hit = None;
     let mut matches = 0;
@@ -840,7 +839,7 @@ fn native_cache_step_retains_the_first_allocation() {
             hit.get_or_insert(bytes.as_ptr().wrapping_add((at - origin) as usize));
         }
         expected[i] = Some((origin, bytes.as_ptr()));
-        cells[i].set((origin, bytes)).unwrap();
+        cells.fill(i, (origin, bytes)).unwrap();
     }
     let cold = hit.is_none() && occupied < SLOTS;
     let fails = kani::any();
@@ -878,9 +877,9 @@ fn native_cache_step_retains_the_first_allocation() {
             assert_eq!(pending, cold.then_some(37));
         }
     }
-    for (cell, want) in cells.iter().zip(expected) {
+    for (i, want) in expected.into_iter().enumerate() {
         assert_eq!(
-            cell.get().map(|(origin, bytes)| (*origin, bytes.as_ptr())),
+            cells.peek(i).map(|(origin, bytes)| (*origin, bytes.as_ptr())),
             want
         );
     }

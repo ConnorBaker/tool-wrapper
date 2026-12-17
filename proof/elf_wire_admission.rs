@@ -7,7 +7,7 @@ use crate::{
     elf_wire_tables::{self as wire, Error, Header, ImageData, Slices, Views, WireTables},
     file_bytes::{located, window},
     metadata_cache::{
-        self as cache, CacheState, Slice, Slot,
+        self as cache, CacheSlots, CacheState, Slice,
         history::{self, ReadFailure},
     },
     native_artifact::{self as artifact, Artifact, Backing, FileArtifact, Kernel},
@@ -15,7 +15,7 @@ use crate::{
     object_layout as layout,
     object_header_contract::{admission_prefix, admitted, header_bytes},
     sections,
-    slice::{MemoryViews, VecViews},
+    bytes::borrowed::destination,
     staged::{OpenFile, same_descriptor},
     table_driver::{
         self, ElfHeaderVersion, Identified, PolicyVisit, Rejection, Request, Source,
@@ -143,20 +143,20 @@ trait Versions: Copy {
         ensures r == self.accepts(fields);
 }
 
-struct FileImage<'a, C, V, D, A, P> {
-    slots: &'a [C],
+struct FileImage<'a, V, D, A:exact::Allocator, P> {
+    slots: &'a CacheSlots,
     size: u64,
     origin: Ghost<(D, A)>,
     policy: P,
     views: PhantomData<V>,
 }
 
-impl<C,V,D,A,P:Copy> Copy for FileImage<'_,C,V,D,A,P> {}
-impl<C,V,D,A,P:Copy> Clone for FileImage<'_,C,V,D,A,P> {
+impl<V,D,A:exact::Allocator,P:Copy> Copy for FileImage<'_,V,D,A,P> {}
+impl<V,D,A:exact::Allocator,P:Copy> Clone for FileImage<'_,V,D,A,P> {
     fn clone(&self) -> Self { *self }
 }
 
-impl<C,V,D:exact::Reader,A,P:Copy> wire::ImageData for FileImage<'_,C,V,D,A,P> {
+impl<V,D:exact::Reader,A:exact::Allocator,P:Copy> wire::ImageData for FileImage<'_,V,D,A,P> {
     closed spec fn image(self) -> Seq<u8> { self.origin@.0.bytes() }
     closed spec fn size(self) -> u64 { self.size }
 }
@@ -192,7 +192,7 @@ spec fn preserves<K:Kernel,A:exact::Allocator>(before:(K,A), after:(K,A), termin
         ==> (terminal matches Some((key,Some(e))) ==> key.1 > usize::MAX && e == ReadFailure::AddressRange)
 }
 
-impl<'a,C:Slot,V:Views<'a>,D:Kernel,A:exact::Allocator<Placement = C::Placement>,P:Versions> Slices<'a> for FileImage<'a,C,V,D,A,P> {
+impl<'a,V:Views<'a>,D:Kernel,A:exact::Allocator,P:Versions> Slices<'a> for FileImage<'a,V,D,A,P> {
     type View = V;
     type State = FileState<D,A>;
 
@@ -206,9 +206,8 @@ impl<'a,C:Slot,V:Views<'a>,D:Kernel,A:exact::Allocator<Placement = C::Placement>
         &&& state.io.0.fd() == self.origin@.0.fd()
         &&& state.io.1.permitted_reservations().contains(state.io.1.reservations())
         &&& state.io.1.permitted_reservations() == self.origin@.1.permitted_reservations()
-        &&& self.slots.len() == cache::SLOTS
         &&& cache.image == self.image()
-        &&& cache::owns(self.slots@,cache)
+        &&& cache::owns(self.slots,cache)
         &&& cache.keys().no_duplicates() && cache.keys().to_set().subset_of(state.calls@.to_set())
         &&& loads.len() <= cache::SLOTS
         &&& cache.keys() == history::retained(self.image().len(),state.calls@,state.terminal() is Some)
@@ -219,7 +218,7 @@ impl<'a,C:Slot,V:Views<'a>,D:Kernel,A:exact::Allocator<Placement = C::Placement>
         &&& preserves(self.origin@,state.io,state.terminal())
     }
     closed spec fn borrowed(self, state: &Self::State, at:u64, n:u64, ptr:*const u8) -> bool {
-        n == 0 || cache::retained::<C>(state.cache@@,at,n,ptr)
+        n == 0 || cache::retained(state.cache@@,at,n,ptr)
     }
     fn read_bytes_at(self, at: u64, n: u64, state: &mut Self::State)
         -> (r: Result<Slice<'a>, Error>)
@@ -228,7 +227,7 @@ impl<'a,C:Slot,V:Views<'a>,D:Kernel,A:exact::Allocator<Placement = C::Placement>
         let ghost kept = before.cache@@.keys();
         let ghost in_bounds = at + n <= self.size();
         let ghost miss = in_bounds && n > 0 && cache::misses(kept,kept.len() as int,at,n);
-        let ghost exhausted = miss && kept.len() == self.slots.len();
+        let ghost exhausted = miss && kept.len() == cache::SLOTS;
         let load = |io: &mut (D,A), p: u64, count: u64| -> (r: Result<Vec<u8>,ReadFailure>)
             requires old(io).1.permitted_reservations().contains(old(io).1.reservations()), p + count <= u64::MAX,
                 p + count <= old(io).0.bytes().len(),
@@ -291,7 +290,7 @@ impl<'a,C:Slot,V:Views<'a>,D:Kernel,A:exact::Allocator<Placement = C::Placement>
     }
 }
 
-impl<'a,C:Slot,V:Views<'a>,D:Kernel,A:exact::Allocator<Placement=C::Placement>,P:Versions> Image<'a> for FileImage<'a,C,V,D,A,P> {
+impl<'a,V:Views<'a>,D:Kernel,A:exact::Allocator,P:Versions> Image<'a> for FileImage<'a,V,D,A,P> {
     closed spec fn accepts(self, fields: ElfHeaderVersion) -> bool { self.policy.accepts(fields) }
     fn length(self) -> u64 { self.size }
     fn policy(self, fields: ElfHeaderVersion, before:Ghost<Seq<Request>>,
@@ -302,14 +301,14 @@ impl<'a,C:Slot,V:Views<'a>,D:Kernel,A:exact::Allocator<Placement=C::Placement>,P
     }
 }
 
-fn memory_window<'a,V:MemoryViews<'a>>(region:Slice<'a>, start:u64, offset:u64, len:u64)
+fn memory_window<'a>(region:Slice<'a>, start:u64, offset:u64, len:u64)
     -> (r:Option<Slice<'a>>)
     ensures r.is_some() == (start <= offset && offset + len <= start + region@.len()),
         r matches Some(bytes) ==> bytes@ == region@.subrange(offset-start,offset-start+len)
             && cache::displaced(bytes.pointer(),region.pointer(),offset-start),
 {
     let range = window(region.len(),start,offset,len)?;
-    Some(V::subslice(region,range))
+    Some(region.subslice(range))
 }
 
 struct MemoryTrace(Ghost<Seq<Request>>);
@@ -336,7 +335,7 @@ impl<'a,V:Views<'a>,P:Versions> Slices<'a> for MemoryImage<'a,V,P> {
     }
     fn read_bytes_at(self, at:u64, n:u64, state:&mut Self::State) -> (r:Result<Slice<'a>,Error>) {
         let bytes = self.bytes;
-        let reply = memory_window::<V>(bytes,0,at,n).ok_or(Error::Malformed);
+        let reply = memory_window(bytes,0,at,n).ok_or(Error::Malformed);
         state.0 = Ghost(state.calls().push((at,n)));
         reply
     }
@@ -353,8 +352,8 @@ impl<'a,V:Views<'a>,P:Versions> Image<'a> for MemoryImage<'a,V,P> {
 }
 
 // Exhaustion would require one more distinct key than the whole itinerary.
-proof fn no_exhaustion<'a,C:Slot,V:Views<'a>,D:Kernel,A:exact::Allocator<Placement = C::Placement>,P:Versions>(
-    data: FileImage<'a,C,V,D,A,P>, state: &FileState<D,A>, planned: Seq<Request>,
+proof fn no_exhaustion<'a,V:Views<'a>,D:Kernel,A:exact::Allocator,P:Versions>(
+    data: FileImage<'a,V,D,A,P>, state: &FileState<D,A>, planned: Seq<Request>,
 )
     requires data.ready(state), state.calls().is_prefix_of(planned), planned.to_set().len() <= cache::SLOTS,
     ensures !(state.terminal() matches Some((_,None))),
@@ -751,9 +750,10 @@ impl<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations> sectio
 
 // The reader witness is tied to the starting descriptor image and the
 // actual version policy. Its live cache slots need not escape admission.
-spec fn metadata_run<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A:exact::Allocator,P:Versions>(
+spec fn metadata_run<'a,V:Views<'a>,K:Kernel,A:exact::Allocator,P:Versions>(
     run:MetadataRun<K,A>, policy:P,
-) -> bool {
+) -> bool
+{
     let keys = run.retained.map_values(|p:cache::Retained| cache::interval(p));
     &&& run.after.0.read_frame() == run.before.0.read_frame()
     &&& run.after.0.fd() == run.before.0.fd()
@@ -761,7 +761,7 @@ spec fn metadata_run<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A:ex
     &&& run.after.0.bytes() == run.before.0.bytes()
     &&& loaded(run.before,run.after,run.retained,run.terminal)
     &&& preserves(run.before,run.after,run.terminal)
-    &&& exists|data:FileImage<'a,C,V,K,A,P>|
+    &&& exists|data:FileImage<'a,V,K,A,P>|
         data.origin@ == run.before && data.size() == run.before.0.bytes().len() && data.policy == policy
         && #[trigger] observed_tables(data,run)
     &&& admission_result(run.before.0.bytes(),|f| policy.accepts(f),run.terminal,run.observed)
@@ -770,9 +770,10 @@ spec fn metadata_run<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A:ex
     &&& history::load_requests(keys,run.terminal).len() <= cache::SLOTS
 }
 
-spec fn observed_tables<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,K:Kernel,A:exact::Allocator,P:Versions>(
-    data:FileImage<'a,C,V,K,A,P>, run:MetadataRun<K,A>,
-) -> bool {
+spec fn observed_tables<'a,V:Views<'a>,K:Kernel,A:exact::Allocator,P:Versions>(
+    data:FileImage<'a,V,K,A,P>, run:MetadataRun<K,A>,
+) -> bool
+{
     let expected = table_driver::admission(Initial { data }).0;
     &&& table_driver::refines(expected,run.observed,run.requests,run.terminal,|e| wire::read_failure(e))
     &&& run.version == table_driver::policy_visit(Initial { data },run.requests,run.terminal)
@@ -784,18 +785,18 @@ spec fn memory_run<'a,V:Views<'a>,P:Versions,K:Kernel,A:exact::Allocator>(
     input matches Some(Artifact::Bytes(bytes)) && {
         &&& admission_result(bytes@,|f| policy.accepts(f),None,run.request.0)
         &&& exists|data:MemoryImage<'a,V,P>| data.image() == bytes@ && data.policy == policy
-            && data.bytes.pointer() == V::destination(bytes)
+            && data.bytes.pointer() == destination(bytes)
             && #[trigger] table_driver::admission(Initial { data }) == (run.request,run.version)
     }
 }
 
-fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,K:Kernel,A:exact::Allocator,
+fn prepare_artifact<'cache,V:for<'a> Views<'a>,K:Kernel,A:exact::Allocator,
     F:FnMut(&mut [u8])->bool,B:Reservations,P:Versions>(
     io: &mut SectionEditor<'_,K,A,F,B>, name:&[u8], accept_additional_version: P,
-    slot_storage: &'cache [C], cache_state: Tracked<CacheState>,
+    slot_storage: &'cache CacheSlots, cache_state: Tracked<CacheState>,
 ) -> (plan:Result<Plan,Error>)
     requires old(io).admitted(), old(io).entry@.1 is None,
-        slot_storage.len() == cache::SLOTS, cache::owns(slot_storage@,cache_state@@),
+        cache::owns(slot_storage,cache_state@@),
         cache_state@@.image == old(io).image(), cache_state@@.blocks.len() == 0,
     ensures
         final(io).admitted(), final(io).image() == old(io).image(),
@@ -808,7 +809,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,K:
             &&& final(io).file_ready()
             &&& artifact::retains(&old(io).current().file.kernel,&final(io).current().file.kernel)
             &&& final(io).entry@.1 matches Some(Metadata::File(run))
-            && metadata_run::<C,V,K,A,P>(run,accept_additional_version)
+            && metadata_run::<V,K,A,P>(run,accept_additional_version)
             && editor::prepared(old(io),name@,run.observed,run.planned)
             && run.before == (old(io).current().file.kernel,old(io).current().file.allocator)
             && run.before.0.bytes() == old(io).image()
@@ -825,7 +826,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,K:
         plan matches Ok(p) ==> editor::fits(p@,old(io).image().len()) && editor::disjoint(p@),
 {
     if let Artifact::Bytes(bytes) = io.output.as_ref().unwrap() {
-        let data = MemoryImage::<V,P> { bytes:V::input(bytes), policy:accept_additional_version, views:PhantomData };
+        let data = MemoryImage::<V,P> { bytes:Slice::from_mut(bytes), policy:accept_additional_version, views:PhantomData };
         let mut state = MemoryTrace(Ghost(Seq::empty()));
         let mut version = Ghost(None);
         proof {
@@ -850,7 +851,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,K:
     let mut state = FileState {
         io: (kernel,allocator), cache:cache_state, calls:Ghost(Seq::empty()), terminal:Ghost(None),
     };
-    let data = FileImage::<C,V,K,A,P> {
+    let data = FileImage::<V,K,A,P> {
         slots:slot_storage, size, origin, policy:accept_additional_version, views:PhantomData,
     };
     proof {
@@ -890,10 +891,11 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,K:
 }
 
 #[verifier::prophetic]
-spec fn finished<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
+spec fn finished<'a,V:Views<'a>,
     K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations,P:Versions>(
     before:&SectionEditor<'_,K,A,F,B>, after:&SectionEditor<'_,K,A,F,B>, name:Seq<u8>, policy:P, r:Result<bool,Error>,
-) -> bool {
+) -> bool
+{
     &&& sections::callbacks(before.update,after.update,after.visits())
     &&& after.admitted() && after.descriptor() == before.descriptor()
     &&& after.buffered() == before.buffered() && after.rewrites() == before.rewrites()
@@ -915,7 +917,7 @@ spec fn finished<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
                 && after.image() == before.image() && after.visits() == before.visits()
                 && after.current().file.kernel == checked && after.current().file.allocator == before.current().file.allocator,
             Ok(()) => after.entry@.1 matches Some(Metadata::File(run))
-                && metadata_run::<C,V,K,A,P>(run,policy)
+                && metadata_run::<V,K,A,P>(run,policy)
                 && editor::prepared(before,name,run.observed,run.planned)
                 && run.before.0 == checked && run.before.1 == before.current().file.allocator
                 && run.before.0.bytes() == before.image()
@@ -939,12 +941,12 @@ spec fn targets<P:Versions>(image:Seq<u8>, cap:editor::Capacity, name:Seq<u8>, p
 
 // The caller sees one interval of native replies, including the initial
 // flag check and the cache fill. Nothing assumes a plan was accepted.
-proof fn progress<'a,C:Slot<Placement=A::Placement>,V:Views<'a>,
+proof fn progress<'a,V:Views<'a>,
     K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations,P:Versions>(
     before:&SectionEditor<'_,K,A,F,B>, after:&SectionEditor<'_,K,A,F,B>, name:Seq<u8>, policy:P, r:Result<bool,Error>,
 )
     requires before.admitted(), before.visits().len() == 0,
-        finished::<C,V,K,A,F,B,P>(before,after,name,policy,r),
+        finished::<V,K,A,F,B,P>(before,after,name,policy,r),
         usize::MAX == u64::MAX, advancing(before.state(),after.state()),
     ensures after.entry@.1 is Some, after.advancing(),
         after.entry@.1 matches Some(Metadata::File(run)) ==> run.terminal is None,
@@ -976,16 +978,15 @@ fn edit_elf_sections_with_versions<V:for<'a> Views<'a>,
     K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations,P:Versions>(
     output:&mut SectionEditor<'_,K,A,F,B>, name:&[u8], accept_additional_version:P,
 ) -> (r:Result<bool,Error>)
-    where A::Placement: VecViews,
     requires sections::accepts_visits(old(output).update),
         old(output).admitted(), old(output).entry@ == (None,None),
         old(output).visits().len() == 0, old(output).payload() is Ready,
-    ensures finished::<cache::witness::Indexed<A::Placement>,V,K,A,F,B,_>(old(output),final(output),name@,accept_additional_version,r),
+    ensures finished::<V,K,A,F,B,_>(old(output),final(output),name@,accept_additional_version,r),
 {
     output.check_edit_mode()?;
     let plan = {
-        let (slots, cache) = cache::witness::empty::<A::Placement>(verus_exec_expr!(Ghost(output.image())));
-        prepare_artifact::<cache::witness::Indexed<A::Placement>,V,K,A,F,B,P>(
+        let (slots, cache) = cache::empty(verus_exec_expr!(Ghost(output.image())));
+        prepare_artifact::<V,K,A,F,B,P>(
             output,name,accept_additional_version,&slots,cache,
         )?
     };
@@ -1005,11 +1006,10 @@ fn edit_elf_sections<V:for<'a> Views<'a>,
     K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations>(
     output:&mut SectionEditor<'_,K,A,F,B>, name:&[u8],
 ) -> (r:Result<bool,Error>)
-    where A::Placement: VecViews,
     requires sections::accepts_visits(old(output).update),
         old(output).admitted(), old(output).entry@ == (None,None),
         old(output).visits().len() == 0, old(output).payload() is Ready,
-    ensures finished::<cache::witness::Indexed<A::Placement>,V,K,A,F,B,_>(old(output),final(output),name@,RejectVersions,r),
+    ensures finished::<V,K,A,F,B,_>(old(output),final(output),name@,RejectVersions,r),
 {
     edit_elf_sections_with_versions::<V,K,A,F,B,RejectVersions>(output,name,RejectVersions)
 }

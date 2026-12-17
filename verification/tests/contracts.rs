@@ -130,6 +130,18 @@ fn main() -> ExitCode {
                 Ok(0)
             }
             b"scratch-release" => scratch_release(path.into()),
+            b"scratch-prepare-failure" => {
+                use tool_wrapper::scratch::{ScratchDirectory, ScratchFailure};
+                let Err(error) = ScratchDirectory::acquire_with_marker(path.into(), "marker")
+                else {
+                    panic!("expected scratch preparation to fail");
+                };
+                let ScratchFailure::Io(cause) = error.reason else {
+                    panic!("scratch preparation returned a different error: {error}");
+                };
+                println!("prepare failed {}", cause.raw_os_error().unwrap());
+                Ok(0)
+            }
             b"scratch-earlier-callback" | b"scratch-later-callback" => scratch_callback_order(
                 &tool,
                 path.into(),
@@ -819,17 +831,15 @@ fn spawn_closed_stdio(
     let input = files
         .stage(c"stdio-spawn", b"staged contents")
         .map_err(|e| e.source)?;
-    let mut tool = tool.with_prepared_args(Some(PreparedArgs::new(
-        vec![b"read-staged-stdio".to_vec(), input],
-        files,
-    )));
+    let mut tool = tool;
+    let staged = PreparedArgs::new(vec![b"read-staged-stdio".to_vec(), input], files);
     tool.set_vendor(vendor);
     for fd in [0, 2] {
         // SAFETY: this fixture owns its standard streams and is single-threaded.
         assert_eq!(unsafe { libc::close(fd) }, 0);
     }
     tool_wrapper::process::save_invocation();
-    let mut command = tool.command(&tool.args);
+    let mut command = tool.command_prepared(Some(staged));
     drop(tool);
     match hook {
         None => (),
@@ -876,7 +886,7 @@ fn lease_descriptors(path: &OsStr) -> io::Result<Vec<i32>> {
     Ok(descriptors)
 }
 
-fn closed_stderr(tool: Tool) -> io::Result<i32> {
+fn closed_stderr(mut tool: Tool) -> io::Result<i32> {
     assert!(caller_state().closed_stdio[2]);
     let flags = |fd| {
         // SAFETY: F_GETFD only queries the descriptor and accepts a closed one.
@@ -899,11 +909,14 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
         .unwrap()
         .parse()
         .unwrap();
-    let mut tool = tool.with_prepared_args(Some(PreparedArgs::new(vec![path], files)));
     assert!(fd > libc::STDERR_FILENO);
     tool.set_vendor(std::env::current_exe()?);
-    let read = tool.command_from([b"read-staged".as_slice(), tool.args[0].as_slice()]);
+    let read = tool.command_prepared(Some(PreparedArgs::new(
+        vec![b"read-staged".to_vec(), path],
+        files,
+    )));
     assert!(matches!(Tool::run_command(read, None).outcome, RunOutcome::Exited(s) if s.0 == 0));
+    assert_eq!(flags(fd), -1);
     // Child stdio restoration marks slot 2. Preserve the same locked open
     // file description under an independent, command-owned slot above stderr.
     {
@@ -921,7 +934,18 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
     }
     // A later hook fails after the input hook has cleared close-on-exec.
     // The command was built by tool, but a different Tool receives exec.
-    let mut failed = tool.command(&[]);
+    let mut files = InputFiles::default();
+    let path = files
+        .stage(c"next-failed-exec-test", b"next")
+        .map_err(|e| e.source)?;
+    let fd = std::path::Path::new(std::ffi::OsStr::from_bytes(&path))
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut failed = tool.command_prepared(Some(PreparedArgs::new(Vec::new(), files)));
     // SAFETY: constructing a fixed errno is async-signal-safe.
     unsafe { failed.pre_exec(|| Err(io::Error::from_raw_os_error(libc::EIO))) };
     let code = tool_wrapper::process::wrapper_main(
@@ -929,11 +953,11 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
         |other| Ok(other.exec(failed)),
     );
     assert_eq!(code, ExitCode::from(127));
-    assert_eq!(flags(fd), libc::FD_CLOEXEC);
+    assert_eq!(flags(fd), -1);
     tool.set_vendor(tool.installed_path().join("absent"));
     assert_eq!(tool.forward(), 127);
     assert_eq!(flags(2), -1);
-    assert_eq!(flags(fd), libc::FD_CLOEXEC);
+    assert_eq!(flags(fd), -1);
     Ok(0)
 }
 

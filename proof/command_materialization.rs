@@ -2,10 +2,9 @@
 use super::*;
 use crate::{
     caller, caller_hook, command_words,
-    inheritance::{Hook, HookTarget, batch_owners},
+    inheritance::{Hook, HookTarget},
     staged::{OpenFile, Owners},
 };
-use std::sync::Arc;
 use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
@@ -65,29 +64,31 @@ impl<F:OpenFile> Physical<F> {
             error:if words::rejected(&self.command) {Some("nul byte found in provided data"@)} else {None}}
     }
     pub(crate) closed spec fn readable(&self)->bool { words::readable(&self.command) }
+    pub(crate) closed spec fn fresh_group(&self)->bool { words::process_group(&self.command) is None }
 
     #[verifier::prophetic]
     pub(crate) open spec fn matches(&self, program: Seq<u8>, first: Seq<u8>, state: CallerState,
-        inputs: Owners<Arc<Vec<F>>>, tail: Seq<Seq<u8>>) -> bool {
-        &&& self.readable()
+        owners: Seq<F>, tail: Seq<Seq<u8>>) -> bool {
+        &&& self.readable() && self.fresh_group()
         &&& self.output() == expected(program,first,tail)
         &&& self.caller_snapshot() == state && self.restores(state)
-        &&& self.captured() == if inputs.0.len()==0 { Seq::empty() } else { seq![batch_owners(inputs.0@)] }
+        &&& self.captured() == if owners.len()==0 { Seq::empty() } else { seq![owners] }
     }
 }
 
 pub(crate) fn assemble<'a, F: OpenFile>(
-    program: &[u8], first: &[u8], state: CallerState, inputs: &Owners<Arc<Vec<F>>>,
+    program: &[u8], first: &[u8], state: CallerState, inputs: Owners<F>,
     args: impl Iterator<Item = &'a [u8]>,
 ) -> (r: Physical<F>)
     requires args.obeys_prophetic_iter_laws(), args.decrease() is Some,
     ensures args.produces().all(|p| p),
-        r.matches(program@,first@,state,*inputs,args.remaining().map_values(|w:&[u8]| w@)),
+        r.matches(program@,first@,state,inputs.0@,args.remaining().map_values(|w:&[u8]| w@)),
 {
     let mut hooks = Ghost(None);
     let (command, (), owners) = command_words::command(program, first, args,
         |mut command: StdCommand| -> (r: (StdCommand, ()))
             ensures command_words::same_words(&command,&r.0),
+                words::process_group(&r.0) == words::process_group(&command),
                 words::callbacks(&command).len() == 0 ==> caller_hook::installed(&r.0,state),
         {
             state.restore(&mut command);
@@ -95,27 +96,27 @@ pub(crate) fn assemble<'a, F: OpenFile>(
         },
         |command: StdCommand| -> (r: (StdCommand, Captures<F>))
             ensures r.0 == command,
-                r.1.captures() == if inputs.0.len()==0 { Seq::empty() } else { seq![batch_owners(inputs.0@)] },
+                r.1.captures() == if inputs.0.len()==0 { Seq::empty() } else { seq![inputs.0@] },
         {
             let mut owners = Captures(Vec::new());
             proof { assert(owners.captures() =~= Seq::<Seq<F>>::empty()); }
-            crate::public_exec::inherit(&mut owners,inputs);
+            crate::inheritance::attach(&mut owners,inputs.0);
             (command, owners)
         }, &mut hooks);
     let out = Physical { command, owners, caller:state };
     proof {
         let (bare,restored,inherited) = hooks@->Some_0;
         assert(caller_hook::installed(&restored,state));
-        assert(out.matches(program@,first@,state,*inputs,args.remaining().map_values(|w:&[u8]| w@)));
+        assert(out.matches(program@,first@,state,inputs.0@,args.remaining().map_values(|w:&[u8]| w@)));
     }
     out
 }
 
 pub(crate) fn assemble_slice<F: OpenFile>(
-    program: &[u8], first: &[u8], state: CallerState, inputs: &Owners<Arc<Vec<F>>>,
+    program: &[u8], first: &[u8], state: CallerState, inputs: Owners<F>,
     args: &[Vec<u8>],
 ) -> (r: Physical<F>)
-    ensures r.matches(program@,first@,state,*inputs,args@.map_values(|w:Vec<u8>| w@)),
+    ensures r.matches(program@,first@,state,inputs.0@,args@.map_values(|w:Vec<u8>| w@)),
 {
     let words = command_words::borrowed(args);
     let r = assemble(program,first,state,inputs,words);
@@ -140,14 +141,14 @@ pub(crate) fn contains_nul(program: &[u8], first: &[u8], args: &[Vec<u8>]) -> (r
 
 impl Physical<crate::native_pipes::Lease> {
     pub(crate) fn into_native(self, identity:Ghost<int>, saw_nul:bool) -> (r:crate::native_pipes::Command)
-        requires self.readable(), self.captured().len() <= 1, saw_nul == (self.output().error is Some),
+        requires self.readable(), self.fresh_group(), self.captured().len() <= 1, saw_nul == (self.output().error is Some),
         ensures r.identity@ == identity@, r.captures() == self.captured(),
             r.line.readable(), r.line.program() == self.output().program,
             r.line.argv() == seq![self.output().argv0] + self.output().arguments,
             r.saw_nul == (self.output().error is Some), r.line.rejects() == r.saw_nul,
             r.tool_caller(if caller::restore_needed(self.caller_snapshot()) {Some(self.caller_snapshot())} else {None}),
             r.line.restores(self.caller_snapshot()) == self.restores(self.caller_snapshot()),
-            crate::supervised_command::environment(&r.env,None), r.pgroup is None && r.cwd is None,
+            crate::supervised_command::environment(&r.env,None), r.pgroup() is None && r.cwd is None,
             r.credentials.uid is None && r.credentials.gid is None,
             r.stdin is None && r.stdout is None && r.stderr is None,
     {

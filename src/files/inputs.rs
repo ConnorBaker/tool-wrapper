@@ -7,7 +7,7 @@ use crate::read_budget::ReadError;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-pub(super) type ReservedInput<F, E> = Result<(Vec<u8>, F), StoreError<E>>;
+pub(super) use staged::ReservedInput;
 
 verus! {
     pub(super) open spec fn reserved<N,D:Storage<N>>(
@@ -39,18 +39,10 @@ pub(super) fn reserve<N, D: Storage<N>>(
     name: N,
 ) -> ReservedInput<D::File, D::Error> {
     let file = staged::create_input(storage, name)?;
-    proof_decl! { let ghost made = *storage; }
     proof! { assert(staged::created(old(storage),storage,name,Ok(file))); }
-    let copied = staged::duplicate_input::<N, D>(storage, file);
-    proof! {
-        if let Err(error) = &copied {
-            assert(storage.table() =~= old(storage).table());
-            assert(staged::store_error(old(storage),storage,name,None,*error));
-        }
-    }
-    let (file, retained) = copied?;
-    let path = staged::register(files, retained);
-    Ok((path, file))
+    let copied = staged::register_duplicate::<N, D>(storage, files, file);
+    proof! { if copied is Err { assert(storage.table() =~= old(storage).table()); } }
+    copied
 }
 
 /// The operation that prevented a staged rewrite from completing.

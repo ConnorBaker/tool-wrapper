@@ -165,9 +165,24 @@ fn classify_linux_wait_status() {
     }
 }
 
-impl staged::OpenFile for u32 {
+struct Owner<'a> {
+    slot: u32,
+    flags: &'a Flags,
+    called: bool,
+}
+
+impl staged::OpenFile for Owner<'_> {
     fn raw_slot(&self) -> u32 {
-        *self
+        self.slot
+    }
+}
+
+impl Drop for Owner<'_> {
+    fn drop(&mut self) {
+        assert_eq!(self.flags.calls[1].get(), if self.called { 3 } else { 0 });
+        let closed = self.flags.closed.get();
+        assert_eq!(self.slot, 3 + closed);
+        self.flags.closed.set(closed + 1);
     }
 }
 
@@ -177,21 +192,23 @@ struct Flags {
     failures: [u8; 2],
     calls: [Cell<u32>; 2],
     inherited: Cell<u8>,
+    closed: Cell<u32>,
 }
 
-impl inheritance::DescriptorFlags for &Flags {
-    type File = u32;
+impl<'a> inheritance::DescriptorFlags for &'a Flags {
+    type File = Owner<'a>;
     type Error = u32;
     type Frame = ();
 
-    fn set(&mut self, slot: &u32, close: bool) -> Result<(), u32> {
+    fn set(&mut self, owner: &Self::File, close: bool) -> Result<(), u32> {
+        let slot = owner.slot;
         let pass = usize::from(close);
         let calls = &self.calls[pass];
-        assert_eq!(*slot, 3 + calls.get());
+        assert_eq!(slot, 3 + calls.get());
         calls.set(calls.get() + 1);
         let bit = 1u8 << slot;
         if self.failures[pass] & bit != 0 {
-            return Err(*slot);
+            return Err(slot);
         }
         let current = self.inherited.get();
         self.inherited
@@ -203,9 +220,6 @@ impl inheritance::DescriptorFlags for &Flags {
 #[kani::proof]
 #[kani::unwind(6)]
 fn command_closure_retains_and_releases_its_files() {
-    use std::sync::Arc;
-    let files = [Arc::new(vec![3, 4]), Arc::new(vec![5])];
-    let [first, second] = files.each_ref().map(Arc::downgrade);
     let flags = Flags {
         failures: kani::any(),
         ..Flags::default()
@@ -213,11 +227,10 @@ fn command_closure_retains_and_releases_its_files() {
     let [enable_failures, restore_failures] = flags.failures;
     let [enables, restores] = &flags.calls;
     let called = kani::any();
-    let mut callback = hook::callback(inheritance::Hook::capture(&files), &flags);
-    drop(files);
-    assert_eq!((first.strong_count(), second.strong_count()), (1, 1));
+    let owner = |slot| Owner { slot, flags: &flags, called };
+    let files = vec![owner(3), owner(4), owner(5)];
+    let mut callback = hook::callback(inheritance::Hook::capture(files), &flags);
 
-    // Bits 3 and 4 are in the first batch. Bit 5 is in the second.
     let (result, enabled, attempts) = match (called, enable_failures & 0b111000) {
         (false, _) => (Ok(()), 0, 0),
         (true, 0) => (Ok(()), 0b111000, 3),
@@ -230,14 +243,15 @@ fn command_closure_retains_and_releases_its_files() {
         assert_eq!(flags.inherited.get(), enabled);
         kani::cover!(result == Err(3), "failure at first descriptor");
         kani::cover!(result == Err(4), "failure at second descriptor");
-        kani::cover!(result == Err(5), "enable visits the second batch");
+        kani::cover!(result == Err(5), "failure at third descriptor");
     }
     assert_eq!(enables.get(), attempts);
     assert_eq!(restores.get(), 0);
+    assert_eq!(flags.closed.get(), 0);
     drop(callback);
     assert_eq!(restores.get(), if called { 3 } else { 0 });
+    assert_eq!(flags.closed.get(), 3);
     assert_eq!(flags.inherited.get(), enabled & restore_failures);
-    assert!(first.upgrade().is_none() && second.upgrade().is_none());
     kani::cover!(!called, "uncalled hook dropped");
     kani::cover!(
         called && enabled == 56 && flags.inherited.get() == 8,
@@ -245,6 +259,6 @@ fn command_closure_retains_and_releases_its_files() {
     );
     kani::cover!(
         called && result == Err(3) && restores.get() == 3,
-        "partial enable still restores both batches"
+        "partial enable still restores every owner"
     );
 }

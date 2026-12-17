@@ -19,7 +19,7 @@ use crate::staged::Duplicate;
 use crate::supervision::DirectChild;
 use crate::wake::{self, Schedule, Scheduled, Timeline, pending_after_spawn};
 use crate::{
-    artifact_exact_write, command_drop, launch_channel, native_reservation::TempDir,
+    command_drop, launch_channel, native_reservation::TempDir,
     public_publication, reservation::Reserved, response_stage, supervised_command,
 };
 use crate::{diagnostic_exit::WriteResult, native_diagnostic as diag, public_exec};
@@ -200,7 +200,7 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     }
 
     fn configure(&mut self, command: &mut Command, group: Group) {
-        command.pgroup = Some(group.argument());
+        command.line.configure(group);
         self.stage = Ghost(Stage::Configured(group));
     }
 
@@ -830,19 +830,15 @@ impl<K: ForkTimeline> Duplicate for Guarded<K> {
 
     closed spec fn table(&self) -> DescriptorTable { self.kernel.table() }
     closed spec fn duplicate_scope(&self, after: &Self, file:&Lease, result:Result<Lease,Error>) -> bool {
-        &&& result matches Err(error) ==> lease_denied(&self.kernel,&after.kernel,file.slot(),error)
+        &&& match result {
+            Ok(copy) => after.kernel.history() == self.kernel.history().push((
+                response_stage::copy_call(file.slot()),Reply::Opened(copy.slot() as i32))),
+            Err(error) => lease_denied(&self.kernel,&after.kernel,file.slot(),error),
+        }
         &&& self.entry == after.entry && self.issued == after.issued && self.start == after.start
         &&& self.kernel.pipe_history() == after.kernel.pipe_history()
         &&& self.kernel.trace() == after.kernel.trace()
         &&& crate::native_commit::retains(&self.kernel,&after.kernel)
-    }
-
-    closed spec fn duplicates(&self, lease: Lease, result: Result<Lease,Error>) -> bool {
-        match result {
-            Ok(file) => response_stage::copied(&self.kernel,lease,Ok(file)),
-            Err(Error::Os(errno)) => response_stage::copied(&self.kernel,lease,Err(artifact_exact_write::Error::Os(errno))),
-            _ => false,
-        }
     }
 
     fn above_stdio(&mut self, lease: &Lease) -> Result<Lease,Error> {
@@ -851,8 +847,7 @@ impl<K: ForkTimeline> Duplicate for Guarded<K> {
         proof { self.kernel.observe_duplicate_frame(); self.kernel.descriptor_cut(); }
         match result {
             Ok(file) => Ok(file),
-            Err(artifact_exact_write::Error::Os(errno)) => Err(Error::Os(errno)),
-            Err(_) => unreachable!(),
+            Err(errno) => Err(Error::Os(errno)),
         }
     }
 }
@@ -1137,7 +1132,7 @@ spec fn publication_entry<K,V,C,S>(
     before:&K, prior:&S, built:(Reserved<V,TempDir>,Command), editor:C, target:crate::native_fcntl::Target,
     stage:&public_publication::EnteredStage<K,V,C>, report:Report<Error>, release:ParentRelease<S,K>,
 ) -> bool
-    where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo, V:crate::publication::PublicationPath,
+    where K:ForkTimeline+command_drop::Runtime+crate::native_direct_output::PathIo, V:crate::publication::PublicationPath,
         C:crate::native_publication_io::Editor<Io=K>, S:SignalIo<Mask=Mask,Child=Action,Error=Error>,
 {
     use crate::native_publication_io::Native;
@@ -1153,7 +1148,7 @@ spec fn publication_entry<K,V,C,S>(
 spec fn completed_release<K,V,C,S>(before:&K,prior:&S,signals:&S,built:(Reserved<V,TempDir>,Command), editor:C,
     target:crate::native_fcntl::Target, result:public_publication::RunResult<crate::native_artifact::Error,Error>,
     after:&K, receipt:StagedRun<K,V,C,S>,) -> bool
-    where K:ForkTimeline+command_drop::Runtime+crate::native_publication_io::NativeIo+crate::native_named_entry::CurrentRoot,
+    where K:ForkTimeline+command_drop::Runtime+crate::native_direct_output::PathIo+crate::native_reservation::CleanupScope,
         V:crate::publication::PublicationPath, C:public_publication::DiscardEditor<Io=K>,
         S:SignalIo<Mask=Mask,Child=Action,Error=Error>,
 {
@@ -1168,7 +1163,7 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
     signals:&mut Restored<S,MUSL>, process:&mut P,
     target:crate::native_fcntl::Target,
 ) -> (r:(Report<Error>,public_publication::EnteredStage<K,V,C>,Ghost<ParentRelease<Restored<S,MUSL>,K>>))
-    where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_publication_io::NativeIo,
+    where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_direct_output::PathIo,
         S:native_child::Kernel, P:ProcessId<Task=K::Task>,
         V:crate::publication::PublicationPath, C:crate::native_publication_io::Editor<Io=K>,
     requires target.abi() == crate::installed_open::abi(), old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
@@ -1192,13 +1187,14 @@ fn run_built_stage<K,S,P,V,C,const MUSL:bool>(
     signals:&mut Restored<S,MUSL>, process:&mut P, target:crate::native_fcntl::Target,
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
     Ghost<StagedRun<K,V,C,Restored<S,MUSL>>>))
-    where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_publication_io::NativeIo
+    where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_direct_output::PathIo
         +public_publication::CleanupView,
         S:native_child::Kernel, P:ProcessId<Task=K::Task>,
         V:crate::publication::PublicationPath, C:public_publication::DiscardEditor<Io=K>,
     requires target.abi() == crate::installed_open::abi(), old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(built.1.captures(),actor.table()), crate::native_task::matches_target::<K>(target,MUSL),
-        !built.0._directory.disable_cleanup, !built.0._directory.path@.contains(0u8),
+        crate::installed_tempdir::cleanup_enabled(&built.0._directory),
+        !crate::installed_tempdir::owner_path(&built.0._directory).contains(0u8),
     ensures completed_release(&actor,old(signals),final(signals),built,editor,target,r.0,&r.1,r.2@),
         crate::native_commit::retains(&actor,&r.1),
 {
@@ -1212,7 +1208,7 @@ fn run_built_stage<K,S,P,V,C,const MUSL:bool>(
     }
     (result,after,Ghost((report,receipt@,entry,finished@)))
 }
-spec fn discarded_both<K:crate::native_publication_io::NativeIo,C:public_publication::DiscardEditor<Io=K>>(
+spec fn discarded_both<K:crate::native_direct_output::PathIo,C:public_publication::DiscardEditor<Io=K>>(
     editor:C, before:&K, after:&K,
 ) -> bool {
     exists|mid:K| editor.discarded(before,&mid) && crate::native_commit::retains(before,&mid)
@@ -1224,7 +1220,7 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
     target:crate::native_fcntl::Target,
 ) -> (r:(public_publication::RunResult<crate::native_artifact::Error,Error>,K,
     Ghost<(K,public_publication::Built<K,B,Error>,Option<StagedRun<K,Vec<u8>,C,Restored<S,MUSL>>>)>,crate::public_files::Cwd<D>,F))
-    where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_publication_io::NativeIo
+    where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_direct_output::PathIo
         +public_publication::CleanupView+public_publication::BuilderWorld<MkdirScope=crate::scratch_lease::CoordinateScope>,
         D:crate::public_files::CwdKernel, F:crate::native_direct_output::PathIo,
         S:native_child::Kernel, P:ProcessId<Task=K::Task>, C:public_publication::DiscardEditor<Io=K>,

@@ -24,7 +24,6 @@ use crate::quoting::word_bytes;
 use crate::response_stage::SetFd;
 use crate::staged::{OpenFile, Owners};
 use crate::supervised_command::{self as native, ChildState, End, Failure, InPlace};
-use std::sync::Arc;
 use vstd::{
     atomic::{PAtomicU8, PermissionU8},
     prelude::*,
@@ -356,7 +355,7 @@ impl<K: Kernel> ExecFailure for Overlay<'_, K> {
 
 pub(super) use crate::tool::Tool;
 
-impl<F> Tool<F> {
+impl Tool {
     pub(super) fn exec<K: Kernel>(&self, kernel: K, command: NativeCommand)
         -> (r: (Overlay<'_, K>, Result<i32,End<K::Error>>, Ghost<NativeCommand>))
         requires usable(&kernel), native::admissible_native(&command),
@@ -371,14 +370,13 @@ impl<F> Tool<F> {
 
 }
 
-pub(super) type CommandTool = Tool<Owners<Arc<Vec<Lease>>>>;
-impl CommandTool {
+impl Tool {
     pub(crate) fn forward<'a, K: Kernel>(&'a self, kernel: K, word: &PAtomicU8,
         permission: Tracked<&PermissionU8>, identity:Ghost<int>)
         -> (r: (Overlay<'a, K>, Result<i32,End<K::Error>>, Ghost<NativeCommand>))
         requires usable(&kernel), word.id() == permission@.id(),
         ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name_bytes(),
-            tool_image(self,word_bytes(self.args@),permission@.value(),identity@,&r.2@),
+            tool_image(self,Seq::empty(),word_bytes(self.args@),permission@.value(),identity@,&r.2@),
             r.2@.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
     {
         let ghost capture = permission@.value();
@@ -390,13 +388,25 @@ impl CommandTool {
         -> (r:(Overlay<'a,K>,Result<i32,End<K::Error>>,Ghost<NativeCommand>))
         requires usable(&kernel), caller::decodes(capture@,state),
         ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name_bytes(),
-            tool_image(self,word_bytes(self.args@),capture@,identity@,&r.2@),
+            tool_image(self,Seq::empty(),word_bytes(self.args@),capture@,identity@,&r.2@),
             r.2@.line.restores(state), r.2@.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
     {
         let image = materialization::assemble_slice(
-            self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,&self.inputs,&self.args,
+            self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,Owners(Vec::new()),&self.args,
         );
-        self.exec(kernel,self.finish_command(identity,capture,&self.args,image))
+        self.exec(kernel,self.finish_command(identity,capture,Ghost(Seq::empty()),&self.args,image))
+    }
+
+    pub(crate) fn execute_prepared<'a,K:Kernel>(&'a self,kernel:K,state:caller::CallerState,
+        capture:Ghost<u8>,identity:Ghost<int>,prepared:Option<crate::tool::PreparedArgs<Owners<Lease>>>)
+        -> (r:(Overlay<'a,K>,Result<i32,End<K::Error>>,Ghost<NativeCommand>))
+        requires usable(&kernel), caller::decodes(capture@,state),
+        ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name_bytes(), outcome(&r.0,r.2@,r.1),
+            exists|words:Seq<Vec<u8>>,files:Owners<Lease>|
+                #[trigger] crate::tool::prepared_selection(self.args@,prepared,words,files)
+                    && tool_image(self,files.0@,word_bytes(words),capture@,identity@,&r.2@),
+    {
+        self.exec(kernel,self.transferred(state,capture,identity,prepared))
     }
 
 }
@@ -416,21 +426,22 @@ proof fn rejected_forward<K:Kernel>(io:&Overlay<K>,cmd:NativeCommand)
     native::early_nul(&io.started@,&io.failed@,cmd,steps,failure);
 }
 
-// Compose with_prepared_args and forward at the actual exec receipt. No
-// caller may substitute another argv or descriptor list using the same path.
+// The command receives the selected words and the exact transferred owners.
 pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
-    prior:&Tool<Owners<Arc<Vec<Lease>>>>,args:Vec<Vec<u8>>,owners:Owners<F>,tool:&Tool<Owners<Arc<Vec<Lease>>>>,
+    tool:&Tool,args:Vec<Vec<u8>>,owners:Owners<F>,
     capture:u8,identity:int,cmd:NativeCommand,io:&Overlay<K>,result:Result<i32,End<K::Error>>,
 )
-    requires tool.prepared(prior,args,owners), tool_image(tool,word_bytes(tool.args@),capture,identity,&cmd),
+    requires tool_image(tool,owners.0@.map_values(|f:F| Lease::view_of(f)),word_bytes(args@),capture,identity,&cmd),
         io.diagnostic_name() == tool.name_bytes(), outcome(io,cmd,result),
     ensures ({
-        let all = inheritance::batch_owners(prior.inputs.0@) + owners.0@.map_values(|f:F| Lease::view_of(f));
-        let invalid = materialization::rejected(prior.vendor_bytes(),prior.argv0_bytes(),word_bytes(args@));
-        &&& cmd.lease_hook(0) == if tool.inputs.0.len() == 0 { None } else { Some(all) }
+        let all = owners.0@.map_values(|f:F| Lease::view_of(f));
+        let invalid = materialization::rejected(tool.vendor_bytes(),tool.argv0_bytes(),word_bytes(args@));
+        &&& cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) }
         &&& match result {
             Ok(code) => {
-                &&& code == 127 && entry::overlay_failure(io.events(),cmd,prior.name_bytes())
+                &&& code == 127 && entry::overlay_failure(io.events(),cmd,tool.name_bytes())
+                &&& forall|i:int| 0 <= i < all.len() ==>
+                    !io.before_diagnostic().tail().table().contains_key((#[trigger] all[i]).slot())
                 &&& invalid ==> io.attempt_steps().len() == 0
                     && (io.events()[0] matches ExecEvent::Failed(e,_,_)
                         && e == K::Error::embedded_nul() && e.os_errno() is None)
@@ -442,7 +453,7 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
                 &&& !invalid && end is Replaced && image.5.0 == io.initial().caller()
                 &&& steps.len() >= 3 && steps[2] is Run && effects.len() > 0
                 &&& effects.last() matches native::Effect::Exec(program,argv,lookup,Ok(installed))
-                    && installed == image && (program,argv) == (prior.vendor_bytes(),seq![prior.argv0_bytes()] + word_bytes(args@))
+                    && installed == image && (program,argv) == (tool.vendor_bytes(),seq![tool.argv0_bytes()] + word_bytes(args@))
                     && native::image_arguments::<K::Task>(program,argv,image,lookup)
                 &&& forall|i:int| 0 <= i < all.len() ==>
                     crate::exec_runtime::installed_fd(image.3,(#[trigger] all[i]).slot()) == Some(all[i].description())
@@ -455,15 +466,30 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
     let state = choose|state:caller::CallerState| #[trigger] caller::decodes(capture,state)
         && cmd.tool_caller(if caller::restore_needed(state) {Some(state)} else {None});
     let restore = if caller::restore_needed(state) {Some(state)} else {None};
-    let all = inheritance::batch_owners(tool.inputs.0@);
+    let all = owners.0@.map_values(|f:F| Lease::view_of(f));
     let first = if restore is Some {1int} else {0int};
     if all.len() > 0 {
         assert(cmd.captures()[0] == all);
         assert(cmd.fork_fields().1[first] == native_pipes::Capture::Lease(all));
     }
-    assert(cmd.lease_hook(0) == if tool.inputs.0.len() == 0 { None } else { Some(all) });
+    assert(cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) });
     match result {
-        Ok(_) => { if cmd.saw_nul { rejected_forward(io,cmd); } },
+        Ok(_) => {
+            if cmd.saw_nul { rejected_forward(io,cmd); }
+            if all.len()>0 {
+                let updated = io.events()[0]->Failed_2;
+                let before = io.after_exec();
+                let after = io.before_diagnostic();
+                native::retained_command(cmd,updated,io.attempt_steps());
+                let (trace,table) = choose|trace:Seq<Receipt>,table:DescriptorTable|
+                    #[trigger] command_drop::complete(updated.hooks@,trace,before.tail().table(),table)
+                        && command_drop::respected::<K::Destruction>(trace)
+                        && after.tail().table() == native_pipes::retire_configured_stdio(table,&updated);
+                assert(updated.hooks@.last().capture() == native_pipes::Capture::Lease(all));
+                command_drop::last_hook_releases(updated.hooks@,trace,before.tail().table(),table,all);
+                assert(after.tail().table()==table);
+            }
+        },
         Err(end) => {
             let steps = io.attempt_steps();
             native::direct_replacement(&io.started@,&io.kernel,&cmd,steps,end,restore);
@@ -472,18 +498,12 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
             let image = end->Replaced_0@;
             assert forall|i:int| 0 <= i < owners.0@.len() implies
                 crate::exec_runtime::installed_fd(image.3,(#[trigger] owners.0@[i]).slot()) == Some(owners.0@[i].description()) by {
-                let j = inheritance::batch_owners(prior.inputs.0@).len() + i;
-                assert(all[j] == Lease::view_of(owners.0@[i]));
+                assert(all[i] == Lease::view_of(owners.0@[i]));
                 Lease::preserves_owner(owners.0@[i]);
             }
         },
     }
 }
-
-pub(super) fn inherit<C: HookTarget>(command: &mut C, inputs: &Owners<Arc<Vec<C::File>>>)
-    ensures final(command).captures() == if inputs.0.len() == 0 { old(command).captures() }
-        else { old(command).captures().push(inheritance::batch_owners(inputs.0@)) },
-{ inheritance::attach(command,&inputs.0); }
 
 } // verus!
 

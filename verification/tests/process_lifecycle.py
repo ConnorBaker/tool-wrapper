@@ -257,6 +257,49 @@ def scratch_release(probe):
         assert outside.read_bytes() == b"untouched"
 
 
+def scratch_preparation_failure(probe):
+    with TemporaryDirectory() as directory:
+        parent = Path(directory)
+        root = parent / "work"
+        root.mkdir(mode=0o700)
+        (root / "marker").touch()
+        outside = parent / "keep"
+        outside.write_bytes(b"untouched")
+        stale = root / "stale"
+        stale.mkdir()
+        (stale / "link").symlink_to(outside)
+        (stale / "file").touch()
+
+        run = subprocess.run(
+            ["strace", "--kill-on-exit", "-qq", "-yy", "-s", "256",
+             "-e", "trace=openat,flock,close,getdents64,statx,newfstatat,unlink,unlinkat",
+             "-e", "inject=unlinkat:error=EACCES:when=2", probe, "scratch-prepare-failure", root],
+            check=True, capture_output=True, text=True, timeout=TIMEOUT,
+        )
+        assert run.stdout == f"prepare failed {errno.EACCES}\n", run
+        trace = run.stderr.splitlines()
+        opened = next(i for i, line in enumerate(trace)
+                      if line.startswith("openat(") and f'"{root}"' in line and "O_NOFOLLOW" in line)
+        lease = re.search(r"= (\d+)<", trace[opened])[1]
+        locked = next(i for i, line in enumerate(trace) if line.startswith(f"flock({lease}<{root}>, LOCK_EX)"))
+        proc = f"/proc/self/fd/{lease}"
+        reading = next(i for i, line in enumerate(trace)
+                       if line.startswith("openat(") and f'"{proc}"' in line and "O_DIRECTORY" in line)
+        stream = re.search(r"= (\d+)<", trace[reading])[1]
+        marker = next(i for i, line in enumerate(trace)
+                      if f'"{proc}/marker"' in line and "AT_SYMLINK_NOFOLLOW" in line)
+        visit = next(i for i, line in enumerate(trace) if line.startswith(f"getdents64({stream}<{root}>,"))
+        clears = [i for i, line in enumerate(trace) if line.startswith(("unlink(", "unlinkat("))]
+        retired = next(i for i, line in enumerate(trace) if line.startswith(f"close({stream}<{root}>)"))
+        released = next(i for i, line in enumerate(trace) if line.startswith(f"close({lease}<{root}>)"))
+        assert len(clears) == 2 and all(f"<{stale}>" in trace[i] for i in clears), trace
+        first, failure = clears
+        assert opened < locked < reading < marker < visit < first < failure < retired < released, trace
+        assert trace[first].endswith("= 0") and "EACCES" in trace[failure] and "(INJECTED)" in trace[failure], trace
+        assert (root / "marker").is_file() and len(list(stale.iterdir())) == 1, run
+        assert outside.read_bytes() == b"untouched"
+
+
 def scratch_callback_order(probe):
     with TemporaryDirectory() as directory:
         for mode, expected in (("scratch-earlier-callback", 0), ("scratch-later-callback", 43)):
@@ -531,7 +574,7 @@ def restoration(probe):
 def parent_hook_abi(probe):
     # Follow the actual fork, preserving each PID's syscall order. Compare
     # only the library's operations before exec and ignore vendor startup.
-    trace = "trace=prctl,getppid,rt_sigaction,rt_sigprocmask,execve,exit,exit_group,wait4"
+    trace = "trace=clone,clone3,fork,vfork,prctl,getppid,rt_sigaction,rt_sigprocmask,execve,exit,exit_group,wait4"
     for mode, injection, action_errno, mask_errno, outcome in (
         ("report", None, 0, 0, f"wait {43 << 8}"),
         ("report", "prctl:error=EPERM:when=1", 0, 0, f"launch {errno.EPERM}"),
@@ -550,7 +593,14 @@ def parent_hook_abi(probe):
             )
             logs = {file.suffix[1:]: file.read_text() for file in Path(tmp).glob("trace.*")}
         parent, = [pid for pid, log in logs.items() if log.startswith(f'execve("{probe}",')]
-        child, = [log for pid, log in logs.items() if pid != parent]
+        child_pid, = [pid for pid in logs if pid != parent]
+        parent_calls = logs[parent].splitlines()
+        fork = next(line for line in parent_calls
+                    if re.match(r"(?:clone3?\(|fork\(|vfork\(|<\.\.\. (?:clone3?|fork|vfork) resumed>)", line)
+                    and line.endswith(f"= {child_pid}"))
+        assert any(line.startswith(f"wait4({child_pid},") and line.endswith(f"= {child_pid}")
+                   for line in parent_calls[parent_calls.index(fork) + 1:]), parent_calls
+        child = logs[child_pid]
         prefix, execve, _ = child.partition("execve(")
         calls = [line for line in prefix.splitlines() if line.startswith((
             "prctl(", "getppid(", "rt_sigaction(SIGCHLD,", "rt_sigprocmask(SIG_SETMASK,",
@@ -813,6 +863,8 @@ if __name__ == "__main__":
     pipe_admission(sys.argv[1])
     scratch_release(sys.argv[1])
     scratch_release(sys.argv[2])
+    scratch_preparation_failure(sys.argv[1])
+    scratch_preparation_failure(sys.argv[2])
     scratch_callback_order(sys.argv[1])
     restoration(sys.argv[1])
     parent_hook_abi(sys.argv[1])

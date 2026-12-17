@@ -113,13 +113,12 @@ verus! {
         pub result: Result<(), E>,
     }
 
-    pub(super) open spec fn confined<E>(e: Removal<E>, original: Node, after: Contents) -> bool {
-        &&& e.recursive == original.directory
-        &&& after.contains_key(e.name) ==> {
-            let surviving = after[e.name];
+    pub(super) open spec fn confined<E>(recursive: bool, result: Result<(),E>, original: Node, surviving: Option<Node>) -> bool {
+        &&& recursive == original.directory
+        &&& surviving matches Some(surviving) ==> {
             if original.directory {
-                surviving.directory && pruned(original.descendants,Some(surviving.descendants),e.result)
-            } else { e.result is Err && surviving == original }
+                surviving.directory && pruned(original.descendants,Some(surviving.descendants),result)
+            } else { result is Err && surviving == original }
         }
     }
 
@@ -134,7 +133,7 @@ verus! {
             // Earlier successful removals leave this original entry untouched.
             let original = initial[e.name];
             &&& e.parent == parent && component(e.name) && e.name != marker
-            &&& initial.contains_key(e.name) && confined(e,original,current)
+            &&& initial.contains_key(e.name) && confined(e.recursive,e.result,original,current.get(e.name))
             &&& log.len() > 1 ==> log[log.len()-2].result is Ok
             &&& history(initial, current.insert(e.name,original), log.drop_last(), parent, marker)
         }
@@ -168,7 +167,7 @@ verus! {
     pub(super) open spec fn removed<E>(io: Listing<E>, after: Listing<E>, parent: FileIdentity, name: Seq<u8>,
         recursive: bool, result: Result<(),E>) -> bool {
         let event = Removal { parent, name, recursive, result };
-        &&& confined(event,io.contents[name],after.contents)
+        &&& confined(recursive,result,io.contents[name],after.contents.get(name))
         &&& io.contents == after.contents.insert(name,io.contents[name])
         &&& after == (Listing { contents: after.contents, selected: None, removals: io.removals.push(event), ..io })
     }
@@ -212,14 +211,14 @@ proof_trait! {
                     },
                 },
         }
-        fn is_directory(&mut self, key: &Self::Key) -> (r: Result<bool,Self::Error>) {
-            requires old(self).connected(), old(self).failed() is None, Self::parent(*key) == old(self)@.context.directory, old(self)@.contents.contains_key(Self::name(*key)),
-                old(self)@.selected == Some(Self::name(*key)), old(self).selected_key(*key),
-            ensures final(self).connected(), final(self).cursor()==old(self).cursor(), final(self).selected_key(*key), final(self)@ == old(self)@, final(self).failed() == r.err(), r matches Ok(b) ==> b == old(self)@.contents[Self::name(*key)].directory,
-        }
-        fn remove(&mut self, key: Self::Key, recursive: bool) -> (r: Result<(),Self::Error>) {
-            requires old(self).connected(), old(self).failed() is None, allowed(old(self)@, Self::parent(key), Self::name(key), recursive), old(self).selected_key(key),
-            ensures final(self).connected(), final(self).cursor()==old(self).cursor(), final(self).failed() == r.err(), removed(old(self)@, final(self)@, Self::parent(key), Self::name(key), recursive, r),
+        fn clear(&mut self, key: Self::Key) -> (r: Result<(),Self::Error>) {
+            requires old(self).connected(), old(self).failed() is None,
+                allowed(old(self)@, Self::parent(key), Self::name(key), old(self)@.contents[Self::name(key)].directory),
+                old(self).selected_key(key),
+            ensures final(self).connected(), final(self).cursor()==old(self).cursor(), final(self).failed()==r.err(),
+                (r is Err && final(self)@ == old(self)@) ||
+                    removed(old(self)@, final(self)@, Self::parent(key), Self::name(key),
+                        old(self)@.contents[Self::name(key)].directory, r),
         }
         fn create(&mut self, name: &[u8]) -> (r: Result<MarkerFile,Self::Error>) {
             requires old(self).connected(), old(self).failed() is None, name@ == old(self)@.context.marker_name, old(self)@.marker == Marker::Missing, old(self)@.contents.dom().is_empty(),
@@ -290,12 +289,13 @@ pub(super) fn prepare<A: Entries>(
                     continue;
                 }
                 proof_decl! { let ghost previous = io@; }
-                let recursive = io.is_directory(&key)?;
-                let result = io.remove(key, recursive);
+                let result = io.clear(key);
                 proof! {
-                    assert(io@.removals.drop_last() =~= previous.removals);
-                    assert(old(io)@.contents.dom().contains(name@));
-                    assert(history(old(io)@.contents, io@.contents, io@.removals, io@.context.directory, marker@));
+                    if io@ != previous {
+                        assert(io@.removals.drop_last() =~= previous.removals);
+                        assert(old(io)@.contents.dom().contains(name@));
+                        assert(history(old(io)@.contents, io@.contents, io@.removals, io@.context.directory, marker@));
+                    }
                 }
                 result?;
                 proof! {

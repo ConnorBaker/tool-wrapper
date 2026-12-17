@@ -884,7 +884,7 @@ pub(crate) proof fn installed_command<K:native_parent::ForkTimeline,S,C:CallerHo
         crate::native_stdio_guard::last_origin(&release.retiring) == Some(origin), installed(state,origin,output),
     ensures state.1.fork_fields() == origin.1, origin.0 == (admission.handle,admission.pid),
         state.1.identity@ == command.identity@, supervised_command::installed_image(&state.0).5.0 == admission.pid,
-        state.1.pgroup == Some(admission.group.configured()), state.1.credentials == command.credentials,
+        state.1.pgroup() == Some(admission.group.configured()), state.1.credentials == command.credentials,
         state.1.cwd_bytes() == command.cwd_bytes(), state.1.env == command.env,
         supervised_command::environment(&command.env,origin.4),
         origin.4 matches Some(rows) ==> supervised_command::environment_replaced(supervised_command::installed_image(&state.0),rows@),

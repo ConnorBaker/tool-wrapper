@@ -45,21 +45,17 @@ fn the_relocated_vendor_inherits_the_installed_name_and_staged_input() -> io::Re
         argv0: OsString::from("some name"),
         installed: PathBuf::from(INSTALLED),
         vendor: PathBuf::from("/adjacent/.probe-wrapped"),
-        inputs: Default::default(),
     };
-    tool = tool.with_prepared_args(Some(PreparedArgs::new(
-        PROBE.map(|arg| arg.as_bytes().to_vec()).into(),
-        inputs,
-    )));
     tool.set_vendor(executable.clone());
     assert_eq!(tool.installed_path(), Path::new(INSTALLED));
     assert_eq!(tool.argv0(), OsStr::new("some name"));
     tool.use_installed_name();
-    let mut prepared = tool.command(&tool.args);
-    let another = tool.command(&tool.args);
+    let mut prepared = tool.command_prepared(Some(PreparedArgs::new(
+        PROBE.map(|arg| arg.as_bytes().to_vec()).into(),
+        inputs,
+    )));
     let id = crate::files::file_identity(&fs::metadata(&path)?);
     drop(tool);
-    drop(another);
     let unrelated = Command::new(executable)
         .args(PROBE)
         .env(STAGED_PATH, &path)
@@ -374,7 +370,7 @@ fn returns_127() {
 }
 
 #[test]
-fn commands_keep_only_the_batches_captured_at_construction() -> io::Result<()> {
+fn independent_prepared_commands_retire_only_their_owners() -> io::Result<()> {
     fn make_batch() -> io::Result<(OsString, PreparedArgs)> {
         let mut inputs = InputFiles::default();
         let path = inputs
@@ -389,11 +385,9 @@ fn commands_keep_only_the_batches_captured_at_construction() -> io::Result<()> {
     for drop_older_first in [false, true] {
         let tool = Tool::named(Path::new(INSTALLED), None, None, Vec::new(), Vec::new()).unwrap();
         let (first, first_batch) = make_batch()?;
-        let tool = tool.with_prepared_args(Some(first_batch));
-        let old_command = tool.command(&tool.args);
+        let old_command = tool.command_prepared(Some(first_batch));
         let (second, second_batch) = make_batch()?;
-        let tool = tool.with_prepared_args(Some(second_batch));
-        let new_command = tool.command(&tool.args);
+        let new_command = tool.command_prepared(Some(second_batch));
         let identity = |path: &OsStr| {
             fs::metadata(path)
                 .ok()
@@ -406,7 +400,7 @@ fn commands_keep_only_the_batches_captured_at_construction() -> io::Result<()> {
         assert_eq!(identity(&second), second_file);
         if drop_older_first {
             drop(old_command);
-            assert_eq!(identity(&first), first_file);
+            assert_ne!(identity(&first), first_file);
             assert_eq!(identity(&second), second_file);
             drop(new_command);
         } else {

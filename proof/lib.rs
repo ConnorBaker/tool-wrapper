@@ -193,8 +193,10 @@ mod native_artifact;
 mod owned_read;
 #[verus_verify]
 mod public_files;
+#[path = "../src/files/regular_file.rs"]
+mod regular_file;
 #[verus_verify]
-mod response_input;
+mod response_open;
 #[verus_verify]
 mod response_stage;
 #[verus_verify]
@@ -203,8 +205,6 @@ mod response_take;
 mod response_walker;
 #[verus_verify]
 mod scratch_lease;
-#[verus_verify]
-mod slice;
 mod std_child;
 mod linux_hook_abi;
 #[path = "../src/process/linux/child_hook.rs"]
@@ -227,6 +227,7 @@ macro_rules! verified_modules {
 }
 
 verified_modules! {
+    installed_tempdir => "../src/output/directory.rs",
     acquire => "../src/scratch/acquire.rs",
     artifact_admission => "../src/artifact/admission.rs",
     artifact_storage => "../src/artifact/storage.rs",

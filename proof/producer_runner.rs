@@ -281,7 +281,6 @@ fn native_producer_returns_launch_result() {
         argv0: Default::default(),
         installed: PathBuf::new(),
         vendor: PathBuf::new(),
-        inputs: Default::default(),
     };
     let mut command = Command::new("x");
     command.current_dir("x");

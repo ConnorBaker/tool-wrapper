@@ -27,7 +27,7 @@ connects public behavior to production paths, evidence and open obligations.
 | `files::{descriptor_path,anonymous_file}`, `InputFiles::{default,stage,reserve,stage_rewrite}` | [Live descriptor, staged bytes and editor effects](../proof/public_files.rs) |
 | `mapped_working_directory`, `same_file`, `special_file` | [Directory spelling and followed identity samples](../proof/public_files.rs) |
 | `open_regular`, `FileVersion::{identity,len,is_empty}` | [Descriptor admission](../proof/response_open.rs) and [sampled fields](../src/file_identity.rs) |
-| `read_regular` | [Read budget](../src/files/read_budget.rs) and [slot lifetime](../proof/response_input.rs) |
+| `read_regular` | [Read budget](../src/files/read_budget.rs) and [installed file and seek receipts](../src/files/regular_file.rs) |
 | `ReadError`, `ReadOperation`, `StoreError`, `StoreOperation`, `RewriteError` | [Failed operation, original cause and context](../proof/response_diagnostic.rs) |
 | `GeneratedFile::{new,edit,rewrite_text}`, `DirectCleanup`, `DirectEditCause`, `RejectedEntry` | [Version, callback, close and cleanup](../proof/public_producer_direct.rs) |
 | `response::{visit,rewrite,Edit}`, `Syntax`, `Gnu`, [`IncludeField::plain`](../src/response/bounds.rs), `Limits` | [Traversal prefix](../proof/response_walker.rs) and [GNU expansion](../proof/gnu_expansion.rs) |
@@ -44,7 +44,7 @@ connects public behavior to production paths, evidence and open obligations.
 | `set_descriptor_flags` (hidden export) | [Shared descriptor operand](../src/process/caller.rs), [libc result contract](../proof/native_fcntl.rs) and [native descriptor traces](../verification/tests/descriptor_effects.py) |
 | `Invocation`, `wrapper_main`, [standalone shim](../src/bin/tool-wrapper.rs) | [Launch arguments](../proof/library_entry.rs), [static forwarding](../proof/exec_runtime.rs) and [exit](../proof/static_exit.rs) |
 | `Tool` name, launcher options, installed path, argv0 and vendor accessors | [Byte-preserving values and overrides](../proof/tool_values.rs) |
-| `Argument`, `Arguments`, `PreparedArgs::new`, `Tool::{with_prepared_args,command,command_from}` | [Captured inputs](../proof/command_materialization.rs) and [owner release](../proof/command_drop.rs) |
+| `Argument`, `Arguments`, `PreparedArgs::new`, `Tool::{command_prepared,command,command_from}` | [Captured inputs](../proof/command_materialization.rs) and [owner release](../proof/command_drop.rs) |
 | `Tool::{forward,exec}` | [Image transfer or returning failure](../proof/public_exec.rs) |
 | `Tool::{run_command,supervise,run_then}` | [Launch and restoration](../proof/native_parent.rs), [wait and cleanup](../proof/primary.rs), [completion gate](../proof/public_producer.rs) |
 | `RunReport::{restoration_error,into_cli_status}`, `RunOutcome`, `ChildCleanup` | [Launch result](../src/process/launch.rs) and [CLI projection](../proof/report_cli.rs) |

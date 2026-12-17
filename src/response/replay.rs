@@ -131,6 +131,107 @@ pub(super) fn propose<T, W, E>(
     (scope, reply)
 }
 
+pub(super) trait WordFamily {
+    type Word<'a>;
+}
+
+type EditResult<E> = Result<Edit, E>;
+
+#[derive(Clone, Copy)]
+pub(super) enum Route {
+    Visit,
+    Rewrite,
+}
+
+verus! {
+    impl Route {
+        pub(super) open spec fn rewrites(self) -> bool { self is Rewrite }
+    }
+}
+
+proof_trait! {
+    trait Editor<T,E,S:WordFamily>: Sized {
+        spec {
+            spec fn route() -> Route;
+            #[verifier::prophetic]
+            spec fn ready(&self,word:S::Word<'_>) -> bool;
+            #[verifier::prophetic]
+            spec fn called(&self,next:&Self,word:S::Word<'_>,offered:Seq<T>,r:EditResult<E>) -> bool;
+        }
+        fn mode(&self) -> (r:Route) { ensures r == Self::route(), }
+        fn invoke(&mut self,word:S::Word<'_>) -> (r:(Owners<T>,EditResult<E>)) {
+            requires old(self).ready(word),
+            ensures old(self).called(final(self),word,r.0.0@,r.1),
+                !Self::route().rewrites() ==> r.0.0@.len()==0 && (r.1 == Ok(Edit::Keep) || r.1 == Ok(Edit::Stop)),
+        }
+    }
+}
+
+pub(super) struct Rewrite<F>(pub(super) F);
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<T, E, S: WordFamily, F: FnMut(S::Word<'_>, &mut Owners<T>) -> EditResult<E>> Editor<T, E, S>
+    for Rewrite<F>
+{
+    #[cfg(verus_keep_ghost)]
+    verus_trait_impl! {
+        open spec fn route() -> Route { Route::Rewrite }
+        #[verifier::prophetic]
+        open spec fn ready(&self,word:S::Word<'_>) -> bool {
+            forall|call:&mut F,scope:&mut Owners<T>|
+                *call == self.0 && scope.0@.len()==0 ==> #[trigger] call.requires((word,scope))
+        }
+
+        #[verifier::prophetic]
+        open spec fn called(&self,next:&Self,word:S::Word<'_>,offered:Seq<T>,r:EditResult<E>) -> bool {
+            exists|call:&mut F| *call == self.0 && *final(call) == next.0
+                && #[trigger] proposed(call,word,offered,r)
+        }
+    }
+
+    fn mode(&self) -> Route {
+        Route::Rewrite
+    }
+
+    fn invoke(&mut self, word: S::Word<'_>) -> (Owners<T>, EditResult<E>) {
+        propose(&mut self.0, word)
+    }
+}
+
+pub(super) struct Visit<V>(pub(super) V);
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<T, E, S: WordFamily, V: FnMut(S::Word<'_>) -> ControlFlow<()>> Editor<T, E, S> for Visit<V> {
+    #[cfg(verus_keep_ghost)]
+    verus_trait_impl! {
+        open spec fn route() -> Route { Route::Visit }
+        #[verifier::prophetic]
+        open spec fn ready(&self,word:S::Word<'_>) -> bool {
+            forall|call:&mut V| *call == self.0 ==> #[trigger] call.requires((word,))
+        }
+        #[verifier::prophetic]
+        open spec fn called(&self,next:&Self,word:S::Word<'_>,offered:Seq<T>,r:EditResult<E>) -> bool {
+            offered.len()==0 && exists|call:&mut V, d:ControlFlow<()>|
+                *call == self.0 && *final(call) == next.0 && #[trigger] call.ensures((word,),d) &&
+                r == match d {
+                    ControlFlow::Break(()) => Ok(Edit::Stop),
+                    ControlFlow::Continue(()) => Ok(Edit::Keep),
+                }
+        }
+    }
+
+    fn mode(&self) -> Route {
+        Route::Visit
+    }
+
+    fn invoke(&mut self, word: S::Word<'_>) -> (Owners<T>, EditResult<E>) {
+        (
+            Owners(Vec::new()),
+            observe_word(crate::invoke::one(&mut self.0, word)),
+        )
+    }
+}
+
 type EditOutcome<C, E, I> = Result<Option<Vec<u8>>, Failure<Cause<C, E, I, E>>>;
 
 verus! {
@@ -139,21 +240,22 @@ verus! {
     }
 
     #[verifier::prophetic]
-    pub(super) open spec fn checked<I>(word:&Vec<u8>, source:Option<&[u8]>,
-        validate:impl FnOnce(&Vec<u8>)->Result<(),I>, result:Result<(),Contextual<I>>,
+    pub(super) open spec fn checked<I>(word:Seq<u8>, source:Option<&[u8]>,
+        validate:impl FnOnce(&[u8])->Result<(),I>, result:Result<(),Contextual<I>>,
     ) -> bool {
         let at = |path:Option<Vec<u8>>| match (path,source) {
             (Some(bytes),Some(name)) => bytes@ == name@,
             (None,None) => true,
             _ => false,
         };
-        if word@.contains(0) {
+        if word.contains(0) {
             result matches Err((path,GrammarError::Nul)) && at(path)
         } else {
             match result {
-                Ok(()) => validate.ensures((word,),Ok(())),
-                Err((path,GrammarError::Replacement(error))) =>
-                    at(path) && validate.ensures((word,),Err(error)),
+                Ok(()) => exists|candidate:&[u8]|
+                    candidate@ == word && #[trigger] validate.ensures((candidate,),Ok(())),
+                Err((path,GrammarError::Replacement(error))) => at(path) && (exists|candidate:&[u8]|
+                    candidate@ == word && #[trigger] validate.ensures((candidate,),Err(error))),
                 _ => false,
             }
         }
@@ -164,17 +266,21 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires staged::occupied(offered.0@,old(storage).table()),
         staged::owner_slots(offered.0@).no_duplicates(),
-        forall|word:&Vec<u8>| !word@.contains(0) ==> #[trigger] validate.requires((word,)),
+        forall|word:&[u8]| (decision matches Ok(Edit::Replace(value))
+            && word@ == prefix@+value@ && !word@.contains(0)) ==> #[trigger] validate.requires((word,)),
     ensures commit(old(files).0@,offered.0@,final(files).0@,decision),
         staged::released::<N,D>(declined(offered.0@,decision),old(storage),final(storage)),
         decision matches Ok(Edit::Replace(_)) ==> *old(storage)==*final(storage),
-        r matches Ok(Some(word)) ==> final(review)@ matches Some((checked_word,answer))
-            && checked_word == word && answer is Ok,
         match decision {
-            Ok(Edit::Replace(value)) => final(review)@ matches Some((word,answer))
-                && word@ == prefix@+value@ && checked(&word,source,validate,answer)
-                && r == match answer { Ok(()) => Ok(Some(word)), Err(e) => Err(Failure::Error(Cause::Grammar(e))) },
-            _ => final(review)@ is None && r == project_proposal(decision),
+            Ok(Edit::Replace(value)) => {
+                let spelling = prefix@+value@;
+                match r {
+                    Ok(Some(word)) => word@ == spelling && checked(spelling,source,validate,Ok(())),
+                    Err(Failure::Error(Cause::Grammar(error))) => checked(spelling,source,validate,Err(error)),
+                    _ => false,
+                }
+            },
+            _ => r == project_proposal(decision),
         },
 ))]
 pub(super) fn apply_edit<N, D: Storage<N>, C, I>(
@@ -184,8 +290,7 @@ pub(super) fn apply_edit<N, D: Storage<N>, C, I>(
     decision: Result<Edit, C>,
     prefix: &[u8],
     source: Option<&[u8]>,
-    validate: impl FnOnce(&Vec<u8>) -> Result<(), I>,
-    #[cfg(verus_keep_ghost)] review: &mut Ghost<Option<(Vec<u8>, Result<(), Contextual<I>>)>>,
+    validate: impl FnOnce(&[u8]) -> Result<(), I>,
 ) -> EditOutcome<C, D::Error, I> {
     proof_decl! { let ghost before = offered.0@; let ghost validator = validate; }
     if matches!(decision, Ok(Edit::Replace(_))) {
@@ -196,14 +301,14 @@ pub(super) fn apply_edit<N, D: Storage<N>, C, I>(
         assert(offered.0@ == declined(before,decision));
     }
     staged::retire::<N, D>(storage, offered);
-    proof! { *review = Ghost(None); }
     match decision {
         Ok(Edit::Replace(value)) => {
             let word = prefixed(prefix, value);
-            let answer = if !super::bounds::nul_free(&word) {
+            let candidate = word.as_slice();
+            let answer = if !super::bounds::nul_free(candidate) {
                 Err(contextual(source, GrammarError::Nul))
             } else {
-                let reply = validate(&word);
+                let reply = validate(candidate);
                 proof! { if let Ok(unit) = &reply { assert(*unit == ()); } }
                 match reply {
                     Ok(()) => Ok(()),
@@ -211,8 +316,14 @@ pub(super) fn apply_edit<N, D: Storage<N>, C, I>(
                 }
             };
             proof! {
-                assert(checked(&word,source,validator,answer));
-                *review = Ghost(Some((word,answer)));
+                if !word@.contains(0) {
+                    match &answer {
+                        Ok(()) => assert(validator.ensures((candidate,),Ok(()))),
+                        Err((_,GrammarError::Replacement(e))) => assert(validator.ensures((candidate,),Err(*e))),
+                        _ => assert(false),
+                    }
+                }
+                assert(checked(word@,source,validator,answer));
             }
             match answer {
                 Ok(()) => Ok(Some(word)),
@@ -479,10 +590,6 @@ proof_trait! {
         spec {
             spec fn history(&self) -> History;
             spec fn chosen(&self,frame:&F,index:usize,word:Self::Word<'_>) -> bool;
-            spec fn proposal(&self) -> Result<Option<Vec<u8>>, Self::Error>;
-            #[verifier::prophetic]
-            spec fn delivered(&self, word: Self::Word<'_>, after: &Self, r: Result<Option<Vec<u8>>, Self::Error>) -> bool;
-            spec fn staged(&self, child:&F, after:&Self, r:Result<Vec<u8>,Self::Error>) -> bool;
             type Native: Observations;
             type Origin;
             #[verifier::prophetic]
@@ -533,22 +640,21 @@ proof_trait! {
                 Self::gnu() ==> (obs::original(old(self).progress().history,old(self).progress().root_words,Self::address(frame),index as int)
                     matches Some(raw) && !obs::gnu_include(raw) && Self::observe(&word) == seq![raw]),
             ensures {
-                let proposed = final(self).proposal();
-                let reply = word_reply(Self::address(frame),index as int,Self::observe(&word),proposed);
+                let reply = final(self).history().last();
+                let replacement = reply->Word_2.replacement;
                 &&& final(self).history() == final(self).progress().history
                 &&& observed(old(self).progress(), final(self).progress(), r)
                 &&& final(self).progress().history == old(self).progress().history.push(reply)
+                &&& reply matches Reply::Word(at,i,call) && at == Self::address(frame)
+                    && i == index && call.word == Self::observe(&word)
                 &&& final(self).progress().bytes_left == old(self).progress().bytes_left
                 &&& final(self).progress().registrations() == old(self).progress().registrations()
                 &&& prefix(old(self).progress().owners,final(self).progress().owners)
-                &&& old(self).delivered(word,final(self),proposed)
-                &&& match proposed {
-                    Ok(Some(raw)) => match r {
-                        Ok(Some(accepted)) => accepted@ == before_word@ + raw@ && !accepted@.contains(0) && Self::ordinary(accepted@),
-                        Err(_) => true,
-                        _ => false,
-                    },
-                    _ => r == proposed,
+                &&& match r {
+                    Ok(Some(accepted)) => replacement matches Some(raw)
+                        && accepted@ == before_word@ + raw && !accepted@.contains(0) && Self::ordinary(accepted@),
+                    Ok(None) => replacement is None,
+                    Err(_) => true,
                 }
             },
         }
@@ -595,7 +701,6 @@ proof_trait! {
                     Self::source_path(&child)->Some_0,Self::argv(&child),depth as nat,!Self::file_relative(),Self::replay_mode(&child)),
             ensures final(self).history() == final(self).progress().history,
                 observed(old(self).progress(), final(self).progress(), r),
-                old(self).staged(&child,final(self),r),
                 final(self).progress().history == old(self).progress().history.push(match r {
                     Ok(path) => Reply::Stage(obs::owned_stage(Self::address(&child),depth as nat,
                         path@,Self::argv(&child),final(self).progress().owners.last())),
@@ -960,27 +1065,20 @@ pub(super) fn walk<F, I: Traversal<F>>(
                 Kind::Word(word) => {
                     proof_decl! {
                         let ghost before = io.progress();
-                        let ghost selected = *io;
                         let ghost observed = I::observe(&word);
                     }
                     proof! {
                         assert(I::gnu() ==> !obs::gnu_include(original[start]) && observed == seq![original[start]]);
                     }
                     let checked = io.edit(frame, index, word, prefix);
-                    proof_decl! { let ghost decision = io.proposal(); }
                     proof! {
-                        // The typed value may carry more information than its byte projection.
-                        assert(grouped matches Ok((_,Group { kind:Kind::Word(value), .. })) &&
-                            selected.delivered(value,io,decision));
                         let progress = io.progress().history;
-                        assert(progress.last() == word_reply(at,start,observed,decision));
                         let word = |k:obs::Key| k == word_key;
                         obs::recorded(begun,progress,word_key,word);
                         obs::preserve_source(begun,progress,root_words,at);
                         let body = progress.skip(begun.len() as int);
                         assert(body =~= seq![progress.last()]);
                         obs::edited_reply(progress.last());
-                        assert(obs::edited(body) == (decision matches Ok(Some(_))));
                         order::step_suffix(prior,begun,progress,base);
                         assert(progress.skip(prior.len() as int) =~= seq![entry,progress.last()]);
                         if checked is Err {

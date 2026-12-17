@@ -8,7 +8,6 @@ use crate::{
     object_contracts::row_bytes,
     object_layout as layout,
     object_row,
-    slice::MemoryViews,
     table_driver::{self, Declared, Observation, Request, Source, Trace, append_has_prefix, map_ok},
 };
 use vstd::prelude::*;
@@ -98,7 +97,7 @@ pub(super) closed spec fn rows(image:Seq<u8>, at:u64, count:usize) -> Seq<Seq<u8
     Seq::new(count as nat, |i:int| elf_wire_rows::row_at(image,at,i))
 }
 
-pub(super) trait Views<'a>: MemoryViews<'a> + Sized {
+pub(super) trait Views<'a>: Sized {
     // The pinned count methods either return directly or request section zero.
     fn numbering(header:Ghost<Header>, field:NumberField) -> (r:Result<Number,Error>)
         ensures r == numbering(header@,field);

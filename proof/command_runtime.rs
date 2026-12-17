@@ -69,6 +69,7 @@ impl CommandLine {
     pub(super) closed spec fn restores(&self,state:CallerState) -> bool {
         crate::caller_hook::installed(&self.command,state)
     }
+    pub(super) closed spec fn pgroup(&self) -> Option<i32> { words::process_group(&self.command) }
     pub(super) closed spec fn program(&self) -> Seq<u8> { words::program(&self.command) }
     pub(super) closed spec fn first(&self) -> Seq<u8> { words::first(&self.command) }
     pub(super) closed spec fn tail(&self) -> Seq<Seq<u8>> { words::tail(&self.command) }
@@ -81,6 +82,14 @@ impl CommandLine {
 
     pub(super) open spec fn live(&self) -> bool {
         self.readable() && !self.rejects() && crate::execvp::live_arguments(self.program(), self.argv())
+    }
+
+    pub(super) fn configure(&mut self, group:crate::group::Group)
+        ensures final(self).pgroup() == Some(group.configured()),
+            final(self).program() == old(self).program(), final(self).argv() == old(self).argv(),
+            final(self).rejects() == old(self).rejects(), final(self).readable() == old(self).readable(),
+    {
+        crate::group::configure(&mut self.command,group);
     }
 
     pub(super) fn get_program_cstr(&self) -> (r: &[u8])
