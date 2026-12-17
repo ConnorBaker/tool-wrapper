@@ -1,7 +1,8 @@
 use super::*;
-use crate::process::ChildCleanup;
+use crate::process::{ChildCleanup, reap};
+use rustix::{io::retry_on_intr, process::waitpid};
 use std::cell::Cell;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::{catch_unwind, panic_any};
 
 thread_local! {

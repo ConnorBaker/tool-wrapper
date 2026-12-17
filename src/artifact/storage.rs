@@ -232,40 +232,52 @@ impl<F: Positioned> Storage<&mut [u8], F> {
     }
 }
 
+// Both exact reads and block scans consume this same positioned effect.
 proof_trait! {
-    trait PositionedRead {
+    pub(crate) trait ReadAt: Sized {
         spec {
-            type State;
-            spec fn state(&self) -> Self::State;
-            spec fn extent(state: Self::State) -> nat;
-            spec fn snapshot_ready(state: Self::State) -> bool;
-            spec fn exact_read(before: Self::State, after: Self::State, offset: u64,
+            spec fn image(&self) -> Seq<u8>;
+            spec fn frames(&self, end: &Self) -> bool;
+            spec fn exact_read(&self, end: &Self, offset: u64,
                 into: Seq<u8>, r: Result<(), Self::Error>) -> bool;
-            spec fn outside_error() -> Self::Error;
-            spec fn memory_allocator_ready(allocator: &Self::Allocator) -> bool;
-            spec fn memory_allocated(before: &Self::Allocator, after: &Self::Allocator, count: usize,
-                r: Result<Vec<u8>, Self::Error>) -> bool;
-            spec fn range_read(before: Self::State, after: Self::State, offset: u64, count: u64,
-                r: Result<Vec<u8>, Self::Error>) -> bool;
+            proof fn keep(&self, middle: &Self, end: &Self)
+                requires self.frames(middle), middle.frames(end),
+                ensures self.frames(end);
         }
         type Error;
+        fn read_into(&mut self, offset: u64, into: &mut [u8]) -> (r: Result<(), Self::Error>) {
+            requires offset + old(into).len() <= old(self).image().len(),
+                offset + old(into).len() <= u64::MAX,
+            ensures final(into).len() == old(into).len(),
+                old(self).frames(final(self)), final(self).image() == old(self).image(),
+                old(self).exact_read(final(self), offset, final(into)@, r),
+                r is Ok ==> final(into)@ == old(self).image().subrange(offset as int, offset+old(into).len()),
+        }
+    }
+}
+
+proof_trait! {
+    trait PositionedRead: ReadAt {
+        spec {
+            spec fn snapshot_ready(&self) -> bool;
+            spec fn outside_error() -> Self::Error;
+            spec fn memory_allocator_ready(allocator: &Self::Allocator) -> bool;
+            spec fn memory_allocated(before: &Self::Allocator, after: &Self::Allocator, count: u64,
+                r: Result<Vec<u8>, Self::Error>) -> bool;
+            spec fn range_read(&self, end: &Self, offset: u64, count: u64,
+                r: Result<Vec<u8>, Self::Error>) -> bool;
+        }
         type Allocator;
         fn outside() -> (e: Self::Error) { ensures e == Self::outside_error(), }
         fn reserve(allocator: &mut Self::Allocator, count: usize) -> (r: Result<Vec<u8>, Self::Error>) {
             requires Self::memory_allocator_ready(old(allocator)),
-            ensures Self::memory_allocated(old(allocator), final(allocator), count, r),
+            ensures Self::memory_allocated(old(allocator), final(allocator), count as u64, r),
                 r matches Ok(bytes) ==> bytes.len() == 0,
         }
         fn read_owned(&mut self, offset: u64, count: u64) -> (r: Result<Vec<u8>, Self::Error>) {
-            requires offset + count <= Self::extent(old(self).state()), offset + count <= u64::MAX,
-                Self::snapshot_ready(old(self).state()),
-            ensures Self::range_read(old(self).state(), final(self).state(), offset, count, r),
-        }
-        fn read_into(&mut self, offset: u64, into: &mut [u8]) -> (r: Result<(), Self::Error>) {
-            requires offset + old(into).len() <= Self::extent(old(self).state()),
-                offset + old(into).len() <= u64::MAX,
-            ensures final(into).len() == old(into).len(),
-                Self::exact_read(old(self).state(), final(self).state(), offset, final(into)@, r),
+            requires offset + count <= old(self).image().len(), offset + count <= u64::MAX,
+                old(self).snapshot_ready(),
+            ensures old(self).range_read(final(self), offset, count, r),
         }
     }
 }
@@ -274,52 +286,39 @@ proof_trait! {
 impl<F: PositionedRead> Storage<&[u8], &mut F> {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires match &*old(self) {
-            Self::Bytes(_) => true,
-            Self::File(open) => open.size <= F::extent(open.file.state()),
+            Self::Bytes(bytes) => offset + old(into).len() <= bytes.len(),
+            Self::File(open) => offset + old(into).len() <= open.size <= open.file.image().len(),
         },
         ensures final(into).len() == old(into).len(),
             match (&*old(self), &*final(self)) {
-                (Self::Bytes(a), Self::Bytes(b)) => a == b &&
-                    if offset + old(into).len() <= a.len() {
-                        r == Ok(()) && final(into)@ == a@.subrange(offset as int, offset + old(into).len())
-                    } else {
-                        final(into)@ == old(into)@ && r == Err(F::outside_error())
-                    },
+                (Self::Bytes(a), Self::Bytes(b)) => a == b && r == Ok(()) &&
+                    final(into)@ == a@.subrange(offset as int, offset + old(into).len()),
                 (Self::File(a), Self::File(b)) => a.size == b.size && *final(a.file) == *final(b.file) &&
-                    if offset + old(into).len() <= a.size {
-                        F::exact_read(a.file.state(), b.file.state(), offset, final(into)@, r)
-                    } else {
-                        b.file.state() == a.file.state() && final(into)@ == old(into)@ && r == Err(F::outside_error())
-                    },
+                    a.file.exact_read(b.file, offset, final(into)@, r),
                 _ => false,
             },
     ))]
     pub(super) fn read_exact(&mut self, offset: u64, into: &mut [u8]) -> Result<(), F::Error> {
-        let count = into.len() as u64;
         match self {
             Self::Bytes(bytes) => {
-                let slice =
-                    crate::file_bytes::within(bytes, 0, offset, count).ok_or_else(F::outside)?;
-                into.copy_from_slice(slice);
+                let first = offset as usize;
+                into.copy_from_slice(&bytes[first..first + into.len()]);
                 Ok(())
             }
-            Self::File(open) => {
-                range_end(offset, count, open.size).ok_or_else(F::outside)?;
-                open.file.read_into(offset, into)
-            }
+            Self::File(open) => open.file.read_into(offset, into),
         }
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires match &*old(self) {
             Self::Bytes(_) => F::memory_allocator_ready(old(allocator)),
-            Self::File(open) => open.size <= F::extent(open.file.state()) && F::snapshot_ready(open.file.state()),
+            Self::File(open) => open.size <= open.file.image().len() && open.file.snapshot_ready(),
         },
         ensures match (&*old(self), &*final(self)) {
             (Self::Bytes(a), Self::Bytes(b)) => a == b &&
                 if offset + count <= a.len() {
                     exists|reservation: Result<Vec<u8>, F::Error>|
-                        #[trigger] F::memory_allocated(old(allocator), final(allocator), count as usize, reservation) &&
+                        #[trigger] F::memory_allocated(old(allocator), final(allocator), count, reservation) &&
                         match reservation {
                             Ok(_) => r matches Ok(bytes) && bytes@ == a@.subrange(offset as int, offset + count),
                             Err(e) => r == Err(e),
@@ -330,9 +329,9 @@ impl<F: PositionedRead> Storage<&[u8], &mut F> {
             (Self::File(a), Self::File(b)) => a.size == b.size && *final(a.file) == *final(b.file) &&
                 *final(allocator) == *old(allocator) &&
                 if offset + count <= a.size {
-                    F::range_read(a.file.state(), b.file.state(), offset, count, r)
+                    a.file.range_read(b.file, offset, count, r)
                 } else {
-                    b.file.state() == a.file.state() && r == Err(F::outside_error())
+                    *b.file == *a.file && r == Err(F::outside_error())
                 },
             _ => false,
         },
@@ -350,14 +349,14 @@ impl<F: PositionedRead> Storage<&[u8], &mut F> {
                 let reserved = F::reserve(allocator, selected.len());
                 proof! {
                     assert(selected.len() == count);
-                    assert(F::memory_allocated(old(allocator), &*allocator, count as usize, reserved));
+                    assert(F::memory_allocated(old(allocator), &*allocator, count, reserved));
                 }
                 let mut owned = reserved?;
                 owned.extend_from_slice(selected);
                 proof! {
                     assert(owned@ == selected@);
                     assert(exists|reservation: Result<Vec<u8>, F::Error>|
-                        #[trigger] F::memory_allocated(old(allocator), &*allocator, count as usize, reservation) &&
+                        #[trigger] F::memory_allocated(old(allocator), &*allocator, count, reservation) &&
                         reservation is Ok);
                 }
                 Ok(owned)
@@ -372,7 +371,7 @@ impl<F: PositionedRead> Storage<&[u8], &mut F> {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires match &*old(self) {
             Self::Bytes(_) => true,
-            Self::File(open) => open.size <= F::extent(open.file.state()),
+            Self::File(open) => open.size <= open.file.image().len(),
         },
         ensures match (&*old(self), &*final(self)) {
             (Self::Bytes(a), Self::Bytes(b)) => a == b &&
@@ -380,10 +379,10 @@ impl<F: PositionedRead> Storage<&[u8], &mut F> {
             (Self::File(a), Self::File(b)) => a.size == b.size && *final(a.file) == *final(b.file) &&
                 if N <= a.size {
                     exists|prefix: Seq<u8>, status: Result<(), F::Error>|
-                        prefix.len() == N && #[trigger] F::exact_read(a.file.state(), b.file.state(), 0, prefix, status) &&
+                        prefix.len() == N && #[trigger] a.file.exact_read(b.file, 0, prefix, status) &&
                         match status { Ok(()) => r == Ok(prefix == magic@), Err(e) => r == Err(e) }
                 } else {
-                    a.file.state() == b.file.state() && r == Ok(false)
+                    *a.file == *b.file && r == Ok(false)
                 },
             _ => false,
         },

@@ -1,12 +1,13 @@
 //! Contract for returning diagnostic writes through Rust std on Linux.
 
+use crate::diagnostic::Line;
 use crate::diagnostic_exit::WriteResult;
 use crate::native_commit::{self, Observations, current_slots};
 use crate::native_directory::descriptors;
 use crate::native_invocation::libc::{EBADF, EINTR, EPIPE, SIG_DFL, SIG_IGN, SIGPIPE};
 use crate::native_invocation::{Image, Linux as Invocation, ProcessView, Running};
 use crate::native_wait::Error as IoError;
-use crate::public_exec::FormatError;
+use crate::quoted_path;
 use vstd::prelude::*;
 
 verus! {
@@ -45,19 +46,16 @@ pub(super) open spec fn terminates_on_pipe<K: Invocation>(io: &K) -> bool {
     io.image().1 == SIG_DFL && !io.frame().0.2.contains(SIGPIPE)
 }
 
-pub(super) trait Linux: Invocation<Auxiliary=Seq<Call>> + Sized {
-    // External contract for Rust std's returning stderr formatter. A write
-    // interrupted before progress can be retried. EBADF may be absorbed by
-    // std's stderr adapter and accounts only for the unconsumed fragment.
-    // The trace identifies every write's actual sink and accepted prefix.
-    fn write_fragments(&mut self, parts: &[Vec<u8>]) -> (r: WriteResult)
-        requires returning_ready(old(self)),
-        ensures stderr_returned(old(self),final(self)),
-            printed(old(self),final(self),joined(parts@),r);
+pub(super) trait PipeState {
+    // Pending in the writing thread. The write contract excludes independent
+    // generation and consumption of SIGPIPE during these fragments.
+    spec fn pipe_pending(&self) -> bool;
 }
 
+pub(super) trait Linux: Invocation<Auxiliary=Seq<Call>> + PipeState + Sized {}
+
 pub(super) trait Actor: Observations + Running + Sized {
-    type Stderr: Linux + FormatError<IoError>;
+    type Stderr: WriteLine<IoError>;
     type Context;
     spec fn stderr(&self) -> Self::Stderr;
     spec fn stderr_context(&self) -> Self::Context;
@@ -143,13 +141,21 @@ pub(super) open spec fn stderr_after<K: Invocation<Auxiliary=Seq<Call>>>(before:
     stderr_effect(before,after) && ready(after)
 }
 
-pub(super) open spec fn stderr_returned<K: Invocation<Auxiliary=Seq<Call>>>(before: &K, after: &K) -> bool {
+pub(super) open spec fn stderr_returned<K: Invocation<Auxiliary=Seq<Call>> + PipeState>(before: &K, after: &K) -> bool {
     let start = before.frame().1;
     let end = after.frame().1;
+    let raised = exists|i:int| start.len() <= i < end.len() && (#[trigger] end[i]).broken_pipe;
     &&& stderr_effect(before,after) && before.image().1 == after.image().1
     &&& before.pipe_calls() == after.pipe_calls()
-    &&& terminates_on_pipe(before) ==> forall|i:int| start.len() <= i < end.len() ==> !(#[trigger] end[i]).broken_pipe
+    &&& terminates_on_pipe(before) ==> !raised
+    &&& after.pipe_pending() == (before.pipe_pending() || before.frame().0.2.contains(SIGPIPE) && raised)
 }
+
+pub(super) proof fn blocked_pipe_write<K: Linux>(before: &K, after: &K, i: int)
+    requires stderr_returned(before,after), before.frame().0.2.contains(SIGPIPE),
+        before.frame().1.len() <= i < after.frame().1.len(), after.frame().1[i].broken_pipe,
+    ensures after.pipe_pending(),
+{}
 
 // Account for failures only in the writes made by this diagnostic.
 spec fn write_evidence(trace:Seq<Call>, start:nat, outcome:WriteResult) -> bool {
@@ -170,78 +176,42 @@ pub(super) struct Spelling {
     pub(super) strerror: spec_fn(i32) -> Seq<u8>,
 }
 
-// The pinned formatter sends its ordered string fragments to write_all and
-// stops on the first error that escapes StderrRaw. Its actual decomposition
-// of each Display value is deliberately unconstrained.
-pub(super) closed spec fn joined(parts: Seq<Vec<u8>>) -> Seq<u8>
-    decreases parts.len()
-{
-    if parts.len() == 0 { Seq::empty() } else { parts[0]@ + joined(parts.skip(1)) }
-}
-
-pub(super) proof fn joined_concat(left:Seq<Vec<u8>>, right:Seq<Vec<u8>>)
-    ensures joined(left+right) == joined(left)+joined(right),
-    decreases left.len(),
-{
-    if left.len() == 0 {
-        assert(left+right =~= right);
-    } else {
-        assert((left+right)[0] == left[0]);
-        assert((left+right).skip(1) =~= left.skip(1)+right);
-        joined_concat(left.skip(1),right);
-        assert((left[0]@+joined(left.skip(1)))+joined(right)
-            =~= left[0]@+(joined(left.skip(1))+joined(right)));
-    }
-}
-
-pub(super) proof fn joined_empty()
-    ensures joined(Seq::empty()) == Seq::<u8>::empty(),
-{}
-
-pub(super) proof fn joined_one(piece:Vec<u8>)
-    ensures joined(seq![piece]) == piece@,
-{
-    let parts = seq![piece];
-    assert(parts.len() == 1 && parts[0] == piece);
-    assert(parts.skip(1) =~= Seq::<Vec<u8>>::empty());
-    joined_empty();
-    assert(joined(parts) == piece@+Seq::<u8>::empty());
-    assert(piece@+Seq::<u8>::empty() =~= piece@);
-}
-
-pub(super) trait ErrorLine<E>: Linux {
+pub(super) trait FormatError<E>: quoted_path::Unicode + Sized {
     spec fn display(error:E) -> Seq<u8>;
-    spec fn lossy_label(label:Seq<u8>) -> Seq<u8>;
-
-    fn line_fragments(&self, label:Option<&[u8]>, prefix:&[u8], error:&E) -> (parts:Vec<Vec<u8>>)
-        ensures joined(parts@) == (match label { Some(name) => Self::lossy_label(name@), None => Seq::empty() })
-            + prefix@ + Self::display(*error) + b"\n"@;
+    spec fn lossy(name:Seq<u8>) -> Seq<u8>;
 }
 
-pub(super) trait Formatter {
+pub(super) open spec fn line_text<K: FormatError<E>,E>(line:Line<Seq<u8>,E>) -> Seq<u8> {
+    line.text(|name:Seq<u8>| K::lossy(name),|path:Seq<u8>| quoted_path::spelling::<K>(path),|error:E| K::display(error))
+}
+
+pub(super) trait WriteLine<E>: Linux + FormatError<E> {
+    // The installed stderr adapter holds one lock around the line's format
+    // operation. Its write fragments follow std's formatter and StderrRaw.
+    fn write_line(&mut self, line: Line<&[u8],&E>) -> (reply: WriteResult)
+        requires returning_ready(old(self)),
+        ensures stderr_returned(old(self),final(self)),
+            printed(old(self),final(self),line_text::<Self,E>(line.map(|n:&[u8]| n@,|e:&E| *e)),reply);
+}
+
+pub(super) trait Formatter: Linux {
     spec fn spelling() -> Spelling;
 
-    fn diagnostic_fragments(&self, name: &[u8], program: Option<&[u8]>, errno: Option<i32>)
-        -> (r: Vec<Vec<u8>>)
-        ensures joined(r@) == message(Self::spelling(),name@,
-            match program { Some(p) => Some(p@), None => None },errno);
+    fn write_errno(&mut self, line: Line<&[u8],Option<i32>>) -> (reply: WriteResult)
+        requires ready(old(self)),
+        ensures stderr_returned(old(self),final(self)),
+            printed(old(self),final(self),errno_text(Self::spelling(),line.map(|n:&[u8]| n@,|e:Option<i32>| e)),reply);
 }
 
-pub(super) fn write_fragments<K: Linux>(io: &mut K, parts: &[Vec<u8>]) -> (r: WriteResult)
-    requires returning_ready(old(io)),
-    ensures stderr_returned(old(io),final(io)), printed(old(io),final(io),joined(parts@),r),
-{
-    io.write_fragments(parts)
+pub(super) open spec fn errno_text(spell:Spelling, line:Line<Seq<u8>,Option<i32>>) -> Seq<u8> {
+    line.text(spell.lossy,|_:Seq<u8>| Seq::empty(),|errno:Option<i32>| match errno {
+        Some(e) => (spell.strerror)(e) + b" (os error "@ + (spell.decimal)(e) + b")"@,
+        None => b"invalid installed wrapper name"@,
+    })
 }
 
-pub(super) closed spec fn message(spell: Spelling, name: Seq<u8>, program: Option<Seq<u8>>, errno: Option<i32>) -> Seq<u8> {
-    (spell.lossy)(name) + (match program {
-        Some(p) => (b" wrapper: error: exec ")@ + (spell.lossy)(p) + (b": ")@,
-        None => (b" wrapper: error: ")@,
-    }) + (match errno {
-        Some(e) => (spell.strerror)(e) + (b" (os error ")@ + (spell.decimal)(e) + (b")")@,
-        None => (b"invalid installed wrapper name")@,
-    }) + (b"\n")@
+pub(super) open spec fn message(spell:Spelling, name:Seq<u8>, program:Option<Seq<u8>>, errno:Option<i32>) -> Seq<u8> {
+    errno_text(spell,match program { Some(p) => Line::Exec(name,p,errno), None => Line::Startup(name,errno) })
 }
 
 pub(super) closed spec fn printed<K: Invocation<Auxiliary=Seq<Call>>>(before: &K, after: &K, text: Seq<u8>,
@@ -254,34 +224,6 @@ pub(super) closed spec fn printed<K: Invocation<Auxiliary=Seq<Call>>>(before: &K
         &&& outcome.0 is Ok ==> written(before,after) == text.len()
     }
 }
-
-fn report<K: Linux + Formatter>(io: &mut K, name: &[u8], program: Option<&[u8]>, errno: Option<i32>)
-    -> (r: (Result<(), Error>, Ghost<bool>))
-    requires ready(old(io)),
-    ensures stderr_after(old(io),final(io)), final(io).pipe_calls() == old(io).pipe_calls(),
-        printed(old(io),final(io),message(K::spelling(),name@,
-        match program { Some(p) => Some(p@), None => None },
-        errno),r),
-{
-    let parts = io.diagnostic_fragments(name,program,errno);
-    write_fragments(io,parts.as_slice())
-}
-
-pub(super) fn report_startup<K: Linux + Formatter>(io: &mut K, name: &[u8], error: Option<i32>)
-    -> (r: (Result<(), Error>, Ghost<bool>))
-    requires ready(old(io)),
-    ensures stderr_after(old(io),final(io)), final(io).pipe_calls() == old(io).pipe_calls(),
-        printed(old(io),final(io),message(K::spelling(),name@,None,error),r),
-{
-    report(io,name,None,error)
-}
-
-pub(super) fn report_exec<K: Linux + Formatter>(io: &mut K, name: &[u8], program: &[u8], errno: i32)
-    -> (r: (Result<(), Error>, Ghost<bool>))
-    requires ready(old(io)),
-    ensures stderr_after(old(io),final(io)), final(io).pipe_calls() == old(io).pipe_calls(),
-        printed(old(io),final(io),message(K::spelling(),name@,Some(program@),Some(errno)),r),
-{ report(io,name,Some(program),Some(errno)) }
 
 pub(super) proof fn through_guard<K: Linux>(before: &K, guarded: &K, after: &K,
     text: Seq<u8>, outcome: (Result<(),Error>,Ghost<bool>))

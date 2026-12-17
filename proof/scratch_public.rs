@@ -11,7 +11,7 @@ verus! {
     pub(crate) struct ScratchDirectory<H> {pub(super) path:Vec<u8>,pub(super) lease:Option<H>}
     pub(super) struct ScratchAcquireError<E> {pub(super) path:Vec<u8>,pub(super) reason:Reason<E>}
     pub(super) trait Location:acquire::Acquire {
-        fn export(&self)->(path:Vec<u8>) ensures path@==self.spelling();
+        fn export(&self)->(path:Vec<u8>) ensures path@==self.place().spelling;
     }
     pub(super) trait Credentials {
         spec fn effective(&self)->u32;
@@ -20,18 +20,18 @@ verus! {
     }
 
     pub(super) open spec fn acquisition<A:Location>(initial:A,after:A,uid:u32,marker:Seq<u8>,raw:Record<A::Handle,A::Error>,
-        prep:Option<acquire::Preparation<A::Error>>,public:Result<ScratchDirectory<A::Handle>,ScratchAcquireError<A::Error>>)->bool {
+        prep:acquire::Receipt<A>,public:Result<ScratchDirectory<A::Handle>,ScratchAcquireError<A::Error>>)->bool {
         &&& acquire::acquired(initial,after,uid,marker,raw,prep)
         &&& match (public,raw) {
-            (Ok(dir),Ok(h))=>dir.path@==after.spelling() && dir.lease==Some(h),
-            (Err(e),Err(reason))=>e.reason==reason && e.path@==after.spelling(),
+            (Ok(dir),Ok(h))=>dir.path@==after.place().spelling && dir.lease==Some(h),
+            (Err(e),Err(reason))=>e.reason==reason && e.path@==after.place().spelling,
             _=>false,
         }
     }
     impl<H> ScratchDirectory<H> {
-        pub(super) fn acquire_with_marker<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<Option<acquire::Preparation<A::Error>>>,
+        pub(super) fn acquire_with_marker<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<acquire::Receipt<A>>,
             observed:&mut Ghost<Option<Record<H,A::Error>>>,marker:&[u8])->(r:Result<Self,ScratchAcquireError<A::Error>>)
-            requires old(receipt)@ is None, old(location).failed() is None, old(location).candidate() is None, old(location).listing_cursor() is None, !old(location).anchored(), old(location).consistent(), old(location).fresh(),
+            requires old(receipt)@ == acquire::empty::<A>(), old(location).candidate() is None, old(location).listing_cursor() is None, !old(location).place().anchored, old(location).consistent(), old(location).fresh(),
             ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),marker@,raw,final(receipt)@,r),
         {
             let result = acquire::acquire(location, uid.geteuid(), marker, receipt);
@@ -41,9 +41,9 @@ verus! {
                 Err((path, reason)) => Err(ScratchAcquireError { path, reason }),
             }
         }
-        pub(super) fn acquire<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<Option<acquire::Preparation<A::Error>>>,
+        pub(super) fn acquire<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<acquire::Receipt<A>>,
             observed:&mut Ghost<Option<Record<H,A::Error>>>)->(r:Result<Self,ScratchAcquireError<A::Error>>)
-            requires old(receipt)@ is None, old(location).failed() is None, old(location).candidate() is None, old(location).listing_cursor() is None, !old(location).anchored(), old(location).consistent(), old(location).fresh(),
+            requires old(receipt)@ == acquire::empty::<A>(), old(location).candidate() is None, old(location).listing_cursor() is None, !old(location).place().anchored, old(location).consistent(), old(location).fresh(),
             ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),b".tool-wrapper"@,raw,final(receipt)@,r),
         { Self::acquire_with_marker(location,uid,receipt,observed,acquire::default_marker()) }
         fn path(&self)->(r:&Vec<u8>) ensures *r==self.path,
@@ -87,7 +87,6 @@ verus! {
     // consumed directory afterwards has no lease and emits no diagnostic.
     fn release_owner<K:ReleaseKernel+Actor>(directory:ScratchDirectory<Owner>,kernel:K,target:Target)
         ->(r:(K,Report<i32>,Ghost<Phase<K>>))
-        where K::Stderr: scratch_diagnostic::Formatter,
         requires directory.lease matches Some(h) && live(descriptor_view(&kernel),h), native_ready(&kernel,directory.path@),
         ensures before_warning(&kernel,&r.0,target,directory.lease,r.2@,Some(r.1)),
             !live(descriptor_view(&r.0),directory.lease.unwrap()),
@@ -167,7 +166,6 @@ verus! {
         }
     }
     pub(crate) closed spec fn used_owner<K:ReleaseKernel+Actor>(scratch:ProducerScratch,cut:ReleaseCut<K>) -> bool
-        where K::Stderr: scratch_diagnostic::Formatter,
     {
         &&& release_ready(&cut.before,scratch)
         &&& native_commit::retains(&cut.before,&cut.after)
@@ -186,18 +184,15 @@ verus! {
         }
     }
     pub(crate) proof fn no_scratch_cut<K:ReleaseKernel+Actor>(cut:ReleaseCut<K>)
-        where K::Stderr: scratch_diagnostic::Formatter,
         requires used_owner(None,cut),
         ensures cut.before == cut.after,
     {}
     pub(crate) proof fn owner_history<K:ReleaseKernel+Actor>(scratch:ProducerScratch, cut:ReleaseCut<K>)
-        where K::Stderr: scratch_diagnostic::Formatter,
         requires used_owner(scratch,cut),
         ensures native_commit::retains(&cut.before,&cut.after),
     {}
     pub(crate) fn drop_owner<K:ReleaseKernel+Actor>(scratch:ProducerScratch,mut kernel:K,target:Target)
         ->(r:(K,Ghost<ReleaseCut<K>>))
-        where K::Stderr: scratch_diagnostic::Formatter,
         requires release_ready(&kernel,scratch),
         ensures used_owner(scratch,r.1@), r.1@.target==target, r.1@.before==kernel, r.1@.after==r.0,
             native_commit::retains(&kernel,&r.0),

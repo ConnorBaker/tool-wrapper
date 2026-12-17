@@ -16,6 +16,25 @@ pub(crate) const MAGIC: [u8; 8] = *b"!<arch>\n";
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const THIN_MAGIC: [u8; 8] = *b"!<thin>\n";
 
+verus! {
+    pub(crate) open spec fn format(bytes:Seq<u8>) -> Option<bool> {
+        if bytes == MAGIC@ { Some(false) }
+        else if bytes == THIN_MAGIC@ { Some(true) }
+        else { None }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == format(bytes@),))]
+pub(crate) fn format_of(bytes: &[u8; 8]) -> Option<bool> {
+    if equal(bytes, &MAGIC) {
+        Some(false)
+    } else if equal(bytes, &THIN_MAGIC) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 pub(crate) type Raw = [u8; LENGTH];
 
 /// A physical member header, including special members such as the symbol table.

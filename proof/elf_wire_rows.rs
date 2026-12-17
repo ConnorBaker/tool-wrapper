@@ -2,11 +2,10 @@
 
 #[cfg(verus_keep_ghost)]
 use crate::{
-    bytes, elf,
+    bytes,
     file_bytes::{located, subregion},
-    table_driver::RowKind,
+    object_row::RowKind,
 };
-use std::marker::PhantomData;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -42,67 +41,33 @@ pub(super) use wire_value;
 verus! {
 pub(crate) type Observation = Result<Option<(Seq<u8>, Option<(u64, u64)>, bool)>, ()>;
 
-pub(crate) struct WireRow<C>(pub(crate) [u8; 64], pub(crate) PhantomData<C>);
-
-// The pinned object accessors supply these receipts. The native harnesses
-// check the observations and borrow offsets against the underlying bytes.
-pub(super) trait RowRead {
-    fn kind(raw: &[u8; 64]) -> (r: RowKind)
-        ensures r == row_kind(raw@);
-
-    fn index(raw: &[u8; 64]) -> (r: u32)
-        ensures r == name_index(raw@);
-
-    fn range(raw: &[u8; 64]) -> (r: Option<(u64, u64)>)
-        ensures r == file_range(raw@);
-
-    fn name<'a>(raw: &[u8; 64], names: &'a [u8]) -> (r: Result<&'a [u8], ()>)
-        ensures name_in(names@, name_index(raw@) as int, names@.len() as int) == match r {
-            Ok(name) => Some(name@),
-            Err(()) => None,
-        };
-}
-
-impl<C: RowRead> elf::ObjectRow for WireRow<C> {
-    open spec fn observation(&self, names: Seq<u8>) -> Observation { observation(self.0@, names) }
-
-    fn read<'a>(&self, names: &'a [u8]) -> (r: Result<Option<elf::Row<'a>>, ()>) {
-        assert(names@.len() == 0 ==> names@ =~= Seq::<u8>::empty());
-        let kind = C::kind(&self.0);
-        elf::read_row!(
-            names,
-            kind.kind == 0,
-            C::index(&self.0),
-            C::name(&self.0, names),
-            C::range(&self.0),
-            kind.compressed,
-        )
-    }
-}
-
 pub(crate) open spec fn row_at(image: Seq<u8>, shoff: u64, i: int) -> Seq<u8> {
     image.subrange(shoff + 64 * i, shoff + 64 * i + 64)
 }
 
-pub(crate) open spec fn name_index(raw: Seq<u8>) -> u32 {
+#[verus::trusted]
+pub open spec fn name_index(raw: Seq<u8>) -> u32 {
     vstd::bytes::spec_u32_from_le_bytes(raw.subrange(0, 4))
 }
 
-pub(super) open spec fn row_kind(raw: Seq<u8>) -> RowKind {
+#[verus::trusted]
+pub open spec fn row_kind(raw: Seq<u8>) -> RowKind {
     RowKind {
         kind: vstd::bytes::spec_u32_from_le_bytes(raw.subrange(4, 8)),
         compressed: vstd::bytes::spec_u64_from_le_bytes(raw.subrange(8, 16)) & 0x800 != 0,
     }
 }
 
-pub(crate) open spec fn file_range(raw: Seq<u8>) -> Option<(u64, u64)> {
+#[verus::trusted]
+pub open spec fn file_range(raw: Seq<u8>) -> Option<(u64, u64)> {
     if row_kind(raw).kind == 8 { None } else {
         Some((vstd::bytes::spec_u64_from_le_bytes(raw.subrange(24, 32)),
               vstd::bytes::spec_u64_from_le_bytes(raw.subrange(32, 40))))
     }
 }
 
-pub(crate) open spec fn name_in(table: Seq<u8>, start: int, end: int) -> Option<Seq<u8>> {
+#[verus::trusted]
+pub open spec fn name_in(table: Seq<u8>, start: int, end: int) -> Option<Seq<u8>> {
     let window = table.subrange(start, end);
     if 0 <= start <= end <= table.len() && window.contains(0) {
         Some(window.take(bytes::position(window, 0)))

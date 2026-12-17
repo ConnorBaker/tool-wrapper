@@ -11,6 +11,8 @@ pub mod artifact;
 mod byte_edits;
 mod bytes;
 mod decimal;
+#[cfg(feature = "wrapper")]
+mod diagnostic;
 pub use byte_edits::ByteEdits;
 mod file_bytes;
 #[cfg(feature = "wrapper")]
@@ -54,9 +56,6 @@ macro_rules! wrap_tool {
     };
     ($name:expr, $adapt:expr $(,)?) => {
         $crate::wrap_tool!(@invoke $crate::process::Invocation::Standalone($name), $adapt)
-    };
-    (@forward) => {
-        $crate::wrap_tool!(@initialize $crate::process::forward_main())
     };
     (@invoke $invocation:expr, $adapt:expr) => {
         $crate::wrap_tool!(@initialize $crate::process::wrapper_main($invocation, $adapt))

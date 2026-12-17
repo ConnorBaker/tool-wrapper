@@ -1,17 +1,19 @@
 //! Carry the supplied command through the actual Linux parent launch adapter.
 
 use super::*;
+use crate::diagnostic::Line;
 use crate::group::Group;
 use crate::inheritance::{self as files, DescriptorFlags};
 use crate::launch::{self, Parent, Report, Stage, State};
 use crate::native_child;
 use crate::native_delivery::{self as delivery, ProcessId};
+use crate::native_diagnostic::WriteLine;
 use crate::native_invocation::{self, Linux as Invocation};
 use crate::native_task::Current;
 use crate::native_wait::Error;
 use crate::path_coordinates::WorkingDirectory;
 use crate::publication::Publication;
-use crate::reap;
+use crate::reap::Completed;
 use crate::signals::{self, SignalIo, SignalState};
 use crate::staged::Duplicate;
 use crate::supervision::DirectChild;
@@ -22,7 +24,7 @@ use crate::{
 };
 use crate::{diagnostic_exit::WriteResult, native_diagnostic as diag, public_exec};
 use crate::{fork_mask, native_group, native_signals};
-use supervised_command::{Child, Effect, HookBatch};
+use supervised_command::{Child, Effect, hook_prefix, hook_run};
 
 verus! {
 proof fn pending_cut_cases(terminal: crate::child::WaitStatus)
@@ -69,8 +71,8 @@ pub(crate) open spec fn same_thread<N:native_child::Kernel>(prior:&N, after:&N) 
 }
 spec fn last_fork<K: ForkTimeline>(kernel:&K) -> Option<Process> {
     let launches = kernel.pipe_history().launches;
-    if launches.len() > 0 && launches.last().1 is Ok {
-        Some(launches.last().1->Ok_0)
+    if launches.len() > 0 && launches.last() is Ok {
+        Some(launches.last()->Ok_0)
     } else { None }
 }
 pub(crate) closed spec fn forked_mask<K: ForkTimeline>(kernel:&K) -> Option<ISet<i32>> {
@@ -198,7 +200,7 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     }
 
     fn configure(&mut self, command: &mut Command, group: Group) {
-        crate::group::configure(command,group);
+        command.pgroup = Some(group.argument());
         self.stage = Ghost(Stage::Configured(group));
     }
 
@@ -230,12 +232,13 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     fn spawn(&mut self, command: &mut Command, watched: &Mask,
         signals: &mut Self::Signals,
     ) -> Result<Self::Child,Error> {
+        proof { reveal(low::routed); }
         let ghost group = self.stage@->Armed_0;
         let prior = signals.lend();
         let ghost before = old(signals).signal_schedule()->Some_0;
         let reply = launch_adapter(&mut self.pipes,command,watched,Ghost(prior.blocked()));
         let mut observed = Tracked(None);
-        proof { vstd::modes::tracked_swap(self.pipes.attempt.issued.borrow_mut(),observed.borrow_mut()); }
+        proof { vstd::modes::tracked_swap(self.pipes.issued.borrow_mut(),observed.borrow_mut()); }
         proof {
             if let Some(token) = observed@ {
                 token.observed::<K::Task>(prior.blocked());
@@ -261,9 +264,7 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
                 Err(error)
             }
             Ok(child) => {
-                let process = child.receipt();
-                process.observed_fork();
-                proof { child.output_peers(self.pipes.kernel.table()); }
+                proof { child.process().observed_fork(); }
                 let owned = native_child::admit(child,native,Ghost(group));
                 proof { assert(pending_after_spawn(before,owned.schedule(),true)); }
                 self.stage = Ghost(Stage::Spawned(owned.state().admission,*watched,None));
@@ -272,21 +273,20 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
         }
     }
 
-    fn pipe_error() -> Error { native_child::pipe_error_for::<K::Child>() }
+    fn pipe_error() -> Error { native_child::pipe_error() }
 
     fn release_child(
-        &mut self, child: Self::Child, signals: &mut Self::Signals,
+        &mut self, child: Self::Child, signals: &mut Self::Signals, Ghost(completed): Ghost<Completed<Error>>,
     ) -> Option<UnrestoredStop<Error>> {
         let ghost state = child.state();
         let ghost blocked = child.calling_mask();
         let (handle,native) = child.into_handle();
         let ghost chronology = native.chronology();
         let ghost schedule = native.schedule();
-        proof { handle.output_peers(self.pipes.kernel.table()); }
         let stop = native_child::stop_error(release_child(&mut self.pipes.kernel,handle));
         signals.resume(native);
         self.stage = Ghost(Stage::Spawned(state.admission,self.stage@->Spawned_1,
-            Some(launch::Finished { completed: reap::completed::<Self::Child>(state.phase)->Some_0,
+            Some(launch::Finished { completed,
                 stop, chronology, schedule, blocked })));
         stop
     }
@@ -389,9 +389,8 @@ pub(crate) proof fn outside_prefix(command: &Command, table: DescriptorTable, pr
         }
     }
 }
-spec fn visited(log:Seq<Effect>, index:int) -> bool {
-    exists|i:int| 0 <= i < log.len()
-        && ((#[trigger] log[i]) matches Effect::Hook(selected,_,_,_,_) && selected == index)
+spec fn hook_events(log:Seq<Effect>) -> Seq<Effect> {
+    log.filter(|event:Effect| event is Hook)
 }
 pub(crate) enum Observation {
     Caller(int),
@@ -414,12 +413,16 @@ pub(crate) open spec fn matching_capture(captures:Seq<Capture>, event:Effect) ->
             _ => false,
         }
 }
-pub(crate) closed spec fn armed_after(before: &Command, after: &Command, log:Seq<Effect>) -> bool {
-    &&& forall|i:int| 0 <= i < log.len() ==> matching_capture(before.fork_fields().1,#[trigger] log[i])
+pub(crate) closed spec fn armed_after(before:&Command, after:&Command, log:Seq<Effect>) -> bool {
+    let hooks = hook_events(log);
+    &&& forall|i:int| 0 <= i < hooks.len() ==> {
+        let event = #[trigger] hooks[i];
+        event is Hook && event->Hook_0 == i && matching_capture(before.fork_fields().1,event)
+    }
     &&& forall|i:int| 0 <= i < before.hooks@.len() ==> {
         let entry = #[trigger] after.hooks@[i];
-        if visited(log,i) {
-            before.hooks@[i] is Lease ==> (entry is Lease && entry->Lease_0.armed())
+        if i < hooks.len() {
+            before.hooks@[i] is Lease ==> entry is Lease && entry->Lease_0.armed()
         } else { entry == before.hooks@[i] }
     }
 }
@@ -439,45 +442,29 @@ pub(crate) proof fn retain_hooks(before:&Command, after:&Command, log:Seq<Effect
     requires armed_after(before,after,log), no_hook_events(prefix), no_hook_events(suffix),
     ensures armed_after(before,after,prefix + log + suffix),
 {
-    let all = prefix + log + suffix;
-    reveal(matching_capture);
-    assert forall|i:int| 0 <= i < all.len() implies matching_capture(before.fork_fields().1,#[trigger] all[i]) by {
-        if i < prefix.len() { assert(all[i] == prefix[i]); }
-        else if i < prefix.len() + log.len() { assert(all[i] == log[i-prefix.len()]); }
-        else { assert(all[i] == suffix[i-prefix.len()-log.len()]); }
-    }
-    assert forall|i:int| #[trigger] visited(all,i) <==> visited(log,i) by {
-        if visited(all,i) {
-            let j = choose|j:int| 0 <= j < all.len()
-                && ((#[trigger] all[j]) matches Effect::Hook(selected,_,_,_,_) && selected == i);
-            if j < prefix.len() { assert(all[j] == prefix[j]); }
-            else if j < prefix.len() + log.len() { assert(all[j] == log[j-prefix.len()]); }
-            else { assert(all[j] == suffix[j-prefix.len()-log.len()]); }
-        }
-        if visited(log,i) {
-            let j = choose|j:int| 0 <= j < log.len()
-                && ((#[trigger] log[j]) matches Effect::Hook(selected,_,_,_,_) && selected == i);
-            assert(all[j+prefix.len()] == log[j]);
-        }
-    }
+    let hook = |event:Effect| event is Hook;
+    prefix.lemma_all_neg_filter_empty(hook);
+    suffix.lemma_all_neg_filter_empty(hook);
+    Seq::filter_distributes_over_add(prefix,log,hook);
+    Seq::filter_distributes_over_add(prefix+log,suffix,hook);
+    assert(hook_events(prefix+log+suffix) =~= hook_events(log));
 }
-proof fn visited_next(log:Seq<Effect>, event:Effect, index:usize)
-    requires event matches Effect::Hook(selected,_,_,_,_) && selected == index,
-    ensures forall|i:int| #[trigger] visited(log.push(event),i) <==> (i == index || visited(log,i)),
+proof fn arm_next(original:&Command,before:&Command,after:&Command,log:Seq<Effect>,event:Effect,index:usize)
+    requires
+        armed_after(original,before,log), hook_events(log) == log,
+        event is Hook, event->Hook_0 == index, index == log.len(),
+        matching_capture(original.fork_fields().1,event), index < original.hooks@.len(),
+        original.hooks@[index as int] is Lease ==> (after.hooks@[index as int] matches CommandHook::Lease(hook) && hook.armed()),
+        forall|i:int| 0 <= i < original.hooks@.len() && i != index ==> #[trigger] after.hooks@[i] == before.hooks@[i],
+    ensures hook_events(log.push(event)) == log.push(event), armed_after(original,after,log.push(event)),
 {
-    assert forall|i:int| #[trigger] visited(log.push(event),i) <==> (i == index || visited(log,i)) by {
-        if visited(log.push(event),i) {
-            let j = choose|j:int| 0 <= j < log.len()+1
-                && ((#[trigger] log.push(event)[j]) matches Effect::Hook(selected,_,_,_,_) && selected == i);
-            if j == log.len() { assert(log.push(event)[j] == event); }
-            else { assert(log.push(event)[j] == log[j]); }
-        }
-        if i == index { assert(log.push(event).last() == event); }
-        if visited(log,i) {
-            let j = choose|j:int| 0 <= j < log.len()
-                && ((#[trigger] log[j]) matches Effect::Hook(selected,_,_,_,_) && selected == i);
-            assert(log.push(event)[j] == log[j]);
-        }
+    log.lemma_filter_push(event,|e:Effect| e is Hook);
+    let hooks = log.push(event);
+    assert forall|i:int| 0 <= i < hooks.len() implies {
+        let h = #[trigger] hooks[i];
+        h is Hook && h->Hook_0 == i && matching_capture(original.fork_fields().1,h)
+    } by {
+        if i < log.len() { assert(hooks[i] == log[i]); }
     }
 }
 #[verifier::opaque]
@@ -589,62 +576,56 @@ pub(crate) open spec fn no_callers(captures:Seq<Capture>) -> bool {
 }
 struct NativeHooks<K: CallerHooks> {
     command: Command,
-    kernel: Option<K>,
-    channel: Ghost<Option<u32>>,
-    count: usize,
-    original: Ghost<Command>,
-    initial: Ghost<native_invocation::Image>,
+    kernel: K,
     visited: Ghost<Seq<Effect>>,
 }
-impl<K: CallerHooks> HookBatch for NativeHooks<K> {
-    type Basis = (ForkFields,Option<u32>,Option<Descriptor>,Option<CommandHook>,i32,bool,Command,native_invocation::Image,Option<(usize,usize)>);
 
-    closed spec fn hook_log(&self) -> Seq<Effect> { self.visited@ }
-    closed spec fn limit(&self) -> nat { self.count as nat }
-
-    closed spec fn valid(&self) -> bool {
-        &&& self.kernel matches Some(kernel) && !(kernel.errno_state() is Pending)
-        &&& (if self.visited@.len() == 0 { self.kernel.unwrap().image() } else { self.visited@[0]->Hook_3.0 }) == self.initial@
-        &&& restore_history(self.original@.fork_fields().1,self.visited@,self.kernel.unwrap().image())
-        &&& supervised_command::caller_receipt(&self.original@,self.visited@,self.kernel.unwrap().hook_end())
-        &&& supervised_command::same_configuration(self.original@,self.command)
-        &&& self.command.saw_nul == self.original@.saw_nul
-        &&& armed_after(&self.original@,&self.command,self.visited@)
-        &&& match self.channel@ {
-            Some(slot) => self.count + 1 == self.command.hooks@.len()
-                && slot >= 3 && ignores_channel(&self.command,slot) && self.kernel.unwrap().table().contains_key(slot),
-            None => self.count == self.command.hooks@.len() && direct_captures(&self.command),
+impl<K: CallerHooks> NativeHooks<K> {
+    spec fn valid(&self, origin: (Command,K,Option<u32>)) -> bool {
+        let (command,first,channel) = origin;
+        &&& !(self.kernel.errno_state() is Pending)
+        &&& (if self.visited@.len() == 0 { self.kernel.image() } else { self.visited@[0]->Hook_3.0 }) == first.image()
+        &&& hook_events(self.visited@) == self.visited@
+        &&& restore_history(command.fork_fields().1,self.visited@,self.kernel.image())
+        &&& supervised_command::caller_receipt(&command,self.visited@,self.kernel.hook_end())
+        &&& supervised_command::same_configuration(command,self.command)
+        &&& self.command.saw_nul == command.saw_nul
+        &&& self.command.fork_fields() == command.fork_fields() && self.command.line.live() == command.line.live()
+        &&& armed_after(&command,&self.command,self.visited@)
+        &&& self.kernel.pid() == first.pid()
+        &&& no_callers(command.fork_fields().1) ==> self.kernel.directory() == first.directory()
+            && self.kernel.environ() == first.environ()
+        &&& match channel {
+            Some(slot) => self.command.hooks@.len() > 0 && slot >= 3 && ignores_channel(&self.command,slot)
+                && self.command.hooks@.last() == command.hooks@.last()
+                && self.kernel.table().contains_key(slot) && self.kernel.table()[slot] == first.table()[slot],
+            None => direct_captures(&self.command),
         }
     }
 
-    closed spec fn basis(&self) -> Self::Basis {
-        let table = self.kernel.unwrap().table();
-        (self.command.fork_fields(),self.channel@,
-            if let Some(slot) = self.channel@ { Some(table[slot]) } else { None },
-            if self.channel@ is Some { Some(self.command.hooks@.last()) } else { None },
-            self.kernel.unwrap().pid(),self.command.line.live(),self.original@,self.initial@,
-            if no_callers(self.command.fork_fields().1) {
-                Some((self.kernel.unwrap().directory(),self.kernel.unwrap().environ()))
-            } else { None })
-    }
-
     #[verifier::spinoff_prover]
-    fn visit(&mut self,index:usize) -> Result<(),i32> {
-        let mut kernel = self.kernel.take().unwrap();
+    fn visit(self,index:usize,origin:Ghost<(Command,K,Option<u32>)>) -> (r:(Self,Result<(),i32>))
+        requires self.valid(origin@), index == self.visited@.len(),
+            index < origin@.0.hooks@.len() - if origin@.2 is Some { 1nat } else { 0nat },
+        ensures r.0.valid(origin@), r.0.visited@ == self.visited@.push(r.0.visited@.last()),
+            r.0.visited@.last() matches Effect::Hook(observed,_,_,_,reply) && observed == index && reply == r.1,
+    {
+        let Self { mut command, mut kernel, visited } = self;
         let ghost calls = kernel.trace();
         let ghost cut = kernel.history().len();
         let ghost directory = kernel.directory();
         let ghost environ = kernel.environ();
         kernel.observe_restore_frame();
         let ghost initial = kernel.image();
-        let ghost before = self.command.hooks@;
-        let ghost captures = self.command.fork_fields().1;
-        let ghost observed = self.visited@;
+        let ghost prior_command = command;
+        let ghost before = command.hooks@;
+        let ghost captures = command.fork_fields().1;
+        let ghost observed = visited@;
         let ghost selected = before[index as int].capture();
         let ghost prior = kernel.table();
-        let ghost private = self.channel@;
+        let ghost private = origin@.2;
         proof {
-            assert(index < self.command.hooks.len());
+            assert(index < command.hooks.len());
             assert(!(selected is Supervisor));
             assert(captures[index as int] == selected);
             if let (Some(private),Capture::Lease(owners)) = (private,selected) {
@@ -656,8 +637,8 @@ impl<K: CallerHooks> HookBatch for NativeHooks<K> {
                 }
             }
         }
-        let result = match &mut self.command.hooks[index] {
-            CommandHook::Caller(key) => match kernel.caller_hook(index,*key,self.channel) {
+        let result = match &mut command.hooks[index] {
+            CommandHook::Caller(key) => match kernel.caller_hook(index,*key,Ghost(private)) {
                 Ok(()) => Ok(()),
                 Err(raw) => Err(raw.unwrap_or(crate::pre_exec::EINVAL)),
             },
@@ -715,68 +696,20 @@ impl<K: CallerHooks> HookBatch for NativeHooks<K> {
         // A caller may leave the image unchanged. Only its actual invocation
         // can justify the visited event, including on the failing last slot.
         assert(selected is Caller ==> kernel.trace() == calls.push(event));
-        self.kernel = Some(kernel);
-        self.visited = Ghost(self.visited@.push(event));
+        let ghost next = visited@.push(event);
         proof {
-            let after = self.command.hooks@.map_values(|entry:CommandHook| entry.capture());
+            let after = command.hooks@.map_values(|entry:CommandHook| entry.capture());
             assert(captures =~= after);
-            visited_next(observed,event,index);
+            arm_next(&origin@.0,&prior_command,&command,observed,event,index);
             reveal(restore_history);
-            assert(restore_history(self.original@.fork_fields().1,self.visited@,self.kernel.unwrap().image()));
-            assert forall|i:int| 0 <= i < self.original@.hooks@.len() implies {
-                let entry = #[trigger] self.command.hooks@[i];
-                if visited(self.visited@,i) {
-                    self.original@.hooks@[i] is Lease ==> (entry is Lease && entry->Lease_0.armed())
-                } else { entry == self.original@.hooks@[i] }
-            } by {
-                if i != index { assert(self.command.hooks@[i] == before[i]); }
-            }
+            assert(restore_history(origin@.0.fork_fields().1,next,kernel.image()));
             if let Some(slot) = private {
-                assert(self.command.hooks@.last() == before.last());
-                assert(self.kernel.unwrap().table().contains_key(slot) && self.kernel.unwrap().table()[slot] == prior[slot]);
+                assert(command.hooks@.last() == before.last());
+                assert(kernel.table().contains_key(slot) && kernel.table()[slot] == prior[slot]);
             }
         }
-        result
+        (Self { command, kernel, visited: Ghost(next) },result)
     }
-}
-#[verifier::spinoff_prover]
-pub(crate) fn run_ordered_hooks<K: CallerHooks>(
-    command: Command, kernel: K, reset:Ghost<Option<K>>, private:Ghost<u32>,
-) -> (r: (Result<(),i32>,Command,K,Ghost<Seq<Effect>>))
-    requires reset@ == Some(kernel), command.hooks@.len() > 0, private@ >= 3, ignores_channel(&command,private@),
-        kernel.table().contains_key(private@), !(kernel.errno_state() is Pending),
-    ensures r.2.image() == (r.2.table(),r.2.exec_context().ready.1),
-        r.1.fork_fields() == command.fork_fields(), r.1.hooks@.last() == command.hooks@.last(),
-        r.1.line.live() == command.line.live(),
-        r.2.pid() == kernel.pid(),
-        no_callers(command.fork_fields().1) ==> r.2.directory() == kernel.directory() && r.2.environ() == kernel.environ(),
-        r.1.hooks@.len() == command.hooks@.len() <= usize::MAX,
-        r.2.table().contains_key(private@), r.2.table()[private@] == kernel.table()[private@],
-        restore_history(command.fork_fields().1,r.3@,r.2.image()),
-        (if r.3@.len() == 0 { r.2.image() } else { r.3@[0]->Hook_3.0 }) == kernel.image(),
-        supervised_command::hook_run(r.3@,(command.hooks@.len()-1) as usize,r.0),
-{
-    let count = command.hooks.len() - 1;
-    let ghost original = command;
-    proof { empty_history(original.fork_fields().1,kernel.image()); }
-    let mut batch = NativeHooks { command, initial:Ghost(kernel.image()), kernel:Some(kernel),
-        channel:Ghost(Some(private@)), count, original:Ghost(original), visited:Ghost(Seq::empty()) };
-    let ghost basis = batch.basis();
-    let ghost start = batch.hook_log();
-    proof { assert(basis.1 == Some(private@) && basis.2 == Some(kernel.table()[private@])); }
-    let result = supervised_command::run_hooks(&mut batch,count);
-    proof {
-        assert(batch.channel@ == Some(private@) && batch.basis().2 == basis.2);
-        assert(batch.original@ == original && batch.initial@ == kernel.image());
-        assert(batch.command.fork_fields() == original.fork_fields());
-        assert(batch.kernel is Some);
-        assert(restore_history(original.fork_fields().1,batch.visited@,batch.kernel.unwrap().image()));
-        assert(batch.hook_log().skip(start.len() as int) =~= batch.visited@);
-        assert(batch.kernel.unwrap().table().contains_key(private@) && batch.kernel.unwrap().table()[private@] == kernel.table()[private@]);
-    }
-    let kernel = batch.kernel.unwrap();
-    kernel.observe_restore_frame();
-    (result,batch.command,kernel,batch.visited)
 }
 pub(crate) open spec fn direct_enabled(command:&Command,table:DescriptorTable) -> bool {
     command.lease_hook(0) matches Some(owners) ==> forall|i:int| 0 <= i < owners.len() ==>
@@ -799,41 +732,84 @@ proof fn direct_retained(command:&Command,log:Seq<Effect>,end:native_invocation:
         }
     }
 }
-pub(crate) fn run_direct_hooks<K: CallerHooks>(
-    command: Command, kernel: K,
+// Both paths invoke the same ordered callback prefix. The supervised
+// launch reserves the final callback for the child setup and owns a writer.
+#[verifier::spinoff_prover]
+pub(crate) fn run_native_hooks<K: CallerHooks, const SUPERVISED:bool>(
+    command: Command, kernel: K, private: Ghost<Option<u32>>,
 ) -> (r: (Result<(),i32>,Command,K,Ghost<Seq<Effect>>))
-    requires direct_captures(&command), !(kernel.errno_state() is Pending),
+    requires !(kernel.errno_state() is Pending), (private@ is Some) == SUPERVISED,
+        match private@ {
+            Some(slot) => command.hooks@.len() > 0 && slot >= 3
+                && ignores_channel(&command,slot) && kernel.table().contains_key(slot),
+            None => direct_captures(&command),
+        },
     ensures supervised_command::same_configuration(command,r.1), r.1.saw_nul == command.saw_nul,
+        r.1.fork_fields() == command.fork_fields(), r.1.line.live() == command.line.live(),
+        r.1.hooks@.len() == command.hooks@.len() <= usize::MAX,
         r.2.pid() == kernel.pid(), r.2.image() == (r.2.table(),r.2.exec_context().ready.1),
         no_callers(command.fork_fields().1) ==> r.2.directory() == kernel.directory() && r.2.environ() == kernel.environ(),
         restore_history(command.fork_fields().1,r.3@,r.2.image()),
         r.3@.len() > 0 ==> r.3@.last()->Hook_3.1 == r.2.image(),
-        r.0 is Ok ==> direct_enabled(&command,r.2.table()),
         (if r.3@.len() == 0 { r.2.image() } else { r.3@[0]->Hook_3.0 }) == kernel.image(),
-        supervised_command::hook_run(r.3@,command.hooks@.len() as usize,r.0),
+        supervised_command::hook_run(r.3@,(command.hooks@.len()-if SUPERVISED { 1nat } else { 0nat }) as usize,r.0),
         armed_after(&command,&r.1,r.3@),
         supervised_command::caller_receipt(&command,r.3@,r.2.hook_end()),
+        match private@ {
+            Some(slot) => r.1.hooks@.last() == command.hooks@.last()
+                && r.2.table().contains_key(slot) && r.2.table()[slot] == kernel.table()[slot],
+            None => r.0 is Ok ==> direct_enabled(&command,r.2.table()),
+        },
 {
-    let count = command.hooks.len();
-    let ghost original = command;
-    proof { empty_history(original.fork_fields().1,kernel.image()); }
-    let mut batch = NativeHooks { command, initial:Ghost(kernel.image()), kernel:Some(kernel),
-        channel:Ghost(None), count, original:Ghost(original), visited:Ghost(Seq::empty()) };
-    let result = supervised_command::run_hooks(&mut batch,count);
-    proof { assert(batch.hook_log().skip(0) =~= batch.hook_log()); }
-    let kernel = batch.kernel.unwrap();
+    let count = if SUPERVISED { command.hooks.len()-1 } else { command.hooks.len() };
+    let origin = Ghost((command,kernel,private@));
+    proof {
+        empty_history(origin@.0.fork_fields().1,kernel.image());
+        reveal(Seq::filter);
+    }
+    let mut batch = NativeHooks { command, kernel, visited:Ghost(Seq::empty()) };
+    let mut index = 0;
+    let mut result: Result<(),i32> = Ok(());
+    while index < count && result.is_ok()
+        invariant batch.valid(origin@), index <= count,
+            count == origin@.0.hooks@.len() - if SUPERVISED { 1nat } else { 0nat },
+            (origin@.2 is Some) == SUPERVISED,
+            batch.visited@.len() == index,
+            if result is Ok { hook_prefix(batch.visited@,count) } else { hook_run(batch.visited@,count,result) },
+        decreases count-index,
+    {
+        let ghost before = batch.visited@;
+        let (next,reply) = batch.visit(index,origin);
+        batch = next;
+        proof {
+            let after = batch.visited@;
+            assert(after.drop_last() =~= before);
+            if reply is Ok {
+                assert forall|i:int| 0 <= i < after.len() implies
+                    (#[trigger] after[i]) matches Effect::Hook(k,_,_,_,Ok(())) && k == i by {
+                    if i < index { assert(after[i] == before[i]); }
+                    else { assert(after[i] == after.last()); }
+                }
+            } else {
+                assert(hook_run(after,count,reply));
+            }
+        }
+        index += 1;
+        result = reply;
+    }
+    let NativeHooks { command, kernel, visited } = batch;
     kernel.observe_restore_frame();
     proof {
-        if batch.visited@.len() > 0 {
+        if visited@.len() > 0 {
             reveal(restore_history);
-            assert(batch.visited@[batch.visited@.len()-1]->Hook_3.1 == kernel.image());
+            assert(visited@[visited@.len()-1]->Hook_3.1 == kernel.image());
         }
         if let Ok(unit) = result {
             assert(unit == ());
-            direct_retained(&original,batch.visited@,kernel.image(),count);
+            if !SUPERVISED { direct_retained(&origin@.0,visited@,kernel.image(),count); }
         }
     }
-    (result,batch.command,kernel,batch.visited)
+    (result,command,kernel,visited)
 }
 pub(crate) open spec fn lease_denied<K:ForkTimeline>(before:&K,after:&K,slot:u32,error:Error) -> bool {
     error matches Error::Os(errno) && 1 <= errno <= 4095 && after.history() == before.history().push((
@@ -848,7 +824,7 @@ impl<K: ForkTimeline> Duplicate for Guarded<K> {
     closed spec fn table(&self) -> DescriptorTable { self.kernel.table() }
     closed spec fn duplicate_scope(&self, after: &Self, file:&Lease, result:Result<Lease,Error>) -> bool {
         &&& result matches Err(error) ==> lease_denied(&self.kernel,&after.kernel,file.slot(),error)
-        &&& self.phase@ == after.phase@
+        &&& self.entry == after.entry && self.issued == after.issued && self.start == after.start
         &&& self.kernel.pipe_history() == after.kernel.pipe_history()
         &&& self.kernel.trace() == after.kernel.trace()
         &&& crate::native_commit::retains(&self.kernel,&after.kernel)
@@ -923,7 +899,7 @@ impl<K:StderrActor> LaunchWriter<K> for StderrWriter {
     fn write(&mut self, actor:&mut K, name:&[u8], program:&[u8], error:&Error) -> WriteResult {
         proof { actor.stderr_parent_context(); }
         let stderr = actor.stderr_mut();
-        let result = public_exec::launch_failed(stderr,name,program,error);
+        let result = stderr.write_line(Line::Exec(name,program,error));
         proof { actor.stderr_parent_context(); }
         result
     }
@@ -941,7 +917,7 @@ impl<S,K: ForkTimeline> ParentRelease<S,K> {
     pub(crate) open spec fn channel_report(&self, before:&K, report:Report<Error>) -> bool {
         &&& launch::channel_result(before,&self.supervised,self.stage)
         &&& !low::same_launches(before,&self.supervised) ==> {
-            let last = self.supervised.pipe_history().launches.last().1;
+            let last = self.supervised.pipe_history().launches.last();
             match last {
                 Ok(child) => self.stage matches Stage::Spawned(admission,_,_)
                     && (admission.handle,admission.pid) == child.key(),
@@ -1054,12 +1030,12 @@ impl<S:SignalIo<Mask=Mask,Child=Action,Error=Error>,K:ForkTimeline> ParentReleas
 pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
     pipes: K, command: Command, lease: Option<&Lease>,
     signals: &mut native_signals::LinuxSignalIo<native_signals::Bound<S,MUSL>>, process: &mut P, target:crate::native_fcntl::Target,
-    diagnostic: &mut D, diagnostic_name: Option<&[u8]>,
+    diagnostic: D, diagnostic_name: Option<&[u8]>,
 ) -> (r: (Report<Error>,Ghost<ParentRelease<Restored<S,MUSL>,K>>,K))
     where K: ForkTimeline<Child=S> + command_drop::Runtime,
         S: native_child::Kernel,
         P: ProcessId<Task=K::Task>, D:LaunchWriter<K>,
-    requires diagnostic_name is Some ==> old(diagnostic).enabled(),
+    requires diagnostic_name is Some ==> diagnostic.enabled(),
         crate::native_task::matches_target::<K>(target,MUSL),
         old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
         files::captured_bindings(command.captures(),pipes.table()),
@@ -1070,8 +1046,7 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
 {
     proof { delivery::watched_mask_members(); native_signals::watches_child::<S,MUSL>(); }
     let mut parent = LinuxLaunch::<K,MUSL> {
-        pipes: Guarded { kernel: pipes, span: Ghost(None), start: Ghost(0), phase: Ghost(Phase::Preparing),
-            attempt: Attempt { entry:Ghost(signals.child_observation().0), issued:Tracked(None) } },
+        pipes: Guarded { kernel: pipes, start: Ghost(0), entry:Ghost(signals.child_observation().0), issued:Tracked(None) },
         saved: None,
         stage: Ghost(Stage::Initial),
     };
@@ -1081,19 +1056,32 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
     let ghost restored = *signals;
     let ghost stage = parent.stage@;
     let ghost owned = command;
-    let mut actor = parent.pipes.kernel;
+    let actor = parent.pipes.kernel;
     let ghost supervised = actor;
     proof {
         assert(launch::reported(stage,delivery::watched_mask(),Error::ImplicitPipes,report));
         assert(launch::signal_reported(stage,&restored,report,delivery::watched_mask()));
         assert(!(restored.phase() is Supervising)) by { reveal(launch::signal_reported); }
     }
-    let written = if let Some((name,error)) = crate::producer::launch_diagnostic_error(diagnostic_name,&report) {
-        Some(diagnostic.write(&mut actor,name,command.program_word(),error))
-    } else { None };
-    let retiring = Ghost(actor);
-    let (after,callbacks) = command_drop::release(actor,command);
-    proof { crate::native_commit::retain(&pipes,&supervised,&retiring@); }
+    let write = move |actor:K, command:&Command, name:&[u8], error:&Error| -> (r:(K,WriteResult))
+        requires diagnostic.enabled(),
+        ensures stderr_frame(&actor,&r.0),
+            D::observed(&actor,&r.0,(name@,command.line.program(),*error),r.1),
+    {
+        let mut actor = actor;
+        let mut diagnostic = diagnostic;
+        let result = diagnostic.write(&mut actor,name,command.program_word(),error);
+        (actor,result)
+    };
+    let retire = command_drop::release::<K>;
+    let mut retiring = Ghost(actor);
+    let (written,(after,callbacks)) = crate::producer::retire_command(
+        actor,command,diagnostic_name,&report,write,retire,&mut retiring,
+    );
+    proof {
+        reveal(low::routed);
+        crate::native_commit::retain(&pipes,&supervised,&retiring@);
+    }
     let receipt = Ghost(ParentRelease { command:owned, stage, restored, supervised, retiring:retiring@,
         diagnostic:match written {
             Some(reply) => Some((launch_message(diagnostic_name,owned.line.program(),report).unwrap(),reply)),
@@ -1131,7 +1119,7 @@ pub(crate) fn run_public<K,S,P,const MUSL:bool>(
         crate::native_commit::retains(&pipes,&r.2),
 {
     let ghost before = pipes;
-    let result = run_command(pipes,command,lease,signals,process,target,&mut Silent,None);
+    let result = run_command(pipes,command,lease,signals,process,target,Silent,None);
     proof { crate::native_commit::retain(&before,&result.1@.retiring,&result.2); }
     result
 }
@@ -1184,7 +1172,7 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
     use crate::native_publication_io::Native;
     let (reserved,command) = built;
     let ghost before = actor;
-    let (report,receipt,actor) = run_command(actor,command,None,signals,process,target,&mut Silent,None);
+    let (report,receipt,actor) = run_command(actor,command,None,signals,process,target,Silent,None);
     proof {
         actor.descriptor_cut();
         crate::native_commit::retain(&before,&receipt@.retiring,&actor);

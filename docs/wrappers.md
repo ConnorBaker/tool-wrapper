@@ -89,8 +89,9 @@ to `Tool::with_prepared_args`. Rewriting stages changed files and their
 ancestors. An unchanged invocation keeps its original arguments. The default
 limits are 15 levels and 64 MiB. Use regular files whose lengths agree with EOF.
 
-Return `ControlFlow::Break(())` from `visit_until` or `rewrite_until` to stop
-and discard pending edits. Decoding and preparation cover the whole current
+Return `ControlFlow::Break(())` from a visitor to stop. From an editor,
+return `Edit::Keep`, `Edit::Replace` or `Edit::Stop`. Stopping a rewrite
+discards its pending edits. Decoding and preparation cover the whole current
 file before its first callback. Malformed syntax there can prevent the break.
 
 Prepared commands keep inputs across launches and after the `Tool` drops.

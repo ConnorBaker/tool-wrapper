@@ -160,9 +160,7 @@ pub(super) trait Linux: Bounds + Chronicle + Sized + crate::native_task::Partici
                 && final(self).table() == old(self).table()),
             channel_origin(old(self).trace(),final(self).trace()) matches Some(origin) ==> {
                 &&& (origin.1,origin.5) == command@ && origin.4 == env@ && retains(old(self).table(),origin.2)
-                &&& origin.2 == descriptors(final(self).slots_at(fork_cut(old(self),final(self))))
-                &&& final(self).history()[fork_cut(old(self),final(self))].0 matches Call::ForkChannel(Event::Fork(_,Some(at_birth),_))
-                    && at_birth == origin
+                &&& observed_birth(old(self),final(self),origin,0,None)
             },
             side matches LaunchSide::Child { output } ==>
                 output >= 3 && final(self).table().contains_key(output as u32)
@@ -264,8 +262,8 @@ spec fn terminal_writer(trace: Seq<Event>, before: Seq<Event>, output: i32,
                 && stop == if reply == Ok(8usize) { ChildEnd::Exit(1) } else { ChildEnd::Abort })
     }
 }
-// Std supplies the returning preparation of this child. Apply our verified
-// callbacks to that view and let the lookup receipt establish the image.
+// Std dispatch supplies the saved setup attached to this child and the signal
+// state at the supervisor hook, after the earlier hooks return.
 fn supervised_child_command<
     K: Linux, I: command_setup::Linux,
     C: CallerHooks + Prepare, G: native_group::Child,
@@ -277,7 +275,7 @@ fn supervised_child_command<
     io: &mut K, output: i32, command: native_pipes::Command,
     config: child_setup::Configuration, env: Option<&supervised_command::Env>,
     ids: &mut I, mut child: C, group: &mut G,
-    setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
+    setup: &crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>,
     death: &mut D, signals: &mut S,
 ) -> (receipt: ChildReceipt<C>)
     requires child_setup::admissible(child_setup::Inputs { command: &command, config },child.table()),
@@ -285,14 +283,14 @@ fn supervised_child_command<
         command.line.live(), supervised_command::live_override(env),
         command.hooks@.len() > 0,
         native_parent::owns_prefix(&command,child.table().remove(output as u32)),
-        command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
+        command.hooks@.last() == native_pipes::CommandHook::Supervisor(*setup),
         old(death).phase() is BeforeRegistration,
-        old(signals).phase() == crate::signals::Phase::Ready(setup@.saved().1,setup@.saved().2),
+        old(signals).phase() == crate::signals::Phase::Ready(setup.saved().1,setup.saved().2),
         output >= 3, old(io).table() == child.table(),
         old(io).table().contains_key(output as u32),
     ensures final(io).table() == old(io).table(), final(group).pid() == old(group).pid(),
         terminal_writer(final(io).trace(),old(io).trace(),output,failure(receipt),
-            crate::launch::child_reply(&setup@,final(death).phase(),final(signals).phase())),
+            crate::launch::child_reply(setup,final(death).phase(),final(signals).phase())),
         receipt matches Ok(state) ==> {
             let fork = command.fork_fields();
             let (image,invocation,hooks) = state@;
@@ -331,21 +329,18 @@ fn supervised_child_command<
         return Err(send_error(io,output,errno,Ghost(None)));
     }
     child.observe_restore_frame();
-    let ghost ready = child;
     let (early,command,mut child,hooks) =
-        native_parent::run_ordered_hooks(command,child,Ghost(Some(ready)),Ghost(writer));
+        native_parent::run_native_hooks::<_,true>(command,child,Ghost(Some(writer)));
     if let Err(errno) = early {
         return Err(send_error(io,output,errno,Ghost(None)));
     }
-    match crate::pre_exec::retained_callback(Ghost(fork),&command,setup,death,signals) {
+    match crate::launch::before_exec(death,signals,setup) {
         Err(errno) => return Err(send_error(io,output,errno,Ghost(Some(Err(errno))))),
         Ok(ChildStep::Exit(code)) => return Err((ChildEnd::Exit(code),Ghost(None))),
         Ok(ChildStep::Exec) => {},
     }
 
-    let program = command.line.get_program_cstr();
-    let argv = command.line.read_argv();
-    if let Err(errno) = supervised_command::child_exec(&mut child,program,&argv,env) {
+    if let Err(errno) = supervised_command::child_exec(&mut child,&command.line,env) {
         return Err(send_error(io,output,errno,Ghost(Some(Ok(ChildStep::Exec)))));
     }
     proof {
@@ -796,8 +791,9 @@ proof fn reported_child<K:native_parent::ForkTimeline,S>(
         ))
     },
 {
+    reveal(crate::native_stdio_guard::routed);
     let channel = crate::native_stdio_guard::last_channel(&release.supervised);
-    let result = match release.supervised.pipe_history().launches.last().1 {
+    let result = match release.supervised.pipe_history().launches.last() {
         Ok(p) => Outcome::Admit(p.key().1),
         Err((error,_)) => Outcome::Error(error->Os_0),
     };
@@ -822,9 +818,15 @@ proof fn reported_child<K:native_parent::ForkTimeline,S>(
     }
 }
 
-pub(super) open spec fn fork_cut<I:Observations>(before:&I, after:&I) -> int {
-    let start = before.history().len() as int;
-    start + if event(after.history()[start]) is None { 5int } else { 2int }
+// The channel begins with socketpair and the environment lock. Other
+// native calls before the projected fork still occupy their own raw slots.
+pub(super) closed spec fn observed_birth<I:Chronicle>(
+    before:&I, after:&I, origin:ForkOrigin, pid:i32, mask:Option<fork_mask::Receipt>,
+) -> bool {
+    exists|at:int| before.history().len() <= at < after.history().len()
+        && (#[trigger] after.history()[at]).0 == Call::ForkChannel(Event::Fork(Ok(pid),Some(origin),mask))
+        && after.history().take(at).filter_map(|call:(Call,Reply)| event(call)).len() == before.trace().len() + 2
+        && origin.2 == descriptors(after.slots_at(at))
 }
 
 // Reify the executing child at the zero return from the same fork. This is
@@ -1017,15 +1019,15 @@ fn fork_child<
     io: &mut K, command: native_pipes::Command, config: child_setup::Configuration,
     env: Option<&supervised_command::Env>,
     ids: &mut I,
-    setup: Ghost<crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>>,
+    setup: &crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>,
     death: &mut D, signals: &mut S,
 ) -> (result: ChildSide<K::Child>)
     requires child_setup::admissible(child_setup::Inputs { command: &command, config },old(io).table()),
         command.line.live(), supervised_command::live_override(env),
         command.hooks@.len() > 0, native_parent::owns_prefix(&command,old(io).table()),
-        command.hooks@.last() == native_pipes::CommandHook::Supervisor(setup@),
+        command.hooks@.last() == native_pipes::CommandHook::Supervisor(*setup),
         old(death).phase() is BeforeRegistration,
-        old(signals).phase() == crate::signals::Phase::Ready(setup@.saved().1,setup@.saved().2),
+        old(signals).phase() == crate::signals::Phase::Ready(setup.saved().1,setup.saved().2),
     ensures match result {
         ChildSide::Rejected(errno) => launch_trace(old(io).trace(),final(io).trace(),
             LaunchSide::Parent(Outcome::Error(errno))) && channel_endpoints(old(io).trace(),final(io).trace()) is None,
@@ -1034,10 +1036,10 @@ fn fork_child<
             &&& launch_trace(old(io).trace(),cut@,LaunchSide::Child { output })
             &&& origin is Some
             &&& origin->Some_0.1 == command.fork_fields() && origin->Some_0.5 == *config.child
-            &&& origin->Some_0.1.1.len() > 0 && origin->Some_0.1.1.last() == Capture::Supervisor(setup@)
+            &&& origin->Some_0.1.1.len() > 0 && origin->Some_0.1.1.last() == Capture::Supervisor(*setup)
             &&& origin->Some_0.4 == borrowed(env)
             &&& terminal_writer(final(io).trace(),cut@,output,failure(end),
-                crate::launch::child_reply(&setup@,final(death).phase(),final(signals).phase()))
+                crate::launch::child_reply(setup,final(death).phase(),final(signals).phase()))
             &&& end matches Ok(state) ==> installed(state@,origin->Some_0,output)
         },
     },
@@ -1054,9 +1056,9 @@ fn fork_child<
             let ghost origin = channel_origin(begin,cut)->Some_0;
             let (child,mut group) = io.child_projection(Ghost(begin),output);
             proof {
-                assert(command.hooks@[command.hooks@.len()-1] == native_pipes::CommandHook::Supervisor(setup@));
+                assert(command.hooks@[command.hooks@.len()-1] == native_pipes::CommandHook::Supervisor(*setup));
                 assert(origin.1.1.len() == command.hooks@.len());
-                assert(origin.1.1.last() == Capture::Supervisor(setup@));
+                assert(origin.1.1.last() == Capture::Supervisor(*setup));
                 assert forall|fd:u32| fd < 3 implies
                     #[trigger] io.table().contains_key(fd) && io.table()[fd] == old(io).table()[fd]
                 by {}

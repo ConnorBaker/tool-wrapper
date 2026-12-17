@@ -268,6 +268,62 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures retains(&old(storage).descriptor_actor(),&final(storage).descriptor_actor()),
+        match r {
+            Ok(file) => created(old(storage),final(storage),name,Ok(file)),
+            Err(StoreError { operation:StoreOperation::Create,source }) =>
+                created(old(storage),final(storage),name,Err(source)),
+            _ => false,
+        },
+        final(storage).releases() == old(storage).releases(),
+))]
+pub(super) fn create_input<N, D: Storage<N>>(
+    storage: &mut D,
+    name: N,
+) -> Result<D::File, StoreError<D::Error>> {
+    match storage.create(name) {
+        Ok(file) => Ok(file),
+        Err(source) => Err(StoreError {
+            operation: StoreOperation::Create,
+            source,
+        }),
+    }
+}
+
+type DuplicatedInput<F, E> = Result<(F, F), StoreError<E>>;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires file.slot() <= i32::MAX, old(storage).table().contains_key(file.slot()),
+        old(storage).table()[file.slot()].description == file.description(),
+    ensures retains(&old(storage).descriptor_actor(),&final(storage).descriptor_actor()),
+        old(storage).releases().is_prefix_of(final(storage).releases()),
+        match r {
+            Ok((original, retained)) => original == file
+                && copied(old(storage),final(storage),&file,Ok(retained)),
+            Err(StoreError { operation:StoreOperation::Duplicate,source }) =>
+                final(storage).table() == old(storage).table().remove(file.slot())
+                && copy_then_release::<N,D>(old(storage),final(storage),file,Err(source)),
+            _ => false,
+        },
+))]
+pub(super) fn duplicate_input<N, D: Storage<N>>(
+    storage: &mut D,
+    file: D::File,
+) -> DuplicatedInput<D::File, D::Error> {
+    match storage.above_stdio(&file) {
+        Ok(retained) => Ok((file, retained)),
+        Err(source) => {
+            proof! { assert(copied(old(storage),storage,&file,Err(source))); }
+            storage.release(file);
+            Err(StoreError {
+                operation: StoreOperation::Duplicate,
+                source,
+            })
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures stored(old(files)@, final(files)@, contents@, r),
         old(storage).releases().is_prefix_of(final(storage).releases()),
         r matches Err(e) ==> store_error(old(storage),final(storage),name,Some(contents@),e),
@@ -279,15 +335,7 @@ pub(super) fn store<N, D: Storage<N>>(
     name: N,
     contents: &[u8],
 ) -> Result<Vec<u8>, StoreError<D::Error>> {
-    let mut file = match storage.create(name) {
-        Ok(file) => file,
-        Err(source) => {
-            return Err(StoreError {
-                operation: StoreOperation::Create,
-                source,
-            });
-        }
-    };
+    let mut file = create_input(storage, name)?;
     proof_decl! { let ghost made = *storage; }
     proof! { assert(created(old(storage),storage,name,Ok(file))); }
     if let Err(source) = storage.write_at_zero(&mut file, contents) {
@@ -300,21 +348,15 @@ pub(super) fn store<N, D: Storage<N>>(
     }
     proof_decl! { let ghost filled = file; }
     let (retained, replaced) = if file.raw_slot() < 3 {
-        match storage.above_stdio(&file) {
-            Ok(retained) => (retained, Some(file)),
-            Err(error) => {
-                proof! { assert(copied(&made,storage,&filled,Err(error))); }
-                storage.release(file);
-                proof! {
-                    assert(storage.table() =~= old(storage).table());
-                    assert(copy_then_release::<N,D>(&made,storage,filled,Err(error)));
-                }
-                return Err(StoreError {
-                    operation: StoreOperation::Duplicate,
-                    source: error,
-                });
+        let copied = duplicate_input::<N, D>(storage, file);
+        proof! {
+            if let Err(error) = &copied {
+                assert(storage.table() =~= old(storage).table());
+                assert(store_error(old(storage),storage,name,Some(contents@),*error));
             }
         }
+        let (original, retained) = copied?;
+        (retained, Some(original))
     } else {
         (file, None)
     };
@@ -328,15 +370,6 @@ pub(super) fn store<N, D: Storage<N>>(
 }
 
 verus! {
-    // The last receipt records a refusal. Equal words still have distinct indices.
-    pub(super) open spec fn searched(n:int, found:Option<usize>, calls:Seq<(int,bool)>) -> bool {
-        &&& match found {
-            Some(i) => i < n && calls.len() == i + 1,
-            None => calls.len() == n,
-        }
-        &&& forall|j:int| 0 <= j < calls.len() ==> #[trigger] calls[j] == (j,found == Some(j as usize))
-    }
-
     #[verifier::prophetic]
     pub(super) open spec fn accepted_prefix(words:&[Vec<u8>], test:impl Fn(&Vec<u8>)->bool, n:int) -> bool {
         forall|i:int| 0 <= i < n ==> test.ensures((&(#[trigger] words@[i]),), true)
@@ -360,43 +393,103 @@ pub enum StageError<E> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires can_stage(words,accepts,encode), old(calls)@.len() == 0,
+    requires can_stage(words,accepts,encode),
     ensures match r {
         Err(i) => i < words.len() && accepted_prefix(words,accepts,i as int)
-            && accepts.ensures((&words@[i as int],), false)
-            && searched(words.len() as int, Some(i), final(calls)@),
-        Ok(bytes) => accepted_prefix(words,accepts,words.len() as int) && encode.ensures((words,),bytes)
-            && searched(words.len() as int, None, final(calls)@),
+            && accepts.ensures((&words@[i as int],), false),
+        Ok(bytes) => accepted_prefix(words,accepts,words.len() as int) && encode.ensures((words,),bytes),
     },
 ))]
 pub(super) fn accepted_image(
     words: &[Vec<u8>],
     accepts: impl Fn(&Vec<u8>) -> bool,
     encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
-    #[cfg(verus_keep_ghost)] calls: &mut Ghost<Seq<(int, bool)>>,
 ) -> Result<Vec<u8>, usize> {
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= words.len(), accepted_prefix(words,accepts,i as int),
-            searched(i as int,None,calls@),
-            forall|j:int| 0 <= j < words.len() ==> accepts.requires((&(#[trigger] words@[j]),)),
-        decreases words.len() - i,
-    ))]
-    while i < words.len() {
-        let accepted = accepts(&words[i]);
-        proof! {
-            let prior = calls@;
-            *calls = Ghost(prior.push((i as int,!accepted)));
-            assert forall|j:int| 0 <= j < calls@.len() implies calls@[j] == (j,!accepted && j == i) by {
-                if j < i { assert(prior[j] == (j,false)); }
-            }
-        }
-        if !accepted {
-            return Err(i);
-        }
-        i += 1;
+    let first_refusal = words.iter().position(
+        #[cfg_attr(verus_keep_ghost, verus_spec(refused: bool =>
+            requires accepts.requires((word,)),
+            ensures accepts.ensures((word,), !refused),
+        ))]
+        |word: &Vec<u8>| !accepts(word),
+    );
+    if let Some(i) = first_refusal {
+        return Err(i);
     }
     let bytes = encode(words);
     proof! { assert(encode.ensures((words,), bytes)); }
     Ok(bytes)
+}
+
+verus! {
+    #[verifier::prophetic]
+    pub(super) open spec fn observed_image<D,T,O>(observe:impl FnOnce(&mut D,&Owners<T>,&Result<Vec<u8>,usize>,Ghost<nat>,&mut O),
+        before:&D,after:&D,live:&Owners<T>,image:Result<Vec<u8>,usize>,checked:nat) -> bool {
+        exists|used:&mut D,context:&mut O| *used==*before && *final(used)==*after
+            && #[trigger] observe.ensures((used,live,&image,Ghost(checked),context),())
+    }
+}
+
+// A refusal names the first rejected word. An accepted image reaches storage
+// once, after the grammar's returning effects have been observed.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires can_stage(words,accepts,encode),
+        forall|used:&mut D, context:&mut O, image:&Result<Vec<u8>,usize>, n:nat|
+            #[trigger] observe.requires((used,old(files),image,Ghost(n),context)),
+    ensures {
+        let reported = |n,image| observed_image(observe,old(storage),&final(ready)@,old(files),image,n);
+        match r {
+            Err(StageError::Word(i)) => final(files).0@ == old(files).0@ && *final(storage) == final(ready)@
+                && i < words.len() && accepted_prefix(words,accepts,i as int)
+                && accepts.ensures((&words@[i as int],),false) && reported(i as nat+1,Err(i)),
+            Err(StageError::Store(e)) => final(files).0@ == old(files).0@ && accepted_prefix(words,accepts,words.len() as int)
+                && exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) && reported(words@.len(),Ok(bytes))
+                    && store_error(&final(ready)@,final(storage),name,Some(bytes@),e),
+            Ok(path) => accepted_prefix(words,accepts,words.len() as int)
+                && exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) && reported(words@.len(),Ok(bytes))
+                    && stored(old(files).0@,final(files).0@,bytes@,Ok::<_,StoreError<D::Error>>(path))
+                    && store_success(&final(ready)@,final(storage),name,bytes@,*final(files).0@.last()),
+        }
+    },
+))]
+pub(super) fn stage_encoded<N, D: Storage<N>, #[cfg(verus_keep_ghost)] O>(
+    storage: &mut D,
+    files: &mut Owners<Arc<D::File>>,
+    name: N,
+    words: &[Vec<u8>],
+    accepts: impl Fn(&Vec<u8>) -> bool,
+    encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
+    #[cfg(verus_keep_ghost)] observe: impl FnOnce(
+        &mut D,
+        &Owners<Arc<D::File>>,
+        &Result<Vec<u8>, usize>,
+        Ghost<nat>,
+        &mut O,
+    ),
+    #[cfg(verus_keep_ghost)] context: &mut O,
+    #[cfg(verus_keep_ghost)] ready: &mut Ghost<D>,
+) -> Result<Vec<u8>, StageError<D::Error>> {
+    let image = accepted_image(words, accepts, encode);
+    #[cfg(verus_keep_ghost)]
+    {
+        proof_decl! { let ghost before = *storage; }
+        proof_decl! { let ghost checked = if let Err(i) = image { i as nat + 1 } else { words@.len() }; }
+        observe(
+            storage,
+            files,
+            &image,
+            verus_exec_expr!(Ghost(checked)),
+            context,
+        );
+        proof! {
+            *ready = Ghost(*storage);
+            assert(observed_image(observe,&before,storage,files,image,checked));
+        }
+    }
+    match image {
+        Ok(bytes) => match store(storage, &mut files.0, name, &bytes) {
+            Ok(path) => Ok(path),
+            Err(error) => Err(StageError::Store(error)),
+        },
+        Err(i) => Err(StageError::Word(i)),
+    }
 }

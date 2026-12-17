@@ -2,21 +2,26 @@
 
 mod acquire;
 mod cleanup;
+mod cursor;
+#[cfg(kani)]
+#[path = "../proof/native_scratch_open.rs"]
+mod native_scratch_open;
 mod prepare;
 mod stable_id;
 pub use cleanup::ScratchRelease;
 pub use prepare::ScratchFailure;
 pub use stable_id::StableId;
 
+use crate::diagnostic;
 use crate::file_identity::FileIdentity;
-use crate::files::{descriptor_path, file_identity, quoted_path};
+use crate::files::{file_identity, quoted_path};
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::retry_on_intr;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::AsFd;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf, absolute};
 
@@ -124,11 +129,7 @@ impl Drop for ScratchDirectory {
     fn drop(&mut self) {
         let (_, report) = cleanup::release_owned(ScratchLease(&self.path), &mut self.lease);
         if let Some(error) = cleanup::removal_error(&report) {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "tool wrapper: cannot remove {}: {error}",
-                quoted_path(&self.path)
-            );
+            diagnostic::stderr(diagnostic::Line::Scratch(self.path.as_os_str(), error));
         }
     }
 }
@@ -164,10 +165,7 @@ impl prepare::Entries for DirectoryEntries {
     }
 
     fn next(&mut self) -> prepare::NextEntry<fs::DirEntry, io::Error> {
-        Ok(self.entries.next().transpose()?.map(|entry| {
-            let name = entry.file_name().into_vec();
-            (entry, name)
-        }))
+        cursor::next(&mut self.entries)
     }
 
     fn is_directory(&mut self, entry: &fs::DirEntry) -> io::Result<bool> {
@@ -175,10 +173,11 @@ impl prepare::Entries for DirectoryEntries {
     }
 
     fn remove(&mut self, entry: fs::DirEntry, recursive: bool) -> io::Result<()> {
+        let path = cursor::entry_path(&entry);
         if recursive {
-            fs::remove_dir_all(entry.path())
+            fs::remove_dir_all(path)
         } else {
-            fs::remove_file(entry.path())
+            fs::remove_file(path)
         }
     }
 
@@ -204,6 +203,29 @@ fn path_identity(path: &Path) -> io::Result<Option<FileIdentity>> {
 
 struct ScratchPath(PathBuf);
 
+const _: () = {
+    assert!(rustix::io::Errno::EXIST.raw_os_error() == acquire::EEXIST);
+    assert!(rustix::io::Errno::NOENT.raw_os_error() == acquire::ENOENT);
+};
+
+impl acquire::CandidateDirectory for ScratchPath {
+    type Context = ();
+    type Handle = File;
+    type Error = io::Error;
+
+    fn errno(error: &io::Error) -> Option<i32> {
+        error.raw_os_error()
+    }
+
+    fn create(&mut self, (): ()) -> io::Result<()> {
+        DirBuilder::new().mode(0o700).create(&self.0)
+    }
+
+    fn open(&mut self, (): ()) -> io::Result<File> {
+        open_directory(CWD, &self.0)
+    }
+}
+
 impl acquire::Acquire for ScratchPath {
     type Handle = File;
     type Error = io::Error;
@@ -217,16 +239,7 @@ impl acquire::Acquire for ScratchPath {
     }
 
     fn open(&mut self) -> io::Result<Option<File>> {
-        match DirBuilder::new().mode(0o700).create(&self.0) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        match open_directory(CWD, &self.0) {
-            Ok(dir) => Ok(Some(dir)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        acquire::open_candidate(self, ())
     }
 
     fn discard(&mut self, dir: File) {
@@ -250,13 +263,9 @@ impl acquire::Acquire for ScratchPath {
         path_identity(&self.0)
     }
 
-    fn entries(&mut self, dir: &File, _: u32, _: &[u8]) -> io::Result<DirectoryEntries> {
-        // Anchor both the listing and marker lookup to the still-locked descriptor.
-        let directory = PathBuf::from(descriptor_path(dir));
-        Ok(DirectoryEntries {
-            entries: fs::read_dir(&directory)?,
-            directory,
-        })
+    fn entries(&mut self, path: Vec<u8>, _: u32, _: &[u8]) -> io::Result<DirectoryEntries> {
+        let (entries, directory) = cursor::open(path)?;
+        Ok(DirectoryEntries { entries, directory })
     }
 
     fn finish_entries(&mut self, list: DirectoryEntries) {
@@ -344,11 +353,11 @@ mod tests {
             }
             fn entries(
                 &mut self,
-                h: &File,
+                path: Vec<u8>,
                 owner: u32,
                 marker: &[u8],
             ) -> io::Result<DirectoryEntries> {
-                self.0.entries(h, owner, marker)
+                self.0.entries(path, owner, marker)
             }
             fn finish_entries(&mut self, list: DirectoryEntries) {
                 self.0.finish_entries(list);
@@ -363,6 +372,28 @@ mod tests {
         let result = acquire::acquire(&mut io, rustix::process::geteuid().as_raw(), b"marker");
         assert!(matches!(result, Err(ScratchFailure::UnsafeDirectory)));
         assert_eq!(fs::read(path.join("keep"))?, b"untouched");
+        Ok(())
+    }
+
+    #[test]
+    fn acquisition_samples_the_open_inode_and_does_not_follow_a_rebound_name() -> TestResult {
+        use acquire::Acquire;
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("work");
+        let moved = temp.path().join("moved");
+        let mut location = ScratchPath(path.clone());
+        let file = location.open()?.expect("open creates the directory");
+        let before = location.metadata(&file)?;
+        location.lock(&file)?;
+        fs::rename(&path, &moved)?;
+        fs::create_dir(&path)?;
+        assert_eq!(before.identity, location.metadata(&file)?.identity);
+        assert_ne!(Some(before.identity), location.path_identity()?);
+        fs::remove_dir(&path)?;
+        std::os::unix::fs::symlink(&moved, &path)?;
+        let binding = location.path_identity()?.expect("the symlink exists");
+        assert_ne!(before.identity, binding);
         Ok(())
     }
 
@@ -447,6 +478,13 @@ mod tests {
             error.to_string(),
             format!("scratch directory {path:?}: {original}")
         );
+
+        let path = temp.path().join("invalid\0name").join("work");
+        let error = ScratchDirectory::acquire(path.clone()).err().unwrap();
+        assert_eq!(error.path, path);
+        assert!(matches!(&error.reason, ScratchFailure::Io(e)
+                if e.kind() == io::ErrorKind::InvalidInput && e.raw_os_error().is_none()));
+        assert!(!temp.path().join("invalid").exists());
         Ok(())
     }
 

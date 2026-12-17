@@ -73,30 +73,8 @@ pub(super) closed spec fn completed(c: Credentials, observations: Seq<Receipt>, 
 }
 
 pub(super) trait Linux {
-    type Frame;
     spec fn credentials(&self) -> State;
     spec fn credential_log(&self) -> Seq<Receipt>;
-    spec fn credential_frame(&self) -> Self::Frame;
-
-    fn apply_credentials(&mut self, credentials: &Credentials) -> (r: Result<(),i32>)
-        ensures final(self).credential_frame() == old(self).credential_frame(),
-            old(self).credential_log().is_prefix_of(final(self).credential_log()),
-            completed(*credentials,final(self).credential_log().skip(old(self).credential_log().len() as int),r),
-            final(self).credentials() == credentials_at(old(self).credentials(),
-                final(self).credential_log().skip(old(self).credential_log().len() as int));
-
-}
-
-impl Credentials {
-    pub(super) fn apply<K: Linux>(&self, io: &mut K) -> (r: Result<(),i32>)
-        ensures final(io).credential_frame() == old(io).credential_frame(),
-            old(io).credential_log().is_prefix_of(final(io).credential_log()),
-            completed(*self,final(io).credential_log().skip(old(io).credential_log().len() as int),r),
-            final(io).credentials() == credentials_at(old(io).credentials(),
-                final(io).credential_log().skip(old(io).credential_log().len() as int)),
-    {
-        io.apply_credentials(self)
-    }
 }
 
 }

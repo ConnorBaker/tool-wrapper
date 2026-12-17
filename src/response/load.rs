@@ -10,6 +10,21 @@ use {
     vstd::prelude::*,
 };
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires relative ==> (source matches Some(path) ==> absolute_path(path@)),
+    ensures match result { Some(base) => Some(base@), None => None } == match source {
+        Some(path) if relative => crate::path_coordinates::parent_bytes(path@),
+        _ => None,
+    }, result matches Some(base) ==> absolute_path(base@),
+))]
+pub(super) fn base(source: Option<&[u8]>, relative: bool) -> Option<&[u8]> {
+    if relative {
+        source.and_then(crate::unix_path::parent)
+    } else {
+        None
+    }
+}
+
 pub(super) type Words = Vec<Vec<u8>>;
 
 /// The path used by a response-file operation and the cause of its failure.

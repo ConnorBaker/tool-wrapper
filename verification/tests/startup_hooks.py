@@ -177,7 +177,9 @@ def long_installed_path(shim, probe, directory):
     stderr = ("write(2,", "writev(2,")
     first_write = next(i for i, line in enumerate(lines) if line.startswith(stderr))
     assert guard < first_write, lines
-    formatted = result.stderr
+    formatted = (b"tool wrapper: error: exec " + os.fsencode(nested / ".tool-wrapped")
+                 + b": No such file or directory (os error 2)\n")
+    assert result.stderr == formatted, (result.stderr, formatted)
     syscall = lines[first_write].split("(", 1)[0]
     written = int(lines[first_write].rsplit(" = ", 1)[1])
     assert 0 < written < len(formatted), lines

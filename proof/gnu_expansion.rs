@@ -2,7 +2,7 @@
 
 use super::{Address, Event, Image, Registration, Trace, Words, backs};
 use crate::{
-    chronology::{self as order, ArgEnd, ListEnd},
+    chronology as order,
     exec_runtime::{install_effects, installed_descriptor},
     file_identity::FileIdentity,
     inheritance::{self, DescriptorTable},
@@ -10,7 +10,6 @@ use crate::{
     observations::{self as obs, History, Reply, Site},
     quoting::{gnu_represents, tujob_gnu as lexer},
     read_budget::{self as read, FileEvent, RegularFiles},
-    render,
     replay::{self, prefix},
     response_input::response_open::{self, Namespace, Os, RegularInput},
     staged::OpenFile,
@@ -26,7 +25,7 @@ pub(crate) type Files = spec_fn(Address, Bytes) -> Option<Bytes>;
 // The vendor can leave an unreadable include literal. A defined reference
 // expansion consumes finite depth and may include files a native failure did
 // not reach.
-spec fn vendor(files: Files, at: Address, argv: Words, depth: nat, i: int) -> Option<Words>
+pub(crate) open spec fn vendor(files: Files, at: Address, argv: Words, depth: nat, i: int) -> Option<Words>
     decreases depth, 2int, argv.len() - i,
 {
     if i < 0 || i >= argv.len() { Some(Seq::empty()) }
@@ -39,56 +38,38 @@ spec fn vendor(files: Files, at: Address, argv: Words, depth: nat, i: int) -> Op
     }
 }
 
-spec fn include_word(word:Bytes) -> bool { obs::gnu_include(word) }
+pub(crate) open spec fn include_word(word:Bytes) -> bool { obs::gnu_include(word) }
 
-spec fn admitted(log:History,argv:Words,files:Files) -> bool {
-    &&& obs::keys(log).no_duplicates()
-    &&& obs::gnu_profile(log,argv)
-    &&& same_contents(log,files,false)
+
+
+pub(crate) open spec fn reported(log:History,installed:bool) -> Words {
+    obs::effects(log).filter(|event:Event| event is Word)
+        .map_values(|event:Event| callback_word(event->Word_0,installed))
 }
 
-proof fn observed_reply(log:History,argv:Words,files:Files,reply:Reply)
-    requires log.contains(reply), admitted(log,argv,files),
-    ensures obs::gnu_reply(log,argv,reply),
-        reply matches Reply::Read(at,path,Some(data)) ==> files(at,path)==Some(data.contents),
+pub(crate) open spec fn callback_word(word:super::Observation,installed:bool) -> Bytes {
+    if installed { word.replacement.unwrap_or(word.word[0]) } else { word.word[0] }
+}
+
+proof fn observed_join(a:History,b:History,installed:Option<nat>)
+    ensures reported(a+b,installed is Some)==reported(a,installed is Some)+reported(b,installed is Some),
 {
-    let i=choose|i:int| 0<=i<log.len() && log[i]==reply;
-    assert(obs::gnu_reply(log,argv,log[i]));
+    History::filter_distributes_over_add(a,b,|reply:Reply| reply.effect() is Some);
+    assert(obs::effects(a+b)=~=obs::effects(a)+obs::effects(b));
+    Trace::filter_distributes_over_add(obs::effects(a),obs::effects(b),|event:Event| event is Word);
+    assert(reported(a+b,installed is Some)=~=reported(a,installed is Some)+reported(b,installed is Some));
 }
 
-spec fn used(log:History) -> Words {
-    log.filter(|e:Reply| e is Word).map_values(|e:Reply| e->Word_2.word[0])
-}
-
-proof fn joined(left:History,right:History)
-    ensures used(left+right) == used(left)+used(right),
+pub(crate) proof fn observed_single(reply:Reply,installed:Option<nat>)
+    ensures reported(seq![reply],installed is Some) ==
+        if reply is Word { seq![callback_word(reply->Word_2,installed is Some)] } else { Words::empty() },
 {
-    History::filter_distributes_over_add(left,right,|e:Reply| e is Word);
-    assert(used(left+right) =~= used(left)+used(right));
-}
-
-proof fn singleton(reply:Reply)
-    ensures used(seq![reply]) == if reply is Word { seq![reply->Word_2.word[0]] } else { Seq::empty() },
-{
+    let empty=History::empty();
+    obs::append(empty,reply);
     reveal_with_fuel(Seq::filter,2);
-    assert(seq![reply].drop_last() =~= Seq::<Reply>::empty());
-    assert(used(seq![reply]) =~= if reply is Word { seq![reply->Word_2.word[0]] } else { Seq::empty() });
-}
-
-spec fn inside(fragment:History,log:History) -> bool {
-    forall|reply:Reply| #[trigger] fragment.contains(reply) ==> log.contains(reply)
-}
-
-proof fn slice_inside(fragment:History,log:History,start:int,end:int)
-    requires inside(fragment,log), 0 <= start <= end <= fragment.len(),
-    ensures inside(fragment.subrange(start,end),log),
-{
-    let slice = fragment.subrange(start,end);
-    assert forall|reply:Reply| #[trigger] slice.contains(reply) implies log.contains(reply) by {
-        let i = choose|i:int| 0 <= i < slice.len() && slice[i] == reply;
-        assert(fragment[i+start] == reply);
-        fragment.lemma_index_contains(i+start);
-    }
+    assert(obs::effects(empty)=~=Trace::empty() && empty.push(reply)=~=seq![reply]);
+    assert(reported(seq![reply],installed is Some)=~=
+        if reply is Word { seq![callback_word(reply->Word_2,installed is Some)] } else { Words::empty() });
 }
 
 proof fn combined(a:Words,left:Words,b:Words,right:Words)
@@ -101,7 +82,7 @@ proof fn combined(a:Words,left:Words,b:Words,right:Words)
     }
 }
 
-spec fn vendor_group(files:Files,at:Address,word:Bytes,depth:nat,index:int) -> Option<Words>
+pub(crate) open spec fn vendor_group(files:Files,at:Address,word:Bytes,depth:nat,index:int) -> Option<Words>
     decreases depth, 1int,
 {
     let child = at.push((index,0));
@@ -112,282 +93,50 @@ spec fn vendor_group(files:Files,at:Address,word:Bytes,depth:nat,index:int) -> O
     }
 }
 
-proof fn split_inside(log:History,left:History,right:History)
-    requires inside(left+right,log),
-    ensures inside(left,log), inside(right,log),
-{
-    let part = left+right;
-    assert(left =~= part.take(left.len() as int));
-    assert(right =~= part.skip(left.len() as int));
-    slice_inside(part,log,0,left.len() as int);
-    slice_inside(part,log,left.len() as int,part.len() as int);
+
+pub(crate) open spec fn visit_fold(log:History,at:Address,argv:Words,complete:bool) -> bool {
+    comparison(log,at,Input::Frame(argv),None,complete)
 }
 
-proof fn quiet(reply:Option<Reply>)
-    requires reply matches Some(observed) ==> !(observed is Word),
-    ensures used(order::optional_reply(reply)) == Words::empty(),
-        edited_words(order::optional_reply(reply)) == Words::empty(),
-{
-    if let Some(observed) = reply { singleton(observed); edits_single(observed); }
-    else { assert(used(History::empty()) =~= Words::empty()); }
-    assert(edited_words(History::empty()) =~= Words::empty());
+pub(crate) open spec fn visit_group(log:History,at:Address,index:int,word:Bytes,complete:bool) -> bool {
+    comparison(log,at,Input::Operand(index,word),None,complete)
 }
 
-proof fn reply_profile(log:History,root:Words,reply:Reply)
-    requires obs::gnu_profile(log,root), log.contains(reply),
-    ensures obs::gnu_reply(log,root,reply),
-{
-    let i=choose|i:int| 0<=i<log.len() && log[i]==reply;
-    assert(obs::gnu_reply(log,root,log[i]));
+pub(crate) open spec fn visit_agrees(actual:Words,expected:Words,complete:bool) -> bool {
+    prefix(actual,expected) && (complete ==> actual==expected)
 }
 
-#[verifier::spinoff_prover]
-#[verifier::rlimit(12)]
-proof fn gnu_field(log:History,root:Words,fields:order::Fields,at:Address,argv:Words,
-    depth:nat,replaying:bool,index:int,complete:bool) -> (field: Option<(order::Field,bool)>)
-    requires obs::gnu_profile(log,root), inside(order::fields_trace(fields),log),
-        obs::source(log,root,at) == Some(argv), 0 <= index < argv.len(), include_word(argv[index]),
-        order::fields_valid(fields,at,depth,true,replaying,index,argv[index].skip(1),0,
-            if complete { ListEnd::Done } else { ListEnd::Cut }),
-    ensures
-        field is None ==> !complete && used(order::fields_trace(fields)) == Words::empty(),
-        field matches Some((field,ended)) ==> {
-            &&& complete ==> ended && fields.items =~= seq![field]
-            &&& complete ==> (fields.tail matches order::FieldTail::Scan(Reply::Field(address,i,cursor,Ok(None)))
-                && address==at && i==index && cursor==argv[index].len()-1)
-            &&& inside(order::field_trace(field),log)
-            &&& order::field_valid(field,at,depth,true,replaying,index,argv[index].skip(1),0,ended)
-            &&& field.scan matches Reply::Field(address,i,cursor,Ok(Some(span))) && address==at && i==index && cursor==0
-                && span.span.start==0 && span.span.end==argv[index].len()-1 && span.decoded is None
-            &&& used(order::fields_trace(fields)) == used(order::child_trace(field.child))
-            &&& edited_words(order::fields_trace(fields)) == edited_words(order::child_trace(field.child))
-        },
-{
-    reveal(order::fields_valid);
-    let operand = argv[index].skip(1);
-    let part = order::fields_trace(fields);
-    let (item, ended) = if fields.items.len()>0 {
-        order::field_items_trace_first(fields.items);
-        (Some(fields.items[0]), true)
-    } else if let order::FieldTail::Cut(item) = fields.tail {
-        (Some(item), false)
-    } else { (None, false) };
-    match item {
-        None => {
-            assert(order::field_items_trace(fields.items) =~= History::empty());
-            if let order::FieldTail::Scan(scan) = fields.tail {
-                assert(part =~= seq![scan]);
-                part.lemma_index_contains(0);
-                reply_profile(log,root,scan);
-                singleton(scan);
-            } else { assert(part =~= History::empty()); }
-            None
-        }
-        Some(item) => {
-            let one = order::field_trace(item);
-            let rest = part.skip(one.len() as int);
-            assert(part =~= one+rest);
-            split_inside(log,one,rest);
-            let scan = item.scan;
-            one.lemma_index_contains(0);
-            reply_profile(log,root,scan);
-            let span = scan->Field_3->Ok_0->Some_0;
-            assert(span.next==operand.len());
-            if fields.items.len()>1 {
-                let next = fields.items[1];
-                assert(order::field_valid(next,at,depth,true,replaying,index,operand,span.next as int,true));
-            }
-            if ended {
-                assert(fields.items.skip(1) =~= Seq::<order::Field>::empty());
-                match fields.tail {
-                    order::FieldTail::Scan(stop) => {
-                        assert(rest =~= seq![stop]);
-                        singleton(stop);
-                        edits_single(stop);
-                    }
-                    order::FieldTail::Cut(other) => {
-                        assert(order::field_valid(other,at,depth,true,replaying,index,operand,span.next as int,false));
-                    }
-                    order::FieldTail::Pending => {},
-                }
-            }
-            if rest.len()==0 { assert(used(rest) =~= Words::empty()); assert(edited_words(rest) =~= Words::empty()); }
-            let interval = order::child_trace(item.child);
-            let encoded = order::optional_reply(item.encoded);
-            assert(one =~= seq![scan]+(interval+encoded));
-            singleton(scan);
-            quiet(item.encoded);
-            joined(interval,encoded);
-            joined(seq![scan],interval+encoded);
-            joined(one,rest);
-            edits_single(scan);
-            edits_join(interval,encoded);
-            edits_join(seq![scan],interval+encoded);
-            edits_join(one,rest);
-            Some((item,ended))
-        },
-    }
-}
-
-#[verifier::spinoff_prover]
-proof fn compare_frame(log:History,tree:order::Frame,root:Words,files:Files,at:Address,argv:Words,
-    depth:nat,vendor_depth:nat,replaying:bool,index:int,complete:bool)
-    requires admitted(log,root,files), inside(order::frame_trace(tree),log), obs::source(log,root,at)==Some(argv),
-        order::frame_valid(tree,at,argv.len(),depth,true,replaying,index,
-            if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut }),
-        vendor(files,at,argv,vendor_depth,index) is Some,
-    ensures {
-        let expected=vendor(files,at,argv,vendor_depth,index)->Some_0;
-        prefix(used(order::frame_trace(tree)),expected) && (complete ==> used(order::frame_trace(tree))==expected)
+// Splitting argv preserves both a defined expansion and an undefined include.
+proof fn vendor_split(files:Files,at:Address,argv:Words,depth:nat,start:int,cut:int)
+    requires 0 <= start <= cut <= argv.len(),
+    ensures vendor(files,at,argv,depth,start) == match (
+        vendor(files,at,argv.take(cut),depth,start),vendor(files,at,argv,depth,cut)
+    ) {
+        (Some(left),Some(right)) => Some(left+right),
+        _ => None,
     },
-    decreases depth,1int,tree.groups.len(),
+    decreases cut-start,
 {
-    let part=order::frame_trace(tree);
-    let end=if complete { ArgEnd::At(argv.len() as int) } else { ArgEnd::Cut };
-    let head=vendor_group(files,at,argv[index],vendor_depth,index);
-    let tail=vendor(files,at,argv,vendor_depth,index+1);
-    let expected=vendor(files,at,argv,vendor_depth,index);
     reveal(vendor);
-    if tree.groups.len()>0 {
-        let group=tree.groups[0];
-        let remainder=order::Frame { groups:tree.groups.skip(1),cut:tree.cut };
-        let left=order::group_trace(group);
-        let right=order::frame_trace(remainder);
-        order::frame_tail(tree,at,argv.len(),depth,true,replaying,index,end);
-        assert(part =~= left+right) by {
-            reveal(order::frame_trace);
-            order::groups_trace_first(tree.groups);
+    if start < cut {
+        assert(argv.take(cut)[start] == argv[start]);
+        vendor_split(files,at,argv,depth,start+1,cut);
+        if let (Some(head),Some(mid),Some(tail)) = (
+            vendor_group(files,at,argv[start],depth,start),
+            vendor(files,at,argv.take(cut),depth,start+1),
+            vendor(files,at,argv,depth,cut),
+        ) {
+            assert((head+mid)+tail =~= head+(mid+tail));
         }
-        split_inside(log,left,right);
-        compare_group(log,group,root,files,at,argv,depth,vendor_depth,replaying,index,true);
-        compare_frame(log,remainder,root,files,at,argv,depth,vendor_depth,replaying,index+1,complete);
-        joined(left,right);
-        combined(used(left),head->Some_0,used(right),tail->Some_0);
-    } else if let Some(group)=tree.cut {
-        reveal(order::frame_valid);
-        assert(part =~= order::group_trace(group)) by { reveal(order::frame_trace); }
-        compare_group(log,group,root,files,at,argv,depth,vendor_depth,replaying,index,false);
-        combined(used(part),head->Some_0,Words::empty(),tail->Some_0);
-    } else {
-        reveal(order::frame_valid);
-        assert(part =~= History::empty()) by { reveal(order::frame_trace); }
-        assert(used(part) =~= Words::empty());
     }
 }
 
-#[verifier::spinoff_prover]
-#[verifier::rlimit(15)]
-proof fn compare_group(log:History,group:order::Group,root:Words,files:Files,at:Address,argv:Words,
-    depth:nat,vendor_depth:nat,replaying:bool,index:int,complete:bool)
-    requires admitted(log,root,files), inside(order::group_trace(group),log), obs::source(log,root,at)==Some(argv),
-        order::group_valid(group,at,argv.len(),depth,true,replaying,index,complete),
-        vendor_group(files,at,argv[index],vendor_depth,index) is Some,
-    ensures {
-        &&& !(group is Rejected) ==> order::group_next(group)==index+1
-        &&& {
-            let expected=vendor_group(files,at,argv[index],vendor_depth,index)->Some_0;
-            prefix(used(order::group_trace(group)),expected) && (complete ==> used(order::group_trace(group))==expected)
-        }
-    },
-    decreases depth,0int,0int,
+
+pub(crate) proof fn start_visit(at:Address,argv:Words)
+    ensures visit_fold(History::empty(),at,argv.take(0),true),
 {
-    reveal(order::child_valid);
-    let part=order::group_trace(group);
-    let entry=order::group_entry(group);
-    let word=argv[index];
-    part.lemma_index_contains(0);
-    observed_reply(log,root,files,entry);
-    singleton(entry);
-    match group {
-        order::Group::Rejected(_) => {},
-        order::Group::Word(_,value) => {
-            let rest=order::optional_reply(value);
-            joined(seq![entry],rest);
-            split_inside(log,seq![entry],rest);
-            if let Some(reply)=value {
-                rest.lemma_index_contains(0);
-                observed_reply(log,root,files,reply);
-                singleton(reply);
-            } else { quiet(value); }
-        },
-        order::Group::Paths(_,fields) => {
-            let rest=order::fields_trace(fields);
-            joined(seq![entry],rest);
-            split_inside(log,seq![entry],rest);
-            if let Some((field,ended))=gnu_field(log,root,fields,at,argv,depth,replaying,index,complete) {
-                let operand=word.skip(1);
-                let span=field.scan->Field_3->Ok_0->Some_0;
-                assert(span.filename(operand) =~= operand);
-                let child=at.push((index,0));
-                let interval=order::child_trace(field.child);
-                let one=order::field_trace(field);
-                let suffix=interval+order::optional_reply(field.encoded);
-                assert(one =~= seq![field.scan]+suffix);
-                split_inside(log,seq![field.scan],suffix);
-                split_inside(log,interval,order::optional_reply(field.encoded));
-                match field.child {
-                    order::Child::Unentered => { assert(used(interval) =~= Words::empty()); },
-                    order::Child::Refused(read) => { singleton(read); },
-                    order::Child::Loaded(read,subtree,stage) => {
-                        let read_pos=at.push((index,0));
-                        let input=read->Read_2->Some_0;
-                        let walk=order::frame_trace(*subtree);
-                        let finish=ended || field.encoded is Some || stage is Some;
-                        let ending=order::optional_reply(stage);
-                        assert(interval =~= seq![read]+(walk+ending));
-                        split_inside(log,seq![read],walk+ending);
-                        split_inside(log,walk,ending);
-                        interval.lemma_index_contains(0);
-                        observed_reply(log,root,files,read);
-                        assert(read_pos.drop_last() =~= at);
-                        obs::lookup_observed(log,choose|i:int| 0<=i<log.len() && log[i]==read);
-                        assert(obs::source(log,root,read_pos)==Some(input.prepared));
-                        lexer::decoded_tokens(input.contents,input.decoded);
-                        assert(input.prepared==lexer::tokens(input.contents));
-                        assert(vendor_depth>0);
-                        compare_frame(log,*subtree,root,files,child,input.prepared,(depth-1) as nat,
-                            (vendor_depth-1) as nat,replaying,0,finish);
-                        singleton(read);
-                        quiet(stage);
-                        joined(walk,ending);
-                        joined(seq![read],walk+ending);
-                    },
-                }
-            }
-        },
-    }
-}
-
-spec fn visitor_words(trace:Trace) -> Words {
-    trace.filter(|e:Event| e is Word).map_values(|e:Event| e->Word_0.word[0])
-}
-
-proof fn same_visits(log:History)
-    ensures used(log) == visitor_words(obs::effects(log)),
-    decreases log.len(),
-{
-    if log.len() == 0 {
-        reveal_with_fuel(Seq::filter,2);
-        assert(used(log) =~= Words::empty());
-        assert(obs::effects(log) =~= Trace::empty());
-        assert(visitor_words(obs::effects(log)) =~= Words::empty());
-    } else {
-        let before = log.drop_last();
-        let last = log.last();
-        assert(before.push(last) =~= log);
-        same_visits(before);
-        obs::append(before,last);
-        joined(before,seq![last]);
-        singleton(last);
-        assert(before+seq![last] =~= log);
-        if let Some(event) = last.effect() {
-            let trace = obs::effects(before);
-            trace.lemma_filter_push(event,|e:Event| e is Word);
-            assert(visitor_words(trace.push(event)) =~= if event is Word {
-                visitor_words(trace).push(event->Word_0.word[0])
-            } else { visitor_words(trace) });
-        }
-    }
+    assert(argv.take(0)=~=Words::empty());
+    empty_frame(at,None);
 }
 
 // Compare the words as received by callbacks, before applying any edits.
@@ -464,33 +213,33 @@ pub(crate) proof fn witness(log:History,argv:Words)
 
 pub(crate) closed spec fn visited(log:History,argv:Words,complete:bool,files:Files) -> bool {
     forall|d:nat| #[trigger] vendor(files,Address::empty(),argv,d,0) matches Some(expected) ==> {
-        let callbacks=visitor_words(obs::effects(log));
+        let callbacks=reported(log,false);
         prefix(callbacks,expected) && (complete ==> callbacks==expected)
     }
 }
 
 pub(crate) proof fn native_visits<I:replay::Session<F,E>,F,E>(
-    frame:&F,depth:nat,initial:I,observed:I,tree:order::Frame,output:replay::ReplayResult<I::File,E>,files:Files)
-    requires replay::returned(frame,depth,initial,observed,tree,output),
+    frame:&F,depth:nat,initial:I,observed:I,output:replay::ReplayResult<I::File,E>,files:Files)
+    requires replay::returned(frame,depth,initial,observed,output),
         I::address(frame)==Address::empty(), !I::file_relative(), initial.progress().history.len()==0,
-        obs::gnu_profile(observed.progress().history,I::argv(frame)),
-        same_contents(observed.progress().history,files,false),
+        I::gnu(), same_contents(observed.progress().history,files,false),
     ensures visited(observed.progress().history,I::argv(frame),
         output matches Ok(core::ops::ControlFlow::Continue(_)),files),
 {
+    reveal(comparison);
     let log=observed.progress().history;
     let argv=I::argv(frame);
     let root=Address::empty();
     assert(log.skip(0) =~= log);
-    assert(order::frame_trace(tree) =~= log);
-    same_visits(log);
-    assert forall|d:nat| #[trigger] vendor(files,root,argv,d,0) is Some implies {
-        let expected=vendor(files,root,argv,d,0)->Some_0;
-        let callbacks=visitor_words(obs::effects(log));
-        prefix(callbacks,expected) && (observed.progress().fault is None ==> callbacks==expected)
-    } by {
-        compare_frame(log,tree,argv,files,root,argv,depth,d,I::replay_mode(frame),0,observed.progress().fault is None);
+
+    assert(visit_fold(log,root,argv,observed.progress().fault is None));
+
+    assert forall|d:nat| #[trigger] vendor(files,root,argv,d,0) is Some implies
+        visit_agrees(reported(log,false),vendor(files,root,argv,d,0)->Some_0,observed.progress().fault is None) by {
+        assert(governing(log,files,None));
+        assert(expansion(files,root,Input::Frame(argv),d)==vendor(files,root,argv,d,0));
     }
+
 }
 
 spec fn backing_index<F:OpenFile>(owners:Seq<Arc<F>>, image:Image) -> int {
@@ -552,30 +301,6 @@ spec fn replay_files(log:History,other:Files) -> Files {
     }
 }
 
-proof fn same_expansion(left:Files,right:Files,at:Address,argv:Words,depth:nat,i:int)
-    requires forall|at:Address,path:Bytes| #[trigger] left(at,path) == right(at,path),
-    ensures vendor(left,at,argv,depth,i) == vendor(right,at,argv,depth,i),
-    decreases depth, argv.len() - i,
-{
-    reveal_with_fuel(vendor,2);
-    reveal_with_fuel(vendor_group,2);
-    if 0 <= i < argv.len() {
-        let word = argv[i];
-        let child = at.push((i,0));
-        if include_word(word) {
-            let path = word.skip(1);
-            assert(left(child,path) == right(child,path));
-            if depth > 0 {
-                if let Some(bytes) = left(child,path) {
-                    same_expansion(left,right,child,lexer::tokens(bytes),(depth-1) as nat,0);
-                }
-            }
-        }
-        assert(vendor_group(left,at,word,depth,i) == vendor_group(right,at,word,depth,i));
-        same_expansion(left,right,at,argv,depth,i+1);
-    }
-}
-
 pub(crate) type ChildReads = spec_fn(Address,Bytes)->Option<(FileIdentity,Bytes)>;
 
 pub(crate) open spec fn child_bytes(reads:ChildReads) -> Files {
@@ -586,7 +311,7 @@ pub(crate) open spec fn child_bytes(reads:ChildReads) -> Files {
 
 pub(crate) closed spec fn child_expands(log:History,installed:InstalledImage,depth:nat,reads:ChildReads) -> bool {
     vendor(child_bytes(reads),Address::empty(),crate::quoting::word_bytes(installed.1.skip(1)),depth,0)
-        == Some(edited_words(log))
+        == Some(reported(log,true))
 }
 
 // The kernel resolves reached staged paths in the installed child. These
@@ -606,433 +331,138 @@ pub(crate) open spec fn staged_reopens(log:History,installed:InstalledImage,read
 // Use the hook's actual captured owners and the actual exec argument tail.
 // Each staged occurrence is discharged by the same chronological registration
 // that produced its edited field, including nested response images.
-pub(crate) proof fn installed_rewrite<I:replay::Session<F,E>,F,E>(
-    frame:&F,depth:nat,initial:I,observed:I,tree:order::Frame,output:replay::ReplayResult<I::File,E>,
-    args:Vec<Vec<u8>>,owners:crate::staged::Owners<Arc<I::File>>,
-    ready:DescriptorTable,installed:InstalledImage,
+pub(crate) proof fn installed_rewrite<F:OpenFile>(
+    log:History,depth:nat,owners:Seq<Arc<F>>,ready:DescriptorTable,installed:InstalledImage,
     reads:ChildReads,object:spec_fn(int)->FileIdentity,contents:spec_fn(FileIdentity)->Bytes,
 )
     requires
-        replay::returned(frame,depth,initial,observed,tree,output),
-        obs::encoded_stages(observed.progress().history,I::encoding()),
-        output == Ok(core::ops::ControlFlow::Continue(Some((args,owners)))),
-        initial.progress().history.len() == 0,
-        rewritten_agrees(observed.progress().history,depth,
-            crate::quoting::word_bytes(args@),child_bytes(reads)),
-        installed.1.len() > 0 &&
-            crate::quoting::word_bytes(installed.1.skip(1)) == crate::quoting::word_bytes(args@),
-        forall|j:int| 0 <= j < owners.0@.len() ==> inheritance::marked(#[trigger] owners.0@[j],ready,false),
+        rewrite_fold(log,Address::empty(),crate::quoting::word_bytes(installed.1.skip(1)),depth),
+        same_contents(log,child_bytes(reads),true),
+        super::backed(obs::registrations(log),owners),
+        obs::encoded_stages(log,|words:Words,bytes:Bytes| gnu_represents(bytes,words)),
+        forall|j:int| 0 <= j < owners.len() ==> inheritance::marked(#[trigger] owners[j],ready,false),
         install_effects(installed,(ready,installed.4),installed.5),
-        staged_reopens(observed.progress().history,installed,reads,object,contents),
-    ensures child_expands(observed.progress().history,installed,depth,reads),
+        staged_reopens(log,installed,reads,object,contents),
+    ensures child_expands(log,installed,depth,reads),
 {
-    let log = observed.progress().history;
+    reveal(comparison);
     let actual = child_bytes(reads);
-    let borrowed = replay_files(log,actual);
-    assert forall|at:Address,path:Bytes| #[trigger] borrowed(at,path) == actual(at,path) by {
-        if let Some(Reply::Stage(reg)) = obs::lookup(log,(at,Site::Stage)) {
-            if reg.image.path == path {
-                let i = obs::keys(log).index_of_first((at,Site::Stage))->Some_0;
-                obs::keys(log).index_of_first_ensures((at,Site::Stage));
-                assert(log[i] == Reply::Stage(reg) && log[i].key() == (at,Site::Stage));
-                let staged = |r:Reply| r is Stage;
-                log.lemma_filter_contains(staged,i);
-                let stages = log.filter(staged);
-                let j = choose|j:int| 0 <= j < stages.len() && stages[j] == Reply::Stage(reg);
-                let registrations = stages.map_values(|r:Reply| r->Stage_0);
-                registrations.lemma_index_contains(j);
-                assert(obs::registrations(log).contains(reg));
-                let k = backing_index(owners.0@,reg.image);
-                let owner = owners.0@[k];
-                installed_stage(reg.image,owner,ready,installed);
-                assert(actual(at,path) == Some(reg.image.bytes));
+    assert forall|i:int| 0 <= i < log.len() implies effective_read(log,actual,true,#[trigger] log[i]) by {
+        if let Reply::Read(at,path,Some(data)) = log[i] {
+            let key = (at,Site::Stage);
+            match obs::lookup(log,key) {
+                Some(Reply::Stage(reg)) => {
+                    let j = obs::keys(log).index_of_first(key)->Some_0;
+                    obs::keys(log).index_of_first_ensures(key);
+                    assert(log[j] == Reply::Stage(reg) && log[j].key() == key);
+                    assert(reg.address == at);
+
+                    let staged = |r:Reply| r is Stage;
+                    log.lemma_filter_contains(staged,j);
+                    let stages = log.filter(staged);
+                    let k = choose|k:int| 0 <= k < stages.len() && stages[k] == Reply::Stage(reg);
+                    stages.map_values(|r:Reply| r->Stage_0).lemma_index_contains(k);
+                    assert(obs::registrations(log).contains(reg));
+
+                    let owner = owners[backing_index(owners,reg.image)];
+                    installed_stage(reg.image,owner,ready,installed);
+                    assert(reads(at,reg.image.path) == Some((object(reg.image.description),reg.image.bytes)));
+                    assert(actual(at,reg.image.path) == Some(reg.image.bytes));
+                },
+                None => {
+                    assert(uses_original(log,at,true));
+                    assert(actual(at,path) == Some(data.contents));
+                },
+                _ => {},
             }
         }
     }
-    same_expansion(borrowed,actual,Address::empty(),crate::quoting::word_bytes(args@),depth,0);
+
+    assert(governing(log,actual,Some(depth)));
+    assert(expansion(actual,Address::empty(),Input::Frame(crate::quoting::word_bytes(installed.1.skip(1))),depth)
+        == Some(reported(log,true)));
 }
 
-spec fn edited_reply(log:History,argv:Words,other:Files,reply:Reply) -> bool {
-    &&& obs::gnu_reply(log,argv,reply)
-    &&& match reply {
-        Reply::Word(_,_,word) => word.replacement matches Some(bytes) ==> !include_word(bytes) && !bytes.contains(0),
-        Reply::Read(at,path,Some(data)) => obs::lookup(log,(at,Site::Stage)) is None ==> other(at,path)==Some(data.contents),
+// A staged image supplies the bytes at the spelling emitted for this read.
+// Other successful reads use the bytes observed at their original spelling.
+spec fn effective_read(log:History,files:Files,installed:bool,reply:Reply) -> bool {
+    match reply {
+        Reply::Read(at,path,Some(data)) => match if installed { obs::lookup(log,(at,Site::Stage)) } else { None } {
+            Some(Reply::Stage(reg)) => files(at,reg.image.path) == Some(reg.image.bytes),
+            None => files(at,path) == Some(data.contents),
+            _ => true,
+        },
         _ => true,
     }
 }
 
-spec fn edited_profile(log:History,argv:Words,other:Files) -> bool {
-    &&& obs::keys(log).no_duplicates()
-    &&& obs::gnu_profile(log,argv)
-    &&& obs::encoded_stages(log,|argv:Words,bytes:Bytes| gnu_represents(bytes,argv))
-    &&& forall|reply:Reply| #[trigger] log.contains(reply) ==> edited_reply(log,argv,other,reply)
+pub(crate) open spec fn rewrite_fold(log:History,at:Address,actual:Words,depth:nat) -> bool {
+    comparison(log,at,Input::Frame(actual),Some(depth),true)
 }
 
-spec fn edited_words(log:History) -> Words {
-    log.filter(|e:Reply| e is Word)
-        .map_values(|e:Reply| e->Word_2.replacement.unwrap_or(e->Word_2.word[0]))
+pub(crate) open spec fn rewrite_group(log:History,at:Address,index:int,actual:Bytes,depth:nat) -> bool {
+    comparison(log,at,Input::Operand(index,actual),Some(depth),true)
 }
 
-proof fn edits_join(left:History,right:History)
-    ensures edited_words(left+right) == edited_words(left)+edited_words(right),
-{
-    History::filter_distributes_over_add(left,right,|e:Reply| e is Word);
-    assert(edited_words(left+right) =~= edited_words(left)+edited_words(right));
-}
-
-proof fn edits_single(reply:Reply)
-    ensures edited_words(seq![reply]) == if reply is Word { seq![reply->Word_2.replacement.unwrap_or(reply->Word_2.word[0])] } else { Words::empty() },
-{
-    reveal_with_fuel(Seq::filter,2);
-    assert(seq![reply].drop_last() =~= History::empty());
-    assert(edited_words(seq![reply]) =~= if reply is Word { seq![reply->Word_2.replacement.unwrap_or(reply->Word_2.word[0])] } else { Words::empty() });
-}
-
-spec fn isolated(log:History,part:History,scope:obs::Region) -> bool {
-    forall|reply:Reply| #[trigger] log.contains(reply) && scope(reply.key()) ==> part.contains(reply)
-}
-
-proof fn isolated_groups(log:History,item:order::Group,tail:order::Frame,at:Address,width:nat,depth:nat,index:int)
+proof fn slice_lookup(log:History,start:int,end:int,key:obs::Key)
     requires
-        order::group_valid(item,at,width,depth,true,true,index,true),
-        order::frame_valid(tail,at,width,depth,true,true,index+1,ArgEnd::At(width as int)),
-        tail.cut is None,
-        isolated(log,order::group_trace(item)+order::groups_trace(tail.groups),obs::group_suffix(at,index)),
-    ensures isolated(log,order::group_trace(item),order::only_group(at,index)),
-        isolated(log,order::groups_trace(tail.groups),obs::group_suffix(at,index+1)),
+        0 <= start <= end <= log.len(),
+        forall|i:int| 0 <= i < log.len() && (i < start || i >= end) ==>
+            #[trigger] log[i].key() != key,
+    ensures obs::lookup(log.subrange(start,end),key) == obs::lookup(log,key),
 {
-    reveal(order::frame_trace);
-    let left=order::group_trace(item);
-    let right=order::groups_trace(tail.groups);
-    assert(order::frame_trace(tail) =~= right);
-    let remainder_scope=obs::group_suffix(at,index+1);
-    let head_scope=order::only_group(at,index);
-    assert forall|r:Reply| #[trigger] log.contains(r) && remainder_scope(r.key()) implies right.contains(r) by {
-        assert((left+right).contains(r));
-        if left.contains(r) { order::group_reply(item,at,width,depth,true,true,index,true,r); }
+    let part = log.subrange(start,end);
+    let whole = obs::keys(log);
+    let keys = obs::keys(part);
+    whole.index_of_first_ensures(key);
+    keys.index_of_first_ensures(key);
+    match whole.index_of_first(key) {
+        Some(i) => {
+            assert(log[i].key() == key);
+            assert(start <= i < end);
+            assert(keys[i-start] == key);
+            keys.lemma_index_contains(i-start);
+            let j = keys.index_of_first(key)->Some_0;
+            assert(whole[start+j] == key);
+            assert(j == i-start);
+            assert(part[j] == log[i]);
+        },
+        None => {
+            if let Some(j) = keys.index_of_first(key) {
+                assert(whole[start+j] == key);
+                whole.lemma_index_contains(start+j);
+            }
+        },
     }
-    assert forall|r:Reply| #[trigger] log.contains(r) && head_scope(r.key()) implies left.contains(r) by {
-        assert((left+right).contains(r));
-        if right.contains(r) {
-            order::frame_reply(tail,at,width,depth,true,true,index+1,ArgEnd::At(width as int),r);
+}
+
+pub(crate) proof fn conclude_rewrite(log:History,actual:Words,depth:nat,files:Files)
+    requires rewrite_fold(log,Address::empty(),actual,depth), same_contents(log,files,true),
+    ensures rewritten_agrees(log,depth,actual,files),
+{
+    reveal(comparison);
+    let effective = replay_files(log,files);
+    assert forall|i:int| 0 <= i < log.len() implies effective_read(log,effective,true,#[trigger] log[i]) by {
+        if let Reply::Read(at,path,Some(data)) = log[i] {
+            if obs::lookup(log,(at,Site::Stage)) is None {
+                assert(uses_original(log,at,true));
+                assert(files(at,path) == Some(data.contents));
+            }
         }
     }
-    assert(isolated(log,right,remainder_scope));
-    assert(isolated(log,left,head_scope));
-}
 
-spec fn projected(tree:order::Frame,original:Words,actual:Words) -> bool {
-    &&& actual.len()==original.len()
-    &&& forall|i:int| 0 <= i < tree.groups.len() ==> {
-        let group=render::group(#[trigger] tree.groups[i]);
-        let end=group.end-1;
-        actual[end]==group.replacement.unwrap_or(original[end])
-    }
-}
-
-proof fn projected_frame(tree:order::Frame,at:Address,depth:nat,argv:Words)
-    requires render::frame(tree,argv).lawful, render::frame(tree,argv).next==argv.len(),
-        order::frame_valid(tree,at,argv.len(),depth,true,true,0,ArgEnd::At(argv.len() as int)),
-    ensures projected(tree,argv,render::frame(tree,argv).words),
-{
-    reveal(order::frame_valid);
-    render::frame_tail(tree,argv,argv.len() as int);
-    assert forall|i:int| 0 <= i < tree.groups.len() implies {
-        let group=render::group(#[trigger] tree.groups[i]);
-        let end=group.end-1;
-        render::frame(tree,argv).words[end]==group.replacement.unwrap_or(argv[end])
-    } by {
-        assert(order::group_valid(tree.groups[i],at,argv.len(),depth,true,true,
-            order::group_index(tree.groups,0,i),true));
-        render::selected_frame_word(tree,argv,i);
-    }
-}
-
-proof fn projected_tail(tree:order::Frame,tail:order::Frame,argv:Words,actual:Words)
-    requires projected(tree,argv,actual), tree.groups.len()>0, tail.groups==tree.groups.skip(1),
-    ensures projected(tail,argv,actual),
-{
-    assert forall|i:int| 0 <= i < tail.groups.len() implies {
-        let group=render::group(#[trigger] tail.groups[i]);
-        let end=group.end-1;
-        actual[end]==group.replacement.unwrap_or(argv[end])
-    } by { assert(tail.groups[i]==tree.groups[i+1]); }
-}
-
-proof fn completed_empty(tree:order::Frame,at:Address,width:nat,depth:nat,index:int)
-    requires tree.groups.len()==0, tree.cut is None,
-        order::frame_valid(tree,at,width,depth,true,true,index,ArgEnd::At(width as int)),
-    ensures index==width, edited_words(order::groups_trace(tree.groups))==Words::empty(),
-{
-    reveal(order::frame_valid);
-    assert(order::groups_trace(tree.groups) =~= History::empty());
-    assert(edited_words(History::empty()) =~= Words::empty());
-}
-
-proof fn gnu_next(log:History,item:order::Group,root:Words,files:Files,at:Address,argv:Words,depth:nat,index:int)
-    requires edited_profile(log,root,files), obs::source(log,root,at)==Some(argv),
-        order::group_valid(item,at,argv.len(),depth,true,true,index,true),
-        inside(order::group_trace(item),log),
-    ensures 0 <= index < argv.len(), order::group_next(item)==index+1, render::group(item).end==index+1,
-{
-    let left=order::group_trace(item);
-    left.lemma_index_contains(0);
-    assert(edited_reply(log,root,files,order::group_entry(item)));
-}
-
-#[verifier::spinoff_prover]
-#[verifier::rlimit(55)]
-proof fn edited_frame(
-    log:History,tree:order::Frame,root:Words,files:Files,at:Address,argv:Words,
-    depth:nat,index:int,actual:Words,rendered:bool,
-)
-    requires
-        edited_profile(log,root,files), obs::source(log,root,at)==Some(argv),
-        0 <= index <= argv.len(), tree.cut is None,
-        order::frame_valid(tree,
-            at,argv.len(),depth,true,true,index,ArgEnd::At(argv.len() as int)),
-        inside(order::groups_trace(tree.groups),log),
-        isolated(log,order::groups_trace(tree.groups),obs::group_suffix(at,index)),
-        if rendered { projected(tree,argv,actual) }
-        else { actual==argv && !obs::edited(order::groups_trace(tree.groups)) },
-    ensures vendor(replay_files(log,files),at,actual,depth,index)
-        == Some(edited_words(order::groups_trace(tree.groups))),
-    decreases depth,tree.groups.len(),1int,
-{
-    hide(order::group_valid);
-    hide(order::groups_trace);
-    hide(order::group_trace);
-    hide(edited_profile);
-    hide(render::group);
-    let part=order::groups_trace(tree.groups);
-    reveal(vendor);
-    if tree.groups.len()==0 {
-        completed_empty(tree,at,argv.len(),depth,index);
-    } else {
-        let item=tree.groups[0];
-        let left=order::group_trace(item);
-        let tail=order::Frame { groups:tree.groups.skip(1),cut:None };
-        let right=order::groups_trace(tail.groups);
-        order::frame_tail(tree,at,argv.len(),depth,true,true,index,ArgEnd::At(argv.len() as int));
-        order::groups_trace_first(tree.groups);
-        assert(part =~= left+right);
-        split_inside(log,left,right);
-        gnu_next(log,item,root,files,at,argv,depth,index);
-        assert(order::frame_valid(tail,at,argv.len(),depth,true,true,index+1,ArgEnd::At(argv.len() as int)));
-        isolated_groups(log,item,tail,at,argv.len(),depth,index);
-        if !rendered { obs::edited_join(left,right); }
-        if rendered { projected_tail(tree,tail,argv,actual); }
-        edited_frame(log,tail,root,files,at,argv,depth,index+1,actual,rendered);
-        if rendered {
-            assert(render::group(item).end==index+1);
-            assert(actual[index]==render::group(item).replacement.unwrap_or(argv[index]));
-        }
-        edited_group(log,item,root,files,at,argv,depth,index,actual[index],rendered);
-        edits_join(left,right);
-        let head=vendor_group(replay_files(log,files),at,actual[index],depth,index);
-        let next=vendor(replay_files(log,files),at,actual,depth,index+1);
-        assert(head==Some(edited_words(left)) && next==Some(edited_words(right)));
-        assert(vendor(replay_files(log,files),at,actual,depth,index)==Some(edited_words(left)+edited_words(right)));
-    }
-}
-
-#[verifier::spinoff_prover]
-#[verifier::rlimit(30)]
-proof fn edited_group(
-    log:History,item:order::Group,root:Words,files:Files,at:Address,argv:Words,depth:nat,index:int,actual:Bytes,rendered:bool,
-)
-    requires
-        edited_profile(log,root,files), obs::source(log,root,at)==Some(argv),
-        order::group_valid(item,at,argv.len(),depth,true,true,index,true),
-        inside(order::group_trace(item),log),
-        isolated(log,order::group_trace(item),order::only_group(at,index)),
-        if rendered { actual==render::group(item).replacement.unwrap_or(argv[index]) }
-        else { actual==argv[index] && !obs::edited(order::group_trace(item)) },
-    ensures vendor_group(replay_files(log,files),at,actual,depth,index)==Some(edited_words(order::group_trace(item))),
-    decreases depth,0int,0int,
-{
-    reveal(order::child_valid);
-    reveal(order::frame_valid);
-    reveal(order::frame_trace);
-    let header=order::group_entry(item);
-    let part=order::group_trace(item);
-    part.lemma_index_contains(0);
-    assert(edited_reply(log,root,files,header));
-    edits_single(header);
-    match item {
-        order::Group::Word(_,Some(word)) => {
-            part.lemma_index_contains(1);
-            assert(edited_reply(log,root,files,word));
-            edits_single(word);
-            edits_join(seq![header],seq![word]);
-            if !rendered { assert(!obs::replacement(word)); }
-            assert(actual==word->Word_2.replacement.unwrap_or(argv[index]));
-        },
-        order::Group::Paths(_,fields) => {
-            let fields_part=order::fields_trace(fields);
-            split_inside(log,seq![header],fields_part);
-            edits_join(seq![header],fields_part);
-            let selected=gnu_field(log,root,fields,at,argv,depth,true,index,true);
-            let (field,_)=selected->Some_0;
-            let operand=argv[index].skip(1);
-            let bounds=field.scan->Field_3->Ok_0->Some_0;
-            assert(bounds.filename(operand) =~= operand);
-            let child=at.push((index,0));
-            let interval=order::child_trace(field.child);
-            assert(order::child_valid(field.child,child,depth,true,true,operand,true));
-            let (read,subtree,stage)=match field.child {
-                order::Child::Loaded(read,subtree,stage) => (read,subtree,stage),
-                _ => { assert(false); arbitrary() },
-            };
-            assert(read matches Reply::Read(address,path,Some(_)) && address==child && path==operand);
-            let data=read->Read_2->Some_0;
-            let nested=order::frame_trace(*subtree);
-            let suffix=order::optional_reply(stage);
-            let ending=order::optional_reply(field.encoded)+seq![fields.tail->Scan_0];
-            assert(field.child==order::Child::Loaded(read,subtree,stage));
-            assert(interval == seq![read]+nested+suffix);
-            assert(interval =~= seq![read]+(nested+suffix));
-            assert(order::frame_valid(*subtree,child,data.prepared.len(),(depth-1) as nat,true,true,0,
-                ArgEnd::At(data.prepared.len() as int)));
-            assert(order::field_items_trace(fields.items) == order::field_trace(field)) by {
-                let empty = Seq::<order::Field>::empty();
-                order::field_items_trace_push(empty,field);
-                assert(order::field_items_trace(empty) =~= History::empty());
-                assert(empty.push(field) =~= fields.items);
-            }
-            assert(fields_part =~= seq![field.scan]+(interval+ending));
-            part.lemma_index_contains(2);
-            assert(part[2]==read);
-            assert(part.contains(read));
-            assert(edited_reply(log,root,files,read));
-            assert(child.drop_last() =~= at);
-            obs::lookup_observed(log,choose|i:int| 0<=i<log.len() && log[i]==read);
-            assert(obs::source(log,root,child)==Some(data.prepared));
-            split_inside(log,seq![field.scan],interval+ending);
-            split_inside(log,interval,ending);
-            split_inside(log,seq![read],nested+suffix);
-            split_inside(log,nested,suffix);
-            let region=obs::group_suffix(child,0);
-            assert forall|r:Reply| #[trigger] log.contains(r) && region(r.key()) implies nested.contains(r) by {
-                assert((order::only_group(at,index))(r.key()));
-                assert(part.contains(r));
-            }
-            render::append_field(order::empty_fields(),operand,field);
-            assert(render::file_edits(fields,operand)==render::FieldEdits::initial().apply(operand,field)) by {
-                reveal(render::file_edits);
-            }
-            let path=if let Some(Reply::Stage(reg))=stage { reg.image.path } else { operand };
-            obs::edited_join(seq![read],nested+suffix);
-            obs::edited_join(nested,suffix);
-            let captured=if let Some(Reply::Stage(reg))=stage {
-                let reply=Reply::Stage(reg);
-                part.lemma_index_contains(3+nested.len() as int);
-                assert(part[3+nested.len() as int]==reply);
-                assert(part.contains(reply));
-                if !rendered {
-                    obs::edited_join(interval,ending);
-                    obs::edited_join(seq![field.scan],interval+ending);
-                    obs::edited_join(seq![header],fields_part);
-                    assert(!obs::edited(nested));
-                }
-                let i=choose|i:int| 0<=i<log.len() && log[i]==reply;
-                obs::lookup_observed(log,i);
-                assert(obs::edited(nested));
-                assert(obs::edited(interval));
-                assert(field.encoded is Some);
-                part.lemma_index_contains(4+nested.len() as int);
-                assert(part[4+nested.len() as int]==field.encoded->Some_0);
-                assert(edited_reply(log,root,files,field.encoded->Some_0));
-                assert(operand.take(0) =~= Bytes::empty());
-                assert(operand.skip(operand.len() as int) =~= Bytes::empty());
-                reveal(crate::byte_edits::splice);
-                assert(actual =~= seq![b'@']+path);
-                assert(reg.image.path.len()>0);
-                lexer::encoded_tokens(reg.image.bytes,reg.image.words);
-                reveal(replay::changed_child);
-                assert(reg.image.words==render::frame(*subtree,data.prepared).words);
-                render::frame_tail(*subtree,data.prepared,data.prepared.len() as int);
-                reg.image.bytes
-            } else {
-                assert forall|r:Reply| #[trigger] log.contains(r) implies r.key()!=(child,Site::Stage) by {
-                    if r.key()==(child,Site::Stage) {
-                        assert((order::only_group(at,index))(r.key()));
-                        assert(part.contains(r));
-                        assert(nested.contains(r));
-                        order::frame_reply(*subtree,child,data.prepared.len(),(depth-1) as nat,true,true,0,
-                            ArgEnd::At(data.prepared.len() as int),r);
-                    }
-                }
-                obs::keys(log).index_of_first_ensures((child,Site::Stage));
-                if let Some(i)=obs::keys(log).index_of_first((child,Site::Stage)) { log.lemma_index_contains(i); }
-                assert(obs::lookup(log,(child,Site::Stage)) is None);
-                lexer::decoded_tokens(data.contents,data.decoded);
-                assert(actual =~= seq![b'@']+path);
-                data.contents
-            };
-            assert(path.len()>0 && include_word(actual) && actual.skip(1) =~= path);
-            assert(replay_files(log,files)(child,path)==Some(captured));
-            assert(subtree.cut is None);
-            assert(subtree.groups.skip(0) =~= subtree.groups);
-            assert(order::groups_trace(subtree.groups) =~= nested);
-            assert(order::groups_trace(subtree.groups.skip(0)) =~= nested);
-            let args=if stage is Some {
-                projected_frame(*subtree,child,(depth-1) as nat,data.prepared);
-                render::frame(*subtree,data.prepared).words
-            } else { data.prepared };
-            edited_frame(log,*subtree,root,files,child,data.prepared,(depth-1) as nat,0,args,stage is Some);
-            quiet(stage);
-            edits_single(read);
-            edits_join(nested,suffix);
-            edits_join(seq![read],nested+suffix);
-            assert(vendor_group(replay_files(log,files),at,actual,depth,index)==
-                vendor(replay_files(log,files),child,lexer::tokens(captured),(depth-1) as nat,0));
-        },
-        _ => {},
-    }
-}
-
-proof fn compare_rewritten<I:replay::Session<F,E>,F,E>(
-    frame:&F,depth:nat,initial:I,observed:I,tree:order::Frame,output:replay::ReplayResult<I::File,E>,files:Files,
-)
-    requires replay::returned(frame,depth,initial,observed,tree,output), I::address(frame).len()==0,
-        output matches Ok(core::ops::ControlFlow::Continue(_)), !I::file_relative(), I::replay_mode(frame),
-        initial.progress().history.len()==0, edited_profile(observed.progress().history,I::argv(frame),files),
-    ensures {
-        let log=observed.progress().history;
-        let actual=match output {
-            Ok(core::ops::ControlFlow::Continue(Some((args,_)))) => crate::quoting::word_bytes(args@),
-            _ => I::argv(frame),
-        };
-        vendor(replay_files(log,files),I::address(frame),actual,depth,0)==Some(edited_words(log))
-    },
-{
-    reveal(order::frame_valid);
-    reveal(order::frame_trace);
-    let log=observed.progress().history;
-    let argv=I::argv(frame);
-    let root=I::address(frame);
-    let rendered=output matches Ok(core::ops::ControlFlow::Continue(Some(_)));
-    assert(log.skip(0) =~= log);
-    assert(tree.cut is None);
-    assert(tree.groups.skip(0) =~= tree.groups);
-    assert(order::groups_trace(tree.groups) =~= log);
-    assert(order::groups_trace(tree.groups.skip(0)) =~= log);
-    let actual=if rendered {
-        projected_frame(tree,root,depth,argv);
-        render::frame(tree,argv).words
-    } else { argv };
-    edited_frame(log,tree,argv,files,root,argv,depth,0,actual,rendered);
+    assert(governing(log,effective,Some(depth)));
+    assert(expansion(effective,Address::empty(),Input::Frame(actual),depth) == Some(reported(log,true)));
 }
 
 pub(crate) closed spec fn rewritten_agrees(log:History,depth:nat,actual:Words,files:Files) -> bool {
-    vendor(replay_files(log,files),Seq::empty(),actual,depth,0) == Some(edited_words(log))
+    vendor(replay_files(log,files),Seq::empty(),actual,depth,0) == Some(reported(log,true))
 }
 
 pub(crate) proof fn native_rewrite<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,initial:I,observed:I,
-    tree:order::Frame,output:replay::ReplayResult<I::File,E>,files:Files)
+    output:replay::ReplayResult<I::File,E>,files:Files)
     requires
-        replay::returned(frame,depth,initial,observed,tree,output),
+        replay::returned(frame,depth,initial,observed,output),
         obs::encoded_stages(observed.progress().history,I::encoding()),
         output matches Ok(core::ops::ControlFlow::Continue(_)),
         I::address(frame).len() == 0,
@@ -1051,22 +481,275 @@ pub(crate) proof fn native_rewrite<I:replay::Session<F,E>,F,E>(frame:&F,depth:na
         rewritten_agrees(observed.progress().history,depth,actual,files)
     },
 {
-    let log = observed.progress().history;
-    let original = I::argv(frame);
-    assert forall|reply:Reply| #[trigger] log.contains(reply) implies edited_reply(log,original,files,reply) by {
-        let i = choose|i:int| 0 <= i < log.len() && log[i] == reply;
-        assert(obs::gnu_reply(log,original,reply));
-        if let Reply::Word(_,_,word)=reply {
-            if let Some(value)=word.replacement {
-                assert(obs::admitted_word(log,i,|word:Bytes| I::ordinary(word)));
-                assert(obs::gnu_reply(log,original,log[i-1]));
-                assert(log[i-1]->Group_2->Some_0.1 + value =~= value);
-                assert(!value.contains(0) && I::ordinary(value));
+    let log=observed.progress().history;
+    let actual=match output {
+        Ok(core::ops::ControlFlow::Continue(Some((args,_)))) => crate::quoting::word_bytes(args@),
+        _ => I::argv(frame),
+    };
+    assert(I::address(frame) =~= Address::empty());
+    assert(log.skip(0) =~= log);
+    assert(replay::gnu_rewrite::<F,I>());
+    conclude_rewrite(log,actual,depth,files);
+}
+
+/// The callback sees an original prefix. A successful replay interprets
+/// the accepted words at the native depth and must expand completely.
+pub(crate) enum Input {
+    Frame(Words),
+    Operand(int, Bytes),
+}
+
+spec fn expansion(files:Files, at:Address, input:Input, depth:nat) -> Option<Words> {
+    match input {
+        Input::Frame(argv) => vendor(files,at,argv,depth,0),
+        Input::Operand(index,word) => vendor_group(files,at,word,depth,index),
+    }
+}
+
+
+spec fn governing(log:History, files:Files, installed:Option<nat>) -> bool {
+    forall|i:int| 0 <= i < log.len() ==> effective_read(log,files,installed is Some,#[trigger] log[i])
+}
+
+spec fn agrees(expected:Option<Words>, actual:Words, installed:bool, complete:bool) -> bool {
+    if installed { expected==Some(actual) }
+    else { expected matches Some(words) ==> visit_agrees(actual,words,complete) }
+}
+
+#[verifier::opaque]
+pub(crate) closed spec fn comparison(log:History, at:Address, input:Input, installed:Option<nat>, complete:bool) -> bool {
+    forall|files:Files,depth:nat| governing(log,files,installed) && (installed is Some ==> depth==installed->Some_0) ==>
+        agrees(#[trigger] expansion(files,at,input,depth),reported(log,installed is Some),installed is Some,complete)
+}
+
+proof fn restrict(log:History,start:int,end:int,files:Files,installed:Option<nat>)
+    requires governing(log,files,installed), 0<=start<=end<=log.len(),
+        installed is Some ==> forall|i:int,j:int| start<=i<end && 0<=j<log.len()
+            && (j<start || j>=end) && (#[trigger] log[i]) is Read ==>
+            #[trigger] log[j].key() != (log[i]->Read_0,Site::Stage),
+    ensures governing(log.subrange(start,end),files,installed),
+{
+
+    let part=log.subrange(start,end);
+    assert forall|i:int| 0<=i<part.len() implies effective_read(part,files,installed is Some,#[trigger] part[i]) by {
+        assert(part[i]==log[start+i]);
+        if installed is Some && part[i] is Read {
+            slice_lookup(log,start,end,(part[i]->Read_0,Site::Stage));
+        }
+    }
+}
+
+pub(crate) proof fn empty_frame(at:Address,installed:Option<nat>)
+    ensures comparison(History::empty(),at,Input::Frame(Words::empty()),installed,true),
+{
+    reveal(comparison);
+    assert(reported(History::empty(),installed is Some)=~=Words::empty());
+}
+
+pub(crate) proof fn quiet(log:History, at:Address, index:int, spelling:Bytes)
+    requires log.len()==0 || log.len()==1 && !(log[0] is Word),
+    ensures comparison(log,at,Input::Operand(index,spelling),None,false),
+{
+    reveal(comparison);
+    if log.len()==1 {
+        assert(log=~=seq![log[0]]);
+        observed_single(log[0],None);
+    } else {
+        assert(log=~=History::empty());
+    }
+    assert(reported(log,false)=~=Words::empty());
+}
+
+pub(crate) proof fn ordinary(group:Reply,reply:Reply,at:Address,index:int,word:Bytes,installed:Option<nat>,complete:bool)
+    requires group is Group, reply is Word, reply->Word_2.word.len()==1,
+        word == callback_word(reply->Word_2,installed is Some),
+        !include_word(word),
+    ensures comparison(seq![group,reply],at,Input::Operand(index,word),installed,complete),
+{
+    reveal(comparison);
+    observed_single(group,installed);
+    observed_single(reply,installed);
+    observed_join(seq![group],seq![reply],installed);
+    assert(seq![group,reply]=~=seq![group]+seq![reply]);
+    assert(reported(seq![group,reply],installed is Some)=~=seq![word]);
+}
+
+pub(crate) proof fn carry(body:History, reply:Reply, first:bool, at:Address, index:int,
+    word:Bytes, installed:Option<nat>, completed_before:bool, complete:bool)
+    requires comparison(body,at,Input::Operand(index,word),installed,completed_before),
+        complete ==> completed_before,
+        !(reply is Word), !(reply is Read), installed is Some ==> reply.key().1 != Site::Stage,
+    ensures comparison(if first { seq![reply]+body } else { body+seq![reply] },
+        at,Input::Operand(index,word),installed,complete),
+{
+    reveal(comparison);
+    let log=if first { seq![reply]+body } else { body+seq![reply] };
+    let begin=if first { 1int } else { 0int };
+    let end=begin+body.len();
+    observed_single(reply,installed);
+    observed_join(if first { seq![reply] } else { body },if first { body } else { seq![reply] },installed);
+    let input=Input::Operand(index,word);
+    assert(log.subrange(begin,end)=~=body);
+    assert forall|files:Files,d:nat| governing(log,files,installed) && (installed is Some ==> d==installed->Some_0)
+        implies agrees(#[trigger] expansion(files,at,input,d),reported(log,installed is Some),installed is Some,complete) by {
+        assert forall|i:int,j:int| installed is Some && begin<=i<end && 0<=j<log.len() && (j<begin || j>=end) && (#[trigger] log[i]) is Read implies
+            #[trigger] log[j].key() != (log[i]->Read_0,Site::Stage) by { assert(log[j]==reply); }
+        restrict(log,begin,end,files,installed);
+        assert(agrees(expansion(files,at,input,d),reported(body,installed is Some),installed is Some,completed_before));
+    }
+}
+
+pub(crate) proof fn extend(left:History,part:History,at:Address,argv:Words,index:int,installed:Option<nat>,complete:bool)
+    requires 0<=index<argv.len(), installed is Some ==> complete,
+        comparison(left,at,Input::Frame(argv.take(index)),installed,true),
+        comparison(part,at,Input::Operand(index,argv[index]),installed,complete),
+        installed is Some ==> obs::fresh(left,obs::group_suffix(at,index))
+            && (forall|j:int| 0<=j<part.len() ==> (obs::group_suffix(at,index))(#[trigger] part[j].key())),
+    ensures comparison(left+part,at,Input::Frame(if complete { argv.take(index+1) } else { argv }),installed,complete),
+{
+    reveal(comparison);
+    let log=left+part;
+    let cut=left.len() as int;
+    let region=obs::group_suffix(at,index);
+    let words=if complete { argv.take(index+1) } else { argv };
+    let input=Input::Frame(words);
+    let prefix_input=Input::Frame(argv.take(index));
+    let argument=Input::Operand(index,argv[index]);
+    assert(words[index]==argv[index] && words.take(index)=~=argv.take(index));
+    assert(log.subrange(0,cut)=~=left && log.subrange(cut,log.len() as int)=~=part);
+    observed_join(left,part,installed);
+    if installed is Some {
+        assert forall|i:int,j:int| 0<=i<log.len() && 0<=j<log.len() && (i<cut)!=(j<cut)
+            && (#[trigger] log[i]) is Read implies #[trigger] log[j].key()!=(log[i]->Read_0,Site::Stage) by {
+            assert(region((log[i]->Read_0,Site::Read)) == region((log[i]->Read_0,Site::Stage)));
+
+            assert forall|k:int| 0<=k<log.len() implies region(#[trigger] log[k].key()) == (k>=cut) by {
+                if k<cut { assert(log[k]==left[k]); } else { assert(log[k]==part[k-cut]); }
+            }
+            assert(log[i].key()==(log[i]->Read_0,Site::Read));
+            assert(region(log[i].key()) != region(log[j].key()));
+        }
+    }
+    assert forall|files:Files,d:nat| governing(log,files,installed) && (installed is Some ==> d==installed->Some_0)
+        implies agrees(#[trigger] expansion(files,at,input,d),reported(log,installed is Some),installed is Some,complete) by {
+        restrict(log,0,cut,files,installed);
+        restrict(log,cut,log.len() as int,files,installed);
+        vendor_split(files,at,words,d,0,index);
+        reveal(vendor);
+        let head=expansion(files,at,prefix_input,d);
+        let item=expansion(files,at,argument,d);
+        let tail=vendor(files,at,words,d,index+1);
+        assert(agrees(head,reported(left,installed is Some),installed is Some,true));
+        assert(agrees(item,reported(part,installed is Some),installed is Some,complete));
+        if complete { assert(tail == Some(Words::empty())); }
+        let expected=expansion(files,at,input,d);
+        if let Some(all)=expected {
+            let a=head->Some_0;
+            let b=item->Some_0;
+            let c=tail->Some_0;
+            assert(all == a+(b+c));
+            if installed is None {
+                combined(reported(part,false),b,Words::empty(),c);
+                combined(a,a,reported(part,false),b+c);
             }
         }
     }
-    assert(I::address(frame) =~= Address::empty());
-    compare_rewritten(frame,depth,initial,observed,tree,output,files);
+}
+
+pub(crate) proof fn descend(read:Reply,body:History,stage:Option<Reply>,at:Address,index:int,
+    installed:Option<nat>,finished:bool,complete:bool)
+    requires
+        complete ==> finished,
+        read matches Reply::Read(child,path,Some(data))
+            && child==at.push((index,0)) && path.len()>0
+            && data.prepared==data.decoded && lexer::decoded(data.contents,data.decoded),
+        installed is Some ==> installed->Some_0 > 0 && complete && obs::fresh(body,
+            |key:obs::Key| key.0==at.push((index,0)) && (key.1==Site::Read || key.1==Site::Stage)),
+        match stage {
+            Some(Reply::Stage(reg)) => reg.address==at.push((index,0))
+                && (installed is Some ==> reg.image.path.len()>0 && gnu_represents(reg.image.bytes,reg.image.words)),
+            Some(Reply::FailedStage(place)) => place==at.push((index,0)) && installed is None,
+            Some(_) => false,
+            None => true,
+        },
+        comparison(body,at.push((index,0)),Input::Frame(descended_words(read,stage,installed)),
+            if let Some(d)=installed { Some((d-1) as nat) } else { None }, finished),
+    ensures comparison(seq![read]+body+order::optional_reply(stage),at,
+        Input::Operand(index,seq![b'@']+descended_path(read,stage,installed)),installed,complete),
+{
+    reveal(comparison);
+    let child = at.push((index,0));
+    let stage_key = (child,Site::Stage);
+    let suffix = order::optional_reply(stage);
+    let log = seq![read]+body+suffix;
+    let end = (1+body.len()) as int;
+    let words = descended_words(read,stage,installed);
+    let path = descended_path(read,stage,installed);
+    let input = Input::Operand(index,seq![b'@']+path);
+    let body_input = Input::Frame(words);
+    let child_mode=if let Some(d)=installed { Some((d-1) as nat) } else { None };
+    assert(path.len()>0 && (seq![b'@']+path).skip(1)=~=path && include_word(seq![b'@']+path));
+    observed_single(read,installed);
+    if let Some(reply) = stage { observed_single(reply,installed); }
+    observed_join(seq![read],body,installed);
+    observed_join(seq![read]+body,suffix,installed);
+    assert(reported(log,installed is Some)=~=reported(body,installed is Some));
+    assert(log[0]==read);
+    assert((child_mode is Some)==(installed is Some));
+    assert(log.subrange(1,end)=~=body && log.subrange(end,log.len() as int)=~=suffix);
+    if installed is Some {
+        assert forall|j:int| 0<=j<end implies #[trigger] log[j].key()!=stage_key by {
+            if j==0 { assert(log[j]==read); }
+            else { assert(log[j]==body[j-1]); }
+        }
+        slice_lookup(log,end,log.len() as int,stage_key);
+        if let Some(reply)=stage {
+            assert(obs::keys(suffix)=~=seq![stage_key]);
+            obs::lookup_observed(suffix,0);
+        } else {
+            assert(obs::keys(suffix)=~=Seq::<obs::Key>::empty());
+            obs::keys(suffix).index_of_first_ensures(stage_key);
+        }
+        assert(obs::lookup(log,stage_key)==stage);
+        assert forall|i:int,j:int| 1<=i<end && 0<=j<log.len() && (j<1 || j>=end) && (#[trigger] log[i]) is Read implies
+            #[trigger] log[j].key()!=(log[i]->Read_0,Site::Stage) by {
+            assert(log[i]==body[i-1]);
+            assert(body[i-1].key()!=(child,Site::Read));
+            assert(log[i].key()==(log[i]->Read_0,Site::Read));
+            if j==0 { assert(log[j]==read); }
+            else { assert(log[j]==suffix[j-end] && log[j].key()==stage_key); }
+        }
+    }
+    let data=read->Read_2->Some_0;
+    let bytes=match (installed,stage) { (Some(_),Some(Reply::Stage(reg))) => reg.image.bytes, _ => data.contents };
+    if let (Some(_),Some(Reply::Stage(reg))) = (installed,stage) {
+        lexer::encoded_tokens(bytes,reg.image.words);
+    } else {
+        lexer::decoded_tokens(bytes,data.decoded);
+    }
+    assert(words==lexer::tokens(bytes));
+    assert forall|files:Files,d:nat| governing(log,files,installed) && (installed is Some ==> d==installed->Some_0)
+        implies agrees(#[trigger] expansion(files,at,input,d),reported(log,installed is Some),installed is Some,complete) by {
+        restrict(log,1,end,files,installed);
+        assert(files(child,path)==Some(bytes));
+        let expected=expansion(files,at,input,d);
+        if d>0 {
+            assert(expected==expansion(files,child,body_input,(d-1) as nat));
+            assert(comparison(body,child,body_input,child_mode,finished));
+            assert(governing(body,files,child_mode) && (child_mode is Some ==> (d-1) as nat==child_mode->Some_0));
+            assert(agrees(expansion(files,child,body_input,(d-1) as nat),reported(body,child_mode is Some),child_mode is Some,finished));
+        } else {
+            assert(expected is None);
+        }
+    }
+}
+
+pub(crate) open spec fn descended_path(read:Reply,stage:Option<Reply>,installed:Option<nat>) -> Bytes {
+    match (installed,stage) { (Some(_),Some(Reply::Stage(reg))) => reg.image.path, _ => read->Read_1 }
+}
+
+pub(crate) open spec fn descended_words(read:Reply,stage:Option<Reply>,installed:Option<nat>) -> Words {
+    match (installed,stage) { (Some(_),Some(Reply::Stage(reg))) => reg.image.words, _ => read->Read_2->Some_0.prepared }
 }
 
 }

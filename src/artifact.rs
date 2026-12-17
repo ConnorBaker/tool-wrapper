@@ -5,12 +5,14 @@ mod elf;
 mod metadata;
 mod metadata_cache;
 mod object_elf;
+mod object_header;
 mod object_layout;
+mod object_row;
 mod owned_read;
 mod range;
 mod rewrite;
 mod sections;
-mod storage;
+pub(crate) mod storage;
 mod table_driver;
 
 #[cfg(kani)]
@@ -30,12 +32,6 @@ pub type Artifact<'a> = storage::Storage<&'a mut [u8], &'a File>;
 
 /// A borrowed file and the length observed on its descriptor.
 pub type FileArtifact<'a> = storage::FileStorage<&'a File>;
-
-impl FileArtifact<'_> {
-    pub(crate) fn handle(&self) -> &File {
-        self.file
-    }
-}
 
 impl<'a> Artifact<'a> {
     /// Borrow an ordinary, byte-addressable regular file whose reported length
@@ -61,10 +57,9 @@ impl<'a> Artifact<'a> {
         size: u64,
         editor: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
     ) -> io::Result<io::Result<()>> {
-        admission::edit_checked(&mut FileInspection, file, size, |file, size| {
-            editor(&mut Artifact::File(FileArtifact { file, size }))
-        })
-        .map_err(admission_error)
+        let mut io = FileInspection;
+        let observed = admission::admit(&mut io, file, Some(size));
+        admission::complete_edit(&mut io, file, observed, editor, ()).map_err(admission_error)
     }
 
     fn check_edit_mode(&mut self) -> io::Result<()> {
@@ -87,7 +82,10 @@ impl<'a> Artifact<'a> {
 
     // Only the positioned-I/O receiver is borrowed mutably. The native
     // receiver is a copy of the file reference and performs no seek.
-    fn with_reader<R>(&self, read: impl FnOnce(storage::Storage<&[u8], &mut &File>) -> R) -> R {
+    pub(crate) fn with_reader<R>(
+        &self,
+        read: impl FnOnce(storage::Storage<&[u8], &mut &File>) -> R,
+    ) -> R {
         match self {
             Self::Bytes(bytes) => read(storage::Storage::Bytes(bytes)),
             Self::File(open) => read(storage::Storage::File(storage::FileStorage {
@@ -165,8 +163,15 @@ impl storage::Positioned for &File {
     }
 }
 
-impl storage::PositionedRead for &File {
+impl storage::ReadAt for &File {
     type Error = io::Error;
+
+    fn read_into(&mut self, offset: u64, into: &mut [u8]) -> io::Result<()> {
+        self.read_exact_at(into, offset)
+    }
+}
+
+impl storage::PositionedRead for &File {
     type Allocator = ();
 
     fn outside() -> io::Error {
@@ -179,10 +184,6 @@ impl storage::PositionedRead for &File {
 
     fn read_owned(&mut self, offset: u64, count: u64) -> io::Result<Vec<u8>> {
         read_file(self, offset, count)
-    }
-
-    fn read_into(&mut self, offset: u64, into: &mut [u8]) -> io::Result<()> {
-        self.read_exact_at(into, offset)
     }
 }
 
@@ -206,9 +207,15 @@ impl admission::Inspection<File, io::Error> for FileInspection {
 }
 
 #[cfg(feature = "wrapper")]
-impl<C: FnOnce(&File, u64) -> R, R> admission::Editing<File, io::Error, C, R> for FileInspection {
-    fn invoke(&mut self, file: &File, size: u64, editor: C) -> R {
-        editor(file, size)
+impl<C: FnOnce(&mut Artifact<'_>) -> R, R> admission::Editing<File, C, R> for FileInspection {
+    type Witness = ();
+
+    fn invoke(&mut self, file: &File, size: u64, editor: C, _: ()) -> R {
+        editor(&mut Artifact::File(FileArtifact { file, size }))
+    }
+
+    fn discard(&mut self, _: &File, editor: C) {
+        drop(editor);
     }
 }
 
@@ -241,14 +248,14 @@ fn positioned(file: &File) -> io::Result<&File> {
     Ok(file)
 }
 
-fn read_file(file: &File, offset: u64, count: u64) -> io::Result<Vec<u8>> {
+fn read_file(mut file: &File, offset: u64, count: u64) -> io::Result<Vec<u8>> {
     owned_read::read_owned!(
         count,
         io::Error::other("byte range exceeds the address space"),
         |len| reserve_bytes(len),
         |bytes| {
             bytes.resize(len, 0);
-            file.read_exact_at(&mut bytes, offset)
+            storage::ReadAt::read_into(&mut file, offset, &mut bytes)
         }
     )
 }
@@ -299,7 +306,7 @@ pub fn is_elf(output: &Artifact<'_>) -> io::Result<bool> {
 /// section-name string table. Validation covers table coordinates, section
 /// names and storage ranges. An overlap involving a selected section or a
 /// matching compressed file-backed section fails before the first callback.
-/// After admission, the planner checks header ranges, then visits the rows in
+/// Admission checks the header ranges. The planner visits the rows in
 /// section-table order. The first row failure takes precedence over an overlap.
 /// A payload read or write failure returns the original error. The length and
 /// earlier disjoint edits survive. A failed buffered write can apply a prefix
@@ -367,10 +374,6 @@ fn malformed_elf() -> io::Error {
 
 impl<F> elf::Source for SectionEditor<'_, '_, F> {
     type Error = io::Error;
-    fn size(&self) -> u64 {
-        self.output.size()
-    }
-
     fn error(&self, fault: elf::Fault) -> io::Error {
         match fault {
             elf::Fault::Malformed => malformed_elf(),
@@ -459,7 +462,7 @@ mod tests {
         let file = tempfile::tempfile()?;
         file.write_all_at(b"x", 0)?;
         let mut bytes = [0; 2];
-        let error = storage::PositionedRead::read_into(&mut &file, 0, &mut bytes).unwrap_err();
+        let error = storage::ReadAt::read_into(&mut &file, 0, &mut bytes).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(bytes[0], b'x');
         Ok(())

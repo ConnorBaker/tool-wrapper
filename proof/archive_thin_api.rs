@@ -1,8 +1,8 @@
 //! Connect the caller's positioned reader to the archive reader contract.
-use crate::archive_read::{Archive, MAGIC_SIZE, table_length};
+use crate::archive_read::{Archive, MAGIC_SIZE};
 use crate::header::THIN_MAGIC;
+use crate::index::Members as _;
 use crate::index::{Indexed, Reader as _, Request, Table};
-use crate::thin::Members as _;
 use crate::{header, index, layout, slice::MemoryViews, thin};
 use std::collections::HashSet;
 use vstd::prelude::*;
@@ -17,20 +17,20 @@ enum Error<E,F,K> { Read(E), Reserve(F), KeyReserve(K), Malformed }
 // physical member offset. `Members` specifies each such observation.
 type Candidates = spec_fn(u64) -> Option<Seq<u8>>;
 
-trait ObjectReader {
-    type Parsed<'a>: thin::Members;
+trait ObjectReader: Allocation + Sized {
+    type Parsed<'a>: index::Members<'a>;
 
     spec fn read_archive(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>)
         -> Option<Candidates>;
 
-    fn parse<'a>(size:u64, headers:&'a [Indexed], table:&'a Table, image:Ghost<Seq<u8>>)
-        -> (r:Option<Self::Parsed<'a>>)
+    fn parse<'a>(size:u64, headers:&'a index::Headers, table:&'a Table, image:Ghost<Seq<u8>>,
+        range:Ghost<Option<index::TableRange>>) -> (r:Option<Self::Parsed<'a>>)
         requires image@.len() == size, 8 <= size, image@.take(8) == THIN_MAGIC@,
-            index::ordered(headers@), index::headers_located(image@,headers@),
-            index::located(image@,table.start as int,table.bytes@),
+            thin::scanned(image@,8,size,headers@,range@), index::from_range(image@,range@,table),
         ensures match (r,Self::read_archive(image@,size,headers@,table.start,table.bytes@)) {
             (None,None) => true,
-            (Some(archive),Some(candidates)) => archive.candidates() == candidates,
+            (Some(archive),Some(candidates)) => archive.candidates() == candidates
+                && index::inline_loans::<Self,Self::Parsed<'a>>(headers,&archive),
             _ => false,
         };
 }
@@ -75,9 +75,6 @@ trait Allocation: index::NameStorage {
         -> (r:Result<(),Self::Failure>)
         ensures final(data)@ == old(data)@, old(data)@.len() + additional <= self.vector_limit::<T>() ==> r is Ok,
             r is Ok ==> self.vector_room(final(data)) >= additional;
-    fn resize(&self, data:&mut Vec<u8>, count:usize, byte:u8)
-        requires old(data).len() == 0, count <= self.vector_room(old(data)),
-        ensures final(data)@ == Seq::new(count as nat, |_| byte);
 
     // A Vec's mutable slice keeps the allocation across one reader call.
     fn request(at:u64, data:&mut Vec<u8>) -> (r:(u64,&mut [u8]))
@@ -125,7 +122,7 @@ spec fn step<R:FnMut(u64,&mut [u8])->Result<(),E>,E,A:Allocation>(
         index::Read::Table(at,len,r) => call::<R,E,A>(before,after,image,at,len as nat,index::report(r),r.ok()),
         index::Read::Unissued(site,error) => before == after && match (site,error) {
             (Request::Key,Error::KeyReserve(_)) | (Request::Header | Request::Table,Error::Reserve(_)) => true,
-            (Request::Bounds(at,len),Error::Malformed) => len > usize::MAX || at as int + len > image.len(),
+            (Request::Length(_,len),Error::Malformed) => len > usize::MAX,
             _ => false,
         },
     }
@@ -250,7 +247,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
     }
 
     fn read_table(&mut self, start:u64, size:u64) -> (r:Result<Vec<u8>,Error<E,A::Failure,A::KeyFailure>>)
-        requires old(self).ready(), 8 <= start,
+        requires old(self).ready(), 8 <= start, start as int + size <= old(self).image().len(),
         ensures index::retained(old(self),final(self)),
             match r {
                 Ok(bytes) if size > 0 => final(self).history() == old(self).history().push(index::Read::Table(start,size,Ok(bytes))),
@@ -258,16 +255,18 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
                 Err(Error::Reserve(e)) => final(self).history() == old(self).history().push(index::Read::Unissued(Request::Table,Error::Reserve(e))),
                 Err(Error::KeyReserve(_)) => false,
                 Err(Error::Malformed) => final(self).history() == old(self).history() &&
-                    (size > usize::MAX || start as int + size > old(self).image().len()),
+                    size > usize::MAX,
                 Ok(_) => final(self).history() == old(self).history(),
             },
             r matches Ok(bytes) ==> bytes.len() == size && index::located(old(self).image(), start as int, bytes@),
-            old(self).resources_available() && size <= usize::MAX && start as int + size <= old(self).image().len() ==> r is Ok,
+            old(self).resources_available() && size <= usize::MAX ==> r is Ok,
     {
-        let Some(len) = table_length(self.archive.size,start,size) else { return Err(Error::Malformed); };
+        let Ok(len) = usize::try_from(size) else { return Err(Error::Malformed); };
         let mut bytes = Vec::new();
         self.vector(&mut bytes,len,true).map_err(reserve_error)?;
-        self.alloc.resize(&mut bytes,len,0);
+        assert(len <= self.alloc.vector_room(&bytes));
+        bytes.resize(len,0);
+        assert(bytes@ =~= Seq::new(len as nat, |_| 0u8));
         if len > 0 {
             self.table_bytes(start,&mut bytes).map_err(read_error)?;
         } else {
@@ -277,7 +276,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> Thin<R,A,E> {
     }
 }
 
-impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation + ObjectReader,E> Thin<R,A,E> {
+impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:ObjectReader,E> Thin<R,A,E> {
     fn visit<V:FnMut(index::Name<'_>)>(&mut self, visit:&mut V) -> (r:Result<(),Error<E,A::Failure,A::KeyFailure>>)
         requires old(self).archive.size >= 8,
             old(self).archive.thin ==> old(self).ready() && old(self).image().take(8) == THIN_MAGIC@,
@@ -324,7 +323,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> index::TableIo for Thi
             let before = *self;
             if let Err(e) = &result {
                 if self.observed@ == old(self).observed@ {
-                    let event = index::Read::Unissued(Request::Bounds(start,len),*e);
+                    let event = index::Read::Unissued(Request::Length(start,len),*e);
                     self.observed = Ghost(self.observed@.push(event));
                     self.extend(&before,event);
                 }
@@ -337,7 +336,7 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation,E> index::TableIo for Thi
     }
 }
 
-impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation + ObjectReader,E> thin::Source for Thin<R,A,E> {
+impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:ObjectReader,E> thin::Source for Thin<R,A,E> {
     type Object<'a> = A::Parsed<'a>;
     closed spec fn thin_magic() -> Seq<u8> { THIN_MAGIC@ }
     closed spec fn malformed_error() -> Self::Error { Error::Malformed }
@@ -354,8 +353,9 @@ impl<R:FnMut(u64,&mut [u8])->Result<(),E>,A:Allocation + ObjectReader,E> thin::S
         A::read_archive(image,size,headers,start,table) is Some
     }
 
-    fn parse<'a>(&self,size:u64,headers:&'a [Indexed],table:&'a Table) -> (r:Option<Self::Object<'a>>) {
-        A::parse(size,headers,table,self.snapshot)
+    fn parse<'a>(&self,size:u64,headers:&'a index::Headers,table:&'a Table,range:Ghost<Option<index::TableRange>>)
+        -> (r:Option<Self::Object<'a>>) {
+        A::parse(size,headers,table,self.snapshot,range)
     }
 
     fn new_seen(&self) -> (r:HashSet<Key>) { self.alloc.new_keys() }

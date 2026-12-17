@@ -211,21 +211,10 @@ pub(super) fn choose<T: Terminal>(io: &mut T) -> Group {
     selected
 }
 
-proof_trait! {
-    trait GroupRequest: Sized {
-        spec {
-            spec fn requested(&self, pgid: i32) -> Self;
-        }
-
-        fn request_group(&mut self, pgid: i32) -> (r: ()) {
-            ensures *final(self) == old(self).requested(pgid),
-        }
-    }
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(ensures
-    *final(command) == old(command).requested(group.configured()),
+    crate::std_command::group_requested(old(command),final(command),group.configured()),
 ))]
-pub(super) fn configure<T: GroupRequest>(command: &mut T, group: Group) {
-    command.request_group(group.argument());
+pub(super) fn configure(command: &mut std::process::Command, group: Group) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(group.argument());
 }

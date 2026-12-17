@@ -32,13 +32,18 @@ verus! {
         #[verifier::type_invariant]
         spec fn valid(self) -> bool { self.file.slot()<=i32::MAX }
 
-        spec fn slot(&self)->u32 { self.file.slot() }
-        spec fn description(&self)->int { self.file.description() }
-
         fn raw(&self) -> (slot:i32) ensures slot>=0, slot==self.slot() {
             proof { use_type_invariant(self); }
             self.file.raw_slot() as i32
         }
+    }
+    impl OpenFile for Owner {
+        closed spec fn slot(&self)->u32 { self.file.slot() }
+        closed spec fn description(&self)->int { self.file.description() }
+        closed spec fn bytes(&self)->Seq<u8> { self.file.bytes() }
+        closed spec fn offset(&self)->int { self.file.offset() }
+        closed spec fn close_on_exec(&self)->bool { self.file.close_on_exec() }
+        fn raw_slot(&self)->u32 { self.file.raw_slot() }
     }
     spec fn fresh(table:DescriptorTable, f:Owner)->bool {
         &&& !table.contains_key(f.slot())
@@ -276,7 +281,7 @@ verus! {
         }
     }
 
-    const ENOENT:i32=2;
+    use crate::acquire::ENOENT;
 
     struct ScratchLease<'a,K> {
         kernel:K,

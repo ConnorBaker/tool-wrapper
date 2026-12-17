@@ -140,7 +140,7 @@ impl<E> Diagnostic<E> {
         match self.reason() {
             Reason::Read(read) => read.kind(),
             Reason::Io(error) => error.kind(),
-            Reason::Message(_) if self.is_structural_limit() => Category::Other,
+            Reason::Limit(_) => Category::Other,
             _ => Category::InvalidData,
         }
     }
@@ -197,7 +197,7 @@ impl<E> Diagnostic<E> {
 
     spec fn rendered_reason<U:quote::Unicode,W:Formatter<E,U>>(&self) -> Bytes {
         match self.reported_reason() {
-            Reason::Message(text) => text.spec_bytes(),
+            Reason::Message(text) | Reason::Limit(text) => text.spec_bytes(),
             Reason::Index(i) => INDEX_PREFIX.spec_bytes() + W::decimal(i),
             Reason::Read(read) => read.reason(),
             Reason::Io(_) => Seq::empty(),
@@ -226,7 +226,7 @@ impl<E> Diagnostic<E> {
             header(f, codec, PATH_PREFIX.as_bytes(), path, PATH_SUFFIX.as_bytes())?;
         }
         match self.reason() {
-            Reason::Message(text) => f.bytes(text.as_bytes()),
+            Reason::Message(text) | Reason::Limit(text) => f.bytes(text.as_bytes()),
             Reason::Index(i) => { f.bytes(INDEX_PREFIX.as_bytes())?; f.index(i) },
             Reason::Read(read) => read.fmt::<U,W>(f,call),
             Reason::Io(error) => f.error(error, call),

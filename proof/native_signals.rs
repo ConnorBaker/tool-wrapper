@@ -4,7 +4,7 @@ use crate::native_delivery::Mask;
 use crate::native_fcntl::Target;
 use crate::native_wait::Error;
 pub(super) use crate::raw_sigaction::Action;
-use crate::raw_sigaction::Restorer;
+use crate::raw_sigaction::{Restorer, default_action};
 use crate::raw_signals::{effective, saved as saved_member_set};
 use crate::signals::{self, KernelAction, MaskChange, Phase, SignalIo};
 use crate::wake::{Observation, Schedule, Scheduled, Timeline};
@@ -33,7 +33,6 @@ pub(crate) const SIG_BLOCK: i32 = 0;
 pub(crate) const SIG_UNBLOCK: i32 = 1;
 pub(crate) const SIG_SETMASK: i32 = 2;
 pub(crate) const SIGCHLD: i32 = 17;
-pub(crate) const SIG_DFL: usize = 0;
 
 #[derive(Clone, Copy)]
 pub(super) enum Request { Mask(i32, Mask, bool), Child(i32, Action, bool) }
@@ -72,10 +71,6 @@ impl Call {
 
 pub(super) open spec fn report(call: Call) -> Result<(), Error> {
     match call.result { Ok(_) => Ok(()), Err(errno) => Err(Error::Os(errno)) }
-}
-
-pub(super) open spec fn child_default() -> Action {
-    Action { sa_sigaction:SIG_DFL, sa_flags:0, sa_restorer:Restorer::Absent, sa_mask:Mask { word:0 } }
 }
 
 pub(super) open spec fn applied(musl:bool, action:Action) -> KernelAction {
@@ -251,12 +246,6 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> Linux for Bound<K,MUSL> {
 // Used only for initialized out storage. None encodes a null out pointer.
 fn zeroed() -> (r:Mask) ensures r.word == 0, no_unwind { Mask { word: 0 } }
 
-fn zero_action() -> (r: Action)
-    ensures r == child_default(),
-{
-    Action { sa_sigaction: SIG_DFL, sa_mask: zeroed(), sa_flags: 0, sa_restorer: Restorer::Absent }
-}
-
 fn saved<T>(slot: Option<T>) -> (r: T)
     requires slot is Some,
     ensures Some(r) == slot,
@@ -285,7 +274,7 @@ spec fn replay(start: Stage, calls: Seq<Call>) -> Stage
         match (prior, step.request) {
             (Phase::Setup(watched), Request::Mask(SIG_BLOCK, input, true)) if watched == input =>
                 match returned_mask(step) { Ok(mask) => Phase::Blocked(mask), Err(e) => Phase::BlockFailed(e) },
-            (Phase::Blocked(mask), Request::Child(SIGCHLD, action, true)) if action == child_default() =>
+            (Phase::Blocked(mask), Request::Child(SIGCHLD, action, true)) if action == raw_sigaction::default_input() =>
                 match returned_action(step) { Ok(child) => Phase::Ready(mask, child), Err(e) => Phase::SetupFailed(mask, e) },
             (Phase::Ready(mask, child), Request::Child(SIGCHLD, input, false)) if child == input =>
                 Phase::ChildRestoreAttempted(mask, child, report(step)),
@@ -311,9 +300,19 @@ pub(super) struct LinuxSignalIo<K: Linux> { kernel: K, watched: Ghost<Mask> }
 impl<K:raw_sigaction::Kernel,const MUSL:bool> LinuxSignalIo<Bound<K,MUSL>> {
     pub(super) closed spec fn signal_actor(&self) -> Option<K> { self.kernel.native }
 
+    pub(super) closed spec fn with_actor(self, native:Option<K>) -> Self {
+        LinuxSignalIo { kernel: Bound { native, ..self.kernel }, ..self }
+    }
+
+    pub(super) proof fn actor_round_trip(before:&Self, lent:&Self, after:&Self, native:K)
+        requires before.signal_actor() == Some(native),
+            *lent == before.with_actor(None), *after == lent.with_actor(Some(native)),
+        ensures *before == *after,
+    {}
+
     pub(super) fn lend(&mut self) -> (native:K)
         requires !(old(self).phase() is Supervising),
-        ensures final(self).phase() is Supervising,
+        ensures final(self).phase() is Supervising, *final(self) == old(self).with_actor(None),
             signals::extended(old(self),final(self),0),
             signals::phase_at(final(self),final(self).observations().len() as int) == old(self).phase(),
             signals::child_observation(&native) == old(self).child_observation(),
@@ -328,7 +327,7 @@ impl<K:raw_sigaction::Kernel,const MUSL:bool> LinuxSignalIo<Bound<K,MUSL>> {
 
     pub(super) fn resume(&mut self,native:K)
         requires old(self).phase() is Supervising,
-        ensures signals::extended(old(self),final(self),0),
+        ensures *final(self) == old(self).with_actor(Some(native)), signals::extended(old(self),final(self),0),
             final(self).phase() == signals::phase_at(old(self),old(self).observations().len() as int),
             final(self).child_observation() == signals::child_observation(&native),
             final(self).signal_actor() == Some(native),
@@ -366,7 +365,7 @@ impl<K: Linux> SignalIo for LinuxSignalIo<K> {
         raw_sigaction::observed_action(crate::native_task::linked(K::musl()),prior,Restorer::Absent)
     }
     open spec fn installed_child(action:Action) -> KernelAction { applied(K::musl(),action) }
-    open spec fn default_disposition() -> KernelAction { applied(K::musl(),child_default()) }
+    open spec fn default_disposition() -> KernelAction { applied(K::musl(),raw_sigaction::default_input()) }
     closed spec fn child_observation(&self) -> (Mask, KernelAction) { self.kernel.child_observation() }
     closed spec fn mask_effect(event: Call) -> Option<MaskChange> {
         event.mask_change()
@@ -382,8 +381,8 @@ impl<K: Linux> SignalIo for LinuxSignalIo<K> {
     fn default_child(&mut self) -> Result<Action, Error> {
         let r = install(&mut self.kernel);
         proof {
-            assert(applied(false,child_default()).flags & 3u64 == 0) by(compute_only);
-            assert(applied(true,child_default()).flags & 3u64 == 0) by(compute_only);
+            assert(applied(false,raw_sigaction::default_input()).flags & 3u64 == 0) by(compute_only);
+            assert(applied(true,raw_sigaction::default_input()).flags & 3u64 == 0) by(compute_only);
         }
         r
     }
@@ -423,13 +422,13 @@ fn install<K: Linux>(kernel: &mut K) -> (r: Result<Action, Error>)
         match r {
             Ok(saved) => saved == raw_sigaction::observed_action(crate::native_task::linked(K::musl()),
                 old(kernel).child_observation().1,Restorer::Absent)
-                && final(kernel).child_observation().1 == applied(K::musl(),child_default()),
+                && final(kernel).child_observation().1 == applied(K::musl(),raw_sigaction::default_input()),
             Err(_) => final(kernel).child_observation().1 == old(kernel).child_observation().1,
         },
         final(kernel).child_observation().0 == old(kernel).child_observation().0,
         ({
             let call = final(kernel).calls().last();
-            call.request matches Request::Child(SIGCHLD, input, true) && input == child_default()
+            call.request matches Request::Child(SIGCHLD, input, true) && input == raw_sigaction::default_input()
                 && r == returned_action(call)
                 && call.masks == (old(kernel).child_observation().0,final(kernel).child_observation().0)
         }),
@@ -439,8 +438,8 @@ fn install<K: Linux>(kernel: &mut K) -> (r: Result<Action, Error>)
                 call.disposition_pending() == Some(pending.remove(SIGCHLD))
         }),
 {
-    let mut out = Some(zero_action());
-    kernel.sigaction(SIGCHLD,&zero_action(),&mut out)?;
+    let mut out = Some(default_action());
+    kernel.sigaction(SIGCHLD,&default_action(),&mut out)?;
     Ok(saved(out))
 }
 
@@ -519,7 +518,7 @@ pub(crate) proof fn disposition_after_return<K: Linux>(
     requires signals::returned_child(prior,after,result),
         prior.child_observation().1 == applied(K::musl(),input),
     ensures after.child_observation().1 == match result {
-        signals::SignalRestoration::Attempted { disposition:Err(_), .. } => applied(K::musl(),child_default()),
+        signals::SignalRestoration::Attempted { disposition:Err(_), .. } => applied(K::musl(),raw_sigaction::default_input()),
         _ => prior.child_observation().1,
     },
 {

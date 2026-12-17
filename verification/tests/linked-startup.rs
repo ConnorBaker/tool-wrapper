@@ -212,11 +212,21 @@ impl<'b> Code<'_, 'b> {
         }
     }
 
-    fn a64_branch(&self, ip: u64, opcode: u32, target: u64) {
+    fn a64_branch_target(&self, ip: u64, opcode: u32) -> Option<u64> {
         let inst = self.a64(ip);
-        assert_eq!(inst & 0xfc000000, opcode);
-        let delta = ((inst << 6) as i32 >> 4) as i64;
-        assert_eq!(ip.checked_add_signed(delta).unwrap(), target);
+        if inst & 0xfc000000 != opcode {
+            return None;
+        }
+        let delta = i64::from((inst << 6) as i32 >> 4);
+        ip.checked_add_signed(delta)
+    }
+
+    fn a64_branch(&self, ip: u64, opcode: u32, target: u64) {
+        assert_eq!(
+            self.a64_branch_target(ip, opcode),
+            Some(target),
+            "branch at {ip:#x}"
+        );
     }
 
     fn a64_page(&self, ip: u64, register: u32) -> u64 {
@@ -334,7 +344,7 @@ impl<'b> Code<'_, 'b> {
         self.zero_filled(cell, 1, 1)
     }
 
-    fn a64_arguments(&self, main: u64, status: u64, forward: u64) {
+    fn a64_arguments(&self, main: u64, status: u64, shim: u64) {
         let arg = |suffix: &str| {
             self.zero_filled(self.role(SymbolKind::Data, |s| s.ends_with(suffix)), 8, 8)
         };
@@ -350,13 +360,13 @@ impl<'b> Code<'_, 'b> {
         self.a64_words(status - 20, &[0xf9000116, 0xf9000513]);
         // args_os loads argv first, then argc only if the pointer is non-null.
         assert_eq!(
-            self.a64_page(forward + 12, 8) + 8 * self.a64_imm12(forward + 16, 0xf940011a),
+            self.a64_page(shim + 12, 8) + 8 * self.a64_imm12(shim + 16, 0xf940011a),
             argv
         );
-        self.a64_words(forward + 20, &[0xb40001da]);
-        assert_eq!(self.a64(forward + 28), 0xb200f3e9);
+        self.a64_words(shim + 20, &[0xb40001da]);
+        assert_eq!(self.a64(shim + 28), 0xb200f3e9);
         assert_eq!(
-            self.a64_page(forward + 24, 8) + 8 * self.a64_imm12(forward + 32, 0xf9400119),
+            self.a64_page(shim + 24, 8) + 8 * self.a64_imm12(shim + 32, 0xf9400119),
             argc
         );
     }
@@ -364,29 +374,57 @@ impl<'b> Code<'_, 'b> {
     fn a64_saved_byte(&self, forward: ElfSymbol64<'_, '_, LittleEndian>) {
         let capture = self.capture();
         let cell = self.saved_byte();
-        // ADRP followed by STRB w8,[x9,...] in capture and LDRB w22,[x8,...] in forward_main.
-        for (function, register, opcode) in [(capture, 9, 0x39000128), (forward, 8, 0x39400116)] {
-            let words = function.size() / 4;
-            let matches = (0..words.saturating_sub(1))
-                .filter(|i| {
-                    let ip = function.address() + 4 * i;
-                    let access = self.a64(ip + 4);
-                    if access & 0xffc003ff != opcode {
-                        return false;
-                    }
-                    let offset = u64::from((access >> 10) & 0xfff);
-                    self.a64_page_at(ip, register)
-                        .and_then(|page| page.checked_add(offset))
+        let stores = (0..(capture.size() / 4).saturating_sub(1))
+            .filter(|i| {
+                let ip = capture.address() + 4 * i;
+                let store = self.a64(ip + 4);
+                store & 0xffc003ff == 0x39000128
+                    && self
+                        .a64_page_at(ip, 9)
+                        .map(|page| page + u64::from((store >> 10) & 0xfff))
                         == Some(cell)
-                })
-                .count();
-            assert_eq!(
-                matches,
-                1,
-                "saved byte access in {}",
-                function.name().unwrap()
-            );
-        }
+            })
+            .count();
+        assert_eq!(stores, 1, "initializer writes the saved byte");
+        let start = forward.address();
+        let end = start.checked_add(forward.size()).unwrap();
+        // A prologue may call an outlined frame helper. Stop at the first
+        // branch away from the straight-line returning entry.
+        let reads = (start..end)
+            .step_by(4)
+            .take_while(|&ip| {
+                let word = self.a64(ip);
+                word & 0xfc000000 != 0x14000000 // b
+                    && word & 0xff000000 != 0x54000000 // b.cond
+                    && !matches!(word & 0x7e000000, 0x34000000 | 0x36000000) // cbz/tbz family
+                    && word & 0xfe000000 != 0xd6000000 // register branches and returns
+            })
+            .filter(|&ip| {
+                let load = self.a64(ip);
+                let base = (load >> 5) & 31;
+                if load & 0xffc00000 != 0x39400000 || base == 31 || load & 31 == 31 {
+                    return false;
+                }
+                for def in (0..(ip - start) / 4).rev().map(|i| start + i * 4) {
+                    if let Some(page) = self.a64_page_at(def, base) {
+                        return page + u64::from((load >> 10) & 0xfff) == cell;
+                    }
+                    let word = self.a64(def);
+                    // Only cross loads without writeback to the page register.
+                    let preserves_base = word & 31 != base
+                        && match word & 0xffc00000 {
+                            0xf9400000 => true,                      // ldr xN, [xM, #off]
+                            0xa9400000 => (word >> 10) & 31 != base, // ldp xN, xO, [xM, #off]
+                            _ => false,
+                        };
+                    if !preserves_base {
+                        break;
+                    }
+                }
+                false
+            })
+            .count();
+        assert_eq!(reads, 1, "Tool::forward reads the same saved byte");
     }
 
     fn a64_initializers(&self, first: u64, end: u64, unwind: u64, lse: u64, cpu: u64) {
@@ -826,28 +864,95 @@ impl<'b> Code<'_, 'b> {
                 .position(|word| *word == 0x12001c13u32.to_le_bytes())
                 .unwrap() as u64;
         // main passes the shim in x0. The helper calls x0 once and returns
-        // the byte from forward_main, which the shim enters by tail call.
-        let shim = self
-            .role(SymbolKind::Text, |s| s.ends_with("_12tool_wrapper4main"))
-            .address();
+        // its byte. The shim uses the standalone adapter to call Tool::forward.
+        let shim = self.role(SymbolKind::Text, |s| s.ends_with("_12tool_wrapper4main"));
         let forward = self.role(SymbolKind::Text, |s| {
-            s.ends_with("_12tool_wrapper7process10invocation12forward_main")
+            s.contains("_12tool_wrapper7process") && s.ends_with("7forward")
         });
-        assert_eq!(self.a64_address(status - 12, 0), shim);
+        assert_eq!(self.a64_address(status - 12, 0), shim.address());
         let helper = self.backtrace();
         self.a64_branch(status - 4, 0x94000000, helper);
         self.a64_words(
             helper,
             &[0xa9bf7bfd, 0x910003fd, 0xd63f0000, 0xa8c17bfd, 0xd65f03c0],
         );
-        self.a64_words(shim, &[0xa9bf7bfd, 0x910003fd, 0xa8c17bfd]);
-        self.a64_branch(shim + 12, 0x14000000, forward.address());
+        self.a64_shim(shim, forward.address());
         self.a64_saved_byte(forward);
-        self.a64_arguments(main.address(), status, forward.address());
+        self.a64_arguments(main.address(), status, shim.address());
         self.a64_branch(status + 20, 0x94000000, self.symbol("__errno_location"));
         self.a64_branch(status + 44, 0x94000000, self.symbol("__aarch64_cas8_acq"));
         assert_eq!(self.a64(status + 56), 0x2a1303e0); // return widened byte from w19
         assert_eq!(self.a64(status + 84), 0xd65f03c0);
+    }
+
+    fn a64_shim(&self, shim: ElfSymbol64<'_, '_, LittleEndian>, forward: u64) {
+        let start = shim.address();
+        let end = start.checked_add(shim.size()).unwrap();
+        assert_eq!(shim.size() % 4, 0);
+        let mut calls = (start..end)
+            .step_by(4)
+            .filter(|&ip| self.a64_branch_target(ip, 0x94000000) == Some(forward));
+        let call = calls.next().expect("shim calls Tool::forward");
+        assert!(calls.next().is_none(), "multiple calls to Tool::forward");
+        assert!(start + 4 <= call && call + 20 <= end);
+
+        // The returning exec path drops the same Tool before choosing 127.
+        let argument = self.a64(call - 4);
+        assert!(
+            matches!(argument & 0xffc003ff, 0x910003e0 | 0xd10003a0),
+            "Tool argument is a stack slot addressed from sp or x29"
+        );
+        assert_eq!(self.a64(call + 4), argument);
+        let drop_tool = self.role(SymbolKind::Text, |name| {
+            name.contains("drop_glueINtNtNt") && name.contains("_12tool_wrapper7process4tool4Tool")
+        });
+        self.a64_branch(call + 8, 0x94000000, drop_tool.address());
+        let status = call + 12;
+        let epilogue = if let Some(merge) = self.a64_branch_target(status + 4, 0x14000000) {
+            assert!(start + 4 <= merge && merge + 16 <= end);
+            self.a64_words(status, &[0x52800fe0]); // mov w0, #127
+            self.a64_words(merge - 4, &[0x52800020]); // mov w0, #1
+            merge
+        } else {
+            assert!(status + 12 <= end);
+            let merge = self.a64_branch_target(status + 8, 0x14000000).unwrap();
+            assert!(start + 4 <= merge && merge + 36 <= end);
+            let value = self.a64(status) & 31;
+            let clear = self.a64(merge + 4) & 31;
+            let set = self.a64(merge + 8) & 31;
+            let shift = self.a64(merge + 12) & 31;
+            assert!([value, clear, set, shift].into_iter().all(|r| r != 31));
+            assert!(value != clear && value != set && value != shift && clear != set);
+
+            // Packed result: low bit selects the status at bit 8 (startup)
+            // or bit 32 (exec). Check each reaching value and the shared use.
+            self.a64_words(status, &[0xd2802000 | value, 0xf2c00fe0 | value]);
+            self.a64_words(
+                merge - 4,
+                &[
+                    0x52802020 | value,                          // mov wV, #0x101
+                    0x7200001f | value << 5,                     // tst wV, #1
+                    0x52800400 | clear,                          // mov wC, #32
+                    0x52800100 | set,                            // mov wS, #8
+                    0x9a801000 | clear << 16 | set << 5 | shift, // csel xT, xS, xC, ne
+                    0x9ac02400 | shift << 16 | value << 5,       // lsr x0, xV, xT
+                ],
+            );
+            merge + 20
+        };
+
+        // The common epilogue preserves the terminal byte in w0.
+        let reserve = self.a64(start + 8);
+        assert_eq!(reserve & 0xffc003ff, 0xd10003ff); // sub sp, sp, #frame
+        self.a64_words(epilogue, &[reserve ^ 0x40000000]);
+        let restore = self.a64_branch_target(epilogue + 4, 0x94000000).unwrap();
+        self.a64_words(
+            restore,
+            &[
+                0xa9454ff4, 0xa94457f6, 0xa9435ff8, 0xa94267fa, 0xa9416ffc, 0xd65f03c0,
+            ],
+        );
+        self.a64_words(epilogue + 8, &[0xa8c67bfd, 0xd65f03c0]);
     }
 
     fn x86_exit(&self, relative: &BTreeMap<u64, u64>) {

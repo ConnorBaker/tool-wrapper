@@ -1,10 +1,10 @@
 //! Shared wire cases for Kani and native replay through the pinned object reader.
 
-use super::thin::Members;
+use super::index::Members;
 use super::{Snapshot, header, index};
 #[cfg(test)]
 use object::archive::THIN_MAGIC;
-use object::read::archive::{ArchiveFile, ArchiveOffset};
+use object::read::archive::ArchiveFile;
 
 const fn empty_header() -> header::Raw {
     let mut raw = [b' '; header::LENGTH];
@@ -23,7 +23,7 @@ pub(super) fn inline(first: u8, second: u8) {
     let entries = [index::Indexed {
         offset: 8,
         raw,
-        visit: true,
+        path: Some(index::NameMode::Inline),
     }];
     let table = index::Table {
         start: 0,
@@ -35,10 +35,9 @@ pub(super) fn inline(first: u8, second: u8) {
         table: &table,
     })
     .unwrap();
-    let member = file.member(ArchiveOffset(8)).unwrap();
-    assert!(member.is_thin());
-    assert_eq!(member.name(), &[b'x', first, second]);
-    assert_eq!(member.name().as_ptr(), entries[0].raw.as_ptr());
+    let path = index::path(&entries, 0, &table, &file).unwrap();
+    assert_eq!(path, &[b'x', first, second]);
+    assert_eq!(path.as_ptr(), entries[0].raw.as_ptr());
 
     #[cfg(test)]
     {
@@ -46,7 +45,7 @@ pub(super) fn inline(first: u8, second: u8) {
         image[..8].copy_from_slice(&THIN_MAGIC);
         image[8..].copy_from_slice(&raw);
         let file = ArchiveFile::parse(&image[..]).unwrap();
-        let member = file.member(ArchiveOffset(8)).unwrap();
+        let member = file.member(super::ArchiveOffset(8)).unwrap();
         assert!(member.is_thin());
         assert_eq!(member.name(), &[b'x', first, second]);
         assert_eq!(member.name().as_ptr(), image[8..].as_ptr());
@@ -73,12 +72,12 @@ pub(super) fn table(x: u8, y: u8, at: usize) {
         index::Indexed {
             offset: 8,
             raw: names,
-            visit: false,
+            path: None,
         },
         index::Indexed {
             offset: MEMBER,
             raw: external,
-            visit: true,
+            path: Some(index::NameMode::Table(2)),
         },
     ];
     let snapshot = Snapshot {
@@ -100,7 +99,7 @@ pub(super) fn table(x: u8, y: u8, at: usize) {
 
     // The production validator requires a nonempty whole GNU entry. The
     // pointer check distinguishes the two physical entries even when x == y.
-    let path = candidate.and_then(|name| index::path(&entries, 1, &table, name));
+    let path = index::path(&entries, 1, &table, &file);
     assert_eq!(path.is_some(), matches!(at, 0 | 4));
     if let Some(name) = path {
         assert_eq!(name, &table.bytes[at..at + 2]);

@@ -105,11 +105,23 @@ let
     python3
     stdenv.cc
   ];
-  environment.VENDOR = pkgs.rustPlatform.importCargoLock { lockFile = ../Cargo.lock; };
-  verusCommand = pkgs.writeShellScriptBin "verus" ''
-    export PATH="${verusRust}/bin:$PATH" VERUS_USE_RUSTUP=0
-    exec ${verus}/verus "$@"
-  '';
+  environment = {
+    VENDOR = pkgs.rustPlatform.importCargoLock { lockFile = ../Cargo.lock; };
+    VERUS_VENDOR = pkgs.rustPlatform.importCargoLock { lockFile = ../proof/Cargo.lock; };
+  };
+  verusCommands =
+    map
+      (
+        name:
+        pkgs.writeShellScriptBin name ''
+          export PATH="${verusRust}/bin:$PATH" VERUS_USE_RUSTUP=0 CARGO=${verusRust}/bin/cargo
+          exec ${verus}/${name} "$@"
+        ''
+      )
+      [
+        "verus"
+        "cargo-verus"
+      ];
   kaniCommand =
     name: executable:
     pkgs.writeShellScriptBin name ''
@@ -141,27 +153,38 @@ let
 in
 {
   inherit environment;
-  shellTools = tools ++ kaniCommands ++ [ verusCommand ];
+  shellTools = tools ++ kaniCommands ++ verusCommands;
   tests = {
-    verus = pkgs.runCommand "tool-wrapper-verus" { nativeBuildInputs = [ verusCommand ]; } ''
-      set -o pipefail
-      mkdir -- "$out"
-      verus --crate-type lib --edition 2024 --no-cheating --num-threads "''${NIX_BUILD_CORES:-2}" \
-        ${verusSource}/proof/lib.rs 2>&1 |
-        tee "$out/verus.txt"
-    '';
+    verus =
+      pkgs.runCommand "tool-wrapper-verus"
+        {
+          nativeBuildInputs = verusCommands ++ [
+            verusRust
+            pkgs.stdenv.cc
+          ];
+        }
+        ''
+          set -o pipefail
+          mkdir -- "$out"
+          export CARGO_HOME="$TMPDIR/cargo-home"
+          cores="''${NIX_BUILD_CORES:-2}"
+          cargo verus verify --manifest-path ${verusSource}/proof/Cargo.toml \
+            --target-dir "$TMPDIR/target" --frozen \
+            --config 'source.crates-io.replace-with="vendored"' \
+            --config 'source.vendored.directory="${environment.VERUS_VENDOR}"' \
+            --fwd-verus-args-to roots -j "$cores" -- --no-cheating --num-threads "$cores" 2>&1 |
+            tee "$out/verus.txt"
+        '';
     kani =
       pkgs.runCommand "tool-wrapper-kani"
-        (
-          environment
-          // {
-            nativeBuildInputs = kaniCommands ++ [
-              kaniRust
-              pkgs.jq
-              pkgs.stdenv.cc
-            ];
-          }
-        )
+        {
+          inherit (environment) VENDOR;
+          nativeBuildInputs = kaniCommands ++ [
+            kaniRust
+            pkgs.jq
+            pkgs.stdenv.cc
+          ];
+        }
         ''
           bash ${kaniSource}/verification/check-kani.sh "$out"
         '';

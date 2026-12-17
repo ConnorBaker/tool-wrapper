@@ -1,10 +1,9 @@
 //! The public response rewrite commits callback owners along with its returned argv.
 
 use super::InputFiles;
-use crate::response::{Gnu, Limits, rewrite_until};
+use crate::response::{Edit, Gnu, Limits, rewrite};
 use std::fs::File;
 use std::io;
-use std::ops::ControlFlow;
 use std::os::fd::{FromRawFd, IntoRawFd};
 use std::sync::Arc;
 
@@ -28,7 +27,7 @@ fn case<const KEEP_FIRST: bool, const DECISION: u8>() -> usize {
     let first = witness(slot);
     let second = witness(slot + 1);
     let mut calls = 0;
-    let result = rewrite_until(
+    let result = rewrite(
         &[vec![b'a'], vec![b'b']],
         Gnu,
         Limits { depth: 0, bytes: 0 },
@@ -38,7 +37,11 @@ fn case<const KEEP_FIRST: bool, const DECISION: u8>() -> usize {
             if calls == 1 {
                 assert_eq!(word, b"a");
                 files.0.push(Arc::clone(&first));
-                Ok(ControlFlow::Continue(keep_first.then(|| vec![b'x'])))
+                Ok(if keep_first {
+                    Edit::Replace(vec![b'x'])
+                } else {
+                    Edit::Keep
+                })
             } else {
                 assert_eq!(calls, 2);
                 assert_eq!(word, b"b");
@@ -48,11 +51,11 @@ fn case<const KEEP_FIRST: bool, const DECISION: u8>() -> usize {
                 }
                 files.0.push(Arc::clone(&second));
                 match decision {
-                    UNCHANGED => Ok(ControlFlow::Continue(None)),
-                    REPLACED | PAIR => Ok(ControlFlow::Continue(Some(vec![b'y']))),
-                    BREAK => Ok(ControlFlow::Break(())),
+                    UNCHANGED => Ok(Edit::Keep),
+                    REPLACED | PAIR => Ok(Edit::Replace(vec![b'y'])),
+                    BREAK => Ok(Edit::Stop),
                     ERROR => Err(io::Error::from_raw_os_error(5)),
-                    INVALID => Ok(ControlFlow::Continue(Some(vec![0]))),
+                    INVALID => Ok(Edit::Replace(vec![0])),
                     _ => unreachable!(),
                 }
             }

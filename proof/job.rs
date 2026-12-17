@@ -24,7 +24,7 @@ pub(super) open spec fn settles(a:Admission,p:Log,i:int)->bool {
 }
 
 pub(super) open spec fn asks(e:Observation,s:i32)->bool {
-    e matches Observation::Receive(r) && r.raw==s && matches!(s,20|21|22)
+    routing::delivered(e) && (e matches Observation::Receive(r) && r.raw==s && matches!(s,20|21|22))
 }
 
 pub(super) open spec fn last(a:Admission,p:Log,i:int,s:i32)->bool {
@@ -38,7 +38,17 @@ pub(super) open spec fn outstanding(a:Admission,p:Log,s:i32)->bool {
 }
 
 pub(super) open spec fn due(a:Admission,p:Log,s:i32)->bool {
-    owned_poll(p,p.len()-1,a) && supervision::stopped(p,a,s) && outstanding(a,p.drop_last(),s)
+    owned_poll(p,p.len()-1,a) && supervision::last_stop(p,a)==Some(s) && outstanding(a,p.drop_last(),s)
+}
+
+pub(super) proof fn catchable(a:Admission,p:Log,signal:i32)
+    requires due(a,p,signal),
+    ensures crate::native_stop::catchable_stop(signal),
+{
+    reveal(outstanding);
+    let prior=p.drop_last();
+    let i=choose|i:int| last(a,prior,i,signal);
+    assert(asks(prior[i],signal));
 }
 
 pub(super) open spec fn reflects(a:Admission,p:Log,request:Option<i32>)->bool {
@@ -89,24 +99,12 @@ proof fn extend(a:Admission,p:Log,q:Log,old:Option<i32>,new:Option<i32>,cut:int)
     }
 }
 
-proof fn unique(a:Admission,p:Log,s:i32,t:i32)
-    requires a.pid>0, supervision::stopped(p,a,s), supervision::stopped(p,a,t),
-    ensures s==t,
-{
-    let i=choose|i:int| supervision::observed_stop(p,i,a,s);
-    let j=choose|j:int| supervision::observed_stop(p,j,a,t);
-    assert(supervision::replaces(p[i],supervision::Slot::Stop));
-    assert(supervision::replaces(p[j],supervision::Slot::Stop));
-    assert(i==j);
-}
-
 pub(super) proof fn decision<E:WaitError>(a:Admission,p:Log,q:Log,job:JobControl,c:Child)
     requires a.pid>0, a.first<=p.len(), reflects(a,p,job.requested),
         wait::complete(p,q,(a.handle,a.pid),wait::FLAGS),
         supervision::observed_wait::<E>(a,q,wait::FLAGS,Ok(c)), !(c is Exited),
         owned_poll(q,q.len()-1,a),
-        job.observed(c).0.stopped_by matches Some(s) ==> supervision::stopped(q,a,s),
-        job.observed(c).0.stopped_by is None ==> !routing::resting(a,q),
+        routing::records_stop(a,q,job.observed(c).0.stopped_by),
     ensures reflects(a,q,job.observed(c).0.matched().0.requested),
         forall|s:i32| #[trigger] due(a,q,s) == (job.observed(c).0.matched().1==Some(s)),
 {
@@ -121,13 +119,6 @@ pub(super) proof fn decision<E:WaitError>(a:Admission,p:Log,q:Log,job:JobControl
     let matched=after.matched();
     let i=q.len()-1;
     assert(q[i]==q.last() && q.take(i+1) =~= q);
-    if let Some(t)=after.stopped_by { routing::stopped(a,q,t); }
-    assert forall|s:i32| #[trigger] due(a,q,s) == (matched.1==Some(s)) by {
-        if supervision::stopped(q,a,s) {
-            routing::stopped(a,q,s);
-            unique(a,q,s,after.stopped_by->Some_0);
-        }
-    }
     extend(a,prior,q,job.requested,matched.0.requested,
         if settles(a,q,i) { i+1 } else { i });
 }

@@ -1,0 +1,21 @@
+[package]
+name = "tool-wrapper-proof"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+libc = "=0.2.191"
+object = { version = "=0.41.0", default-features = false, features = ["archive", "elf", "read_core", "std", "unaligned"] }
+rustix = { version = "=1.1.6", features = ["fs", "process", "termios"] }
+vstd = "=0.0.0-2026-11-29-0413"
+
+[package.metadata.verus]
+verify = true
+trusted_crates = ["vstd"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(kani)', 'cfg(feature, values("publish", "wrapper"))'] }

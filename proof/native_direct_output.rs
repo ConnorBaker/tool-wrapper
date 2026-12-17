@@ -5,8 +5,8 @@ use crate::file_identity::{Entry, Version};
 use crate::native_artifact::Error;
 use crate::native_commit::{
     Abi, Call, File, Linux, Reply, allocated, arm, carrying_close, current_slots, finished,
-    musl_return, open_nonblocking, opening, retain, retains, rustix_unit, unchanged_slots,
-    unit_reply, unit_word, x86,
+    open_nonblocking, opening, retain, retains, rustix_unit, unchanged_slots, unit_reply,
+    unit_word, x86,
 };
 use crate::native_metadata::{Stat, describes, sampled};
 use crate::native_pipes::gnu_return;
@@ -128,19 +128,17 @@ pub(super) open spec fn entry_reply(r:Result<Entry,i32>, raw:Reply) -> bool {
     }
 }
 
-pub(super) fn entry_at<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<Entry,i32>)
+pub(super) fn entry_at<I:PathIo>(io:&mut I, abi:Abi, dir:i32, path:&[u8]) -> (r:Result<Entry,i32>)
     requires !path@.contains(0u8),
     ensures ({
         let h = final(io).history();
-        h == old(io).history().push((stat_at(abi,-100i32,path@,256),h.last().1))
+        h == old(io).history().push((stat_at(abi,dir,path@,256),h.last().1))
             && entry_reply(r,h.last().1)
     }),
         unchanged_slots(old(io),final(io)),
 {
-    let (cwd,nofollow) = if matches!(abi, Abi::Arm) {
-        (arm::AT_FDCWD,arm::AT_SYMLINK_NOFOLLOW)
-    } else { (x86::AT_FDCWD,x86::AT_SYMLINK_NOFOLLOW) };
-    statat(io,abi,cwd,path,nofollow).map(from_stat)
+    let nofollow = if matches!(abi, Abi::Arm) { arm::AT_SYMLINK_NOFOLLOW } else { x86::AT_SYMLINK_NOFOLLOW };
+    statat(io,abi,dir,path,nofollow).map(from_stat)
 }
 
 pub(super) open spec fn followed_entry(
@@ -193,40 +191,6 @@ spec fn lookup_reply(r:PathReply, raw:Reply) -> bool {
     }
 }
 
-pub(super) fn not_found(errno:i32) -> (r:bool)
-    ensures r == (errno == 2),
-{
-    errno == 2
-}
-
-fn output_metadata<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:PathReply)
-    requires !path@.contains(0u8),
-    ensures ({
-        let h = final(io).history();
-        h == old(io).history().push((stat_at(abi,-100i32,path@,256),h.last().1))
-            && lookup_reply(r,h.last().1)
-    }),
-        unchanged_slots(old(io),final(io)),
-{
-    match entry_at(io,abi,path) {
-        Ok(entry) => Ok(Some(entry)),
-        Err(error) if not_found(error) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn lookup<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:PathReply)
-    requires !path@.contains(0u8),
-    ensures ({
-        let h = final(io).history();
-        h == old(io).history().push((stat_at(abi,-100i32,path@,256),h.last().1))
-            && lookup_reply(r,h.last().1)
-    }),
-        unchanged_slots(old(io),final(io)),
-{
-    output_metadata(io,abi,path)
-}
-
 pub(super) closed spec fn direct_lookup(abi:Abi,path:Seq<u8>,trace:Seq<(Call,Reply)>,r:PathReply) -> bool {
     if path.contains(0u8) { trace.len() == 0 && r == Err(22) }
     else { trace.len() == 1 && trace[0].0 == stat_at(abi,-100i32,path,256)
@@ -239,7 +203,11 @@ pub(super) fn lookup_bytes<I:PathIo>(io:&mut I,abi:Abi,path:&[u8]) -> (r:PathRep
         direct_lookup(abi,path@,final(io).history().skip(old(io).history().len() as int),r),
 {
     if path.contains(&0) { Err(22) } else {
-        let r = lookup(io,abi,path);
+        let r = match entry_at(io,abi,-100,path) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(2) => Ok(None),
+            Err(error) => Err(error),
+        };
         proof {
             let old_len = old(io).history().len() as int;
             assert(io.history().skip(old_len) =~= seq![io.history().last()]);
@@ -252,6 +220,26 @@ pub(super) fn lookup_bytes<I:PathIo>(io:&mut I,abi:Abi,path:&[u8]) -> (r:PathRep
 pub(super) open spec fn direct_open(abi: Abi, path: Seq<u8>) -> Call {
     if matches!(abi, Abi::Arm) { Call::Open(56,Some(-100i32),path,0o2504402,0) }
     else { Call::Open(2,None,path,0o2504402,0) }
+}
+
+pub(super) open spec fn file_reply(r:Result<File,i32>) -> Reply {
+    match r {
+        Ok(file) => Reply::Opened(file.descriptor),
+        Err(e) => Reply::Error(e),
+    }
+}
+
+pub(super) fn open_output<I:PathIo>(io:&mut I,abi:Abi,path:&[u8]) -> (r:Result<File,i32>)
+    requires !path@.contains(0u8),
+    ensures finished(direct_open(abi,path@),old(io).history(),final(io).history(),file_reply(r)),
+        opening(old(io),final(io),direct_open(abi,path@),file_reply(r)),
+{
+    let (rdwr,nofollow,noctty) = if matches!(abi, Abi::Arm) {
+        (arm::O_RDWR,arm::O_NOFOLLOW,arm::O_NOCTTY)
+    } else { (x86::O_RDWR,x86::O_NOFOLLOW,x86::O_NOCTTY) };
+    assert((2u32 | 32768u32 | 256u32 | 0o2004000u32 | 0o400000u32) == 0o2504402u32) by (bit_vector);
+    assert((2u32 | 131072u32 | 256u32 | 0o2004000u32 | 0o100000u32) == 0o2504402u32) by (bit_vector);
+    open_nonblocking(io,abi,path,rdwr | nofollow | noctty)
 }
 
 pub(super) open spec fn opened<I:PathIo>(
@@ -281,39 +269,6 @@ pub(super) open spec fn opened<I:PathIo>(
     }
 }
 
-pub(super) fn drop_file<I:PathIo>(io:&mut I, abi:Abi, file:File)
-    ensures final(io).history() == old(io).history().push(
-        (close_call(abi,file.descriptor),final(io).history().last().1)),
-        carrying_close(old(io),final(io),file.descriptor,final(io).history().last().1),
-{
-    let opcode = if matches!(abi, Abi::Arm) { arm::__NR_CLOSE } else { x86::__NR_CLOSE };
-    let _ = io.kernel_close(opcode,file.descriptor);
-}
-
-fn close_raw<I:PathIo>(io:&mut I,target:Target,fd:i32) -> (r:(i64,i32,i32))
-    ensures -4095 <= r.0 <= 0,
-        if r.0 == 0 || target is Musl && r.0 == -(EINTR as i64) { r.1 == 0 }
-        else { r.1 == -1 && r.2 == -(r.0 as int) },
-        final(io).history() == old(io).history().push((close_call(target.abi(),fd),unit_word(r.0))),
-        carrying_close(old(io),final(io),fd,unit_word(r.0)),
-{
-    let opcode = match target {
-        Target::Gnu(Abi::Arm) | Target::Musl(Abi::Arm) => arm::__NR_CLOSE,
-        Target::Gnu(Abi::X86) | Target::Musl(Abi::X86) => x86::__NR_CLOSE,
-    };
-    let raw = io.kernel_close(opcode,fd);
-    let (value,errno) = if matches!(target, Target::Musl(_)) && raw == -(EINTR as i64) {
-        (0,0)
-    } else {
-        gnu_return(raw)
-    };
-    (raw,value,errno)
-}
-
-pub(super) fn interrupted(errno:i32) -> (r:bool)
-    ensures r == (errno == 4),
-{ errno == 4 }
-
 pub(super) open spec fn closed<I:PathIo>(
     before:&I,after:&I,target:Target,fd:i32,result:direct::Close<Error>,
 ) -> bool {
@@ -331,17 +286,21 @@ pub(super) open spec fn closed<I:PathIo>(
 pub(super) fn close<I:PathIo>(io:&mut I,target:Target,file:File) -> (r:direct::Close<Error>)
     ensures retains(old(io),final(io)), closed(old(io),final(io),target,file.descriptor,r),
 {
-    let (_,value,error) = close_raw(io,target,file.descriptor);
-    if value == 0 { direct::Close::Released }
-    else if interrupted(error) { direct::Close::Interrupted }
-    else { direct::Close::Failed(Error::Os(error)) }
+    let raw = retire_file(io,target.architecture(),file);
+    match gnu_return(raw) {
+        (0,_) => direct::Close::Released,
+        (_,EINTR) if matches!(target,Target::Musl(_)) => direct::Close::Released,
+        (_,EINTR) => direct::Close::Interrupted,
+        (_,error) => direct::Close::Failed(Error::Os(error)),
+    }
 }
 
-pub(super) fn retire_file<I:PathIo>(io:&mut I,target:Target,file:File) -> (reply:i64)
-    ensures final(io).history() == old(io).history().push((close_call(target.abi(),file.descriptor),unit_word(reply))),
+pub(super) fn retire_file<I:PathIo>(io:&mut I,abi:Abi,file:File) -> (reply:i64)
+    ensures -4095 <= reply <= 0,
+        final(io).history() == old(io).history().push((close_call(abi,file.descriptor),unit_word(reply))),
         carrying_close(old(io),final(io),file.descriptor,unit_word(reply)),
 {
-    let opcode = if matches!(target.architecture(), Abi::Arm) { arm::__NR_CLOSE } else { x86::__NR_CLOSE };
+    let opcode = if matches!(abi,Abi::Arm) { arm::__NR_CLOSE } else { x86::__NR_CLOSE };
     io.kernel_close(opcode,file.descriptor)
 }
 
@@ -371,18 +330,13 @@ pub(super) fn open<I: PathIo>(io:&mut I, target:Target, path:&[u8]) -> (r:Result
     if path.contains(&0) { return Err(22); }
     let abi = target.architecture();
     let ghost baseline = *io;
-    let (rdwr,nofollow,noctty) = if matches!(abi, Abi::Arm) {
-        (arm::O_RDWR,arm::O_NOFOLLOW,arm::O_NOCTTY)
-    } else { (x86::O_RDWR,x86::O_NOFOLLOW,x86::O_NOCTTY) };
-    assert((2u32 | 32768u32 | 256u32 | 0o2004000u32 | 0o400000u32) == 0o2504402u32) by (bit_vector);
-    assert((2u32 | 131072u32 | 256u32 | 0o2004000u32 | 0o100000u32) == 0o2504402u32) by (bit_vector);
-    let file = open_nonblocking(io,abi,path,rdwr | nofollow | noctty)?;
+    let file = open_output(io,abi,path)?;
     let ghost acquired = *io;
     match entry_from_file(io,abi,&file) {
         Err(error) => {
             let ghost inspected = *io;
             let fd = file.descriptor;
-            retire_file(io,target,file);
+            retire_file(io,abi,file);
             proof { rejected_open(abi,path@,&baseline,&acquired,&inspected,io,fd,error); }
             Err(error)
         },

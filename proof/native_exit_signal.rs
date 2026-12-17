@@ -608,15 +608,6 @@ proof fn compose<K:Boundary>(a:&Exit<K>,z:&Exit<K>,status:WaitStatus,result:Resu
     }
 }
 
-fn propagate<K:Boundary>(io:&mut Exit<K>,status:WaitStatus) -> (r:Option<i32>)
-    requires old(io).phase() is Ready,
-    ensures projection(&old(io).native,&final(io).native,status,r),
-{
-    let code = completion::attempt(io,status);
-    proof { compose(old(io),io,status,code); }
-    match code { Ok(value)=>Some(value), Err(())=>None }
-}
-
 pub(super) type Frame<K,const MUSL:bool> = native_signals::LinuxSignalIo<native_signals::Bound<K,MUSL>>;
 pub(super) type Receipt<K> = Option<(K,K)>;
 pub(super) type CliResult<E> = Result<Option<i32>,E>;
@@ -637,24 +628,50 @@ pub(super) open spec fn propagated<K:Boundary,const MUSL:bool>(
     }
 }
 
-pub(super) fn propagate_restored<K:Boundary,const MUSL:bool>(
-    signals:&mut Frame<K,MUSL>, receipt:&mut Ghost<Receipt<K>>, status:WaitStatus,
-) -> (r:Option<i32>)
+pub(super) open spec fn resolved<K:Boundary,E,const MUSL:bool>(
+    directive:Result<completion::ExitDirective,E>, before:&Frame<K,MUSL>, after:&Frame<K,MUSL>,
+    receipt:Receipt<K>, result:CliResult<E>,
+) -> bool {
+    match directive {
+        Ok(completion::ExitDirective::Wait(status)) => result matches Ok(code)
+            && propagated(status,before,after,receipt,code),
+        Ok(completion::ExitDirective::Code(code)) => before == after && receipt is None && result == Ok(Some(code)),
+        Err(error) => before == after && receipt is None && result == Err(error),
+    }
+}
+
+pub(super) fn apply<K:Boundary,E,const MUSL:bool>(
+    directive:Result<completion::ExitDirective,E>, signals:&mut Frame<K,MUSL>, receipt:&mut Ghost<Receipt<K>>,
+) -> (r:CliResult<E>)
     requires !(old(signals).phase() is Supervising), old(receipt)@ is None,
-    ensures propagated(status,old(signals),final(signals),final(receipt)@,r),
+    ensures resolved(directive,old(signals),final(signals),final(receipt)@,r),
 {
+    let directive = directive?;
+    let status = match &directive {
+        completion::ExitDirective::Wait(status) => Some(*status),
+        completion::ExitDirective::Code(_) => None,
+    };
     let mut native = signals.lend();
     let ghost lent = *signals;
-    native.observe_return(status);
-    let ghost before = native;
-    let mut exit = Exit { native, phase:Ghost(ExitPhase::Ready) };
-    let code = propagate(&mut exit,status);
-    *receipt = Ghost(Some((before,exit.native)));
-    if code.is_some() {
-        signals.resume(exit.native);
-        proof { signals::chain(old(signals),&lent,signals,0,0); }
+    if let Some(status) = status {
+        native.observe_return(status);
     }
-    code
+    let mut exit = Exit { native, phase:Ghost(ExitPhase::Ready) };
+    let ghost before = exit;
+    let result = completion::apply(&mut exit,directive);
+    if let Some(status) = status {
+        proof { compose(&before,&exit,status,result); }
+        *receipt = Ghost(Some((before.native,exit.native)));
+    }
+    if result.is_ok() {
+        let ghost returned = exit.native;
+        signals.resume(exit.native);
+        proof {
+            signals::chain(old(signals),&lent,signals,0,0);
+            if status is None { Frame::actor_round_trip(old(signals),&lent,signals,returned); }
+        }
+    }
+    Ok(result.ok())
 }
 
 // A blocked SIGUSR1 was pending at a successful public unblock. Both

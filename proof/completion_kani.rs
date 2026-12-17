@@ -100,6 +100,7 @@ impl<C: FnOnce() -> Result<i32, u8>> entry::Startup<C> for &Trace<'_> {
     type Launch = ();
     type Tool = ();
     type Error = u8;
+    type Complete = i32;
     fn resolve(&mut self) -> Result<(), u8> {
         Ok(())
     }
@@ -147,15 +148,15 @@ fn observe(
             mask,
         },
     }));
-    let byte = entry::run(&mut startup, || {
-        producer::run(
+    let byte = entry::run_status(&mut startup, || {
+        let directive = producer::run(
             &mut &mut run,
             &mut effects,
-            &mut exit,
             OnDrop(trace, CommandDropped),
             OnDrop(trace, ScratchDropped),
             (OnDrop(trace, CallbackDropped), callback),
-        )
+        )?;
+        Ok(completion::returning(&mut exit, directive))
     });
     (byte, count.get(), seen.get())
 }

@@ -1,7 +1,7 @@
 //! Public reads, writes and rewrites share the admitted artifact's live state.
 
-use crate::artifact_storage::{FileStorage, PositionedRead, Storage};
-use crate::elf_exact_read::{self as exact, Allocator};
+use crate::artifact_storage::{FileStorage, PositionedRead, ReadAt, Storage};
+use crate::elf_exact_read::Allocator;
 use crate::native_artifact::{self as artifact, Artifact, Error, Kernel};
 use vstd::prelude::*;
 
@@ -22,29 +22,10 @@ impl<K:Kernel,A:Allocator> Artifact<'_,K,A> {
                 &&& r != Err(Error::Outside)
                 &&& r matches Ok(bytes) ==> bytes@ == old(self).image().subrange(offset as int,offset+count)
                 &&& match (*old(self), *final(self)) {
-                    (Self::Bytes(before), Self::Bytes(after)) => {
-                        let initial = old(allocator).unwrap();
-                        let current = final(allocator).unwrap();
-                        let reservations = current.reservations();
-                        let event = reservations.last();
-                        &&& before == after && *final(allocator) is Some
-                        &&& current.permitted_reservations() == initial.permitted_reservations()
-                        &&& current.permitted_reservations().contains(reservations)
-                        &&& reservations == initial.reservations().push(event)
-                        &&& event.0 == count
-                        &&& if r is Ok { event.1 is Some } else { r == Err(Error::Allocation) && event.1 is None }
-                    },
-                    (Self::File(before), Self::File(after)) => {
-                        &&& *final(allocator) == *old(allocator)
-                        &&& before.size == after.size && before.file.operations == after.file.operations
-                        &&& artifact::retains(&before.file.kernel,&after.file.kernel)
-                        &&& count <= usize::MAX && artifact::readable(before.file.kernel,after.file.kernel) &&
-                            artifact::reserved(before.file.allocator,after.file.allocator) ==> r is Ok
-                        &&& exists|raw:Result<Vec<u8>,exact::Error>|
-                            #[trigger] exact::exact_effect((before.file.kernel,before.file.allocator),
-                                (after.file.kernel,after.file.allocator),(offset,count),raw)
-                            && r == artifact::read_result(raw)
-                    },
+                    (Self::Bytes(before), Self::Bytes(after)) => before == after &&
+                        <artifact::Backing<K,A> as PositionedRead>::memory_allocated(old(allocator),final(allocator),count,r),
+                    (Self::File(before), Self::File(after)) => *final(allocator) == *old(allocator) &&
+                        before.size == after.size && before.file.range_read(&after.file,offset,count,r),
                     _ => false,
                 }
             },
@@ -101,7 +82,7 @@ fn is_elf<K:Kernel,A:Allocator>(output:&mut Artifact<'_,K,A>) -> (r:Result<bool,
             if before.size >= 4 {
                 let (prefix,status) = choose|prefix:Seq<u8>,status:Result<(),Error>|
                     prefix.len() == 4 &&
-                    #[trigger] <artifact::Backing<K,A> as PositionedRead>::exact_read(before.file,*after.file,0,prefix,status) &&
+                    #[trigger] before.file.exact_read(after.file,0,prefix,status) &&
                     match status {
                         Ok(()) => result == Ok(prefix == magic@),
                         Err(e) => result == Err(e),

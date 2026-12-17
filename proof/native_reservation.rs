@@ -1,5 +1,6 @@
 //! Compose the reservation law with returning directory operations.
 
+use crate::unix_path::{file_name, parent};
 use crate::{
     native_artifact::Error,
     native_commit::{self, Abi, Call as StatCall, Reply as StatReply},
@@ -11,8 +12,8 @@ use crate::{
     native_named_entry::{self, CurrentRoot},
     native_publication_io::{initial, initial_observation, initially_examined},
     path_coordinates::{
-        ResolveError, WorkingDirectory, coordinates, cwd_effect, file_name, name_bytes, parent,
-        parent_bytes, resolve_output, resolved_bytes, same_name, spelled_parts,
+        ResolveError, WorkingDirectory, coordinates, cwd_effect, name_bytes, parent_bytes,
+        resolve_output, resolved_bytes, same_name, spelled_parts,
     },
     publication::{
         self, Lookup, PublicationError, PublicationOperation::*, PublicationPath, UnpublishedCause,

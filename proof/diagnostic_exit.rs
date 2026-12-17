@@ -1,6 +1,7 @@
 //! Join a returning overlay to the native diagnostic receipt.
 
 use crate::command_runtime::Command;
+use crate::diagnostic::Line;
 use crate::entry::{self, ExecEvent, ExecFailure, Executable};
 use crate::native_diagnostic::{self as diag, Error, Formatter, Linux};
 use crate::native_invocation::{Errno, guard_attempt, ignore_sigpipe, libc::SIG_ERR};
@@ -44,7 +45,7 @@ fn report_exec<K: Linux + Formatter>(io: &mut K, name: &[u8], program: &[u8], er
         diag::printed(&before,final(io),diag::message(K::spelling(),name@,Some(program@),Some(error)),receipt),
 {
     let ghost guarded = *io;
-    let receipt = diag::report_exec(io,name,program,error);
+    let receipt = io.write_errno(Line::Exec(name,program,Some(error)));
     proof { diag::through_guard(&before,&guarded,io,diag::message(K::spelling(),name@,Some(program@),Some(error)),receipt); }
     receipt
 }

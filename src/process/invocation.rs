@@ -1,16 +1,13 @@
-use super::{Arguments, CallerState, Tool, caller, command_words, exec::LinuxExec};
-use crate::files::InputFiles;
-use command_words::{LaunchError, LaunchSource, LauncherArgs};
+use super::{Arguments, CallerState, Tool, arguments, caller, command_words};
+use command_words::{LaunchSource, LauncherArgs};
 use libc::SIGPIPE;
-use std::borrow::Cow;
-use std::env;
-use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::{self, Write};
+use std::ffi::OsStr;
+use std::io;
 use std::mem::MaybeUninit;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
+#[cfg(test)]
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -81,7 +78,7 @@ impl CallerState {
     pub fn restore(self, command: &mut Command) {
         if let Some(hook) = self.restore_hook() {
             // SAFETY: fcntl and signal are async-signal-safe.
-            unsafe { command.pre_exec(hook) };
+            unsafe { super::launch::register_hook(command, hook) };
         }
     }
 
@@ -156,28 +153,6 @@ pub fn caller_state() -> CallerState {
     caller::unpack(INVOCATION.load(Ordering::Relaxed))
 }
 
-impl Tool {
-    fn new(
-        executable: &Path,
-        name: Option<&'static str>,
-        argv0: Option<Vec<u8>>,
-        launcher_options: Arguments,
-        args: Arguments,
-    ) -> io::Result<Self> {
-        let names = command_words::tool_names(&executable, name.map(str::as_bytes), argv0)
-            .ok_or_else(invalid_name)?;
-        Ok(Self {
-            name: OsStr::from_bytes(names.name).to_owned(),
-            args,
-            launcher_options,
-            argv0: OsString::from_vec(names.argv0),
-            installed: PathBuf::from(OsString::from_vec(names.installed)),
-            vendor: PathBuf::from(OsString::from_vec(names.vendor)),
-            inputs: InputFiles::default(),
-        })
-    }
-}
-
 #[doc(hidden)]
 pub type Invocation = command_words::Mode<&'static str>;
 
@@ -190,72 +165,11 @@ pub fn wrapper_main(
         invocation,
         launcher: None,
     };
-    ExitCode::from(super::entry::run(&mut startup, wrapper))
-}
-
-// The packaged pass-through has a fixed adapter, so its startup and overlay
-// can be checked together against the original process arguments.
-#[doc(hidden)]
-pub fn forward_main() -> ExitCode {
-    let words = command_words::capture(original_arguments());
-    let path = executable();
-    let plan = match command_words::forward_plan(words, path, &mut ForwardDiagnostic) {
-        Ok(plan) => plan,
-        Err(code) => return ExitCode::from(code),
-    };
-    let (program, argv0, arguments) = plan.command_arguments();
-    let image = command_words::command_slice(
-        program,
-        argv0,
-        caller_state(),
-        &InputFiles::default(),
-        arguments,
-    );
-    let mut io = LinuxExec(Cow::Owned(OsString::from_vec(plan.name)));
-    ExitCode::from(super::entry::overlay(&mut io, image) as u8)
-}
-
-struct ForwardDiagnostic;
-
-impl command_words::ForwardDiagnostic<io::Error> for ForwardDiagnostic {
-    type Failure = u8;
-
-    fn startup_failed(&mut self, error: Option<io::Error>) -> u8 {
-        report_startup(OsStr::new("tool"), &error.unwrap_or_else(invalid_name));
-        1
-    }
-}
-
-fn executable() -> io::Result<PathBuf> {
-    fs::read_link("/proc/self/exe")
+    ExitCode::from(super::entry::run_status(&mut startup, wrapper))
 }
 
 fn invalid_name() -> io::Error {
     io::Error::other("invalid installed wrapper name")
-}
-
-fn report_startup(label: &OsStr, error: &io::Error) {
-    let _ = writeln!(
-        io::stderr().lock(),
-        "{} wrapper: error: {error}",
-        label.to_string_lossy()
-    );
-}
-
-impl<P: AsRef<Path>> command_words::Location for P {
-    fn directory(&self) -> &[u8] {
-        let executable = self.as_ref();
-        executable
-            .file_name()
-            .and_then(|_| executable.parent())
-            .unwrap_or(executable)
-            .as_os_str()
-            .as_bytes()
-    }
-
-    fn basename(&self) -> Option<&[u8]> {
-        self.as_ref().file_name().map(OsStrExt::as_bytes)
-    }
 }
 
 struct Startup {
@@ -268,36 +182,33 @@ struct Startup {
 struct ProcessExecutable;
 
 impl LaunchSource for ProcessExecutable {
-    type Path = PathBuf;
     type Error = io::Error;
 
     fn executable(&mut self) -> io::Result<PathBuf> {
-        executable()
-    }
-
-    fn path(word: Vec<u8>) -> PathBuf {
-        PathBuf::from(OsString::from_vec(word))
+        super::entry::executable()
     }
 }
 
 impl<C: FnOnce(Tool) -> io::Result<i32>> super::entry::Startup<C> for Startup {
-    type Launch = (Option<Vec<u8>>, LauncherArgs<PathBuf>);
+    type Launch = (Option<Vec<u8>>, LauncherArgs);
     type Tool = Tool;
     type Error = io::Error;
+    type Complete = i32;
 
     fn resolve(&mut self) -> io::Result<Self::Launch> {
-        let (argv0, args) = command_words::capture(original_arguments());
+        let (argv0, args) = arguments::capture();
         resolve_launch(self.invocation, args).map(|launch| (argv0, launch))
     }
 
     fn prepare(&mut self, (argv0, launch): Self::Launch) -> io::Result<Tool> {
-        let tool = Tool::new(
-            &launch.path,
-            self.invocation.name(),
+        let tool = Tool::named(
+            launch.path.as_path(),
+            self.invocation.name().map(str::as_bytes),
             argv0,
             launch.options,
             launch.arguments,
-        );
+        )
+        .ok_or_else(invalid_name);
         command_words::remember_launcher(self.invocation, &mut self.launcher, launch.path);
         tool
     }
@@ -307,48 +218,31 @@ impl<C: FnOnce(Tool) -> io::Result<i32>> super::entry::Startup<C> for Startup {
     }
 
     fn report(&mut self, error: io::Error) {
-        let mode = match self.invocation {
-            Invocation::Standalone(name) => {
-                command_words::Mode::Standalone(name.map(str::as_bytes))
-            }
-            Invocation::Launcher => command_words::Mode::Launcher,
-        };
-        let label = command_words::diagnostic_label(mode, self.launcher.as_ref());
-        report_startup(OsStr::from_bytes(label), &error);
+        let label = command_words::diagnostic_label(
+            self.invocation.name().map(str::as_bytes),
+            self.launcher
+                .as_ref()
+                .map(|path| path.as_os_str().as_bytes()),
+        );
+        crate::diagnostic::stderr(crate::diagnostic::Line::Startup(OsStr::from_bytes(label), &error));
     }
 }
 
-pub(super) struct Original(env::ArgsOs);
-
-fn original_arguments() -> Original {
-    Original(env::args_os())
-}
-
-impl Iterator for Original {
-    type Item = Vec<u8>;
-
-    fn next(&mut self) -> Option<Vec<u8>> {
-        self.0.next().map(OsString::into_vec)
-    }
-}
-
-impl command_words::UnixName for PathBuf {
-    fn has_name(path: &[u8]) -> bool {
-        Path::new(OsStr::from_bytes(path)).file_name().is_some()
-    }
-}
-
-fn resolve_launch(invocation: Invocation, args: Arguments) -> io::Result<LauncherArgs<PathBuf>> {
-    command_words::launch(invocation, args, &mut ProcessExecutable).map_err(|error| match error {
-        LaunchError::Executable(error) => error,
-        LaunchError::LauncherOperand => io::Error::other("expected an absolute launcher path"),
+fn resolve_launch(invocation: Invocation, args: Arguments) -> io::Result<LauncherArgs> {
+    command_words::launch(invocation, args, &mut ProcessExecutable, || {
+        io::Error::other("expected an absolute launcher path")
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::InputFiles;
     use crate::process::PreparedArgs;
+    use std::env;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::path::Path;
 
     #[test]
     fn command_samples_caller_state_before_argument_conversion() -> io::Result<()> {
@@ -374,13 +268,14 @@ mod tests {
             }
         }
 
-        let mut tool = Tool::new(
+        let mut tool = Tool::named(
             Path::new("/installed/shim"),
             None,
             None,
             vec![b"--private".to_vec()],
             vec![],
-        )?;
+        )
+        .ok_or_else(invalid_name)?;
         tool.set_vendor(env::current_exe()?);
         INVOCATION.store(1, Ordering::Relaxed);
         let mut command = tool.command_from(ResetOnConversion);
@@ -416,7 +311,8 @@ mod tests {
     fn nul_words_change_the_reported_word_and_prevent_launch() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let missing = directory.path().join("absent");
-        let mut tool = Tool::new(&missing, None, None, vec![], vec![])?;
+        let mut tool =
+            Tool::named(missing.as_path(), None, None, vec![], vec![]).ok_or_else(invalid_name)?;
         let marker = b"<string-with-nul>".as_slice();
         let invalid = b"left\0right".as_slice();
 
@@ -481,15 +377,15 @@ mod tests {
             ] {
                 let name = explicit.map(OsStr::new).or_else(|| executable.file_name());
                 for caller in [None, Some(b"".as_slice()), Some(b"-altered\xff")] {
-                    let tool = Tool::new(
+                    let tool = Tool::named(
                         executable,
-                        explicit,
+                        explicit.map(str::as_bytes),
                         caller.map(<[u8]>::to_vec),
                         vec![b"--private".to_vec()],
                         arguments.iter().map(|w| w.to_vec()).collect(),
                     );
                     let Some(name) = name else {
-                        assert!(tool.is_err());
+                        assert!(tool.is_none());
                         continue;
                     };
                     let tool = tool.unwrap();
@@ -523,7 +419,8 @@ mod tests {
 
     #[test]
     fn replacing_arguments_keeps_each_prepared_input_alive() -> io::Result<()> {
-        let mut tool = Tool::new(Path::new("/bin/shim"), None, None, Vec::new(), Vec::new())?;
+        let mut tool = Tool::named(Path::new("/bin/shim"), None, None, Vec::new(), Vec::new())
+            .ok_or_else(invalid_name)?;
         let mut paths = Vec::new();
         for contents in [b"first".as_slice(), b"second"] {
             let mut inputs = InputFiles::default();

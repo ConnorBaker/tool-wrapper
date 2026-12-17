@@ -224,7 +224,7 @@ macro_rules! publication_flow {
     ($mode:ident $source:ident; $staged:ident, $directory:ident, $name:ident, $policy:ident, $editor:ident) => {
         effect_flow! {
             $mode $source;
-            request file = open(@$staged) => |r| io(OpenStagedFile, r);
+            own file = open(@$staged) => |r| io(OpenStagedFile, r);
             request entry = stat(&file) => |r| io(InspectStagedFile, r);
             check () = if entry.regular && entry.links == 1 { Ok(()) } else { Err(NotPublished(InvalidStaged)) };
             let size = entry.version.size;
@@ -232,7 +232,7 @@ macro_rules! publication_flow {
             check () = io(EditArtifact, callback);
             request () = sync(&file) => |r| io(SyncStagedFile, r);
             request () = lookup(@$staged) => |seen| check_staged(entry, seen);
-            request parent = parent(@$directory) => |r| io(OpenDestinationDirectory, r);
+            own parent = parent(@$directory) => |r| io(OpenDestinationDirectory, r);
             request () = destination(&parent, @$name) => |seen| authorize_destination($policy, seen);
             let exclusive = matches!($policy, RenameMode::Create);
             request () = rename(@$staged, &parent, @$name, =exclusive) => |r| match r {
@@ -276,6 +276,16 @@ verus! {
             &&& !(world is Uninstalled)
             &&& forall|j:int| i < j < log.len() ==> ((#[trigger] log[j]) matches Event::Sync(dir,Ok(())) && dir == parent) ==> world is Durable
         })
+    }
+
+    pub(super) open spec fn released<P,H,C,E>(log:Seq<Event<P,H,C,E>>) -> Seq<H> {
+        match (log.len() > 0,log[0]) {
+            (true,Event::Open(_,Ok(file))) => match (log.len() > 5,log[5]) {
+                (true,Event::Parent(_,Ok(dir))) => seq![dir,file],
+                _ => seq![file],
+            },
+            _ => Seq::empty(),
+        }
     }
 
     // The staged and parent owners are acquired in different phases. An
@@ -425,7 +435,7 @@ pub(super) fn check_staged<E>(
 }
 
 observed_trait! {
-    trait Publication<P,H,C,E> observes Event scope active retired close_scope {
+    trait Publication<P,H,C,E> observes Event scope active retired seal (H) {
         fn open(path: borrowed P) -> Result<H,E> => Open;
         fn stat(file: borrowed H) -> Result<Entry,E> => Stat;
         fn edit(file: borrowed H, size: owned u64, editor: owned C) -> Result<Result<(),E>,E> => Edit;
@@ -457,6 +467,7 @@ pub(super) fn io<T, E>(
         commit_operands(final(fs).events(),*stage.path_value(),stage.destination(),mode),
         owner_operands(final(fs).events()),
         final(fs).retired(), final(fs).scope() == old(fs).scope(),
+        final(fs).releases() == released(final(fs).events()),
 ))]
 pub(super) fn publish<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
     fs: &mut I,
@@ -464,27 +475,10 @@ pub(super) fn publish<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
     mode: RenameMode,
     editor: C,
 ) -> Result<(), PublicationError<E>> {
-    let report = publish_in_scope(fs, stage, mode, editor);
-    // A returning Rust scope drops its File owners before the caller resumes.
-    #[cfg(verus_keep_ghost)]
-    fs.close_scope();
-    report
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(fs).active(), old(fs).events().len() == 0,
-    ensures finished(final(fs).events(),*stage.path_value(),stage.destination(),mode,editor,r),
-        commit_operands(final(fs).events(),*stage.path_value(),stage.destination(),mode),
-        owner_operands(final(fs).events()),
-        final(fs).active(), final(fs).scope() == old(fs).scope(),
-))]
-fn publish_in_scope<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
-    fs: &mut I,
-    stage: &Staged<P>,
-    mode: RenameMode,
-    editor: C,
-) -> Result<(), PublicationError<E>> {
     let staged = stage.path();
     let (directory, name) = stage.parts();
-    publication_flow!(run fs; staged, directory, name, mode, editor)
+    let report = publication_flow!(scoped fs; staged, directory, name, mode, editor);
+    #[cfg(verus_keep_ghost)]
+    fs.seal();
+    report
 }

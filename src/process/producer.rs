@@ -1,8 +1,9 @@
 //! Build a command for a prepared output and gate its editor on the producer's exact wait status.
 
-use super::child::{Outcome, WaitStatus};
-use super::completion::{self, Completion, ExitIo, Resources};
-use super::entry::LAUNCH_FAILED;
+#[cfg(verus_keep_ghost)]
+use super::child::Outcome;
+use super::child::WaitStatus;
+use super::completion::{self, Completion, ExitDirective, Resources};
 use super::launch::{CommandResult, Report};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -28,18 +29,37 @@ pub(super) fn launch_diagnostic<T>(name: T, enabled: bool) -> Option<T> {
     if enabled { Some(name) } else { None }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == match (name,&report.outcome) {
-    (Some(name), CommandResult::LaunchFailed(error)) => Some((name,error)),
-    _ => None,
-},))]
-pub(super) fn launch_diagnostic_error<T, E>(
-    name: Option<T>,
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires forall|at: A| retire.requires((at,command)),
+        match (name,&report.outcome) {
+            (Some(name), CommandResult::LaunchFailed(error)) => write.requires((actor,&command,name,error)),
+            _ => true,
+        },
+    ensures retire.ensures((final(retiring)@,command),r.1),
+        match (name,&report.outcome) {
+            (Some(name), CommandResult::LaunchFailed(error)) => r.0 matches Some(receipt)
+                && write.ensures((actor,&command,name,error),(final(retiring)@,receipt)),
+            _ => r.0 is None && final(retiring)@ == actor,
+        },
+))]
+pub(super) fn retire_command<A, C, N, E, W, R>(
+    actor: A,
+    command: C,
+    name: Option<N>,
     report: &Report<E>,
-) -> Option<(T, &E)> {
-    match (name, &report.outcome) {
-        (Some(name), CommandResult::LaunchFailed(error)) => Some((name, error)),
-        _ => None,
-    }
+    write: impl FnOnce(A, &C, N, &E) -> (A, W),
+    retire: impl FnOnce(A, C) -> R,
+    #[cfg(verus_keep_ghost)] retiring: &mut Ghost<A>,
+) -> (Option<W>, R) {
+    let (actor, written) = match (name, &report.outcome) {
+        (Some(name), CommandResult::LaunchFailed(error)) => {
+            let (actor, receipt) = write(actor, &command, name, error);
+            (actor, Some(receipt))
+        }
+        _ => (actor, None),
+    };
+    proof! { *retiring = Ghost(actor); }
+    (written, retire(actor, command))
 }
 
 #[cfg(any(feature = "publish", verus_keep_ghost))]
@@ -75,11 +95,6 @@ proof_trait! {
 verus! {
     pub(crate) open spec fn primary<C,E,D>(r:GateResult<C,E,D>) -> Result<C,RunResult<E>> {
         match r { Ok(c) => Ok(c), Err((report,_)) => Err(report) }
-    }
-
-    pub(crate) open spec fn before_scratch<C,E>(report:RunResult<E>, callback:C) -> completion::CompletionState<C,E> {
-        if report.result() is Err { completion::CompletionState::CallbackDroppedOnError(callback) }
-        else { completion::CompletionState::Pending }
     }
 
     pub(crate) open spec fn gated<C,E>(report:RunResult<E>, callback:C,
@@ -124,116 +139,73 @@ pub(crate) fn finish_gate<G: Resources<C, Error = E>, C, E>(
     scratch: G::Scratch,
     callback: C,
 ) -> GateResult<C, E, G::Discarded> {
-    proof_decl! { let ghost original = callback; }
     let zero = matches!(&report.outcome, CommandResult::Exited(WaitStatus(0)));
-    let discarded = if matches!(
+    let pending = if matches!(
         &report.outcome,
         CommandResult::SetupFailed(_) | CommandResult::SupervisionFailed { .. }
     ) || (zero && report.restoration_error().is_some())
     {
-        let discarded = effects.discard(callback);
-        proof! { assert(effects.state() == before_scratch(report,original)); }
-        effects.release_scratch(scratch);
-        discarded
+        Err(effects.discard(callback))
     } else {
-        proof! { assert(effects.state() == before_scratch(report,original)); }
-        effects.release_scratch(scratch);
-        if zero {
-            return Ok(callback);
-        }
-        effects.discard(callback)
+        Ok(callback)
     };
-    Err((report, discarded))
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).run() is None, old(effects).state() is Pending, old(exit).phase() is Ready, G::callable(callback),
-    ensures final(io).run() matches Some((cmd,lease,outcome)) && cmd == command && lease == scratch && {
-        completion::completed(outcome.result(),final(effects).state(),callback,final(exit).phase(),r)
-    },
-))]
-pub(super) fn run<
-    R: Runner,
-    G: Completion<C, Scratch = R::Scratch, Error = R::Error>,
-    I: ExitIo<Terminated = completion::Returned>,
-    C,
->(
-    io: &mut R,
-    effects: &mut G,
-    exit: &mut I,
-    command: R::Command,
-    scratch: R::Scratch,
-    callback: C,
-) -> Result<i32, R::Error> {
-    let report = io.supervise(command, &scratch, true);
-    finish(effects, exit, report, scratch, callback)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(effects).state() is Pending, old(exit).phase() is Ready, G::callable(callback),
-    ensures completion::completed(report.result(),final(effects).state(),callback,final(exit).phase(),r),
-        completion::completed_exit(report.result(),old(exit),final(exit)),
-        final(effects).origin() == old(effects).origin(),
-))]
-pub(super) fn finish<
-    G: Completion<C, Error = E>,
-    I: ExitIo<Terminated = completion::Returned>,
-    C,
-    E,
->(
-    effects: &mut G,
-    exit: &mut I,
-    report: RunResult<E>,
-    scratch: G::Scratch,
-    callback: C,
-) -> Result<i32, E> {
-    proof! { assert(WaitStatus(0).cause() == super::child::Termination::Code(0)) by(compute_only); }
-    match complete_or_exit(effects, report, scratch, callback)? {
-        AfterCompletion::Completed => Ok(0),
-        AfterCompletion::Exited(status) => Ok(completion::propagate(exit, status)),
-        AfterCompletion::LaunchFailed => Ok(LAUNCH_FAILED),
+    effects.release_scratch(scratch);
+    match pending {
+        Ok(callback) if zero => Ok(callback),
+        Ok(callback) => Err((report, effects.discard(callback))),
+        Err(discarded) => Err((report, discarded)),
     }
 }
 
-pub(super) enum AfterCompletion {
-    Completed,
-    Exited(WaitStatus),
-    LaunchFailed,
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(io).run() is None, old(effects).state() is Pending, G::callable(callback),
+    ensures final(io).run() matches Some((cmd,lease,outcome)) && cmd == command && lease == scratch &&
+        finished(outcome.result(),final(effects).state(),callback,r),
+))]
+pub(super) fn run<R: Runner, G: Completion<C, Scratch = R::Scratch, Error = R::Error>, C>(
+    io: &mut R,
+    effects: &mut G,
+    command: R::Command,
+    scratch: R::Scratch,
+    callback: C,
+) -> Result<ExitDirective, R::Error> {
+    let report = io.supervise(command, &scratch, true);
+    finish(effects, report, scratch, callback)
+}
+
+verus! {
+    pub(super) open spec fn finished<C,E>(
+        primary:Result<Outcome<E>,E>, state:completion::CompletionState<C,E>, callback:C,
+        result:Result<ExitDirective,E>,
+    )->bool {
+        use completion::CompletionState as State;
+        match primary {
+            Err(error) => state==State::ReleasedOnError(callback) && result==Err(error),
+            Ok(Outcome::LaunchFailed(_)) => state==State::Discarded(callback)
+                && result==Ok(ExitDirective::Code(super::entry::LAUNCH_FAILED)),
+            Ok(Outcome::Exited(WaitStatus(0))) => state matches State::Completed(invoked,reply) && invoked==callback
+                && result==match reply { Ok(())=>Ok(ExitDirective::Code(0)),Err(error)=>Err(error) },
+            Ok(Outcome::Exited(status)) => state==State::Discarded(callback) && result==Ok(ExitDirective::Wait(status)),
+        }
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(effects).state() is Pending, G::callable(callback),
     ensures final(effects).origin() == old(effects).origin(),
-        match report.result() {
-            Err(error) => final(effects).state() == completion::CompletionState::ReleasedOnError(callback)
-                && r == Err(error),
-            Ok(Outcome::LaunchFailed(_)) => final(effects).state() == completion::CompletionState::Discarded(callback)
-                && r == Ok(AfterCompletion::LaunchFailed),
-            Ok(Outcome::Exited(status)) if status.0 != 0 =>
-                final(effects).state() == completion::CompletionState::Discarded(callback)
-                && r == Ok(AfterCompletion::Exited(status)),
-            Ok(Outcome::Exited(_)) => match r {
-                Ok(AfterCompletion::Completed) =>
-                    final(effects).state() == completion::CompletionState::Completed(callback, Ok(())),
-                Err(error) => final(effects).state() == completion::CompletionState::Completed(callback, Err(error)),
-                _ => false,
-            },
-        },
+        finished(report.result(),final(effects).state(),callback,r),
 ))]
-pub(super) fn complete_or_exit<G: Completion<C, Error = E>, C, E>(
+pub(super) fn finish<G: Completion<C, Error = E>, C, E>(
     effects: &mut G,
     report: RunResult<E>,
     scratch: G::Scratch,
     callback: C,
-) -> Result<AfterCompletion, E> {
+) -> Result<ExitDirective, E> {
     match finish_gate(effects, report, scratch, callback) {
         Ok(callback) => {
             effects.complete(callback)?;
-            Ok(AfterCompletion::Completed)
+            Ok(ExitDirective::Code(0))
         }
-        Err((report, _)) => match report.project()? {
-            Outcome::Exited(status) => Ok(AfterCompletion::Exited(status)),
-            Outcome::LaunchFailed(_) => Ok(AfterCompletion::LaunchFailed),
-        },
+        Err((report, _)) => completion::directive(report, &mut (), |_, _| ()),
     }
 }

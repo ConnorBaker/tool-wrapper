@@ -87,7 +87,8 @@ pub(super) fn classify(stat: Option<MarkerFile>, owner: u32) -> Marker {
 }
 
 verus! {
-    pub(super) open spec fn component(name: Seq<u8>) -> bool {
+    #[verus::trusted]
+    pub open spec fn component(name: Seq<u8>) -> bool {
         name.len() > 0 && !name.contains(b'/') && !name.contains(0u8) && !(name.len() == 1 && name[0] == b'.') &&
             !(name.len() == 2 && name[0] == b'.' && name[1] == b'.')
     }

@@ -78,12 +78,6 @@ fn rename_exclusive<P: Arg, Q: Arg, D: AsFd, F: AsFd>(
     reply()
 }
 
-fn sync(file: &File) -> io::Result<()> {
-    assert_eq!(CALL.swap(4, Relaxed), 0);
-    assert_eq!(file.as_raw_fd(), PARENT.load(Relaxed));
-    reply().map_err(Into::into)
-}
-
 fn filename() -> u8 {
     kani::any_where(|b| *b != 0 && *b != b'/' && *b != b'.')
 }
@@ -180,20 +174,35 @@ fn native_rename_checks_source_directory_and_exclusivity() {
     let _ = parent.into_raw_fd();
 }
 
-#[kani::proof]
-#[kani::stub(File::sync_all, sync)]
-fn native_sync_passes_the_exact_descriptor_and_errno() {
-    let parent = parent();
-    let raw = error();
-    let result = <Filesystem as Publication<PathBuf, File, Editor, io::Error>>::sync(
-        &mut Filesystem,
-        &parent,
-    );
-    assert_eq!(CALL.load(Relaxed), 4);
+unsafe extern "C" {
+    fn publication_sync_script(fd: i32, interruptions: u32, terminal: i32) -> u32;
+    fn publication_sync_finished() -> u32;
+}
+
+/// Verify the production adapter and std sync above the libc ABI.
+pub fn check_sync() {
+    let descriptor = kani::any_where(|fd: &i32| *fd >= 3);
+    let interruptions = kani::any_where(|count: &u32| *count <= 3);
+    let terminal = kani::any_where(|e: &i32| (0..=4095).contains(e) && *e != libc::EINTR);
+    // SAFETY: the linked script supplies every fsync success and errno for this descriptor.
+    unsafe { publication_sync_script(descriptor, interruptions, terminal) };
+    // SAFETY: the ABI model owns this slot for the duration of the call.
+    let file = unsafe { File::from_raw_fd(descriptor) };
+    let reply =
+        <Filesystem as Publication<PathBuf, File, Editor, io::Error>>::sync(&mut Filesystem, &file);
     assert_eq!(
-        result.err().and_then(|e| e.raw_os_error()),
-        (raw != 0).then_some(raw)
+        reply.err().and_then(|error| error.raw_os_error()),
+        (terminal != 0).then_some(terminal),
     );
-    kani::cover!(raw == libc::EIO, "sync error preserves EIO");
-    let _ = parent.into_raw_fd();
+    // SAFETY: validate that this call consumed the initialized script.
+    unsafe { publication_sync_finished() };
+    kani::cover!(
+        interruptions == 3 && terminal == libc::EIO,
+        "retry and return EIO"
+    );
+    kani::cover!(
+        interruptions == 0 && terminal == 0,
+        "success on the first attempt"
+    );
+    assert_eq!(file.into_raw_fd(), descriptor);
 }

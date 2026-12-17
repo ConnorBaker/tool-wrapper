@@ -328,6 +328,17 @@ verus! {
         exists|i:int| first <= i < log.len() && possible_dequeue(#[trigger] log[i])
     }
 
+    pub(super) proof fn retain_dequeue(first:nat,prior:Seq<Observation>,log:Seq<Observation>)
+        requires prefix(prior,log), first<=prior.len(),
+        ensures may_drain(first,prior) || may_drain(prior.len(),log) ==> may_drain(first,log),
+    {
+        reveal(may_drain);
+        if may_drain(first,prior) {
+            let i = choose|i:int| first <= i < prior.len() && possible_dequeue(#[trigger] prior[i]);
+            assert(prior[i] == log[i]);
+        }
+    }
+
     /// Only a successful synchronous receipt of SIGCHLD can clear the bit.
     /// Another queue may still hold it, or a new notification may arrive
     /// before the system call returns.

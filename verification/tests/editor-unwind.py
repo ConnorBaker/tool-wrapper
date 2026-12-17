@@ -6,7 +6,7 @@ from pathlib import Path
 
 EDGE = r"\bunwind(?:: (bb\d+)| (continue|terminate\(cleanup\)|unreachable))"
 RETURN = r"\breturn: (bb\d+)"
-SWITCH = r"switchInt\((?:copy|move) (_\d+)\) -> \[(.*)\];"
+SWITCH = r"switchInt\((?:copy|move) (.+)\) -> \[(.*)\];"
 DROP = r"drop\((.*)\) -> \["
 LOCAL = r"(_\d+) = (.*);"
 PLACE = r"(?:copy|move) (_\d+)"
@@ -91,7 +91,30 @@ class Body:
             (self.name, match),
         )
 
+    def site(self, anchor, operands):
+        block = self.call(anchor)
+        _, (*statements, exit) = self.blocks[block]
+        match = re.search(operands, exit)
+        assert match, (self.name, exit, operands)
+        return block, statements, match
+
+    def returning(self, *patterns, abort=None):
+        block = "bb0"
+        for pattern in patterns:
+            cleanup, lines = self.blocks[block]
+            assert not cleanup and re.fullmatch(pattern + r" -> \[.*\];", " ".join(lines)), (self.name, lines)
+            if abort is not None:
+                self.check_unwind_edge(lines[-1], {}, abort, ())
+            block = re.search(RETURN, lines[-1])[1]
+        assert self.blocks[block] == (False, ["return;"]), self.name
+
     def at(self, target, before=(), forbidden=(), *, entry=None):
+        for flags, observed in self.paths(target, (*before, *forbidden), entry=entry):
+            assert set(before) <= observed, (self.name, observed)
+            assert not observed.intersection(forbidden), (self.name, observed)
+            yield flags
+
+    def paths(self, target, effects, *, entry=None):
         start, initial = ("bb0", {}) if entry is None else entry
         pending = [(start, initial, frozenset())]
         visited = set()
@@ -105,12 +128,8 @@ class Body:
             assert not cleanup, (self.name, block)
             flags = self.after(statements, flags)
             if block == target:
-                assert set(before) <= observed, (self.name, observed)
-                assert not observed.intersection(forbidden), (self.name, observed)
-                yield flags
-            # Record effects along the path to the editor. Effects elsewhere
-            # belong to the returning law.
-            observed |= {effect for effect in (*before, *forbidden) if effect in exit}
+                yield flags, observed
+            observed |= {effect for effect in effects if effect in exit}
             if re.fullmatch(LOCAL, exit):
                 flags = self.after((exit,), flags)
             pending.extend(
@@ -197,22 +216,21 @@ def supervised_parent(mir, abort):
     # The restoration proof abstracts the guard as a mutable Option. Bind it
     # to the owned native temporary and its actual compiler cleanup edge.
     scope = Body(mir, r"^process::linux::supervise\(_1: &mut Command,")
-    launch = scope.call(r"launch::run::<LinuxLaunch>\(")
-    call = scope.blocks[launch][1][-1]
-    ref = re.search(r"\(copy (_\d+), copy _1, copy _2,", call)[1]
+    launch, _, invocation = scope.site(r"launch::run::<LinuxLaunch>\(", r"\(copy (_\d+), copy _1, copy _2,")
+    ref = invocation[1]
     saved, initialized, borrowed, *_ = scope.blocks["bb0"][1]
     initial = re.fullmatch(r"(_\d+) = Option::<ChildSetup<sigset_t, sigaction>>::None;", saved)
     assert initial, (scope.name, saved)
     guard = re.fullmatch(rf"(_\d+) = LinuxLaunch {{ saved: move {initial[1]} }};", initialized)
     assert guard, (scope.name, initialized)
     scope.check_unwind(launch, abort, (guard[1],))
-    assert borrowed == f"{ref} = &mut {guard[1]};", (scope.name, borrowed, call)
+    assert borrowed == f"{ref} = &mut {guard[1]};", (scope.name, borrowed)
     for local, assignment in ((guard[1], initialized), (ref, borrowed)):
         writes = [line for _, lines in scope.blocks.values() for line in lines
                   if line.startswith(f"{local} = ")]
         assert writes == [assignment], (scope.name, writes)
     retired = scope.call(rf"^drop\({guard[1]}\)")
-    assert re.search(RETURN, call)[1] == retired, (scope.name, call)
+    assert re.search(RETURN, invocation.string)[1] == retired, (scope.name, invocation.string)
 
     # Both callers transfer the original command to the same owner. An
     # escaping panic during supervision crosses the guard before the command.
@@ -221,47 +239,101 @@ def supervised_parent(mir, abort):
         (r"::supervise\(_1: &mut &.*\bTool(?:<.*>)?, _2: Command,", "_2"),
     ):
         caller = Body(mir, signature)
-        handoff = caller.call(r"::run_command_report\(")
-        argument = re.search(r"::run_command_report\((?:copy|move) (_\d+),", caller.blocks[handoff][1][-1])[1]
-        assert argument == command or f"{argument} = move {command};" in caller.blocks["bb0"][1]
+        handoff, _, operand = caller.site(r"::run_command_report\(", r"::run_command_report\(" + PLACE + ",")
+        assert operand[1] == command or f"{operand[1]} = move {command};" in caller.blocks["bb0"][1]
         caller.check_unwind(handoff, abort, ())
 
     owner = Body(mir, r"::run_command_report\(_1: Command,")
     supervise_call = "process::linux::supervise("
-    diagnostic_call = "launch_failed("
     program_call = "Command::get_program("
-    release_call = "std::mem::drop::<Command>("
-    supervise = owner.call(re.escape(supervise_call))
-    call = owner.blocks[supervise][1][-1]
-    report, ref = re.search(rf"(_\d+) = {re.escape(supervise_call)}copy (_\d+),", call).groups()
-    assert f"{ref} = &mut _1;" in owner.blocks[supervise][1], (owner.name, call)
+    native = re.escape(supervise_call)
+    supervise, lines, observed = owner.site(native, rf"^(_\d+) = {native}copy (_\d+),")
+    report, ref = observed.groups()
+    assert f"{ref} = &mut _1;" in lines, observed.string
     owner.check_unwind(supervise, abort, ("_1",))
+    transfer, lines, operands = owner.site(
+        r"retire_command::<", r">\(const \(\), move (_\d+), copy _3, copy (_\d+),"
+    )
+    assert {f"{operands[1]} = move _1;", f"{operands[2]} = &{report};"} <= set(lines), operands.string
+    writer_type, retire_type = re.findall(r"const ZeroSized: (\{closure@[^}]+\})", operands.string)
+    owner.check_unwind(transfer, abort, (report,), before=(supervise_call,))
+    returned = owner.call(r"^return;$")
+    if report == "_0":
+        assert not any(line.startswith("_0 = ") and supervise_call not in line
+                       for _, lines in owner.blocks.values() for line in lines)
+    else:
+        assert f"_0 = move {report};" in owner.blocks[returned][1]
+    assert list(owner.at(returned, before=("retire_command::<",)))
 
-    program = owner.call(re.escape(program_call))
-    _, (*statements, call) = owner.blocks[program]
-    copied = re.search(r"Command::get_program\((?:copy|move) (_\d+)\)", call)[1]
-    assert f"{copied} = &_1;" in statements, (owner.name, call)
-    diagnostic = owner.call(re.escape(diagnostic_call))
-    for target in (program, diagnostic):
-        owner.check_unwind(target, abort, (report, "_1"), before=(supervise_call,), forbidden=(release_call,))
-    assert list(owner.at(diagnostic, before=(supervise_call, program_call), forbidden=(release_call,)))
+    def adapter(closure, input):
+        return Body(mir, rf"::run_command_report::\{{closure#\d+\}}\(_1: {re.escape(closure)}, _2: \(\), _3: {input}")
 
-    released = owner.call(re.escape(release_call))
-    _, (*statements, call) = owner.blocks[released]
-    moved = re.search(r"std::mem::drop::<Command>\((?:copy|move) (_\d+)\)", call)[1]
-    assert moved == "_1" or f"{moved} = move _1;" in statements
-    owner.check_unwind(released, abort, (report,), before=(supervise_call,))
-    assert list(owner.at(owner.call(r"^return;$"), before=(release_call,)))
+    writer = adapter(writer_type, "&Command,")
+    _, _, name = writer.site(re.escape(program_call), r"^(_\d+) = Command::get_program\(copy _3\) ->")
+    writer.returning(
+        rf"{name[1]} = Command::get_program\(copy _3\)",
+        rf"_\d+ = launch_failed\(copy _4, copy {name[1]}, copy _5\)",
+        abort=abort,
+    )
+    adapter(retire_type, r"Command\)").returning(r"_\d+ = std::mem::drop::<Command>\((?:copy|move) _3\)", abort=abort)
 
-    driver = Body(mir, r"^launch::run\(_1: &mut P,")
+    driver = Body(mir, r"^retire_command\(_1: A, _2: C,")
+    write_effect = "as FnOnce<(A, &C, N, &E)>>::call_once("
+    retire_effect = "as FnOnce<(A, C)>>::call_once("
+
+    def arguments(effect, closure, tuple_fields):
+        call = re.escape(effect)
+        block, lines, invocation = driver.site(call, call + PLACE + ", " + PLACE)
+        receiver, operands = invocation.groups()
+        assert receiver == closure or f"{receiver} = move {closure};" in lines, invocation.string
+        fields = unique((line for line in lines if line.startswith(f"{operands} = (")), invocation.string)
+        return block, lines, re.fullmatch(tuple_fields, fields)
+
+    writing, lines, operands = arguments(
+        write_effect, "_5", r"_\d+ = \(" + ", ".join([PLACE] * 4) + r"\);"
+    )
+    assert f"{operands[2]} = &_2;" in lines, lines
+    assert any(" as LaunchFailed).0: E)" in line for line in lines), lines
+    driver.check_unwind(writing, abort, ("_6", "_2"), forbidden=(retire_effect,))
+
+    retiring, lines, operands = arguments(retire_effect, "_6", r"_\d+ = \(" + PLACE + r", move (_\d+)\);")
+    assert f"{operands[2]} = move _2;" in lines, lines
+    exit = driver.blocks[retiring][1][-1]
+    if abort:
+        driver.check_unwind(retiring, abort, ())
+    else:
+        resume = re.search(RETURN, exit)[1]
+        receipt = re.fullmatch(r"_0 = \(move (_\d+), move _\d+\);", driver.blocks[resume][1][0])[1]
+        paths = list(driver.paths(retiring, (write_effect,)))
+        assert {bool(effects) for _, effects in paths} == {False, True}, (driver.name, paths)
+        for flags, effects in paths:
+            driver.check_unwind_edge(exit, flags, abort, (receipt,) if effects else (receipt, "_5"))
+    assert list(driver.at(driver.call(r"^return;$"), before=(retire_effect,)))
+
+    preparation = Body(mir, r"^launch::run\(_1: &mut P,")
+    block_signal = "block::<<P as Parent>::Signals>("
+    block_call = re.escape(block_signal)
+    block, _, observed = preparation.site(block_call, rf"^(_\d+) = {block_call}copy _4, copy _6\) ->")
+    bridge, lines, setup = preparation.site(
+        r"run_blocked::<P>\(", r"^_0 = run_blocked::<P>\(copy _1, copy _2, copy _3, copy _4, copy (_\d+), copy _6\) ->"
+    )
+    saved = unique((line for line in lines if f"({observed[1]} as Ok)" in line), observed.string)
+    values = re.match(r"(_\d+) = ", saved)[1]
+    fields = re.fullmatch(
+        rf"{setup[1]} = ChildSetup::.* \{{ parent: copy _5, mask: copy (_\d+), action: copy (_\d+) \}};", lines[-1]
+    )
+    for index, local in enumerate(fields.groups()):
+        assert any(line.startswith(f"{local} = copy ({values}.{index}:") for line in lines), lines
+    preparation.check_unwind(block, abort, ())
+    preparation.check_unwind(bridge, abort, (), before=(block_signal,))
+
+    driver = Body(mir, r"^run_blocked\(_1: &mut P,")
     protect = "<P as Parent>::protect(copy _1,"
     driver.call(re.escape(protect))
     child = unique(re.findall(r"debug child => (_\d+);", driver.body), "supervised child owner")
-    account = driver.call(r"\baccount::<")
-    call = driver.blocks[account][1][-1]
-    ref = re.search(r"\(copy (_\d+), move _\d+,", call)[1]
+    account, _, operands = driver.site(r"\baccount::<", r"\(copy (_\d+), move _\d+,")
     group = driver.call(r"process::group::Group::shared\(")
-    assert f"{ref} = &mut {child};" in driver.blocks[group][1], (driver.name, call)
+    assert f"{operands[1]} = &mut {child};" in driver.blocks[group][1], operands.string
     release = "<P as Parent>::release("
     for block in (group, account):
         driver.check_unwind(block, abort, (child,), before=(protect,), forbidden=(release,))
@@ -318,106 +390,28 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
     body.check_unwind(target, abort, drops, before=before, forbidden=forbidden)
 
 
-PUBLICATION = r"<I as Publication<P, H, C, E>>::"
+PUBLICATION = r"^publish\(_1: &mut I"
 
 
-def acquisition(body, method, owner):
-    # Follow the returned H through the verified, value-preserving error
-    # adapter, then the compiler's Result success projection and moves.
-    step = body.blocks[body.call(PUBLICATION + method + r"\(")][1][-1]
-    raw = re.match(r"(_\d+) = ", step)[1]
-    step = body.blocks[re.search(RETURN, step)[1]][1][-1]
-    adapted = re.fullmatch(
-        rf"(_\d+) = publication::io::<H, E>\({PLACE}, (?:copy|move) {raw}\).*", step
-    )[1]
-    step = body.blocks[re.search(RETURN, step)[1]][1][-1]
-    branch = re.fullmatch(
-        rf"(_\d+) = <Result<H, PublicationError<E>> as Try>::branch\((?:copy|move) {adapted}\).*", step
-    )[1]
-    selector = body.blocks[re.search(RETURN, step)[1]][1]
-    flag = re.fullmatch(rf"(_\d+) = discriminant\({branch}\);", selector[0])[1]
-    success = re.fullmatch(rf"switchInt\((?:copy|move) {flag}\) -> \[0: (bb\d+), .*\];", selector[1])[1]
-    projections = [line for line in body.blocks[success][1]
-                   if not re.fullmatch(r"_\d+ = const (?:false|true);", line)]
-    temporary = re.fullmatch(rf"(_\d+) = move \(\({branch} as Continue\)\.0: H\);", projections[0])[1]
-    bind = (success, f"{owner} = move {temporary};")
-    assert projections[1] == bind[1], (method, bind)
-    return bind
+def publication_retirement(mir, abort):
+    native = Body(mir, r"::retire\(_1: &mut Filesystem, _2: std::fs::File\)")
+    native.returning(r"_\d+ = std::mem::drop::<std::fs::File>\((?:copy|move) _2\)", abort=abort)
 
+    publication = Body(mir, PUBLICATION)
+    assert "debug editor => _4;" in publication.body, publication.name
+    unused = publication.call(r"^drop\(_4\)")
+    stat, edit, retire = (f"<I as Publication<P, H, C, E>>::{operation}("
+                          for operation in ("stat", "edit", "retire"))
 
-def publication_retirement(mir):
-    outer = Body(mir, r"^publish\(_1: &mut I")
-    delegate = outer.call(r"publish_in_scope::<")
-    _, (*statements, call) = outer.blocks[delegate]
-    assert not statements, ("effects before the publication scope", statements)
-    assert re.match(r"_0 = publish_in_scope::<.*>\(copy _1, copy _2, copy _3, (?:copy|move) _4\) ->", call), call
-    resume = re.search(RETURN, call)[1]
-    assert outer.blocks[resume] == (False, ["return;"]), ("effects after the publication scope", outer.name)
-
-    body = Body(mir, r"^publish_in_scope\(_1: &mut I")
-    staged, parent = (unique(re.findall(rf"debug {name} => (_\d+);", body.body), name)
-                      for name in ("file", "parent"))
-    bindings = {acquisition(body, "open", staged): staged,
-                acquisition(body, "parent", parent): parent}
-    borrows = dict(re.findall(rf"(_\d+) = &({staged}|{parent});", body.body))
-    owners = re.compile(rf"\b(?:{staged}|{parent})\b")
-    aliases = re.compile(r"\b(?:" + "|".join(borrows) + r")\b")
-    calls = {
-        "open": ((), None),
-        "stat": ((staged,), 1),
-        "edit": ((staged,), 1),
-        "lookup": ((staged,), None),
-        "parent": ((staged,), None),
-        "destination": ((staged, parent), 1),
-        "rename": ((staged, parent), 2),
-    }
-    returned = set()
-
-    def walk(block, flags, live=(), closed=(), result=False, seen=frozenset()):
-        assert block not in seen, (body.name, "returning control-flow cycle", block)
-        cleanup, (*statements, exit) = body.blocks[block]
-        assert not cleanup, (body.name, block)
-        flags = body.after(statements, flags)
-        for line in (*statements, exit):
-            if re.search(r"\b_0\b", line):
-                assert not result and line.startswith("_0 = "), ("report overwritten or borrowed", line)
-                result = True
-            if owner := bindings.get((block, line)):
-                assert not result and owner not in (*live, *closed), ("duplicate owner", owner)
-                live += (owner,)
-            elif drop := re.match(DROP, line):
-                if owners.fullmatch(drop[1]):
-                    assert result and live and drop[1] == live[-1], ("early or out-of-order close", live, line)
-                    closed += (live[-1],)
-                    live = live[:-1]
-                assert not aliases.search(line), ("dropped publication borrow", line)
-            elif borrow := re.fullmatch(r"(_\d+) = &(_\d+);", line):
-                if owners.fullmatch(borrow[2]):
-                    assert borrow[2] in live and not result, ("borrow outside owner lifetime", line)
-                assert not aliases.search(borrow[2]), ("escaped publication borrow", line)
-            elif call := re.search(PUBLICATION + r"(\w+)\((.*)\) ->", line):
-                method, operands = call.groups()
-                if method == "sync":
-                    expected, index = ((staged, parent) if parent in live else (staged,)), 1
-                else:
-                    expected, index = calls[method]
-                assert live == expected and not result, (method, "publication owner lifetime", live)
-                arguments = operands.split(", ")
-                used = [(i, borrows[name]) for i, arg in enumerate(arguments)
-                        if (match := re.fullmatch(PLACE, arg)) and (name := match[1]) in borrows]
-                assert not owners.search(operands), (method, "moved publication owner", operands)
-                assert used == ([] if index is None else [(index, live[-1])]), (method, used)
-                assert len(aliases.findall(operands)) == len(used), (method, "escaped publication borrow", operands)
-            else:
-                assert not owners.search(line) and not aliases.search(line), ("escaped publication owner or borrow", line)
-        if exit == "return;":
-            assert result and not live, ("unretired publication owner", live)
-            returned.add(closed)
-        for following in successors(exit, flags):
-            walk(following, flags, live, closed, result, seen | {block})
-
-    walk("bb0", {})
-    assert returned == {(), (staged,), (parent, staged)}, (body.name, returned)
+    # The Rust proof orders the explicit descriptor retirements. Bind it to
+    # compiler cleanup of an editor that was never transferred to edit.
+    inspected = set()
+    for _, observed in publication.paths(unused, (stat, edit, retire)):
+        assert edit not in observed, (publication.name, "transferred editor dropped again")
+        if stat in observed:
+            assert retire in observed, (publication.name, "unused editor dropped before staged file")
+        inspected.add(stat in observed)
+    assert inspected == {False, True}, (publication.name, "missing unused-editor branch")
 
 
 def reservation_failure(body, reserve, returned, abort):
@@ -480,26 +474,23 @@ def reservation_failure(body, reserve, returned, abort):
 
 def reservation_forwarding(mir):
     public = Body(mir, r"::publish_output\(_1: &.*\bTool(?:<.*>)?,")
-    call = public.call(r"output::produce::<")
-    _, (delegate,) = public.blocks[call]
-    assert call == "bb0" and re.fullmatch(
-        r"_0 = output::produce::<.*>\(copy _1, copy _2, (?:copy|move) _3, (?:copy|move) _4\) -> .*", delegate
-    ), (public.name, delegate)
-    assert public.blocks[re.search(RETURN, delegate)[1]] == (False, ["return;"]), public.name
+    block, statements, delegate = public.site(
+        r"output::produce::<",
+        r"^_0 = output::produce::<.*>\(copy _1, copy _2, (?:copy|move) _3, (?:copy|move) _4\) ->",
+    )
+    assert block == "bb0" and not statements, (public.name, statements)
+    assert public.blocks[re.search(RETURN, delegate.string)[1]] == (False, ["return;"]), public.name
 
     output = Body(mir, r"^output::produce\(")
-    call = output.call(r"reservation::produce::<")
-    _, (*statements, delegate) = output.blocks[call]
-    captures = re.fullmatch(
-        r"_0 = reservation::produce::<.*>\((?:copy _\d+, ){5}(?:copy|move) (_\d+), (?:copy|move) (_\d+), (?:copy|move) (_\d+)\) -> .*",
-        delegate,
+    _, statements, captures = output.site(
+        r"reservation::produce::<",
+        r"^_0 = reservation::produce::<.*>\((?:copy _\d+, ){5}" + ", ".join([PLACE] * 3) + r"\) ->",
     )
-    assert captures, (output.name, delegate)
     build, scratch, editor = captures.groups()
     assert any(re.fullmatch(rf"{build} = {{closure@.*}} {{ command: move _3 }};", line) for line in statements), (output.name, build)
     assert f"{scratch} = Option::<ScratchDirectory>::None;" in statements, (output.name, scratch)
     assert editor == "_4" or f"{editor} = move _4;" in statements, (output.name, editor)
-    assert output.blocks[re.search(RETURN, delegate)[1]] == (False, ["return;"]), output.name
+    assert output.blocks[re.search(RETURN, captures.string)[1]] == (False, ["return;"]), output.name
 
 
 def terminal_retirement(mir, abort):
@@ -562,36 +553,25 @@ def staged_rewrite(mir, abort):
 
 def response_retirement(mir, abort):
     # A borrowed capture drops the actual callback in the outer function,
-    # after discard. Each lifting adapter must give its callee ownership.
-    for route, captured, callee in (
-        ("response::visit", "visit", "visit_until"),
-        ("visit_until", "visit", "response::walk"),
-        ("rewrite", "edit", "rewrite_until"),
-    ):
-        body = Body(mir, rf"^{route}\(")
-        assignment, call = body.blocks["bb0"][1]
-        owner = re.fullmatch(rf"(_\d+) = \{{closure@.*\}} \{{ {captured}: move _4 \}};", assignment)
-        assert owner and f"= {callee}::<" in call and f", move {owner[1]}) ->" in call, route
+    # after discard. Both routes transfer the callback to the walker.
+    visit = Body(mir, r"^response::visit\(")
+    assignment, call = visit.blocks["bb0"][1]
+    owner = re.fullmatch(r"(_\d+) = \{closure@.*\} \{ visit: move _4 \};", assignment)
+    assert owner and "= response::walk::<" in call and f", move {owner[1]}) ->" in call, visit.name
+
+    rewrite = Body(mir, r"^rewrite\(")
+    call, = rewrite.blocks["bb0"][1]
+    assert "= response::walk::<" in call and re.search(r", (?:move|copy) _4\) ->", call), rewrite.name
 
     # Follow the actual normal edges of the partial move and discard.
-    def returning(method, *patterns):
-        body = Body(mir, rf"^response::<impl .*>::{method}\(_1: Walker<S, F>\)")
-        block = "bb0"
-        for pattern in patterns:
-            cleanup, lines = body.blocks[block]
-            assert not cleanup and re.fullmatch(pattern + r" -> \[.*\];", " ".join(lines)), (method, lines)
-            block = re.search(RETURN, lines[-1])[1]
-        assert body.blocks[block] == (False, ["return;"]), method
-        return body
-
-    take = returning(
-        "into_files",
+    take = Body(mir, r"^response::<impl .*>::into_files\(_1: Walker<S, F>\)")
+    take.returning(
         r"_0 = move \(_1\.2: staged::Owners<.*>\); drop\(\(_1\.0: S\)\)",
         r"drop\(\(_1\.4: F\)\)",
     )
     take.check_unwind_edge(take.blocks["bb0"][1][-1], {}, abort, ("(_1.4: F)",))
-    returning(
-        "discard",
+    discard = Body(mir, r"^response::<impl .*>::discard\(_1: Walker<S, F>\)")
+    discard.returning(
         r"_3 = <Walker<S, F> as Session<.*>>::into_files\(copy _1\)",
         r"_2 = std::mem::drop::<Owners<.*>>\(move _3\)",
     )
@@ -607,11 +587,7 @@ def check(path, abort):
     staged_rewrite(mir, abort)
     reservation = Body(mir, r"^reservation::produce\(")
     reserve_block = reservation.call(r"= reservation::reserve::<A>\(")
-    returned = unique(
-        (block for block, (cleanup, lines) in reservation.blocks.items()
-         if not cleanup and lines[-1] == "return;"),
-        (reservation.name, "ordinary return"),
-    )
+    returned = reservation.call(r"^return;$")
     reservation_failure(reservation, reserve_block, returned, abort)
     reservation_forwarding(mir)
     terminal_retirement(mir, abort)
@@ -619,17 +595,16 @@ def check(path, abort):
 
     build = reservation.call(r"Builder<<A as (?:reservation::)?Reservation>::Path>>::command\(")
     call = reservation.blocks[build][1][-1]
-    project = reservation.call(r" = Staged::<.*>::path\(")
-    _, (*statements, projection) = reservation.blocks[project]
-    borrow, receiver = re.fullmatch(
-        rf"(_\d+) = Staged::<.*>::path\({PLACE}\) -> .*", projection
-    ).groups()
+    _, statements, projection = reservation.site(
+        r" = Staged::<.*>::path\(", rf"^(_\d+) = Staged::<.*>::path\({PLACE}\) ->"
+    )
+    borrow, receiver = projection.groups()
     owner = unique(
         (ref[1] for line in statements
          if (ref := re.fullmatch(rf"{receiver} = &\((_\d+)\.0: output::publication::Staged<.*>\);", line))),
         (reservation.name, "borrow of the built output path"),
     )
-    assert re.search(RETURN, projection)[1] == build, projection
+    assert re.search(RETURN, projection.string)[1] == build, projection.string
     accessor = Body(mir, r"^publication::<impl at .*>::path\(_1: &Staged<P>\) -> &P$")
     assert accessor.blocks["bb0"][1] == ["_0 = &((*_1).0: P);", "return;"]
     assert re.search(rf", (?:copy|move) {borrow}\) ->", call), call
@@ -665,12 +640,10 @@ def check(path, abort):
         )), (reservation.name, "builder failure does not return after dropping the editor")
 
     # The retained directory moves into the same callback on both discards.
-    block = reservation.call(r"= gate::<R, G, \(Reserved")
-    _, (*statements, call) = reservation.blocks[block]
-    pair = re.search(r", move (_\d+), const false\) ->", call)[1]
+    _, statements, pair = reservation.site(r"= gate::<R, G, \(Reserved", r", move (_\d+), const false\) ->")
     moved, editor = unique(
         (fields.groups() for line in statements
-         if (fields := re.fullmatch(rf"{pair} = \(move (_\d+), move (_\d+)\);", line))),
+         if (fields := re.fullmatch(rf"{pair[1]} = \(move (_\d+), move (_\d+)\);", line))),
         (reservation.name, "producer callback fields"),
     )
     assert f"{moved} = move {owner};" in statements, (reservation.name, owner, moved)
@@ -678,18 +651,32 @@ def check(path, abort):
 
     gate = Body(mir, r"^gate\(_1: &mut R, _2: &mut G,")
     assert "debug callback => _5;" in gate.body, gate.name
-    finish_call = gate.call(r"= finish_gate::<")
-    _, (*statements, call) = gate.blocks[finish_call]
-    callback = re.search(r", (?:copy|move) (_\d+)\) ->", call)[1]
-    assert callback == "_5" or f"{callback} = move _5;" in statements, (gate.name, call)
+    _, statements, forwarded = gate.site(r"= finish_gate::<", rf", {PLACE}\) ->")
+    assert forwarded[1] == "_5" or f"{forwarded[1]} = move _5;" in statements, forwarded.string
 
     finish = Body(mir, r"^finish_gate\(_1: &mut G,")
     assert "debug callback => _4;" in finish.body, finish.name
-    discards = [lines for _, lines in finish.blocks.values() if "Resources<C>>::discard(" in lines[-1]]
-    assert len(discards) == 2, (finish.name, discards)
-    for *statements, call in discards:
+    release_scratch = "Resources<C>>::release_scratch("
+    finish.call(re.escape(release_scratch))
+    pending = unique(re.findall(r"debug pending => (_\d+);", finish.body), finish.name)
+    lines, captured = unique(
+        ((lines, matched) for _, lines in finish.blocks.values() for line in lines
+         if (matched := re.fullmatch(rf"{pending} = Result::<C, .*>::Ok\({PLACE}\);", line))),
+        (finish.name, "pending callback"),
+    )
+    assert captured[1] == "_4" or f"{captured[1]} = move _4;" in lines, captured.string
+    early, late = [], []
+    for block, (cleanup, (*statements, call)) in finish.blocks.items():
+        if cleanup or "Resources<C>>::discard(" not in call:
+            continue
         callback = re.search(r"::discard\((?:copy|move) _1, (?:copy|move) (_\d+)\) ->", call)[1]
-        assert callback == "_4" or f"{callback} = move _4;" in statements, (finish.name, call)
+        if callback == "_4" or f"{callback} = move _4;" in statements:
+            early.append(block)
+        else:
+            assert f"{callback} = move (({pending} as Ok).0: C);" in statements, (finish.name, call)
+            late.append(block)
+    assert list(finish.at(unique(early, finish.name), forbidden=(release_scratch,)))
+    assert list(finish.at(unique(late, finish.name), before=(release_scratch,)))
 
     discard = Body(mir, r"^process::.*::discard\(_1: &mut RunCompletion, _2: C\)")
     drop_callback = discard.call(r"std::mem::drop::<C>\((?:copy|move) _2\)")
@@ -715,7 +702,7 @@ def check(path, abort):
         (r"::command\(_1: B, _2: &O\)", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"^output::produce::\{closure#0\}\(", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"^direct::edit\(", r"\bOutput<P, H, C, E>>::update\(", ("file",)),
-        (r"^publish_in_scope\(_1: &mut I", r"\bPublication<P, H, C, E>>::edit\(", ("file",)),
+        (PUBLICATION, r"\bPublication<P, H, C, E>>::edit\(", ("file",)),
         (r"::edit\(_1: GeneratedFile,", r"\bTracked::<PathBuf>::edit::<std::fs::File,", ()),
         (r"::edit\(_1: Tracked<P>,", r"\bdirect::edit::<P, H, C,", ("(_1.0: P)",)),
         (r"::rewrite_text\(_1: GeneratedFile,", r"\bGeneratedFile::edit::<", ()),
@@ -728,10 +715,10 @@ def check(path, abort):
         (r"^rewrite::call\(_1: C, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::update\(_1: &mut DirectOutput,", r"::edit_checked::<", ()),
         (r"::edit\(_1: &mut Filesystem, _2: &std::fs::File", r"::edit_checked::<", ()),
-        (r"::edit_checked\(_1: &std::fs::File", r"= edit_checked::<std::fs::File,", ()),
-        (r"^edit_checked\(_1: &mut I,", r"\bEditing<H, E, C, R>>::invoke\(", ()),
+        (r"::edit_checked\(_1: &std::fs::File", r"= complete_edit::<std::fs::File,", ()),
+        (r"^complete_edit\(_1: &mut I,", r"\bEditing<H, C, R>>::invoke\(", ()),
         (r"::invoke\(_1: &mut FileInspection,", r"\bFnOnce<.*>>::call_once\(", ()),
-        (r"::edit_checked::\{closure#0\}\(", r"\bFnOnce<.*>>::call_once\(", ()),
+        (r"::discard\(_1: &mut FileInspection,", r"\bstd::mem::drop::<C>\((?:copy|move) _3\)", ()),
         (r"::publish\(_1: PendingOutput,", r"\bReserved::<PathBuf, TempDir>::publish::<", ("pending",)),
         (r"^reservation::produce\(", r"\bReserved::<<A as reservation::Reservation>::Path, .*>::publish::<", ("reserved",)),
         (r"::publish\(_1: &Reserved<P, D>,", r"= publish::<P, H, C,", ()),
@@ -739,73 +726,90 @@ def check(path, abort):
         (r"::publish_output\(_1: &.*\bTool(?:<.*>)?,", r"\boutput::produce::<", ()),
         (r"^direct::produce\(", r"\bedit_admitted::<P, H, C,", ()),
         (r"^edit_admitted\(", r"\bdirect::edit::<P, H, C,", ()),
-        (r"^edit_after\(", r"\bdirect::produce::<'_, PathBuf, std::fs::File,", ("_3",)),
+        (r"^edit_after\(", r"\bdirect::produce::<PathBuf, std::fs::File,", ("_3",)),
         (r"::edit_output\(_1: &.*\bTool(?:<.*>)?,", r"\bedit_after::<", ()),
     ):
         boundary(mir, abort, signature, call, drops, file=drops == ("file",))
-    publication_retirement(mir)
+    admission_dispatch(mir, abort)
+    publication_retirement(mir, abort)
     direct_preflight_retirement(mir)
     direct_file_retirement(mir)
     print(f"{path.name}: parent signal unwind, terminal retirement, reservation, builder, editor, direct file and publication cleanup laws hold")
 
 
+def admission_dispatch(mir, abort):
+    body = Body(mir, r"^complete_edit\(_1: &mut I,")
+    invoke = body.call(r"Editing<H, C, R>>::invoke\(copy _1, copy _2, copy _\d+, (?:copy|move) _4,")
+    discard, statements, call = body.site(
+        r"Editing<H, C, R>>::discard\(",
+        r"Editing<H, C, R>>::discard\(copy _1, copy _2, (?:copy|move) _4\)",
+    )
+    error = unique((match[1] for line in statements if (match := re.match(r"(_\d+) = move \(\(_3 as Err\)", line))), call.string)
+    assert list(body.at(invoke, entry=("bb0", {"_3": 0}))), body.name
+    assert not list(body.at(invoke, entry=("bb0", {"_3": 1}))), body.name
+    assert not list(body.at(discard, entry=("bb0", {"_3": 0}))), body.name
+    body.check_unwind(discard, abort, (error, "_5"))
+
+
 def direct_file_retirement(mir):
-    # Follow both open variants through the pinned Result/Try moves. An
-    # accepted handle is borrowed for cleanup or consumed by explicit close.
+    # The open reply owns the handle until a branch extracts it. Track the
+    # actual handle through update and cleanup borrows and consuming calls.
     body = Body(mir, r"^direct::edit\(")
-    opened = body.call(r"^_28 = .*::open\(copy _1, copy _2\)")
-    source = "(((_28 as Ok).0: (H, file_identity::Entry)).0: H)"
-    assert "debug file => _29;" in body.body
-    start = re.search(RETURN, body.blocks[opened][1][-1])[1]
-    pending = [(start, {"_28": reply}, None if reply else source, False) for reply in (0, 1)]
+    _, _, call = body.site(r"^_\d+ = .*::open\(copy _1, copy _2\)", r"^(_\d+) = ")
+    opening = call[1]
+    source = f"((({opening} as Ok).0: (H, file_identity::Entry)).0: H)"
+    start = re.search(RETURN, call.string)[1]
+    pending = [(start, {opening: reply}, None if reply else source, False, False) for reply in (0, 1)]
     reached = set()
     visited = set()
     while pending:
-        block, flags, live, result = pending.pop()
-        state = block, tuple(sorted(flags.items())), live, result
+        block, flags, live, result, updated = pending.pop()
+        state = block, tuple(sorted(flags.items())), live, result, updated
         if state in visited:
             continue
         visited.add(state)
         cleanup, (*statements, exit) = body.blocks[block]
         assert not cleanup
         flags = body.after(statements, flags)
-        if f"_36 = move {source};" in statements:
-            assert live == source and "_45 = (copy _36, copy _38);" in statements
-            assert "_32 = Result::<(H, file_identity::Entry), DirectEditCause<E>>::Ok(move _45);" in statements
-            live = "_32"
-        if " as Try>::branch(move _32)" in exit:
-            assert exit.startswith("_31 = ")
-            if live == "_32":
-                live = "_31"
-        if "::update(" in exit:
-            assert live == "_31" and "_49 = move ((_31 as Continue).0: (H, file_identity::Entry));" in statements
-            assert "_29 = copy (_49.0: H);" in statements
-            live = "_29"
+        for line in statements:
+            if transfer := re.fullmatch(r"(_\d+) = move (.+);", line):
+                if transfer[2] == source:
+                    assert live == source, ("duplicate file extraction", block, live)
+                if transfer[2] == live:
+                    live = transfer[1]
         if "::update(" in exit or "::unlink(" in exit:
-            borrow = unique((line.split()[0] for line in statements if line.endswith(" = &_29;")), exit)
-            assert live == "_29" and re.search(rf"copy {borrow}[,)]", exit), ("borrow after release", block, exit)
-            reached.add("unlink" if "::unlink(" in exit else "update")
+            assert live, ("borrow after release", block, exit)
+            borrow = unique((line.split()[0] for line in statements if line.endswith(f" = &{live};")), exit)
+            assert re.search(rf"(?:copy|move) {borrow}[,)]", exit), (block, exit)
+            if "::update(" in exit:
+                assert not updated and f"debug file => {live};" in body.body, (block, live)
+                updated = True
+                reached.add("update")
+            else:
+                assert updated, ("unlink before update", block)
+                reached.add("unlink")
         elif "::lookup(" in exit:
-            assert live == "_29", ("lookup after release", block)
-        elif "::close(" in exit:
-            transfer = unique((line.split()[0] for line in statements if line.endswith(" = move _29;")), exit)
-            assert live == "_29" and f"move {transfer})" in exit
-            reached.add("close")
+            assert live and updated, ("lookup outside editor cleanup", block)
+        elif operation := re.search(r"::(close|abandon)\(copy _1, " + PLACE + r"\)", exit):
+            assert live == operation[2], ("retired wrong file", block, live, exit)
+            if operation[1] == "close":
+                assert updated, ("close before update", block)
+                reached.add("close")
+            else:
+                reached.add("abandon after update" if updated else "abandon before update")
             live = None
         result |= any(line.startswith("_0 = ") for line in (*statements, exit))
         if drop := re.match(DROP, exit):
             if drop[1] == "_4":
                 assert not live, ("editor dropped before file", block)
             else:
-                assert result and live == drop[1], ("early or duplicate drop", block, live, exit)
-                reached.add(live)
-                live = None
+                assert not live, ("unexpected direct file drop", block, live, exit)
         if exit == "return;":
             assert result and not live, ("unretired direct file", block, live)
         if re.fullmatch(LOCAL, exit):
             flags = body.after((exit,), flags)
-        pending.extend((child, flags, live, result) for child in successors(exit, flags))
-    assert reached == {"update", "unlink", "close", source, "_29"}, reached
+        pending.extend((child, flags, live, result, updated) for child in successors(exit, flags))
+    assert reached == {"update", "unlink", "close", "abandon before update", "abandon after update"}, reached
 
 
 def direct_preflight_retirement(mir):

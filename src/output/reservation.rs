@@ -31,6 +31,7 @@ impl<P: PublicationPath, D> Reserved<P, D> {
         ensures publication::finished(final(fs).events(),*self.staged.path_value(),self.staged.destination(),self.mode,editor,r),
             publication::commit_operands(final(fs).events(),*self.staged.path_value(),self.staged.destination(),self.mode),
             publication::owner_operands(final(fs).events()),
+            final(fs).releases() == publication::released(final(fs).events()),
             final(fs).retired(), final(fs).scope() == old(fs).scope(),
     ))]
     pub(super) fn publish<H, C, E, I: publication::Publication<P, H, C, E>>(
@@ -102,45 +103,26 @@ verus! {
 
 verus! {
     pub(super) open spec fn ends(path: Seq<u8>, suffix: Seq<u8>) -> bool {
-        path.len() >= suffix.len() && path.skip(path.len() - suffix.len()) == suffix
+        &&& suffix.len() <= path.len()
+        &&& forall|i: int| #![auto]
+            0 <= i < suffix.len() ==> suffix[i] == path[path.len() - suffix.len() + i]
     }
 
     pub(super) open spec fn directory_spelling(path: Seq<u8>) -> bool {
-        ends(path, seq![b'/']) || ends(path, seq![b'/', b'.']) || ends(path, seq![b'/', b'.', b'.'])
-            || path == seq![b'.'] || path == seq![b'.', b'.']
+        ends(path, b"/"@) || ends(path, b"/."@) || ends(path, b"/.."@)
+            || path == b"."@ || path == b".."@
     }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == ends(path@, suffix@),))]
-fn ends_with(path: &[u8], suffix: &[u8]) -> bool {
-    path.len() >= suffix.len() && crate::bytes::equal(&path[path.len() - suffix.len()..], suffix)
 }
 
 // POSIX gives these spellings directory semantics even when the final entry
 // does not exist. Reject them before `absolute` or `file_name` can erase them.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == directory_spelling(path@),))]
-#[expect(
-    clippy::byte_char_slices,
-    reason = "Verus verifies the individual suffix bytes"
-)]
 pub(super) fn directory_target(path: &[u8]) -> bool {
-    let slash = [b'/'];
-    let dot = [b'.'];
-    let dot_dot = [b'.', b'.'];
-    let slash_dot = [b'/', b'.'];
-    let slash_dot_dot = [b'/', b'.', b'.'];
-    proof! {
-        assert(slash@ =~= seq![b'/']);
-        assert(dot@ =~= seq![b'.']);
-        assert(dot_dot@ =~= seq![b'.', b'.']);
-        assert(slash_dot@ =~= seq![b'/', b'.']);
-        assert(slash_dot_dot@ =~= seq![b'/', b'.', b'.']);
-    }
-    ends_with(path, slash.as_slice())
-        || ends_with(path, slash_dot.as_slice())
-        || ends_with(path, slash_dot_dot.as_slice())
-        || crate::bytes::equal(path, dot.as_slice())
-        || crate::bytes::equal(path, dot_dot.as_slice())
+    path.ends_with(b"/")
+        || path.ends_with(b"/.")
+        || path.ends_with(b"/..")
+        || crate::bytes::equal(path, b".")
+        || crate::bytes::equal(path, b"..")
 }
 
 // Distinct leading-dot counts prevent a random suffix from reserving the destination.
@@ -366,6 +348,7 @@ verus! {
         reports_cleanup::<A::Path,A::Directory,Editor,A::Error,G>(target,r.cleanup),
         publication::owner_operands(final(fs).events()),
         final(fs).events().len() > 0 ==> final(fs).retired(),
+        final(fs).events().len() > 0 ==> final(fs).releases() == publication::released(final(fs).events()),
         final(fs).events().len() > 0 ==> (final(runner).run() matches Some((_,_,report)) && report.result() == Ok(Outcome::Exited(WaitStatus(0)))),
 ))]
 pub(super) fn produce<A, P, R, G, B, Editor, H>(

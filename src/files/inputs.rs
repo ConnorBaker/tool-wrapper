@@ -2,7 +2,7 @@
 
 #[cfg(verus_keep_ghost)]
 use super::staged::OpenFile;
-use super::staged::{self, Storage, StoreError, StoreOperation};
+use super::staged::{self, Storage, StoreError};
 use crate::read_budget::ReadError;
 use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
@@ -41,33 +41,17 @@ pub(super) fn reserve<N, D: Storage<N>>(
     files: &mut Vec<Arc<D::File>>,
     name: N,
 ) -> ReservedInput<D::File, D::Error> {
-    let file = match storage.create(name) {
-        Ok(file) => file,
-        Err(source) => {
-            return Err(StoreError {
-                operation: StoreOperation::Create,
-                source,
-            });
-        }
-    };
+    let file = staged::create_input(storage, name)?;
     proof_decl! { let ghost made = *storage; }
     proof! { assert(staged::created(old(storage),storage,name,Ok(file))); }
-    let retained = match storage.above_stdio(&file) {
-        Ok(retained) => retained,
-        Err(error) => {
-            proof_decl! { let ghost discarded = file; }
-            proof! { assert(staged::copied(&made,storage,&file,Err(error))); }
-            storage.release(file);
-            proof! {
-                assert(storage.table() =~= old(storage).table());
-                assert(staged::copy_then_release::<N,D>(&made,storage,discarded,Err(error)));
-            }
-            return Err(StoreError {
-                operation: StoreOperation::Duplicate,
-                source: error,
-            });
+    let copied = staged::duplicate_input::<N, D>(storage, file);
+    proof! {
+        if let Err(error) = &copied {
+            assert(storage.table() =~= old(storage).table());
+            assert(staged::store_error(old(storage),storage,name,None,*error));
         }
-    };
+    }
+    let (file, retained) = copied?;
     let path = staged::register(files, Arc::new(retained));
     Ok((path, file))
 }

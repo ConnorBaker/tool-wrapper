@@ -1,12 +1,15 @@
 //! Decode bounded, positioned metadata with the pinned object reader.
 
 use super::table_driver::{self, Identified, Rejection};
-use super::{Artifact, ElfHeaderVersion, elf, malformed_elf, metadata_cache, object_layout};
+use super::{
+    Artifact, ElfHeaderVersion, FileArtifact, elf, malformed_elf, metadata_cache, object_header,
+    object_layout, object_row,
+};
 use crate::file_bytes::{read_until, within};
 use object::LittleEndian;
 use object::elf::{self as abi, FileHeader64, ProgramHeader64, SectionHeader64};
+use object::read::ReadRef;
 use object::read::elf::{FileHeader, SectionHeader};
-use object::read::{ReadRef, StringTable};
 use std::cell::{Cell, OnceCell};
 use std::io;
 use std::ops::Range;
@@ -41,9 +44,9 @@ impl Cache {
         self.finish(parsed, malformed_elf)
     }
 
-    fn finish<T>(
+    fn finish<T, D>(
         &self,
-        parsed: object::read::Result<T>,
+        parsed: Result<T, D>,
         format_error: impl FnOnce() -> io::Error,
     ) -> io::Result<T> {
         metadata_cache::finish(self.read_error.take(), parsed, format_error)
@@ -56,33 +59,16 @@ impl Cache {
         result
     }
 
-    #[cfg(kani)]
-    fn read(
-        &self,
-        offset: u64,
-        count: u64,
-        read: impl FnOnce(u64, u64) -> io::Result<Vec<u8>>,
-    ) -> Result<&[u8], ()> {
+    fn file_bytes_at(&self, open: &FileArtifact<'_>, offset: u64, count: u64) -> Result<&[u8], ()> {
         self.with_pending(|error| {
-            metadata_cache::file_at(&self.blocks, offset, count, error, &mut (), |_, p, n| {
-                read(p, n)
-            })
-            .map(metadata_cache::Slice::bytes)
-        })
-    }
-}
-
-impl<'a> Metadata<'a, '_> {
-    fn file_bytes_at(mut self, offset: u64, count: u64) -> Result<&'a [u8], ()> {
-        self.cache.with_pending(|error| {
             metadata_cache::bytes_at(
-                self.file.size(),
+                open.size,
                 offset,
                 count,
-                &self.cache.blocks,
+                &self.blocks,
                 error,
-                &mut self.file,
-                |file, at, len| file.read(at, len),
+                &mut { open.file },
+                |file, at, len| super::read_file(file, at, len),
             )
             .map(metadata_cache::Slice::bytes)
         })
@@ -97,25 +83,13 @@ impl<'a> ReadRef<'a> for Metadata<'a, '_> {
     fn read_bytes_at(self, offset: u64, count: u64) -> Result<&'a [u8], ()> {
         match self.file {
             Artifact::Bytes(bytes) => within(bytes, 0, offset, count).ok_or(()),
-            Artifact::File(_) => self.file_bytes_at(offset, count),
+            Artifact::File(open) => self.cache.file_bytes_at(open, offset, count),
         }
     }
 
     fn read_bytes_at_until(self, range: Range<u64>, delimiter: u8) -> Result<&'a [u8], ()> {
         let len = range.end.checked_sub(range.start).ok_or(())?;
-        read_until(self.read_bytes_at(range.start, len)?, 0, len, delimiter).ok_or(())
-    }
-}
-
-impl ElfHeaderVersion {
-    fn from_header(header: &FileHeader64<LittleEndian>) -> Self {
-        Self {
-            file_type: header.e_type(LittleEndian).0,
-            machine: header.e_machine(LittleEndian).0,
-            os_abi: header.e_ident().os_abi.0,
-            abi_version: header.e_ident().abi_version,
-            version: header.e_version(LittleEndian),
-        }
+        read_until(self.read_bytes_at(range.start, len)?, delimiter).ok_or(())
     }
 }
 
@@ -168,25 +142,19 @@ impl<'a, 'file> table_driver::Start<'a> for Initial<'a, 'file> {
 
     fn header(&self) -> io::Result<Identified<Self::Observed>> {
         let unsupported = || io::Error::other("the output isn't a 64-bit little-endian ELF file");
-        let header = self
+        let parsed = self
             .data
-            .cache
-            .finish(Header::parse(self.data), unsupported)?;
-        let endian = header.endian().map_err(|_| unsupported())?;
+            .read_bytes_at(0, size_of::<Header>() as u64)
+            .and_then(object_header::parse);
+        let header = self.data.cache.finish(parsed, unsupported)?;
+        let (declared, version) = object_header::fields(header, self.length());
         Ok(Identified {
             source: Decoded {
                 header,
                 data: self.data,
             },
-            declared: table_driver::Declared {
-                file_size: self.length(),
-                header_size: u64::from(header.e_ehsize(endian)),
-                section_offset: header.e_shoff(endian),
-                direct_sections: header.e_shnum(endian),
-                program_offset: header.e_phoff(endian),
-                program_stride: header.e_phentsize(endian),
-            },
-            version: ElfHeaderVersion::from_header(header),
+            declared,
+            version,
         })
     }
 
@@ -207,9 +175,8 @@ impl<'a, 'file> table_driver::Start<'a> for Initial<'a, 'file> {
 
 impl<'a> table_driver::Source<'a> for Decoded<'a, '_> {
     type Error = io::Error;
-    type Raw = SectionHeader64<LittleEndian>;
 
-    fn sections(&self) -> io::Result<&'a [Self::Raw]> {
+    fn sections(&self) -> io::Result<&'a [object_row::Header]> {
         self.data
             .cache
             .result(self.header.section_headers(LittleEndian, self.data))
@@ -222,14 +189,7 @@ impl<'a> table_driver::Source<'a> for Decoded<'a, '_> {
             .map(|index| index.0)
     }
 
-    fn kind(&self, row: &Self::Raw) -> table_driver::RowKind {
-        table_driver::RowKind {
-            kind: row.sh_type(LittleEndian).0,
-            compressed: row.sh_flags(LittleEndian).contains(abi::SHF_COMPRESSED),
-        }
-    }
-
-    fn strings(&self, row: &Self::Raw) -> io::Result<&'a [u8]> {
+    fn strings(&self, row: &object_row::Header) -> io::Result<&'a [u8]> {
         self.data.cache.result(row.data(LittleEndian, self.data))
     }
 
@@ -255,26 +215,9 @@ pub(super) fn tables<'a>(
     file: &'a Artifact<'_>,
     cache: &'a Cache,
     accept_additional_version: fn(ElfHeaderVersion) -> bool,
-) -> io::Result<elf::Tables<'a, SectionHeader64<LittleEndian>>> {
+) -> io::Result<elf::Tables<'a>> {
     table_driver::admit(Initial {
         data: Metadata { file, cache },
         policy: accept_additional_version,
     })
-}
-
-impl elf::ObjectRow for SectionHeader64<LittleEndian> {
-    fn read<'a>(&self, names: &'a [u8]) -> Result<Option<elf::Row<'a>>, ()> {
-        elf::read_row!(
-            names,
-            self.sh_type(LittleEndian) == abi::SHT_NULL,
-            self.sh_name(LittleEndian),
-            self.name(
-                LittleEndian,
-                StringTable::lazy(names, 0, names.len() as u64)
-            )
-            .map_err(|_| ()),
-            self.file_range(LittleEndian),
-            self.sh_flags(LittleEndian).contains(abi::SHF_COMPRESSED),
-        )
-    }
 }

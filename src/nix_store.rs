@@ -1,9 +1,15 @@
 //! Fixed-width edits and detection of Nix store references.
 
 #[cfg(verus_keep_ghost)]
+use crate::std_os_str::os_bytes;
+#[cfg(verus_keep_ghost)]
+use crate::std_path::{components, remaining};
+#[cfg(verus_keep_ghost)]
 use crate::{blank, lexical, scan};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 #[cfg(not(verus_keep_ghost))]
 mod blank;
 #[cfg(not(verus_keep_ghost))]
@@ -19,60 +25,22 @@ pub use blank::blank_store_hashes;
 #[cfg(not(verus_keep_ghost))]
 use crate::artifact::Artifact;
 use scan::HASH_LEN;
-#[cfg(not(verus_keep_ghost))]
-use scan::scan_candidates;
+use std::ffi::OsStr;
 #[cfg(not(verus_keep_ghost))]
 use std::io;
-#[cfg(not(verus_keep_ghost))]
 use std::os::unix::ffi::OsStrExt;
-#[cfg(not(verus_keep_ghost))]
+#[cfg(test)]
 use std::os::unix::fs::FileExt;
-#[cfg(not(verus_keep_ghost))]
-use std::path::{Components, Path};
-
-#[cfg(not(verus_keep_ghost))]
-struct PositionedFile<'a>(&'a std::fs::File);
-
-#[cfg(not(verus_keep_ghost))]
-impl positioned::Reader for PositionedFile<'_> {
-    type Error = io::Error;
-
-    fn read(&mut self, offset: u64, block: &mut [u8]) -> io::Result<()> {
-        self.0.read_exact_at(block, offset)
-    }
-}
+use std::path::Path;
 
 /// A known Nix store hash, for fixed-width removal of specific references.
 pub struct StoreHash([u8; HASH_LEN]);
 
-proof_trait! {
-    pub(crate) trait PathParts<'a> {
-        spec { spec fn remaining(&self) -> Seq<Seq<u8>>; }
-        fn next_part(&mut self) -> (part: Option<&'a [u8]>) {
-            ensures match part {
-                Some(name) => old(self).remaining() == seq![name@] + final(self).remaining(),
-                None => old(self).remaining().len() == 0 && final(self).remaining().len() == 0,
-            },
-        }
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-impl<'a> PathParts<'a> for Components<'a> {
-    fn next_part(&mut self) -> Option<&'a [u8]> {
-        self.next().map(|part| part.as_os_str().as_bytes())
-    }
-}
-
 verus! {
     type Bytes = Seq<u8>;
 
-    spec fn normal(part: Bytes) -> bool {
-        part != b"/"@ && part != b"."@ && part != b".."@
-    }
-
-    spec fn suffix_hash(parts: Seq<Bytes>) -> Option<Bytes> {
-        if parts.len() > 0 && normal(parts[0]) && !parts.skip(1).contains(b".."@) {
+    pub closed spec fn suffix_hash(parts: Seq<Bytes>) -> Option<Bytes> {
+        if parts.len() > 0 && !parts.skip(1).contains(b".."@) {
             lexical::item_hash(parts[0])
         } else { None }
     }
@@ -99,59 +67,6 @@ verus! {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures (match r { Some(bytes) => Some(bytes@), None => None }) == suffix_hash(parts.remaining()),
-        r matches Some(bytes) ==> lexical::valid(bytes@),
-))]
-#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
-fn hash_suffix<'a>(mut parts: impl PathParts<'a>) -> Option<[u8; HASH_LEN]> {
-    proof_decl! { let ghost original = parts.remaining(); }
-    let item = parts.next_part()?;
-    proof! { assert(item@ == original[0]); }
-    // A valid hash-name is always a normal component.
-    let hash = lexical::from_component(item, false)?;
-    proof! {
-        reveal_byteslit(b"/");
-        reveal_byteslit(b".");
-        reveal_byteslit(b"..");
-        assert(lexical::item_hash(original[0]) == Some(hash@));
-        assert(normal(original[0]));
-        assert(parts.remaining() =~= original.skip(1));
-    }
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant original.skip(1).contains(b".."@) == parts.remaining().contains(b".."@),
-        decreases parts.remaining().len(),
-    ))]
-    loop {
-        proof_decl! { let ghost before = parts.remaining(); }
-        let Some(part) = parts.next_part() else {
-            return Some(hash);
-        };
-        if crate::bytes::equal(part, b"..") {
-            proof! {
-                assert(before[0] == b".."@);
-                assert(before.contains(b".."@));
-            }
-            return None;
-        }
-        proof! {
-            let tail = parts.remaining();
-            assert(before[0] != b".."@);
-            assert(tail =~= before.skip(1));
-            assert(before.contains(b".."@) == tail.contains(b".."@)) by {
-                if before.contains(b".."@) {
-                    let i = choose|i:int| 0 <= i < before.len() && before[i] == b".."@;
-                    assert(tail[i-1] == b".."@);
-                }
-                if tail.contains(b".."@) {
-                    let i = choose|i:int| 0 <= i < tail.len() && tail[i] == b".."@;
-                    assert(before[i+1] == b".."@);
-                }
-            }
-        }
-    }
-}
-
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl StoreHash {
     /// Accept a bare hash of exactly 32 Nix base32 bytes.
@@ -166,67 +81,71 @@ impl StoreHash {
     /// Parse the first store path component lexically. Paths with `..`
     /// below the store directory are rejected.
     #[must_use]
-    #[cfg(not(verus_keep_ghost))]
-    pub fn from_store_path(store_dir: &Path, path: &Path) -> Option<Self> {
-        Self::from_parts(store_dir.components(), path.components())
-    }
-
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        ensures hash_view(r) == if prefix.remaining().is_prefix_of(path.remaining()) {
-            suffix_hash(path.remaining().skip(prefix.remaining().len() as int))
+        ensures hash_view(r) == if components(store_dir).is_prefix_of(components(path)) {
+            suffix_hash(components(path).skip(components(store_dir).len() as int))
         } else { None },
     ))]
     #[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
-    fn from_parts<'a>(
-        mut prefix: impl PathParts<'a>,
-        mut path: impl PathParts<'a>,
-    ) -> Option<Self> {
+    pub fn from_store_path(store_dir: &Path, path: &Path) -> Option<Self> {
+        let prefix = store_dir.iter();
+        let mut parts = path.iter();
         proof_decl! {
-            let ghost base = prefix.remaining();
-            let ghost full = path.remaining();
-            let ghost mut n = 0int;
+            let ghost left = prefix.remaining();
+            let ghost right = parts.remaining();
+            let ghost base = components(store_dir);
+            let ghost full = components(path);
         }
-        #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant 0 <= n <= base.len(), n <= full.len(),
-                prefix.remaining() == base.skip(n), path.remaining() == full.skip(n),
-                base.take(n) == full.take(n),
-            decreases base.len() - n,
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant iter.iter.obeys_prophetic_iter_laws(), iter.seq() == left,
+                iter.index() <= right.len(), parts.obeys_prophetic_iter_laws(),
+                parts.remaining() == right.skip(iter.index()),
+                base.take(iter.index()) == full.take(iter.index()),
+            ensures parts.remaining() == right.skip(base.len() as int), base.is_prefix_of(full),
         ))]
-        loop {
-            proof_decl! { let ghost before_prefix = prefix.remaining(); }
-            let Some(expected) = prefix.next_part() else {
-                proof! { assert(n == base.len()); assert(base =~= full.take(n)); }
-                let hash = hash_suffix(path)?;
-                proof! { assert(lexical::valid(hash@)); }
-                return Some(Self(hash));
-            };
+        for expected in prefix {
+            proof_decl! { let ghost n = iter.index(); }
+            let actual = parts.next()?;
+            let expected_bytes = expected.as_bytes();
+            let actual_bytes = actual.as_bytes();
             proof! {
-                assert(before_prefix.len() > 0);
-                assert(before_prefix[0] == expected@);
-                assert(before_prefix[0] == base[n]);
-                assert(before_prefix.skip(1) =~= prefix.remaining());
-                assert(before_prefix.skip(1) =~= base.skip(n+1));
+                assert(expected == left[n]);
+                assert(actual == right[n]);
+                assert(expected_bytes@ == base[n]);
+                assert(actual_bytes@ == full[n]);
             }
-            proof_decl! { let ghost before_path = path.remaining(); }
-            let actual = path.next_part()?;
-            proof! {
-                assert(before_path.len() > 0);
-                assert(before_path[0] == actual@);
-                assert(before_path[0] == full[n]);
-            }
-            if !crate::bytes::equal(expected, actual) {
-                proof! {
-                    if base.is_prefix_of(full) { assert(full[n] == base[n]); }
-                }
+            if !crate::bytes::equal(expected_bytes, actual_bytes) {
                 return None;
             }
             proof! {
-                assert(before_path.skip(1) =~= path.remaining());
-                assert(before_path.skip(1) =~= full.skip(n+1));
+                assert(parts.remaining() =~= right.skip(n+1));
                 assert(base.take(n+1) =~= full.take(n+1));
-                n = n + 1;
             }
         }
+        proof_decl! { let ghost original = remaining(&parts); }
+        proof! { assert(original =~= full.skip(base.len() as int)); }
+        let item = parts.next()?.as_bytes();
+        proof! { assert(item@ == original[0]); }
+        let hash = lexical::from_component(item)?;
+        proof_decl! { let ghost suffix = parts.remaining(); }
+        let has_parent = parts.any({
+            #[cfg_attr(verus_keep_ghost, verus_spec(r: bool => ensures r == (os_bytes(part) == b".."@),))]
+            |part: &OsStr| crate::bytes::equal(part.as_bytes(), b"..")
+        });
+        proof! {
+            assert(lexical::item_hash(original[0]) == Some(hash@));
+            let bytes = suffix.map_values(|part: &OsStr| os_bytes(part));
+            assert(bytes =~= original.skip(1));
+            if has_parent {
+                let i = suffix.len() - parts.remaining().len() - 1;
+                assert(bytes[i] == b".."@);
+            } else {
+                assert forall |i: int| 0 <= i < bytes.len() implies bytes[i] != b".."@ by {
+                    assert(bytes[i] == os_bytes(suffix[i]));
+                }
+            }
+        }
+        if has_parent { None } else { Some(Self(hash)) }
     }
 
     /// Replace nonoverlapping matches with `e` bytes, including bare hashes.
@@ -255,14 +174,7 @@ impl StoreHash {
 /// Returns a positioned read error if an inspected part of the file cannot be read.
 #[cfg(not(verus_keep_ghost))]
 pub fn contains_store_hash_candidate(output: &Artifact<'_>) -> io::Result<bool> {
-    let size = output.size();
-    match output {
-        Artifact::Bytes(bytes) => {
-            let mut run = 0;
-            Ok(scan_candidates(bytes, &mut run))
-        }
-        Artifact::File(open) => positioned::scan_file(&mut PositionedFile(open.handle()), size),
-    }
+    output.with_reader(|mut reader| positioned::scan_storage(&mut reader))
 }
 
 #[cfg(test)]

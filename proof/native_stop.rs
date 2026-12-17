@@ -5,8 +5,8 @@ use crate::native_fcntl::Target;
 use crate::native_task::{Current, Participant};
 pub(super) use crate::raw_sigaction::Action;
 use crate::raw_sigaction::{self, Restorer, observed_action};
-use crate::signals::{self, Mask, StopFailure, StopIo, StopPhase, UnrestoredStop};
-use crate::supervision::{Slot, current};
+use crate::signals::{self, Mask, StopIo, StopPhase, UnrestoredStop};
+use crate::supervision::current_stop;
 use crate::wake::{self, Observation, Schedule, Scheduled, Timeline};
 use vstd::prelude::*;
 
@@ -36,9 +36,8 @@ pub(super) trait Kernel: raw_sigaction::Kernel + crate::native_task::Participant
             final(self).chronology() == old(self).chronology().push(final(self).chronology().last()),
             ({
                 let event = final(self).chronology().last();
-                let action = Action { sa_sigaction:0, sa_mask:Mask { word:0 }, sa_flags:0, sa_restorer:Restorer::Absent };
                 &&& event matches Observation::Action(call,raw,_)
-                &&& call == raw_sigaction::action_call(old(self).target(),signal,action,true)
+                &&& call == raw_sigaction::action_call(old(self).target(),signal,raw_sigaction::default_input(),true)
                 &&& match r {
                     Ok(saved) => raw >= 0 && saved == observed_action(old(self).target(),old(self).disposition(signal),Restorer::Absent),
                     Err(errno) => raw < 0 && unit(raw) == Err(errno),
@@ -198,15 +197,7 @@ pub(super) open spec fn first(earlier: Outcome, later: Outcome) -> Outcome {
     if earlier is Err { earlier } else { later }
 }
 
-spec fn driver_result(stage: StopPhase<Action,i32>, result: Result<(),StopFailure<i32>>) -> bool {
-    match stage {
-        StopPhase::InstallFailed(errno) => result == Err(StopFailure::Operation(errno)),
-        StopPhase::Restored(stop,block,restore) => result == signals::stop_report(first(stop,block),restore),
-        _ => false,
-    }
-}
-
-pub(super) open spec fn reports(stage: StopPhase<Action,i32>, signal: i32,
+pub(super) open spec fn reports<A>(stage: StopPhase<A,i32>, signal: i32,
     before: Option<UnrestoredStop<i32>>, after: Option<UnrestoredStop<i32>>, result: Outcome) -> bool {
     match stage {
         StopPhase::InstallFailed(errno) => result == Err(errno) && before == after,
@@ -222,45 +213,6 @@ pub(super) open spec fn reports(stage: StopPhase<Action,i32>, signal: i32,
     }
 }
 
-proof fn report_law(stage: StopPhase<Action,i32>, driver: Result<(),StopFailure<i32>>,
-    signal: i32, before: Option<UnrestoredStop<i32>>, after: Option<UnrestoredStop<i32>>, result: Outcome)
-    requires driver_result(stage,driver), result == signals::stop_outcome(driver),
-        after == match signals::stop_unrestored(driver,signal) { Some(stop) => Some(stop), None => before },
-    ensures reports(stage,signal,before,after,result),
-{
-    reveal(signals::stop_report);
-    match stage {
-        StopPhase::InstallFailed(errno) => {
-            assert(driver == Err(StopFailure::Operation(errno)));
-            assert(reports(stage,signal,before,after,result));
-        },
-        StopPhase::Restored(stop,block,restore) => {
-            let operation = first(stop,block);
-            if operation is Err {
-                let errno = operation->Err_0;
-                if restore is Err {
-                    assert(driver == Err(StopFailure::Disposition { earlier:Some(errno), restore:restore->Err_0 }));
-                } else {
-                    assert(driver == Err(StopFailure::Operation(errno)));
-                }
-                assert(result == Err(errno));
-            } else if restore is Err {
-                assert(driver == Err(StopFailure::Disposition { earlier:None, restore:restore->Err_0 }));
-                assert(result == Err(restore->Err_0));
-            } else {
-                assert(driver == Ok(()));
-                assert(result == Ok(()));
-            }
-            assert(restore is Err ==> after == Some(UnrestoredStop { signal,error:restore->Err_0 }));
-            assert(restore is Ok ==> after == before);
-            assert(operation is Err ==> result == operation);
-            assert(operation is Ok && restore is Err ==> result == Err(restore->Err_0));
-            assert(operation is Ok && restore is Ok ==> result is Ok);
-            assert(reports(stage,signal,before,after,result));
-        },
-        _ => { assert(false); },
-    }
-}
 
 }
 
@@ -281,7 +233,7 @@ fn new_stop<K: Kernel>(native: K, signal: i32) -> Stop<K> {
     ensures reports(r.1.phase(),signal,*old(unrestored_stop),*final(unrestored_stop),r.0),
         wake::undisturbed(&native,&r.1.native),
         signals::stop_history(native.chronology(),r.1.native.chronology(),signal,r.1.phase()),
-        current(r.1.native.chronology(),native.chronology().len()-1,Slot::Stop),
+        current_stop(r.1.native.chronology(),native.chronology().len()-1),
         r.1.signal == signal,
         signals::stop_mask(r.1.phase(),signal,native.blocked(),r.1.native.blocked()),
         (*old(unrestored_stop)) is None ==> ((*final(unrestored_stop)) matches Some(stop)
@@ -292,15 +244,7 @@ pub(super) fn run_stop<K: Kernel>(
     signal: i32,
     unrestored_stop: &mut Option<UnrestoredStop<i32>>,
 ) -> (Outcome, Stop<K>) {
-    proof_decl! { let ghost before = *unrestored_stop; }
-    proof! { reveal(signals::stop_report); }
     let mut io = new_stop(native, signal);
-    let driver = signals::suspend(&mut io);
-    proof_decl! { let ghost stop = driver; }
-    let (outcome, failed) = signals::report_stop(driver, signal);
-    if let Some(failed) = failed {
-        *unrestored_stop = Some(failed);
-    }
-    proof! { report_law(io.phase(),stop,signal,before,*unrestored_stop,outcome); }
+    let outcome = signals::suspend(&mut io, signal, unrestored_stop);
     (outcome, io)
 }

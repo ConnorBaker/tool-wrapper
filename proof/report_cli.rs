@@ -1,11 +1,11 @@
 //! The public report projection and its native diagnostic.
 
 use crate::child::{Outcome, WaitStatus};
-use crate::completion::{self, LaunchDiagnostic, ReportExit};
+use crate::completion;
+use crate::diagnostic::Line;
 use crate::diagnostic_exit::WriteResult;
-use crate::entry::LAUNCH_FAILED;
 use crate::launch::{CommandResult, Report};
-use crate::native_diagnostic::{self as diag, ErrorLine};
+use crate::native_diagnostic::{self as diag, WriteLine};
 use crate::native_exit_signal::{self as signal, Boundary, CliResult, Frame, Receipt};
 use crate::signals::{self, SignalIo};
 use crate::{
@@ -25,35 +25,21 @@ verus! {
 
     struct ReportLaunchFailure<W,E> { writer: W, attempt: Ghost<Option<(E,WriteResult)>> }
 
-    impl<E,K:diag::Actor> ReportLaunchFailure<K,E> where K::Stderr:ErrorLine<E> {
-        fn stderr(&mut self, prefix:&[u8], error:&E)
-            requires old(self).ready(), prefix@ == b"wrapper: error launching producer: "@,
-            ensures final(self).reported(old(self),*error),
-        {
-            let stderr = self.writer.stderr_mut();
-            let parts = stderr.line_fragments(None,prefix,error);
-            let reply = diag::write_fragments(stderr,parts.as_slice());
-            self.attempt = Ghost(Some((*error,reply)));
-        }
-    }
-
-    impl<E,K:diag::Actor> LaunchDiagnostic for ReportLaunchFailure<K,E> where K::Stderr:ErrorLine<E> {
-        type Error = E;
-
-        closed spec fn ready(&self) -> bool {
-            self.attempt@ is None
-        }
-
+    impl<E,K:diag::Actor> ReportLaunchFailure<K,E> where K::Stderr:WriteLine<E> {
         closed spec fn reported(&self, before:&Self, error:E) -> bool {
-            let text = b"wrapper: error launching producer: "@ + K::Stderr::display(error) + b"\n"@;
+            let text = diag::line_text::<K::Stderr,_>(Line::Producer(error));
             &&& self.attempt@ matches Some((original,reply))
             &&& original == error
             &&& diag::actor_frame(&before.writer,&self.writer)
             &&& diag::actor_message(&before.writer,&self.writer,text,reply)
         }
 
-        fn report(&mut self, error: &E) {
-            self.stderr(b"wrapper: error launching producer: ", error);
+        fn report(&mut self, error: &E)
+            ensures final(self).reported(old(self),*error),
+        {
+            let stderr = self.writer.stderr_mut();
+            let reply = stderr.write_line(Line::Producer(error));
+            self.attempt = Ghost(Some((*error,reply)));
         }
     }
 
@@ -65,10 +51,10 @@ verus! {
         }
     }
 
-    spec fn projected<E,S:Boundary,D:LaunchDiagnostic<Error=E>,const MUSL:bool>(
+    spec fn projected<E,S:Boundary,K:diag::Actor,const MUSL:bool>(
         report:Report<E>, restored:&Frame<S,MUSL>, live:&Frame<S,MUSL>, exit:Receipt<S>,
-        before:&D, after:&D, result:CliResult<E>,
-    ) -> bool {
+        before:&ReportLaunchFailure<K,E>, after:&ReportLaunchFailure<K,E>, result:CliResult<E>,
+    ) -> bool where K::Stderr:WriteLine<E> {
         // Invert what the caller observes. The unprojected report, including
         // a possible restoration failure, is the only source of each result.
         match result {
@@ -86,37 +72,13 @@ verus! {
         exit: Ghost<Receipt<S>>,
     }
 
-    impl<S:Boundary,const MUSL:bool> ReportExit for RestoredExit<S,MUSL> {
-        type Code = Option<i32>;
-
-        closed spec fn exit_ready(&self) -> bool {
-            !(self.signals.phase() is Supervising) && self.exit@ is None
-        }
-
-        open spec fn failure_code() -> Option<i32> {
-            Some(LAUNCH_FAILED)
-        }
-
-        closed spec fn propagated(status:WaitStatus, before:&Self, after:&Self, result:Option<i32>) -> bool {
-            signal::propagated(status,&before.signals,&after.signals,after.exit@,result)
-        }
-
-        fn launch_failure() -> Option<i32> {
-            Some(LAUNCH_FAILED)
-        }
-
-        fn finish_status(&mut self, status:WaitStatus) -> Option<i32> {
-            signal::propagate_restored(&mut self.signals,&mut self.exit,status)
-        }
-    }
-
     // Direct composition of the public calls. The writer belongs to the
     // retired command's caller and the wait word comes from its owned child.
     fn command_status<K,S,P,const MUSL:bool>(
         pipes:K, command:Command, lease:Option<&Lease>, mut io:RestoredExit<S,MUSL>,
         process:&mut P, target:Target,
     ) -> (r:(CliResult<Error>,RestoredExit<S,MUSL>,Ghost<(Report<Error>,ParentRelease<Frame<S,MUSL>,K>,K,ReportLaunchFailure<K,Error>)>))
-        where K:StderrActor<Child=S>, K::Stderr:ErrorLine<Error>,
+        where K:StderrActor<Child=S>, K::Stderr:WriteLine<Error>,
             S:native_child::Kernel+Boundary, P:ProcessId<Task=K::Task>,
         requires io.signals.phase() == signals::Phase::Setup(delivery::watched_mask()), io.exit@ is None,
             files::captured_bindings(command.captures(),pipes.table()), crate::native_task::matches_target::<K>(target,MUSL),
@@ -136,8 +98,18 @@ verus! {
         let (report,release,retired) = native_parent::run_public(pipes,command,lease,&mut io.signals,process,target);
         assert(!(io.signals.phase() is Supervising)) by { reveal(crate::launch::signal_reported); }
         let mut diagnostic = ReportLaunchFailure { writer:retired, attempt:Ghost(None) };
-        let result = completion::cli_status(report,&mut io,&mut diagnostic);
+        let ghost before = diagnostic;
+        let write = |output:&mut ReportLaunchFailure<K,Error>, error:&Error|
+            ensures final(output).reported(old(output),*error),
+        { output.report(error); };
+        let directive = completion::directive(report,&mut diagnostic,write);
+        let result = signal::apply(directive,&mut io.signals,&mut io.exit);
         proof {
+            if let Ok(crate::child::Outcome::LaunchFailed(error)) = report.result() {
+                let d = choose|d:&mut ReportLaunchFailure<K,Error>| *d == before && *final(d) == diagnostic
+                    && #[trigger] write.ensures((d,&error),());
+                assert(diagnostic.reported(&before,error));
+            }
             reveal(Report::result);
         }
         (result,io,Ghost((report,release@,retired,diagnostic)))

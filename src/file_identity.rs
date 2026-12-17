@@ -51,11 +51,21 @@ pub(crate) struct Entry {
     pub(crate) links: u64,
 }
 
+impl Entry {
+    #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == self.regular,))]
+    pub(crate) fn is_regular(self) -> bool {
+        self.regular
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 impl Entry {
-    pub(crate) fn at(path: &std::path::Path) -> std::io::Result<Self> {
-        use rustix::fs::{AtFlags, CWD, statat};
-        statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)
+    pub(crate) fn at(
+        dir: impl std::os::fd::AsFd,
+        path: impl rustix::path::Arg,
+    ) -> std::io::Result<Self> {
+        use rustix::fs::{AtFlags, statat};
+        statat(dir, path, AtFlags::SYMLINK_NOFOLLOW)
             .map(Self::from_stat)
             .map_err(Into::into)
     }

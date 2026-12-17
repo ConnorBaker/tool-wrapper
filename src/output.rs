@@ -2,14 +2,13 @@
 
 use crate::artifact::Artifact;
 use crate::file_identity::Entry;
-use crate::files::open_nonblocking;
+use crate::files::{open_nonblocking, open_output};
 use crate::process::{RunReport, Tool, completion};
 use crate::scratch::ScratchDirectory;
-use rustix::fs::{AtFlags, CWD, FileType, OFlags, RenameFlags, renameat, renameat_with, statat};
+use rustix::fs::{CWD, OFlags, RenameFlags, renameat, renameat_with};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
 use std::io;
-use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf, absolute};
@@ -152,11 +151,6 @@ fn lookup<T>(result: io::Result<T>) -> Lookup<T, io::Error> {
     }
 }
 
-fn regular_at(parent: impl AsFd, path: &Path) -> io::Result<bool> {
-    let stat = statat(parent, path, AtFlags::SYMLINK_NOFOLLOW)?;
-    Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
-}
-
 impl std::fmt::Display for PublishError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use UnpublishedCause::*;
@@ -234,7 +228,7 @@ impl reservation::Reservation for Filesystem {
     }
 
     fn lookup(&mut self, path: &PathBuf) -> Lookup<bool, io::Error> {
-        lookup(regular_at(CWD, path))
+        lookup(Entry::at(CWD, path).map(Entry::is_regular))
     }
 
     fn create(&mut self, parent: &[u8], stem: &[u8], mode: u32) -> io::Result<TempDir> {
@@ -257,7 +251,11 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
     publication::Publication<PathBuf, File, Editor, io::Error> for Filesystem
 {
     fn open(&mut self, path: &PathBuf) -> io::Result<File> {
-        open_nonblocking(path, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NOCTTY)
+        open_output(path)
+    }
+
+    fn retire(&mut self, file: File) {
+        drop(file);
     }
 
     fn stat(&mut self, file: &File) -> io::Result<Entry> {
@@ -273,7 +271,7 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
     }
 
     fn lookup(&mut self, path: &PathBuf) -> Lookup<Entry, io::Error> {
-        lookup(Entry::at(path))
+        lookup(Entry::at(CWD, path))
     }
 
     fn parent(&mut self, directory: &[u8]) -> io::Result<File> {
@@ -284,7 +282,7 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
     }
 
     fn destination(&mut self, parent: &File, name: &[u8]) -> Lookup<bool, io::Error> {
-        lookup(regular_at(parent, Path::new(OsStr::from_bytes(name))))
+        lookup(Entry::at(parent, name).map(Entry::is_regular))
     }
 
     fn rename(
@@ -310,3 +308,7 @@ mod tests;
 #[cfg(kani)]
 #[path = "../proof/native_publication.rs"]
 mod native_publication;
+
+#[cfg(kani)]
+#[doc(hidden)]
+pub use native_publication::check_sync as check_publication_sync;

@@ -4,7 +4,8 @@
 use vstd::prelude::*;
 
 verus! {
-    pub(crate) open spec fn position(bytes:Seq<u8>, delimiter:u8) -> int {
+    #[verus::trusted]
+    pub open spec fn position(bytes:Seq<u8>, delimiter:u8) -> int {
         bytes.index_of_first(delimiter).unwrap_or(bytes.len() as int)
     }
 }

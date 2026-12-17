@@ -11,7 +11,7 @@ verus! {
     const DOUBLE_ROOT: [u8;2] = [b'/', b'/'];
 
     #[verus::trusted]
-    pub(super) open spec fn rooted(path: Seq<u8>) -> bool {
+    pub open spec fn rooted(path: Seq<u8>) -> bool {
         path.len() > 0 && path[0] == b'/'
     }
 
@@ -51,6 +51,26 @@ verus! {
     #[verus::trusted]
     spec fn component(name: Seq<u8>) -> bool {
         name.len() > 0 && !name.contains(b'/') && !dot(name)
+    }
+
+    spec fn interior_components(path: Seq<u8>) -> Seq<Seq<u8>>
+        decreases path.len(),
+    {
+        let end = first(path);
+        let next = consume(path,end);
+        if 0 < next <= path.len() {
+            let name = path.take(end);
+            let tail = interior_components(path.skip(next));
+            if component(name) { seq![name] + tail } else { tail }
+        } else { Seq::empty() }
+    }
+
+    pub closed spec fn unix_components(path: Seq<u8>) -> Seq<Seq<u8>> {
+        let body = interior_components(path);
+        if rooted(path) { seq![b"/"@] + body }
+        else if path.len() > 0 && path[0] == b'.' && (path.len() == 1 || path[1] == b'/') {
+            seq![b"."@] + body
+        } else { body }
     }
 
     // Fold the sequence of nonempty slash-delimited components into an
@@ -231,15 +251,20 @@ verus! {
         requires path.len() > 0, terminal(path,i), !directory_spelling(path),
         ensures bare_name(path.skip(i)),
     {
+        reveal_byteslit(b"/");
+        reveal_byteslit(b"/.");
+        reveal_byteslit(b"/..");
+        reveal_byteslit(b".");
+        reveal_byteslit(b"..");
         let suffix = path.skip(i);
-        if i == path.len() { assert(path.skip(path.len()-1) =~= seq![b'/']); }
+        if i == path.len() { assert(path.skip(path.len()-1) =~= b"/"@); }
         if dot(suffix) {
-            if i == 0 { assert(path =~= seq![b'.']); }
-            else { assert(path.skip(i-1) =~= seq![b'/', b'.']); }
+            if i == 0 { assert(path =~= b"."@); }
+            else { assert(path.skip(i-1) =~= b"/."@); }
         }
         if dotdot(suffix) {
-            if i == 0 { assert(path =~= seq![b'.', b'.']); }
-            else { assert(path.skip(i-1) =~= seq![b'/', b'.', b'.']); }
+            if i == 0 { assert(path =~= b".."@); }
+            else { assert(path.skip(i-1) =~= b"/.."@); }
         }
         assert(!suffix.contains(b'/'));
     }
@@ -302,14 +327,14 @@ spec fn highest(cuts:ISet<int>)->int {
 }
 
 #[verus::trusted]
-pub(super) closed spec fn parent_bytes(path:Seq<u8>)->Option<Seq<u8>> {
+pub closed spec fn parent_bytes(path:Seq<u8>)->Option<Seq<u8>> {
     let cuts=ends(path);
     let last=highest(cuts);
     if last==anchor(path) {None} else {Some(path.take(highest(cuts.remove(last))))}
 }
 
 #[verus::trusted]
-pub(super) closed spec fn name_bytes(path:Seq<u8>)->Option<Seq<u8>> {
+pub closed spec fn name_bytes(path:Seq<u8>)->Option<Seq<u8>> {
     let last=path.take(highest(ends(path)));
     let word=last.skip(choose|i:int| terminal(last,i));
     if bare_name(word) {Some(word)} else {None}
@@ -400,28 +425,6 @@ pub(super) proof fn named_parent(path:Seq<u8>)
         let i=choose|i:int| 0<=i<dir.len() && dir[i]==0;
         assert(path[i]==0);
     }
-}
-
-// These two wrappers call the actual Unix std path API. Their contracts
-// describe the borrowed bytes in the original spelling.
-#[verus::trusted]
-#[verifier::external_body]
-pub(super) fn file_name(path:&[u8])->(r:Option<&[u8]>)
-    ensures match r { Some(p)=>Some(p@), None=>None }==name_bytes(path@),
-{
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
-    Path::new(OsStr::from_bytes(path)).file_name().map(OsStrExt::as_bytes)
-}
-
-#[verus::trusted]
-#[verifier::external_body]
-pub(super) fn parent(path:&[u8])->(r:Option<&[u8]>)
-    requires rooted(path@) || name_bytes(path@) is Some,
-    ensures match r {Some(p)=>Some(p@),None=>None} == parent_bytes(path@),
-        r matches Some(p) ==> p.len()<path.len() && rooted(p@)==rooted(path@) && p@==path@.take(p.len() as int),
-{
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
-    Path::new(OsStr::from_bytes(path)).parent().map(|p| p.as_os_str().as_bytes())
 }
 
 pub(super) closed spec fn same_name(input:Seq<u8>,path:Seq<u8>) -> bool {

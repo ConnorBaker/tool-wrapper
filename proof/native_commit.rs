@@ -442,14 +442,6 @@ pub(super) fn architecture(target:Target) -> (r:Abi)
     match target { Target::Gnu(abi) | Target::Musl(abi) => abi }
 }
 
-pub(super) fn sync<I:Linux>(io:&mut I, target:Target, file:&File) -> (r:Result<(),i32>)
-    ensures finished(sync_call(target.abi(),file.descriptor),old(io).history(),final(io).history(),unit_reply(r)),
-        unchanged_slots(old(io),final(io)),
-{
-    io.sync_all(target,file.descriptor)
-}
-
-
 pub(super) fn rename<I:Linux>(io:&mut I, abi:Abi, from:&[u8], parent:&File, name:&[u8], exclusive:bool)
     -> (r:Result<(),i32>)
     requires !from@.contains(0u8), !name@.contains(0u8),

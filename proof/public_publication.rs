@@ -127,7 +127,7 @@ pub(super) open spec fn edited<P:PublicationPath,C:Editor>(
 proof fn stage_edit<I:NativeIo,P:PublicationPath,C:Editor<Io=I>>(
     archive:&I,fs:&Native<I,P,C>,pending:Pending<P>,editor:C,result:Result<(),PublicationError<Error>>,
 )
-    requires fs.native_receipts(), fs.publication_descriptors(), publication::owner_operands(fs.events()),
+    requires fs.native_receipts(), publication::owner_operands(fs.events()),
         native_commit::retains(&fs.actor(),archive), publication::finished(fs.events(),*pending.0.staged.path_value(),pending.0.staged.destination(),pending.0.mode,editor,result),
     ensures edited(archive,fs.events(),editor,editor_result(result)),
 {
@@ -613,6 +613,7 @@ fn produce<A,P,R,G,B,C,H,S>(
     ensures produced(final(reservation),final(fs),final(tool),final(resources),destination@,command,edit,r),
         publication::owner_operands(final(fs).events()),
         final(fs).events().len() > 0 ==> final(fs).retired(),
+        final(fs).events().len() > 0 ==> final(fs).releases() == publication::released(final(fs).events()),
 {
     reservation::produce(reservation,fs,tool,resources,destination,command,None,edit)
 }

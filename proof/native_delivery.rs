@@ -4,7 +4,7 @@ use crate::native_commit::Abi;
 use crate::native_fcntl::Target;
 use crate::native_task::Current;
 pub(super) use crate::signals::Mask;
-use crate::supervision::{Delivery, SignalKind, Slot, current};
+use crate::supervision::{Delivery, SignalKind};
 use crate::wake::{self, Notice, Observation as ChildObservation, Schedule, Scheduled, Timeline};
 use vstd::prelude::*;
 
@@ -287,9 +287,6 @@ verus! {
     ensures final(io).owner() == old(io).owner(), wake::same_configuration(old(io),final(io)),
         wake::prefix(old(io).chronology(),final(io).chronology()),
         crate::supervision::outside_stop(old(io).chronology(),final(io).chronology()),
-        current(final(io).chronology(),old(io).chronology().len()-1,Slot::Stop),
-        !(r matches Ok(Notice::Signal(d)) && (d.kind is Stop || d.kind is Continue))
-            ==> current(final(io).chronology(),old(io).chronology().len()-1,Slot::Request),
         old(io).chronology().len() < final(io).chronology().len(),
         final(io).chronology()[old(io).chronology().len() as int] is Receive,
         ({
@@ -328,10 +325,7 @@ pub(super) fn receive_signal<I: Receiver>(io: &mut I, watched_set: &Mask) -> Rec
         assert(after[before.len() as int] is Receive);
         assert(receipt == notice(observed));
         assert forall|i:int| before.len() <= i < after.len() implies
-            crate::supervision::ordinary(#[trigger] after[i])
-            && !crate::supervision::replaces(after[i],Slot::Stop)
-            && (!(receipt matches Ok(Notice::Signal(d)) && (d.kind is Stop || d.kind is Continue))
-                ==> !crate::supervision::replaces(after[i],Slot::Request)) by {
+            crate::supervision::ordinary(#[trigger] after[i]) by {
             if i+1 < calls.len() {
                 assert(after[i] is Receive);
                 assert(after[i]->Receive_0.raw == -4);

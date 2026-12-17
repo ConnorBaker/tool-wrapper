@@ -5,7 +5,7 @@ use super::native_commit::{self, Abi, Call, Observations, Reply, current_slots, 
 use super::native_direct_output::close_call;
 use super::native_directory::descriptors;
 use super::native_fcntl as fcntl;
-use super::native_pipes::{ChildPipes, FileDesc, Process};
+use super::native_pipes::Process;
 use super::stdio_guard::{self, Reservation, occupied};
 use crate::child::WaitError;
 use crate::launch_channel::{self, Event};
@@ -136,10 +136,9 @@ impl Channel {
 
 pub(super) struct PipeHistory<E> {
     pub(super) allocated: Seq<int>,
-    pub(super) closed_input: Seq<FileDesc>,
     // An error can precede fork (no mask operations), be the fork error,
     // or arrive over the private channel after a successful fork.
-    pub(super) launches: Seq<(ChildPipes,Result<Process,(E,Channel)>)>,
+    pub(super) launches: Seq<Result<Process,(E,Channel)>>,
 }
 
 pub(super) open spec fn same_launches<K:Linux>(before:&K,after:&K) -> bool {
@@ -148,7 +147,7 @@ pub(super) open spec fn same_launches<K:Linux>(before:&K,after:&K) -> bool {
 
 // A child may have sent a setup error before the parent obtained a handle.
 pub(super) open spec fn last_channel<K:Linux>(actor:&K) -> Channel {
-    match actor.pipe_history().launches.last().1 {
+    match actor.pipe_history().launches.last() {
         Ok(child) => child.channel(),
         Err((_,channel)) => channel,
     }
@@ -158,11 +157,12 @@ pub(super) open spec fn last_origin<K:Linux>(actor:&K) -> Option<launch_channel:
     if actor.pipe_history().launches.len() == 0 { None } else { last_channel(actor).origin() }
 }
 
+#[verifier::opaque]
 pub(super) open spec fn routed<K:Linux>(before:&K,after:&K,result:Option<Result<(int,i32),K::Error>>) -> bool {
     let log = after.pipe_history().launches;
     if same_launches(before,after) { !(result matches Some(Ok(_))) } else {
         &&& log == before.pipe_history().launches.push(log.last())
-        &&& match log.last().1 {
+        &&& match log.last() {
             Ok(child) => result == Some(Ok(child.key())) && child.channel().admits(child.key()),
             Err((e,channel)) => result == Some(Err(e)) && channel.reports(e),
         }

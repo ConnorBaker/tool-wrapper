@@ -15,7 +15,7 @@ connects public behavior to production paths, evidence and open obligations.
 | `edit_elf_sections`, `edit_elf_sections_with_versions`, `ElfHeaderVersion` | [Reader and version policy](../proof/elf_wire_admission.rs) and [selected writes](../src/artifact/sections.rs) |
 | `normalize_archive_metadata` | [Scan before writes](../proof/archive_metadata.rs) and [idempotence](../proof/archive_normal_form.rs) |
 | `ByteEdits::{new,replace,finish}` | [Ordered splices and untouched gaps](../src/byte_edits.rs) |
-| `StoreHash::{from_bytes,from_store_path,blank_in}` | [Hash alphabet, path components and exact substitution](../proof/public_values.rs) |
+| `StoreHash::{from_bytes,from_store_path,blank_in}` | [Hash alphabet, path components and exact substitution](../src/nix_store.rs) |
 | `blank_store_hashes`, `contains_store_hash_candidate` | [Blanking](../src/nix_store/blank.rs) and [fixed-width scan](../proof/store_scan.rs) |
 | `PathPrefixMap::{default,from_environment,parse,is_empty,remap}` | [Environment snapshot](../proof/public_values_environment.rs) and [last matching rule](../proof/public_values.rs) |
 | `quoting::{Escape,split_words,push_double_quoted,double_quoted_lines}` | [Escape callbacks and byte encoding](../src/quoting.rs) |
@@ -30,7 +30,7 @@ connects public behavior to production paths, evidence and open obligations.
 | `read_regular` | [Read budget](../src/files/read_budget.rs) and [slot lifetime](../proof/response_input.rs) |
 | `ReadError`, `ReadOperation`, `StoreError`, `StoreOperation`, `RewriteError` | [Failed operation, original cause and context](../proof/response_diagnostic.rs) |
 | `GeneratedFile::{new,edit,rewrite_text}`, `DirectCleanup`, `DirectEditCause`, `RejectedEntry` | [Version, callback, close and cleanup](../proof/public_producer_direct.rs) |
-| `response::{visit,visit_until,rewrite,rewrite_until}`, `Syntax`, `Gnu`, [`IncludeField::plain`](../src/response/bounds.rs), `Limits` | [Traversal prefix](../proof/response_walker.rs) and [GNU expansion](../proof/gnu_expansion.rs) |
+| `response::{visit,rewrite,Edit}`, `Syntax`, `Gnu`, [`IncludeField::plain`](../src/response/bounds.rs), `Limits` | [Traversal prefix](../proof/response_walker.rs) and [GNU expansion](../proof/gnu_expansion.rs) |
 | `option_group`, `Group`, `Kind`, `OptionArg`, `OptionKind`, `OptionError` | [Operand consumption, classification and errors](../src/response/option.rs) |
 | `response::Error::{io_error,into_io_error,path,kind}`, `FileError`, `LoadError`, `GrammarError`, `StageError` | [Path, source and diagnostic prefix](../proof/response_diagnostic.rs) |
 | `ScratchDirectory::{acquire,acquire_with_marker,path,lease,release}`, drop, `ScratchAcquireError`, `ScratchFailure`, `ScratchRelease` | [Acquisition and error reporting](../proof/scratch_public.rs), [lease and removal](../proof/scratch_lease.rs) and [drop diagnostic](../proof/scratch_diagnostic.rs) |
@@ -42,7 +42,7 @@ connects public behavior to production paths, evidence and open obligations.
 | --- | --- |
 | `wrap_tool!`, `save_invocation`, `caller_state`, `CallerState::restore` | [Startup capture](../proof/native_invocation.rs) and [command hooks](../proof/pre_exec.rs) |
 | `set_descriptor_flags` (hidden export) | [Shared descriptor operand](../src/process/caller.rs), [libc result contract](../proof/native_fcntl.rs) and [native descriptor traces](../verification/tests/descriptor_effects.py) |
-| `Invocation`, `forward_main`, `wrapper_main`, [shim](../src/bin/tool-wrapper.rs) | [Launch arguments](../proof/library_entry.rs), [static forwarding](../proof/exec_runtime.rs) and [exit](../proof/static_exit.rs) |
+| `Invocation`, `wrapper_main`, [standalone shim](../src/bin/tool-wrapper.rs) | [Launch arguments](../proof/library_entry.rs), [static forwarding](../proof/exec_runtime.rs) and [exit](../proof/static_exit.rs) |
 | `Tool` name, launcher options, installed path, argv0 and vendor accessors | [Byte-preserving values and overrides](../proof/tool_values.rs) |
 | `Argument`, `Arguments`, `PreparedArgs::new`, `Tool::{with_prepared_args,command,command_from}` | [Captured inputs](../proof/command_materialization.rs) and [owner release](../proof/command_drop.rs) |
 | `Tool::{forward,exec}` | [Image transfer or returning failure](../proof/public_exec.rs) |

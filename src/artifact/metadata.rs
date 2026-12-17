@@ -122,10 +122,11 @@ verus! {
 
     // Unknown magic is a no-op. Recognized archives must parse through EOF
     // before the first write, including the physically stored thin symbol tables.
-    pub(super) open spec fn plan(image:Seq<u8>, limit:u64, regular:Seq<u8>, thin:Seq<u8>, value:Seq<u8>) -> Option<Seq<u64>> {
-        let magic = image.take(8);
-        if limit < 8 || (magic != regular && magic != thin) {Some(Seq::empty())}
-        else { members(image,8,limit,magic != regular,value) }
+    pub(super) open spec fn plan(image:Seq<u8>, limit:u64) -> Option<Seq<u64>> {
+        match header::format(image.take(8)) {
+            Some(thin) if limit >= 8 => members(image,8,limit,thin,ZERO_FIELDS@),
+            _ => Some(Seq::empty()),
+        }
     }
 
     pub(super) open spec fn planned<E>(wanted:Option<Seq<u64>>, fault:Option<E>, invalid:E, result:Result<Vec<u64>,E>) -> bool {
@@ -177,15 +178,15 @@ verus! {
             && through(begin,prev,pos,thin,value) }
     }
 
-    pub(super) open spec fn scanned<A:ArchiveWrites>(begin:&A, end:&A, regular:Seq<u8>, thin:Seq<u8>, value:Seq<u8>) -> bool {
-        let magic = begin.bytes().take(8);
+    pub(super) open spec fn scanned<A:ArchiveWrites>(begin:&A, end:&A) -> bool {
+        let format = header::format(begin.bytes().take(8));
         &&& keeps(begin,end)
         &&& if begin.bytes().len() < 8 { begin == end }
         else {
-            ||| (status(end) is Err || (magic != regular && magic != thin)) && begin.read_step(end,0,8,status(end))
-            ||| (magic == regular || magic == thin) && exists|prev:&A,at:u64,external:bool|
-                #[trigger] through(begin,prev,at,external,value) && external == (magic != regular)
-                && member(prev,end,at,None,external,value)
+            ||| (status(end) is Err || format is None) && begin.read_step(end,0,8,status(end))
+            ||| format matches Some(thin) && exists|prev:&A,at:u64|
+                #[trigger] through(begin,prev,at,thin,ZERO_FIELDS@)
+                && member(prev,end,at,None,thin,ZERO_FIELDS@)
         }
     }
 
@@ -205,8 +206,8 @@ verus! {
 
     // The actual descriptor and allocator endpoints of adjacent calls coincide.
     // One scan ends before the first edit. Either phase can end on a failure.
-    pub(super) open spec fn effects<A:ArchiveWrites>(begin:&A, end:&A, regular:Seq<u8>, thin:Seq<u8>, value:Seq<u8>) -> bool {
-        exists|scan:&A| #[trigger] scanned(begin,scan,regular,thin,value) && edits(scan,end)
+    pub(super) open spec fn effects<A:ArchiveWrites>(begin:&A, end:&A) -> bool {
+        exists|scan:&A| #[trigger] scanned(begin,scan) && edits(scan,end)
     }
 
     pub(super) open spec fn unchanged<A:ArchiveWrites + ?Sized>(a:&A, b:&A) -> bool {
@@ -245,41 +246,31 @@ proof_trait! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).ready(), old(io).fault() is None, old(io).bytes().len() == limit, old(io).reserves().len() == 0,
-    ensures scanned(old(io),final(io),regular@,thin_magic@,value@),
+    ensures scanned(old(io),final(io)),
         unchanged(old(io),final(io)), allocation_phase(final(io).reserves(),match r { Ok(_) => Ok(()), Err(e) => Err(e) }),
-        planned(plan(old(io).bytes(),limit,regular@,thin_magic@,value@),final(io).fault(),A::invalid(),r),
-        plan(old(io).bytes(),limit,regular@,thin_magic@,value@) matches Some(edits)
+        planned(plan(old(io).bytes(),limit),final(io).fault(),A::invalid(),r),
+        plan(old(io).bytes(),limit) matches Some(edits)
             ==> final(io).reserves().len() <= edits.len(),
         r matches Ok(fields) ==> valid(fields@,limit) && separated(fields@) && reserved(final(io).reserves(),fields@.len()),
 ))]
-fn collect<A: ArchiveInput>(
-    io: &mut A,
-    limit: u64,
-    regular: &[u8; 8],
-    thin_magic: &[u8; 8],
-    value: &[u8; 24],
-) -> Result<Vec<u64>, A::Error> {
+fn collect<A: ArchiveInput>(io: &mut A, limit: u64) -> Result<Vec<u64>, A::Error> {
     let mut offsets = Vec::new();
     if limit < 8 {
         return Ok(offsets);
     }
     let magic = io.magic()?;
-    let thin = if crate::bytes::equal(&magic, regular) {
-        false
-    } else if crate::bytes::equal(&magic, thin_magic) {
-        true
-    } else {
+    let Some(thin) = header::format_of(&magic) else {
         return Ok(offsets);
     };
     let mut at = 8u64;
-    proof_decl! { let ghost wanted = plan(io.bytes(),limit,regular@,thin_magic@,value@); }
-    proof! { assert(wanted == members(io.bytes(),at,limit,thin,value@)); }
+    proof_decl! { let ghost wanted = plan(io.bytes(),limit); }
+    proof! { assert(wanted == members(io.bytes(),at,limit,thin,ZERO_FIELDS@)); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant 8 <= at <= limit, io.ready(), io.bytes().len() == limit, io.fault() is None, unchanged(io,old(io)),
-            thin == (old(io).bytes().take(8) != regular@), thin ==> old(io).bytes().take(8) == thin_magic@,
-            through(old(io),io,at,thin,value@),
-            wanted == plan(old(io).bytes(),limit,regular@,thin_magic@,value@),
-            wanted == layout::prepend(offsets@,members(io.bytes(),at,limit,thin,value@)),
+            header::format(old(io).bytes().take(8)) == Some(thin),
+            through(old(io),io,at,thin,ZERO_FIELDS@),
+            wanted == plan(old(io).bytes(),limit),
+            wanted == layout::prepend(offsets@,members(io.bytes(),at,limit,thin,ZERO_FIELDS@)),
             separated(offsets@), reserved(io.reserves(),offsets@.len()),
             forall|j:int| 0 <= j < offsets.len() ==> (#[trigger] offsets@[j]) + header::LENGTH <= at + header::DATE,
         decreases limit-at,
@@ -290,16 +281,16 @@ fn collect<A: ArchiveInput>(
         let prior_bytes = header::metadata(&raw);
         let blank = [b' '; 24];
         // GNU name tables may leave all three metadata fields blank.
-        let change = !crate::bytes::equal(prior_bytes, value)
+        let change = !crate::bytes::equal(prior_bytes, ZERO_FIELDS)
             && !(crate::bytes::equal(header::unpad(header::name(&raw)), header::NAMES)
                 && crate::bytes::equal(prior_bytes, &blank));
-        proof_decl! { let ghost prior = offsets@; let ghost rest = members(io.bytes(),next,limit,thin,value@); }
+        proof_decl! { let ghost prior = offsets@; let ghost rest = members(io.bytes(),next,limit,thin,ZERO_FIELDS@); }
         let position = at + header::DATE as u64;
         proof! {
             if forall|i:int| 0 <= i < 24 ==> #[trigger] prior_bytes@[i] == b' ' {
                 assert(prior_bytes@ =~= blank@);
             }
-            assert(change == edit(raw@,value@));
+            assert(change == edit(raw@,ZERO_FIELDS@));
         }
         if change {
             proof_decl! { let ghost earlier = io.reserves(); }
@@ -324,7 +315,7 @@ fn collect<A: ArchiveInput>(
             offsets.push(position);
         }
         proof! {
-            assert(member(&start,io,at,Some(next),thin,value@));
+            assert(member(&start,io,at,Some(next),thin,ZERO_FIELDS@));
             if let Some(tail) = rest {
                 if change {assert(prior+(seq![position]+tail) =~= offsets@+tail);}
             }
@@ -344,14 +335,14 @@ fn collect<A: ArchiveInput>(
 }
 
 verus! {
-    pub(super) open spec fn applied<E>(before:Seq<u8>, limit:u64, regular:Seq<u8>, thin:Seq<u8>, value:Seq<u8>,
+    pub(super) open spec fn applied<E>(before:Seq<u8>, limit:u64,
         fault:Option<E>, writes:Seq<Write<E>>, after:Seq<u8>, buffered:bool, memory:bool, invalid:E, r:Result<(),E>) -> bool {
         match fault {
             Some(e) => r == Err(e) && writes.len() == 0 && after == before,
-            None => match plan(before,limit,regular,thin,value) {
+            None => match plan(before,limit) {
                 None => r == Err(invalid) && writes.len() == 0 && after == before,
                 Some(offsets) => valid(offsets,limit) && separated(offsets)
-                    && finished(before,offsets,value,limit,writes,after,buffered,r)
+                    && finished(before,offsets,ZERO_FIELDS@,limit,writes,after,buffered,r)
                     && (memory ==> r is Ok),
             }
         }
@@ -361,48 +352,42 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).ready(), old(io).fault() is None, old(io).writes().len() == 0, old(io).bytes().len() == limit,
         old(io).reserves().len() == 0,
-    ensures effects(old(io),final(io),regular@,thin@,value@),
+    ensures effects(old(io),final(io)),
         keeps(old(io),final(io)),
         final(io).ready(), final(io).descriptor() == old(io).descriptor(),
         allocation_phase(final(io).reserves(),r),
-        match plan(old(io).bytes(),limit,regular@,thin@,value@) {
+        match plan(old(io).bytes(),limit) {
             Some(edits) => final(io).reserves().len() <= edits.len()
                 && (final(io).fault() is None ==> reserved(final(io).reserves(),edits.len())),
             None => true,
         },
-        applied(old(io).bytes(),limit,regular@,thin@,value@,final(io).fault(),final(io).writes(),final(io).bytes(),
+        applied(old(io).bytes(),limit,final(io).fault(),final(io).writes(),final(io).bytes(),
         old(io).buffered(),old(io).memory(),A::invalid(),r),
-        r is Ok ==> plan(final(io).bytes(),limit,regular@,thin@,value@) == Some(Seq::empty()),
+        r is Ok ==> plan(final(io).bytes(),limit) == Some(Seq::empty()),
 ))]
-pub(super) fn normalize<A: ArchiveInput>(
-    io: &mut A,
-    limit: u64,
-    regular: &[u8; 8],
-    thin: &[u8; 8],
-    value: &[u8; 24],
-) -> Result<(), A::Error> {
-    let offsets = collect(io, limit, regular, thin, value)?;
+fn normalize<A: ArchiveInput>(io: &mut A, limit: u64) -> Result<(), A::Error> {
+    let offsets = collect(io, limit)?;
     proof_decl! { let ghost scan = *io; }
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant io.ready(), io.descriptor() == old(io).descriptor(), io.fault() is None, separated(offsets@),
-            scanned(old(io),&scan,regular@,thin@,value@), edits(&scan,io),
-            plan(old(io).bytes(),limit,regular@,thin@,value@) == Some(offsets@), io.bytes().len() == limit,
+            scanned(old(io),&scan), edits(&scan,io),
+            plan(old(io).bytes(),limit) == Some(offsets@), io.bytes().len() == limit,
             io.buffered() == old(io).buffered(), io.memory() == old(io).memory(),
             valid(offsets@,limit), old(io).bytes().len() == limit, reserved(io.reserves(),offsets@.len()),
-            plan(io.bytes(),limit,regular@,thin@,value@) == Some(offsets@.skip(iter.index())),
-            success(io.writes(),offsets@.take(iter.index()),value@),
-            io.bytes() == normalized(old(io).bytes(),offsets@.take(iter.index()),value@),
+            plan(io.bytes(),limit) == Some(offsets@.skip(iter.index())),
+            success(io.writes(),offsets@.take(iter.index()),ZERO_FIELDS@),
+            io.bytes() == normalized(old(io).bytes(),offsets@.take(iter.index()),ZERO_FIELDS@),
             forall|p:int| 0 <= p < limit && outside(p,offsets@,iter.index())
                 ==> #[trigger] io.bytes()[p] == old(io).bytes()[p],
     ))]
     for &pos in &offsets {
         proof_decl! { let ghost prior = *io; let ghost earlier = io.writes(); }
         proof_decl! { let ghost input = io.bytes(); }
-        let result = io.write(pos, value);
+        let result = io.write(pos, ZERO_FIELDS);
         proof! {
             if result is Ok {
                 let pending = offsets@.skip(iter.index());
-                normal_form::first_edit(input,8,limit,input.take(8) != regular@,value@,pending);
+                normal_form::first_edit(input,8,limit,input.take(8) != header::MAGIC@,ZERO_FIELDS@,pending);
                 assert(io.bytes().take(8) =~= input.take(8));
                 assert(pending.drop_first() =~= offsets@.skip(iter.index()+1));
             }
@@ -412,7 +397,7 @@ pub(super) fn normalize<A: ArchiveInput>(
             assert(offsets@.take(iter.index()+1).drop_last() =~= offsets@.take(iter.index()));
             assert forall|p:int| 0 <= p < limit && outside(p,offsets@,iter.index()+1)
                 implies #[trigger] io.bytes()[p] == old(io).bytes()[p] by {
-                assert(p < pos || p >= pos + value.len());
+                assert(p < pos || p >= pos + ZERO_FIELDS.len());
             }
             assert(offsets@.take(iter.index()+1).last() == pos);
         }
@@ -450,24 +435,24 @@ proof_trait! {
         old(io).frame(final(io)),
         (r is Err && old(io).gate(final(io),r)) ||
             (exists|checked:&A| old(io).gate(checked,Ok(())) &&
-                #[trigger] effects(checked,final(io),header::MAGIC@,header::THIN_MAGIC@,ZERO_FIELDS@)) &&
+                #[trigger] effects(checked,final(io))) &&
             allocation_phase(final(io).reserves(),r) &&
-            (match plan(old(io).bytes(),old(io).bytes().len() as u64,header::MAGIC@,header::THIN_MAGIC@,ZERO_FIELDS@) {
+            (match plan(old(io).bytes(),old(io).bytes().len() as u64) {
                 Some(edits) => final(io).reserves().len() <= edits.len()
                     && (final(io).fault() is None ==> reserved(final(io).reserves(),edits.len())),
                 None => true,
             }) &&
-            applied(old(io).bytes(),old(io).bytes().len() as u64,header::MAGIC@,header::THIN_MAGIC@,ZERO_FIELDS@,
+            applied(old(io).bytes(),old(io).bytes().len() as u64,
                 final(io).fault(),final(io).writes(),final(io).bytes(),old(io).buffered(),old(io).memory(),A::invalid(),r) &&
-            (r is Ok ==> plan(final(io).bytes(),old(io).bytes().len() as u64,header::MAGIC@,header::THIN_MAGIC@,ZERO_FIELDS@)
+            (r is Ok ==> plan(final(io).bytes(),old(io).bytes().len() as u64)
                 == Some(Seq::empty())),
 ))]
 pub(super) fn normalize_checked<A: ArchiveEdit>(io: &mut A) -> Result<(), A::Error> {
     let limit = io.extent();
     io.check_mode()?;
     proof_decl! { let ghost admitted = *io; }
-    let result = normalize(io, limit, &header::MAGIC, &header::THIN_MAGIC, ZERO_FIELDS);
-    proof! { assert(effects(&admitted,io,header::MAGIC@,header::THIN_MAGIC@,ZERO_FIELDS@)); }
+    let result = normalize(io, limit);
+    proof! { assert(effects(&admitted,io)); }
     result
 }
 
@@ -477,7 +462,6 @@ const _: () = {
 
 #[test]
 fn malformed_tail_prevents_writes_and_a_partial_write_stops_the_plan() {
-    const FIELD: &[u8; 24] = b"0           0     0     ";
     const MEMBER: &[u8; 60] = b"member/         123         12    12    100644  0         `\n";
     struct Output {
         bytes: Vec<u8>,
@@ -521,19 +505,13 @@ fn malformed_tail_prevents_writes_and_a_partial_write_stops_the_plan() {
     };
     let limit = out.bytes.len() as u64;
     let last = out.bytes.pop().unwrap();
-    assert_eq!(
-        normalize(&mut out, limit - 1, b"!<arch>\n", b"!<thin>\n", FIELD),
-        Err("bounds")
-    );
+    assert_eq!(normalize(&mut out, limit - 1), Err("bounds"));
     assert!(out.attempts.is_empty());
     assert_eq!(out.bytes, expected[..expected.len() - 1]);
     out.bytes.push(last);
-    assert_eq!(
-        normalize(&mut out, limit, b"!<arch>\n", b"!<thin>\n", FIELD),
-        Err("partial write")
-    );
-    expected[24..48].copy_from_slice(FIELD);
-    expected[84] = FIELD[0];
+    assert_eq!(normalize(&mut out, limit), Err("partial write"));
+    expected[24..48].copy_from_slice(ZERO_FIELDS);
+    expected[84] = ZERO_FIELDS[0];
     assert_eq!(out.bytes, expected);
     assert_eq!(out.attempts, [24, 84]);
 }

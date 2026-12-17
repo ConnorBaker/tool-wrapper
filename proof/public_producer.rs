@@ -1,24 +1,21 @@
 //! Connect the library producer wrappers to their checked operations.
 
-use crate::completion::{self, Completion};
-use crate::producer::{self, AfterCompletion, RunResult};
+use std::os::unix::ffi::OsStrExt;
+use crate::completion;
+use crate::producer::{self, RunResult};
 use crate::unix_path;
 use crate::{
     caller,
     child::{Outcome, WaitStatus},
     command_drop,
     command_runtime::materialization::{self, Physical},
-    command_words::{self, Image},
-    entry::Executable,
     entry::LAUNCH_FAILED,
     inheritance::{self as files, HookTarget},
     launch::{self, Stage},
     launch_channel::ForkOrigin,
     native_child, native_commit,
     native_delivery::{self as delivery, ProcessId},
-    native_exit_signal::{
-        self, Boundary, CliResult, Frame as Signals, Receipt as ExitReceipt, propagate_restored,
-    },
+    native_exit_signal::{self, Boundary, CliResult, Frame as Signals, Receipt as ExitReceipt},
     native_fcntl::Target,
     native_pipes::native_parent::{self, ParentRelease, StderrActor, StderrWriter},
     native_pipes::{Capture, Command as NativeCommand, Lease, captured_lease},
@@ -69,39 +66,7 @@ verus! {
     {
         let lease = match scratch { Some(value) => value.file_lease(), None => None };
         let diagnostic_name = producer::launch_diagnostic(name, diagnose_launch);
-        native_parent::run_command(pipes,command,lease,signals,process,target,&mut StderrWriter,diagnostic_name)
-    }
-    spec fn completed<S:Boundary,C,const MUSL:bool>(
-        outcome:Result<Outcome<Error>,Error>,state:completion::CompletionState<C,Error>,callback:C,
-        restored:&Signals<S,MUSL>,live:&Signals<S,MUSL>,receipt:ExitReceipt<S>,r:CliResult<Error>,
-    ) -> bool {
-        match outcome {
-            Ok(Outcome::Exited(status)) if status.0 != 0 => {
-                &&& state == completion::CompletionState::Discarded(callback)
-                &&& r matches Ok(code)
-                &&& native_exit_signal::propagated(status,restored,live,receipt,code)
-            },
-            _ => receipt is None && restored == live && match r {
-                Ok(Some(code)) => completion::completed(outcome,state,callback,completion::ExitPhase::Ready,Ok(code)),
-                Err(error) => completion::completed(outcome,state,callback,completion::ExitPhase::Ready,Err(error)),
-                _ => false,
-            },
-        }
-    }
-    fn native_finish<S:Boundary,G:Completion<C,Error=Error>,C,const MUSL:bool>(
-        effects:&mut G, signals:&mut Signals<S,MUSL>, exit:&mut Ghost<ExitReceipt<S>>,
-        report:RunResult<Error>, scratch:G::Scratch, callback:C,
-    ) -> (r:CliResult<Error>)
-        requires old(effects).state() is Pending, G::callable(callback), !(old(signals).phase() is Supervising), old(exit)@ is None,
-        ensures completed(report.result(),final(effects).state(),callback,old(signals),final(signals),final(exit)@,r),
-            final(effects).origin() == old(effects).origin(),
-    {
-        assert(WaitStatus(0).cause() == super::child::Termination::Code(0)) by(compute_only);
-        match producer::complete_or_exit(effects, report, scratch, callback)? {
-            AfterCompletion::Completed => Ok(Some(0)),
-            AfterCompletion::Exited(status) => Ok(propagate_restored(signals, exit, status)),
-            AfterCompletion::LaunchFailed => Ok(Some(LAUNCH_FAILED)),
-        }
+        native_parent::run_command(pipes,command,lease,signals,process,target,StderrWriter,diagnostic_name)
     }
     pub(crate) open spec fn separate<K:StderrActor>(command:&NativeCommand,scratch:Scratch) -> bool {
         selected_lease(scratch) matches Some(file) ==>
@@ -117,7 +82,9 @@ verus! {
         &&& holds_owner(&resources.command_retired,scratch)
         &&& physical::ordered(resources.command_retired,scratch,r.1@,resources.state,Some(resources.scratch))
         &&& native_commit::retains(before,&r.1@)
-        &&& completed(report.result(),resources.state,callback,&release.restored,signals,exit,r.0)
+        &&& exists|directive:Result<completion::ExitDirective,Error>|
+            #[trigger] producer::finished(report.result(),resources.state,callback,directive)
+            && native_exit_signal::resolved(directive,&release.restored,signals,exit,r.0)
         &&& report.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(release.stage,status)
         &&& r.0 == Ok(None) ==> (report.result() matches Ok(Outcome::Exited(status))
             && status.cause() is Signal && signals.signal_actor() is None)
@@ -196,7 +163,8 @@ verus! {
             owner_retained(&original@.0,&actor,scratch);
         }
         let mut resources = Native::from_retired(actor,target,scratch);
-        let result = native_finish(&mut resources,signals,exit,report,(),callback);
+        let directive = producer::finish(&mut resources,report,(),callback);
+        let result = native_exit_signal::apply(directive,signals,exit);
         let (after,observed) = resources.finish();
         proof {
             native_commit::retain(&original@.0,&release@.retiring,&observed@.command_retired);
@@ -241,10 +209,11 @@ verus! {
     pub(crate) open spec fn tool_image(
         tool:&SupervisedTool, args:Seq<Seq<u8>>, capture:u8, identity:int, command:&NativeCommand,
     ) -> bool {
-        let image = materialization::expected(tool.vendor@,tool.argv0@,args);
+        let image = materialization::expected(tool.vendor_bytes(),tool.argv0_bytes(),args);
         &&& command.line.readable() && command.line.program()==image.program
         &&& command.line.argv()==seq![image.argv0]+image.arguments
         &&& command.saw_nul==(image.error is Some)
+        &&& command.line.rejects() == command.saw_nul
         &&& command.identity@==identity && command.captures()==tool_captures(tool)
         &&& crate::supervised_command::environment(&command.env,None)
         &&& command.pgroup is None && command.cwd is None
@@ -260,7 +229,7 @@ verus! {
         let prefix = if lease is Some { hooks.drop_last().drop_last() } else { hooks.drop_last() };
         &&& origin.0 == (admission.handle,admission.pid)
         &&& origin.1.0 == (identity,Some(admission.group.configured()))
-        &&& origin.1.2 == (tool.vendor@,seq![tool.argv0@] + tool.args@.map_values(|w:Vec<u8>|w@))
+        &&& origin.1.2 == (tool.vendor_bytes(),seq![tool.argv0_bytes()] + tool.args@.map_values(|w:Vec<u8>|w@))
         &&& origin.4 is None && origin.1.3.cwd is None
         &&& origin.1.3.credentials.uid is None && origin.1.3.credentials.gid is None
         &&& files::captured_bindings(tool_captures(tool),origin.2)
@@ -292,7 +261,7 @@ verus! {
         let origin = crate::native_stdio_guard::last_origin(&release.retiring)->Some_0;
         crate::supervised_command::inherited_only(&cmd.env,origin.4);
         let words = tool.args@.map_values(|w:Vec<u8>| w@);
-        assert(materialization::expected(tool.vendor@,tool.argv0@,words).arguments =~= words);
+        assert(materialization::expected(tool.vendor_bytes(),tool.argv0_bytes(),words).arguments =~= words);
         let state = choose|s:caller::CallerState| #[trigger] caller::decodes(capture,s)
             && cmd.tool_caller(if caller::restore_needed(s) {Some(s)} else {None});
         assert(cmd.captures().map_values(|files:Seq<Arc<Lease>>| Capture::Lease(files)) =~=
@@ -325,29 +294,25 @@ verus! {
                 tool_image(self,args@.map_values(|w:Vec<u8>| w@),old(permission)@.value(),identity@,&command),
         {
             let image:Physical<Lease> = self.command(word,permission,args);
-            self.finish_command(identity,Ghost(old(permission)@.value()),Ghost(args@.map_values(|w:Vec<u8>| w@)),image)
+            self.finish_command(identity,Ghost(old(permission)@.value()),args,image)
         }
 
         // Both the in-place and the supervised paths consume the same Unix command.
-        pub(crate) fn finish_command(&self, identity:Ghost<int>, capture:Ghost<u8>, requested:Ghost<Seq<Seq<u8>>>,
+        pub(crate) fn finish_command(&self, identity:Ghost<int>, capture:Ghost<u8>, args:&[Vec<u8>],
             image:Physical<Lease>) -> (command:NativeCommand)
-            requires image.materialized(), image.program() == self.vendor@,
-                exists|s:caller::CallerState| #[trigger] caller::decodes(capture@,s)
-                    && image.settings() == command_words::settings(self.argv0@,s,self.inputs,requested@),
-            ensures tool_image(self,requested@,capture@,identity@,&command),
+            requires exists|s:caller::CallerState| #[trigger] caller::decodes(capture@,s)
+                && image.matches(self.vendor_bytes(),self.argv0_bytes(),s,self.inputs,args@.map_values(|w:Vec<u8>| w@)),
+            ensures tool_image(self,args@.map_values(|w:Vec<u8>| w@),capture@,identity@,&command),
                 crate::supervised_command::admissible_native(&command),
         {
-            let ghost words = requested@;
+            let ghost words = args@.map_values(|w:Vec<u8>| w@);
             let ghost state = choose|state:caller::CallerState| #[trigger] caller::decodes(capture@,state)
-                && image.settings()==command_words::settings(self.argv0@,state,self.inputs,words);
-            proof {
-                image.identifies(self.argv0@,state,self.inputs,words);
-                assert(image.restoration() =~= if caller::restore_needed(state) {seq![state]} else {Seq::empty()});
-            }
-            let command = image.into_native(identity);
+                && image.matches(self.vendor_bytes(),self.argv0_bytes(),state,self.inputs,words);
+            let rejected = materialization::contains_nul(self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),args);
+            let command = image.into_native(identity,rejected);
             proof {
                 assert(tool_image(self,words,capture@,identity@,&command));
-                crate::supervised_command::tool_admissible(&command,self.vendor@,self.argv0@,words,state);
+                crate::supervised_command::tool_admissible(&command,self.vendor_bytes(),self.argv0_bytes(),words,state);
             }
             command
         }
@@ -365,7 +330,7 @@ verus! {
                 files::captured_bindings(tool_captures(self),pipes.table()),
             ensures word.id() == final(permission)@.id(),
                 tool_image(self,self.args@.map_values(|w:Vec<u8>| w@),old(permission)@.value(),identity@,&r.1@),
-                exists|name:&[u8]| name@ == self.name@
+                exists|name:&[u8]| name@ == self.name_bytes()
                     && #[trigger] settled(&pipes,old(signals),r.1@,None,name,EmptyCompletion,final(signals),final(exit)@,r.0),
                 !(r.0.2@.1.stage is LeaseFailed),
                 r.0.2@.1.stage is Spawned ==> native_parent::original_image(&r.0.2@.1.retiring,r.1@.image()),
@@ -381,12 +346,13 @@ verus! {
                 },
         {
             proof { no_scratch(&pipes); }
-            let name = self.name.as_slice();
+            let name = self.name().as_bytes();
             let command = self.build_for_supervise(word, permission, &self.args, identity);
             let ghost built = command;
             let run = native_run_then(pipes, signals, process, target, name, exit, command, None, EmptyCompletion);
             let result = (run, Ghost(built));
             proof {
+                assert(WaitStatus(0).cause() == super::child::Termination::Code(0)) by(compute_only);
                 assert(settled(&pipes,old(signals),result.1@,None,name,EmptyCompletion,signals,exit@,result.0));
                 let (report,release,cut) = result.0.2@;
                 if let Stage::Spawned(admission,_,_) = release.stage {
@@ -394,7 +360,9 @@ verus! {
                 }
                 no_scratch_cut(cut.scratch);
                 assert(physical::ordered(cut.command_retired,None,result.0.1@,cut.state,Some(cut.scratch)));
-                assert(completed(report.result(),cut.state,EmptyCompletion,&release.restored,signals,exit@,result.0.0));
+                let directive = choose|directive:Result<completion::ExitDirective,Error>|
+                    producer::finished(report.result(),cut.state,EmptyCompletion,directive)
+                    && native_exit_signal::resolved(directive,&release.restored,signals,exit@,result.0.0);
             }
             result
         }

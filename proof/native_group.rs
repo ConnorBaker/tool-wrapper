@@ -1,6 +1,6 @@
 //! Native contracts for group selection and the command's group request.
 
-use crate::group::{self, Group, GroupRequest, Stream, Terminal};
+use crate::group::{self, Group, Stream, Terminal};
 use crate::native_commit::{self, Abi, Call, Reply, current_slots, retains, unchanged_slots};
 use crate::native_fcntl::Target;
 use crate::native_invocation::Running;
@@ -246,15 +246,6 @@ pub(super) fn choose_observed<K:Observed>(io:&mut K) -> (r:Group)
     choice
 }
 
-impl GroupRequest for Command {
-    open spec fn requested(&self, pgid:i32) -> Self {
-        Command { pgroup:Some(pgid), ..*self }
-    }
-    fn request_group(&mut self, pgid:i32) {
-        self.pgroup = Some(pgid);
-    }
-}
-
 pub(super) type Assignment = (i32,i32,Result<(),i32>);
 
 // An omitted request has no effect. Otherwise the command observes
@@ -272,32 +263,8 @@ pub(super) open spec fn assigned<K:Child>(before:&K, after:&K, group:Option<i32>
 }
 
 pub(super) trait Child: Running {
-    type Frame;
-    spec fn group_frame(&self) -> Self::Frame;
     spec fn group(&self) -> i32;
     spec fn assignments(&self) -> Seq<Assignment>;
-
-    fn setpgid(&mut self, pid: i32, pgid: i32) -> (r: Result<(),i32>)
-        requires pid == 0, old(self).pid() > 0,
-        ensures final(self).pid() == old(self).pid(),
-            final(self).group_frame() == old(self).group_frame(),
-            pgid < 0 ==> r == Err(22),
-            final(self).assignments() == old(self).assignments().push((pid,pgid,r)),
-            final(self).group() == if r is Ok {
-                if pgid == 0 { old(self).pid() } else { pgid }
-            } else { old(self).group() };
-}
-
-
-pub(super) fn child_configure<K:Child>(io:&mut K, command:&Command) -> (r:Result<(),i32>)
-    requires old(io).pid() > 0,
-    ensures final(io).group_frame() == old(io).group_frame(),
-        assigned(old(io),final(io),command.pgroup,r),
-{
-    match command.pgroup {
-        Some(pgid) => io.setpgid(0,pgid),
-        None => Ok(()),
-    }
 }
 
 }

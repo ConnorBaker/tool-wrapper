@@ -397,21 +397,27 @@ verus! {
 
 type SetupResult<M, A, E> = Result<(M, A), (E, SignalRestoration<E>)>;
 
+verus! {
+    pub(super) open spec fn prepared<S:SignalIo>(before:&S,after:&S,watched:S::Mask,mask:S::Mask,child:S::Child)->bool {
+        &&& contiguous(before,after)
+        &&& entry_mask(after,2) == before.child_observation().0
+        &&& extended(before,after,2) && after.phase() == Phase::Ready(mask,child)
+        &&& after.child_observation().0.members() =~= before.child_observation().0.members().union(S::members(watched))
+        &&& child == S::saved_child(before.child_observation().1)
+        &&& after.child_observation().1 == S::default_disposition()
+        &&& after.child_observation().1.handler == 0 && after.child_observation().1.flags & 3u64 == 0
+        &&& saved_from(after,mask,watched,2)
+        &&& after.signal_schedule() == Some(S::schedule_cut(after.observations().last()).1)
+        &&& ready_mask(after,after.observations().len() as int) == Some(after.child_observation().0.members())
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() == Phase::Setup(*watched),
     ensures contiguous(old(io),final(io)),
         entry_mask(final(io),(final(io).observations().len()-old(io).observations().len()) as nat) == old(io).child_observation().0,
         match result {
-        Ok((mask, child)) => extended(old(io),final(io),2) && final(io).phase() == Phase::Ready(mask, child)
-            && final(io).child_observation().0.members() =~=
-                old(io).child_observation().0.members().union(S::members(*watched))
-            && child == S::saved_child(old(io).child_observation().1)
-            && final(io).child_observation().1 == S::default_disposition()
-            && final(io).child_observation().1.handler == 0
-            && final(io).child_observation().1.flags & 3u64 == 0
-            && saved_from(final(io),mask,*watched,2)
-            && final(io).signal_schedule() == Some(S::schedule_cut(final(io).observations().last()).1)
-            && ready_mask(final(io),final(io).observations().len() as int) == Some(final(io).child_observation().0.members()),
+        Ok((mask, child)) => prepared(old(io),final(io),*watched,mask,child),
         Err((error, SignalRestoration::Unchanged)) => extended(old(io),final(io),1)
             && final(io).phase() == Phase::BlockFailed(error)
             && final(io).child_observation() == old(io).child_observation(),
@@ -676,97 +682,21 @@ verus! {
     }
 }
 
-pub(super) enum StopFailure<E> {
-    Operation(E),
-    Disposition { earlier: Option<E>, restore: E },
-}
-
-verus! {
-    pub(super) open spec fn stop_outcome(driver: Result<(), StopFailure<i32>>) -> Result<(), i32> {
-        match driver {
-            Ok(()) => Ok(()),
-            Err(StopFailure::Operation(error)) => Err(error),
-            Err(StopFailure::Disposition { earlier, restore }) =>
-                Err(match earlier { Some(error) => error, None => restore }),
-        }
-    }
-
-    pub(super) open spec fn stop_unrestored(
-        driver: Result<(), StopFailure<i32>>, signal: i32,
-    ) -> Option<UnrestoredStop<i32>> {
-        match driver {
-            Err(StopFailure::Disposition { restore, .. }) => Some(UnrestoredStop { signal, error: restore }),
-            _ => None,
-        }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == (stop_outcome(driver), stop_unrestored(driver,signal)),
-))]
-pub(super) fn report_stop(
-    driver: Result<(), StopFailure<i32>>,
-    signal: i32,
-) -> (Result<(), i32>, Option<UnrestoredStop<i32>>) {
-    match driver {
-        Ok(()) => (Ok(()), None),
-        Err(StopFailure::Operation(error)) => (Err(error), None),
-        Err(StopFailure::Disposition { earlier, restore }) => (
-            Err(earlier.unwrap_or(restore)),
-            Some(UnrestoredStop {
-                signal,
-                error: restore,
-            }),
-        ),
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(stop_report), open))]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures result == stop_report(operation, restored),
-        result is Ok <==> operation is Ok && restored is Ok,
-        restored matches Err(error) ==> result matches Err(StopFailure::Disposition { earlier, restore })
-            && restore == error && earlier == match operation { Err(e) => Some(e), _ => None },
-))]
-pub(super) fn stop_result<E>(
-    operation: Result<(), E>,
-    restored: Result<(), E>,
-) -> Result<(), StopFailure<E>> {
-    match (operation, restored) {
-        (Err(earlier), Err(restore)) => Err(StopFailure::Disposition {
-            earlier: Some(earlier),
-            restore,
-        }),
-        (Ok(()), Err(restore)) => Err(StopFailure::Disposition {
-            earlier: None,
-            restore,
-        }),
-        (Err(error), Ok(())) => Err(StopFailure::Operation(error)),
-        (Ok(()), Ok(())) => Ok(()),
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).connected(), old(io).phase() is Ready,
+    requires old(io).connected(), old(io).phase() is Ready, old(io).stop_signal() == signal,
     ensures final(io).connected(), wake::undrained(old(io).schedule(),final(io).schedule()),
         final(io).owner() == old(io).owner(), final(io).child_signal() == old(io).child_signal(),
-        stop_history(old(io).chronology(),final(io).chronology(),old(io).stop_signal(),final(io).phase()),
-        final(io).stop_signal() == old(io).stop_signal(),
-        stop_mask(final(io).phase(), old(io).stop_signal(), old(io).mask(), final(io).mask()),
-        match final(io).phase() {
-        StopPhase::InstallFailed(e) => result == Err(StopFailure::Operation(e)),
-        StopPhase::Restored(stopped, blocked, restored) => {
-            let operation = match stopped { Ok(()) => blocked, Err(e) => Err(e) };
-            result == stop_report(operation, restored)
-        },
-        _ => false,
-    },
+        stop_history(old(io).chronology(),final(io).chronology(),signal,final(io).phase()),
+        final(io).stop_signal() == signal,
+        stop_mask(final(io).phase(), signal, old(io).mask(), final(io).mask()),
+        crate::native_stop::reports(final(io).phase(),signal,*old(unrestored),*final(unrestored),result),
 ))]
-pub(super) fn suspend<S: StopIo>(io: &mut S) -> Result<(), StopFailure<i32>> {
-    let saved = match io.install_default() {
-        Ok(saved) => saved,
-        Err(e) => return Err(StopFailure::Operation(e)),
-    };
+pub(super) fn suspend<S: StopIo>(
+    io: &mut S,
+    signal: i32,
+    unrestored: &mut Option<UnrestoredStop<i32>>,
+) -> Result<(), i32> {
+    let saved = io.install_default()?;
     proof_decl! { let ghost installed = *io; }
     let raised = io.raise();
     proof_decl! { let ghost queued = *io; }
@@ -791,5 +721,8 @@ pub(super) fn suspend<S: StopIo>(io: &mut S) -> Result<(), StopFailure<i32>> {
         assert(stop_tail(installed.chronology(),queued.chronology(),before_reblock.chronology(),
             before_restore.chronology(),io.chronology(),old(io).stop_signal(),io.phase()));
     }
-    stop_result(operation, restored)
+    if let Err(error) = restored {
+        *unrestored = Some(UnrestoredStop { signal, error });
+    }
+    operation.and(restored)
 }

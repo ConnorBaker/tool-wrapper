@@ -41,7 +41,6 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -88,11 +87,7 @@ impl InputFiles {
         accepts: impl Fn(&Vec<u8>) -> bool,
         encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
     ) -> Result<Vec<u8>, staged::StageError<io::Error>> {
-        let image = staged::accepted_image(words, accepts, encode);
-        match image {
-            Ok(bytes) => self.stage(name, &bytes).map_err(staged::StageError::Store),
-            Err(i) => Err(staged::StageError::Word(i)),
-        }
+        staged::stage_encoded(&mut LinuxDescriptors, self, name, words, accepts, encode)
     }
 
     /// Reserve a path now and fill it through the returned handle before launch.
@@ -117,21 +112,19 @@ impl InputFiles {
         rewrite: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
     ) -> Result<Option<Vec<u8>>, RewriteError> {
         let mut remaining = usize::MAX;
-        let input = read_regular(path, &mut remaining);
-        match input {
+        let bytes = match read_regular(path, &mut remaining) {
+            Ok(input) => input,
             Err(error) => {
                 drop(rewrite);
-                Err(RewriteError::Read(error))
+                return Err(RewriteError::Read(error));
             }
-            Ok(bytes) => match rewrite(&bytes) {
-                Err(error) => Err(RewriteError::Edit(error)),
-                Ok(None) => Ok(None),
-                Ok(Some(replacement)) => match self.stage(name, &replacement) {
-                    Ok(path) => Ok(Some(path)),
-                    Err(error) => Err(RewriteError::Store(error)),
-                },
-            },
-        }
+        };
+        let Some(replacement) = rewrite(&bytes).map_err(RewriteError::Edit)? else {
+            return Ok(None);
+        };
+        self.stage(name, &replacement)
+            .map(Some)
+            .map_err(RewriteError::Store)
     }
 
     #[cfg(test)]
@@ -156,7 +149,7 @@ impl inheritance::HookTarget for Command {
     fn install(&mut self, hook: inheritance::Hook<File>) {
         // SAFETY: the callback owns every File it uses. After fork, enable
         // only updates the child's hook state and calls async-signal-safe fcntl.
-        unsafe { self.pre_exec(hook::callback(hook, LinuxDescriptors)) };
+        unsafe { crate::process::register_hook(self, hook::callback(hook, LinuxDescriptors)) };
     }
 }
 
@@ -225,13 +218,17 @@ pub(crate) fn file_identity(info: &Metadata) -> FileIdentity {
 /// A missing path or failed metadata lookup returns `false`.
 #[must_use]
 pub fn special_file(path: &Path) -> bool {
-    Entry::follow(path.as_os_str().as_bytes()).is_ok_and(|info| !info.regular)
+    Entry::follow(path.as_os_str().as_bytes()).is_ok_and(|info| !info.is_regular())
 }
 
 pub(crate) fn open_nonblocking(path: impl AsRef<Path>, flags: OFlags) -> io::Result<File> {
     let flags = flags | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd = retry_on_intr(|| rustix::fs::open(path.as_ref(), flags, Mode::empty()))?;
     Ok(File::from(fd))
+}
+
+pub(crate) fn open_output(path: &Path) -> io::Result<File> {
+    open_nonblocking(path, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NOCTTY)
 }
 
 /// Open a regular input and return its descriptor and the version observed on it.

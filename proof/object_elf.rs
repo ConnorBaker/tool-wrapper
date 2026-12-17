@@ -169,16 +169,7 @@ fn object_elf64_section_fields_match_wire_bytes() {
     assert_eq!(row.sh_link(LittleEndian), link);
     assert_eq!(row.sh_info(LittleEndian), info);
 
-    let file = super::Artifact::Bytes(&mut []);
-    let cache = super::Cache::new();
-    let decoded = super::Decoded {
-        header: bytes.as_slice().read_at::<super::Header>(0).unwrap(),
-        data: super::Metadata {
-            file: &file,
-            cache: &cache,
-        },
-    };
-    let native_kind = super::table_driver::Source::kind(&decoded, row);
+    let native_kind = super::object_row::kind(row);
     assert_eq!(native_kind.kind, kind);
     assert_eq!(native_kind.compressed, flags & 0x800 != 0);
 
@@ -193,7 +184,7 @@ fn object_elf64_section_fields_match_wire_bytes() {
     // section is valid. Equal suffix bytes must borrow the declared offset.
     let table = [0, 0xff, 0xff, 0];
     let names = if kani::any() { &table[..] } else { &table[..0] };
-    let observed = super::elf::ObjectRow::read(row, names);
+    let observed = super::object_row::observe(row, names);
     if kind == 0 {
         assert!(matches!(observed, Ok(None)));
     } else if (names.is_empty() && name != 0) || (!names.is_empty() && name >= 4) {
@@ -217,6 +208,26 @@ fn object_elf64_section_fields_match_wire_bytes() {
     }
 }
 
+fn read_cached_block(
+    cache: &super::Cache,
+    offset: u64,
+    count: u64,
+    read: impl FnOnce(u64, u64) -> io::Result<Vec<u8>>,
+) -> Result<&[u8], ()> {
+    cache.with_pending(|pending| {
+        super::metadata_cache::bytes_at(
+            u64::MAX,
+            offset,
+            count,
+            &cache.blocks,
+            pending,
+            &mut (),
+            |_, at, len| read(at, len),
+        )
+        .map(super::metadata_cache::Slice::bytes)
+    })
+}
+
 #[kani::proof]
 #[kani::unwind(7)]
 fn native_metadata_cache_returns_and_clears_errno() {
@@ -225,18 +236,18 @@ fn native_metadata_cache_returns_and_clears_errno() {
     kani::assume(start <= u64::MAX - 8);
     let errno: i32 = kani::any();
     assert!(
-        cache
-            .read(start, 4, |at, len| {
-                assert_eq!((at, len), (start, 4));
-                Err(std::io::Error::from_raw_os_error(errno))
-            })
-            .is_err()
+        read_cached_block(&cache, start, 4, |at, len| {
+            assert_eq!((at, len), (start, 4));
+            Err(std::io::Error::from_raw_os_error(errno))
+        })
+        .is_err()
     );
     // A reader may probe another window and return a value after a failed read.
     assert!(
-        cache
-            .read(start + 4, 4, |_, _| panic!("read past the pending errno"))
-            .is_err()
+        read_cached_block(&cache, start + 4, 4, |_, _| panic!(
+            "read past the pending errno"
+        ))
+        .is_err()
     );
     let parsed = if kani::any() {
         Ok(())
@@ -250,12 +261,11 @@ fn native_metadata_cache_returns_and_clears_errno() {
     assert!(cache.result(Ok(())).is_ok());
 
     assert!(
-        cache
-            .read(start, 4, |at, len| {
-                assert_eq!((at, len), (start, 4));
-                Ok(vec![b'x'; 4])
-            })
-            .is_ok()
+        read_cached_block(&cache, start, 4, |at, len| {
+            assert_eq!((at, len), (start, 4));
+            Ok(vec![b'x'; 4])
+        })
+        .is_ok()
     );
 }
 
@@ -464,6 +474,39 @@ fn check_table<T>(
     }
 }
 
+// Preserve Metadata's read, including the borrow, and observe object calling
+// the same default ReadRef methods. Failing either callback is independent of
+// the image length, so the expected prefix also covers terminal read failures.
+#[derive(Clone, Copy)]
+struct SectionReads<'a, 'file, 'trace> {
+    data: super::Metadata<'a, 'file>,
+    trace: &'trace Cell<[Option<(u64, u64)>; 2]>,
+    fail_at: usize,
+}
+
+impl<'a> ReadRef<'a> for SectionReads<'a, '_, '_> {
+    fn len(self) -> Result<u64, ()> {
+        self.data.len()
+    }
+
+    fn read_bytes_at(self, at: u64, len: u64) -> Result<&'a [u8], ()> {
+        let mut trace = self.trace.get();
+        let next = usize::from(trace[0].is_some());
+        assert!(trace[next].is_none(), "unexpected extra section read");
+        trace[next] = Some((at, len));
+        self.trace.set(trace);
+        if next == self.fail_at {
+            Err(())
+        } else {
+            self.data.read_bytes_at(at, len)
+        }
+    }
+
+    fn read_bytes_at_until(self, _: std::ops::Range<u64>, _: u8) -> Result<&'a [u8], ()> {
+        unreachable!("section headers never request a string")
+    }
+}
+
 #[kani::proof]
 #[kani::unwind(7)]
 fn object_elf64_table_extents_and_row_origins() {
@@ -483,19 +526,43 @@ fn object_elf64_table_extents_and_row_origins() {
     };
     let expected = wire_numbering(&fields, wire_section_zero(&fields, image));
     if kani::any() {
-        let rows = h.section_headers(LittleEndian, data);
+        let at = u64::from_le_bytes(word(&fields, 40));
+        let stride = u16::from_le_bytes(word(&fields, 58));
+        let extended = u16::from_le_bytes(word(&fields, 60)) == 0;
+        let zero = (at != 0 && stride == 64 && extended).then_some((at, 64));
+        let fail_at = kani::any();
+        let count = if zero.is_some() && fail_at == 0 {
+            None
+        } else {
+            expected.sections
+        };
+        let table = count
+            .filter(|count| at != 0 && stride == 64 && *count > 0)
+            .map(|count| (at, u64::from(count) * 64));
+        let trace = Cell::new([None; 2]);
+        let rows = h.section_headers(
+            LittleEndian,
+            SectionReads { data, trace: &trace, fail_at },
+        );
+        let requests = if zero.is_some() {
+            [zero, table]
+        } else {
+            [table, None]
+        };
+        assert_eq!(trace.get(), requests);
+        kani::cover!(
+            rows.as_ref().is_ok_and(|r| r.len() == 1) && zero.is_some() && zero == table,
+            "two logical section reads of the same retained window"
+        );
         kani::cover!(
             rows.as_ref().is_ok_and(|r| r.len() > 0xffff),
             "extended section table above 65535 rows"
         );
-        check_table(
-            rows,
-            image,
-            u64::from_le_bytes(word(&fields, 40)),
-            expected.sections,
-            u16::from_le_bytes(word(&fields, 58)),
-            64,
-        );
+        if table.is_some() && fail_at == usize::from(zero.is_some()) {
+            assert!(rows.is_err());
+        } else {
+            check_table(rows, image, at, count, stride, 64);
+        }
     } else {
         let rows = h.program_headers(LittleEndian, data);
         kani::cover!(
@@ -514,8 +581,9 @@ fn object_elf64_table_extents_and_row_origins() {
 }
 
 // Borrowed-image harnesses must never enter the positioned reader.
-fn unreachable_positioned_cache<'a, 'file: 'a>(
-    _data: super::Metadata<'a, 'file>,
+fn unreachable_positioned_cache<'a>(
+    _cache: &'a super::Cache,
+    _open: &super::FileArtifact<'_>,
     _at: u64,
     _len: u64,
 ) -> Result<&'a [u8], ()> {
@@ -523,7 +591,7 @@ fn unreachable_positioned_cache<'a, 'file: 'a>(
 }
 
 #[kani::proof]
-#[kani::stub(super::Metadata::file_bytes_at, unreachable_positioned_cache)]
+#[kani::stub(super::Cache::file_bytes_at, unreachable_positioned_cache)]
 #[kani::stub(find_byte, scalar_find)]
 #[kani::unwind(7)]
 fn native_tables_and_rows_preserve_name_origin() {
@@ -567,7 +635,7 @@ fn native_tables_and_rows_preserve_name_origin() {
         assert_eq!(table.rows.as_ptr().cast::<u8>(), origin.wrapping_add(ROWS));
         assert_eq!(table.names.len(), 4);
         assert_eq!(table.names.as_ptr(), origin.wrapping_add(names_at));
-        let found = super::elf::ObjectRow::read(&table.rows[2], table.names)
+        let found = super::object_row::observe(&table.rows[2], table.names)
             .unwrap()
             .unwrap();
         assert_eq!(found.name, &names[1..2]);
@@ -605,7 +673,7 @@ fn object_elf64_header_identification_and_fields() {
         assert!(core::ptr::eq(header, h));
         assert_eq!(header.endian().is_ok(), original[5] == 1);
     }
-    let policy_header = super::ElfHeaderVersion::from_header(h);
+    let (declared, policy_header) = super::object_header::fields(h, original.len() as u64);
     assert_eq!(policy_header.os_abi, original[7]);
     assert_eq!(policy_header.abi_version, original[8]);
     assert_eq!(
@@ -621,19 +689,19 @@ fn object_elf64_header_identification_and_fields() {
         u32::from_le_bytes(word(&original, 20))
     );
     assert_eq!(
-        h.e_phoff(LittleEndian),
+        declared.program_offset,
         u64::from_le_bytes(word(&original, 32))
     );
     assert_eq!(
-        h.e_shoff(LittleEndian),
+        declared.section_offset,
         u64::from_le_bytes(word(&original, 40))
     );
     assert_eq!(
-        h.e_ehsize(LittleEndian),
-        u16::from_le_bytes(word(&original, 52))
+        declared.header_size,
+        u64::from(u16::from_le_bytes(word(&original, 52)))
     );
     assert_eq!(
-        h.e_phentsize(LittleEndian),
+        declared.program_stride,
         u16::from_le_bytes(word(&original, 54))
     );
     assert_eq!(
@@ -645,7 +713,7 @@ fn object_elf64_header_identification_and_fields() {
         u16::from_le_bytes(word(&original, 58))
     );
     assert_eq!(
-        h.e_shnum(LittleEndian),
+        declared.direct_sections,
         u16::from_le_bytes(word(&original, 60))
     );
     assert_eq!(
@@ -723,7 +791,7 @@ fn object_elf64_native_name_origin() {
         SCAN_RESULT.store(end, Ordering::Relaxed);
     }
 
-    let result = super::elf::ObjectRow::read(row, table);
+    let result = super::object_row::observe(row, table);
     if kind == 0 {
         assert!(matches!(result, Ok(None)));
     } else if (table.is_empty() && index == 0) || end < remaining {
@@ -741,73 +809,10 @@ fn object_elf64_native_name_origin() {
     }
 }
 
-#[derive(Clone, Copy)]
-struct NameWindow<'a> {
-    range: &'a core::ops::Range<u64>,
-    reply: Option<&'a [u8]>,
-    called: &'a std::cell::Cell<bool>,
-}
-
-impl<'a> ReadRef<'a> for NameWindow<'a> {
-    fn len(self) -> Result<u64, ()> {
-        unreachable!("name lookup does not ask for the length")
-    }
-
-    fn read_bytes_at(self, _: u64, _: u64) -> Result<&'a [u8], ()> {
-        unreachable!("name lookup searches for a delimiter")
-    }
-
-    fn read_bytes_at_until(
-        self,
-        range: core::ops::Range<u64>,
-        delimiter: u8,
-    ) -> Result<&'a [u8], ()> {
-        assert_eq!(&range, self.range);
-        assert_eq!(delimiter, 0);
-        assert!(!self.called.replace(true));
-        self.reply.ok_or(())
-    }
-}
-
-#[kani::proof]
-#[kani::unwind(5)]
-fn object_elf64_requests_the_exact_name_window() {
-    let wire: [u8; 64] = kani::any();
-    let row = wire
-        .as_slice()
-        .read_at::<SectionHeader64<LittleEndian>>(0)
-        .unwrap();
-    let begin: u64 = kani::any();
-    let end: u64 = kani::any();
-    let at = u128::from(begin) + u128::from(u32::from_le_bytes(word(&wire, 0)));
-    let range = (at as u64)..end;
-    let name_bytes: [u8; 4] = kani::any();
-    let reply = kani::any::<bool>().then_some(name_bytes.as_slice());
-    let called = std::cell::Cell::new(false);
-    let data = NameWindow {
-        range: &range,
-        reply,
-        called: &called,
-    };
-    let table = object::read::StringTable::lazy(data, begin, end);
-    let read = row.name(LittleEndian, table);
-    assert_eq!(called.get(), at <= u128::from(u64::MAX));
-    if called.get() {
-        assert_eq!(read.is_ok(), reply.is_some());
-        if let Some(bytes) = reply {
-            let found = read.unwrap();
-            assert_eq!(found.len(), bytes.len());
-            assert_eq!(found.as_ptr(), bytes.as_ptr());
-        }
-    } else {
-        assert!(read.is_err());
-    }
-}
-
 #[kani::proof]
 #[kani::unwind(7)]
 fn native_cache_step_retains_the_first_allocation() {
-    use super::super::metadata_cache::{SLOTS, file_at};
+    use super::metadata_cache::{SLOTS, bytes_at};
     use std::cell::OnceCell;
 
     let occupied = usize::from(kani::any::<u8>());
@@ -837,10 +842,11 @@ fn native_cache_step_retains_the_first_allocation() {
     let fails = kani::any();
     let mut called = false;
     let mut pending = None;
-    let got = file_at(
-        &cells,
+    let got = bytes_at(
+        u64::MAX,
         at,
         count,
+        &cells,
         &mut pending,
         &mut called,
         |called, offset, n| {
@@ -892,26 +898,27 @@ fn native_cache_maps_absolute_file_coordinates() {
     let start: u64 = kani::any();
     let len = bytes.len() as u64;
     kani::assume(start.checked_add(len).is_some());
-    let block = cache
-        .read(start, len, |at, n| {
-            assert_eq!((at, n), (start, len));
-            Ok(bytes)
-        })
-        .unwrap();
+    let block = read_cached_block(&cache, start, len, |at, n| {
+        assert_eq!((at, n), (start, len));
+        Ok(bytes)
+    })
+    .unwrap();
     let at: u64 = kani::any();
     let n: u64 = kani::any();
-    let wanted = at >= start && at as u128 + n as u128 <= start as u128 + len as u128;
-    let got = cache.read(at, n, |offset, count| {
+    let wanted = n == 0 || at >= start && at as u128 + n as u128 <= start as u128 + len as u128;
+    let got = read_cached_block(&cache, at, n, |offset, count| {
         assert_eq!((offset, count), (at, n));
         Err(std::io::ErrorKind::UnexpectedEof.into())
     });
     assert_eq!(got.is_ok(), wanted);
     if let Ok(part) = got {
         assert_eq!(part.len() as u64, n);
-        assert_eq!(
-            part.as_ptr(),
-            block.as_ptr().wrapping_add((at - start) as usize)
-        );
+        if n > 0 {
+            assert_eq!(
+                part.as_ptr(),
+                block.as_ptr().wrapping_add((at - start) as usize)
+            );
+        }
         kani::cover!(at > i64::MAX as u64 && n > 0, "cache hit above i64::MAX");
     }
 }
@@ -956,7 +963,7 @@ fn object_elf64_payload_reads_match_wire_extent() {
 
 #[kani::proof]
 #[kani::solver(kissat)]
-#[kani::stub(super::Metadata::file_bytes_at, unreachable_positioned_cache)]
+#[kani::stub(super::Cache::file_bytes_at, unreachable_positioned_cache)]
 #[kani::unwind(7)]
 fn native_tables_from_symbolic_sized_image() {
     let n: u32 = kani::any();
@@ -1008,17 +1015,15 @@ fn native_tables_from_symbolic_sized_image() {
     let table = super::tables(&file, &cache, |header| header.version == 2).unwrap();
     assert_eq!(table.headers.size, size);
     assert_eq!(table.headers.header_size, 64);
-    assert_eq!(table.headers.section_headers, (64, 64 * u64::from(n)));
+    assert_eq!(table.headers.section_headers, 64..(64 + 64 * u64::from(n)));
+    let start = if programs == 0 {
+        0
+    } else {
+        program_base as u64
+    };
     assert_eq!(
         table.headers.program_headers,
-        (
-            if programs == 0 {
-                0
-            } else {
-                program_base as u64
-            },
-            56 * u64::from(programs)
-        )
+        start..start + 56 * u64::from(programs)
     );
     assert_eq!(table.rows.len(), n as usize);
     assert_eq!(
@@ -1037,15 +1042,15 @@ fn native_tables_from_symbolic_sized_image() {
 
 // The public editor calls project immediately after the pinned reader succeeds.
 // A reachable replacement would itself fail model checking.
-fn impossible_tables<S: super::elf::Source, R: super::elf::ObjectRow>(
+fn impossible_tables<S: super::elf::Source>(
     _: &S,
     _: &[u8],
-    _: super::elf::Tables<'_, R>,
+    _: super::elf::Tables<'_>,
 ) -> Result<super::elf::Plan, S::Error> {
     panic!("impossible section tables reached projection")
 }
 #[kani::proof]
-#[kani::stub(super::Metadata::file_bytes_at, unreachable_positioned_cache)]
+#[kani::stub(super::Cache::file_bytes_at, unreachable_positioned_cache)]
 #[kani::stub(super::elf::project, impossible_tables)]
 #[kani::unwind(7)]
 fn public_rejects_every_image_below_131_bytes() {
@@ -1097,7 +1102,7 @@ fn fail_section_read<'a: 'a, 'file: 'file>(
 // Stop at the first table lookup with a recognizable I/O error. Projection is
 // unreachable on every path, even if header and policy admission succeed.
 #[kani::proof]
-#[kani::stub(super::Metadata::file_bytes_at, unreachable_positioned_cache)]
+#[kani::stub(super::Cache::file_bytes_at, unreachable_positioned_cache)]
 #[kani::stub(<super::Decoded as super::table_driver::Source>::sections, fail_section_read)]
 #[kani::stub(super::elf::project, impossible_tables)]
 #[kani::unwind(7)]

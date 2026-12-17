@@ -5,6 +5,7 @@ use std::{
         ffi::OsStringExt,
         process::{CommandExt, ExitStatusExt},
     },
+    path::Path,
 };
 
 const PROBE: [&str; 2] = ["--exact", "process::tests::probe_staged_input"];

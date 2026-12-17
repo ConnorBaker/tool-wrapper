@@ -37,7 +37,7 @@ impl Reply {
             Self::Word(at,i,_) => (at,Site::Word(i)),
             Self::Field(at,i,c,_) => (at,Site::Field(i,c)),
             Self::Read(at,_,_) => (at,Site::Read),
-            Self::Encode(at,i,start,_,_) => (at,Site::Encode(i,start)),
+            Self::Encode(at,i,cursor,_,_) => (at,Site::Encode(i,cursor)),
             Self::Stage(r) => (r.address,Site::Stage),
             Self::FailedStage(at) => (at,Site::Stage),
         }
@@ -334,18 +334,13 @@ pub(super) proof fn recorded(a:History,b:History,key:Key,region:Region)
     append_unique(a,b.last());
 }
 
-pub(super) proof fn widen(a:History,b:History,region:Region,larger:Region)
-    requires grows(a,b,region), forall|key:Key| #[trigger] region(key) ==> larger(key),
-    ensures grows(a,b,larger),
-{}
-
 pub(super) proof fn fresh_subset(log:History,region:Region,smaller:Region)
     requires fresh(log,region), forall|key:Key| #[trigger] smaller(key) ==> region(key),
     ensures fresh(log,smaller),
 {}
 
-pub(super) proof fn combine(a:History,b:History,c:History,r:Region)
-    requires grows(a,b,r), grows(b,c,r),
+pub(super) proof fn combine(a:History,b:History,c:History,r:Region,step:Region)
+    requires grows(a,b,r), grows(b,c,step), forall|key:Key| #[trigger] step(key) ==> r(key),
     ensures grows(a,c,r),
 {
     assert forall|i:int| 0 <= i < a.len() implies #[trigger] c[i] == a[i] by { assert(b[i] == a[i]); }
@@ -354,8 +349,9 @@ pub(super) proof fn combine(a:History,b:History,c:History,r:Region)
     }
 }
 
-pub(super) proof fn preserve_fresh(a:History,b:History,changed:Region,untouched:Region)
-    requires grows(a,b,changed), fresh(a,untouched),
+pub(super) proof fn preserve_fresh(a:History,b:History,changed:Region,unvisited:Region,untouched:Region)
+    requires grows(a,b,changed), fresh(a,unvisited),
+        forall|key:Key| #[trigger] untouched(key) ==> unvisited(key),
         forall|key:Key| #[trigger] changed(key) ==> !untouched(key),
     ensures fresh(b,untouched),
 {

@@ -5,12 +5,12 @@ use crate::file_identity::{Entry, Version};
 use crate::native_artifact::{APPEND, Error, F_GETFL, admission_error, rejected};
 use crate::native_commit::{
     Abi, Call, File, Observations, Reply, allocated, architecture, arm, borrowed, carries_slots,
-    carry_slots, current_slots, directory, errno, finished, open_nonblocking, opening, parent,
-    released, rename, rename_call, sync, sync_call, unchanged_slots, unit_word, x86,
+    carry_slots, current_slots, directory, errno, finished, parent, released, rename, rename_call,
+    sync_call, unchanged_slots, unit_word, x86,
 };
 use crate::native_direct_output::{
     PathIo, close_call, direct_open, entry_at, entry_from_file, entry_reply, entry_value, fstat,
-    not_found, regular_mode, retire_file, stat_at, stat_fd, statat,
+    open_output, regular_mode, retire_file, stat_at, stat_fd,
 };
 use crate::native_directory::{Physical, Slots, has_slot};
 use crate::native_fcntl::{self, Target};
@@ -50,19 +50,6 @@ spec fn regular(raw:Reply) -> Result<bool,i32> {
     }
 }
 
-fn regular_at<I:PathIo>(io:&mut I,abi:Abi,parent:i32,path:&[u8]) -> (r:Result<bool,i32>)
-    requires !path@.contains(0u8),
-    ensures final(io).history() == old(io).history().push(
-        (stat_at(abi,parent,path@,256),final(io).history().last().1)),
-        r == regular(final(io).history().last().1),
-        final(io).history().last().1 is Metadata || final(io).history().last().1 is Error,
-        unchanged_slots(old(io),final(io)),
-{
-    let nofollow = match abi { Abi::Arm => arm::AT_SYMLINK_NOFOLLOW, Abi::X86 => x86::AT_SYMLINK_NOFOLLOW };
-    let stat = statat(io,abi,parent,path,nofollow)?;
-    Ok(regular_mode(stat.mode))
-}
-
 spec fn examined(abi:Abi,fd:i32,name:Seq<u8>,seen:Lookup<bool,i32>,before:History,after:History) -> bool {
     &&& after == before.push((stat_at(abi,fd,name,256),after.last().1))
     &&& (after.last().1 is Metadata || after.last().1 is Error)
@@ -91,73 +78,15 @@ pub(super) fn initial<I:PathIo>(io:&mut I,abi:Abi,path:&[u8]) -> (r:Lookup<bool,
 {
     if !safe_string(path) { return lookup(Err(22)); }
     let cwd = match abi { Abi::Arm => arm::AT_FDCWD, Abi::X86 => x86::AT_FDCWD };
-    lookup(regular_at(io,abi,cwd,path))
-}
-
-fn destination<I:PathIo>(io:&mut I,abi:Abi,parent:&File,name:&[u8]) -> (r:Lookup<bool,i32>)
-    requires !name@.contains(0u8),
-    ensures examined(abi,parent.descriptor,name@,r,old(io).history(),final(io).history()),
-        unchanged_slots(old(io),final(io)),
-{
-    lookup(regular_at(io,abi,parent.descriptor,name))
-}
-
-fn staged_open<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Result<File,i32>)
-    requires !path@.contains(0u8),
-    ensures finished(direct_open(abi,path@),old(io).history(),final(io).history(),file_reply(r)),
-        opening(old(io),final(io),direct_open(abi,path@),file_reply(r)),
-{
-    let (rdwr,nofollow,noctty) = match abi {
-        Abi::Arm => (arm::O_RDWR,arm::O_NOFOLLOW,arm::O_NOCTTY),
-        Abi::X86 => (x86::O_RDWR,x86::O_NOFOLLOW,x86::O_NOCTTY),
-    };
-    let ghost arm = abi is Arm;
-    assert(((((rdwr | nofollow) | noctty) | 0o2004000u32)
-        | (if arm { 0o400000u32 } else { 0o100000u32 })) == 0o2504402) by (bit_vector)
-        requires rdwr == 2, noctty == 0o400,
-            nofollow == (if arm { 0o100000u32 } else { 0o400000u32 });
-    open_nonblocking(io,abi,path,rdwr | nofollow | noctty)
-}
-
-spec fn file_reply(r:Result<File,i32>) -> Reply {
-    match r {
-        Ok(file) => Reply::Opened(file.descriptor),
-        Err(e) => Reply::Error(e),
-    }
-}
-
-fn staged_stat<I:PathIo>(io:&mut I,abi:Abi,file:&File) -> (r:Result<Entry,i32>)
-    ensures final(io).history() == old(io).history().push(
-        (stat_fd(abi,file.descriptor),final(io).history().last().1)),
-        entry_reply(r,final(io).history().last().1),
-        sampled::<I>(current_slots(old(io)),final(io).history().last()),
-        unchanged_slots(old(io),final(io)),
-{
-    entry_from_file(io,abi,file)
-}
-
-fn staged_lookup<I:PathIo>(io:&mut I,abi:Abi,path:&[u8]) -> (r:Lookup<Entry,i32>)
-    requires !path@.contains(0u8),
-    ensures final(io).history() == old(io).history().push(
-        (stat_at(abi,-100i32,path@,256),final(io).history().last().1)),
-        final(io).history().last().1 is Metadata || final(io).history().last().1 is Error,
-        r == looked_up(entry(final(io).history().last().1)),
-        unchanged_slots(old(io),final(io)),
-{
-    lookup(entry_at(io,abi,path))
+    lookup(entry_at(io,abi,cwd,path).map(Entry::is_regular))
 }
 
 }
 
 macro_rules! observe_call {
-    ($io:ident, $answer:ident = $body:expr, $event:expr, $editor:expr $(, $owned:ident)?) => {{
+    ($io:ident, $answer:ident = $body:expr, $event:expr, $editor:expr) => {{
         proof_decl! { let ghost previous = *$io; }
         let $answer = $body;
-        $(
-            if let Ok(file) = &$answer {
-                $io.$owned = Some(Owner { fd: file.descriptor, position: verus_exec_expr!(Ghost(previous.events().len() as int)) });
-            }
-        )?
         proof! {
             let receipt = Receipt { end: $io.io.kernel.history().len() as int, event: $event, editor: $editor };
             $io.receipts = Ghost(previous.receipts@.push(receipt));
@@ -207,11 +136,17 @@ pub(super) trait Editor: Sized {
     type Io: NativeIo;
 
     spec fn performed(self, before:&Self::Io, after:History, file:File, size:u64, reply:Result<(),Error>) -> bool;
+    spec fn retired(self, before:&Self::Io, after:History, file:File) -> bool;
 
     fn invoke(self, io:&mut Self::Io, file:&File, size:u64, checked:Ghost<(Abi,Self::Io)>) -> (r:Result<(),Error>)
         requires admitted(&checked@.1,old(io),checked@.0,*file,size,Ok(size)),
         ensures old(io).history().is_prefix_of(final(io).history()),
             self.performed(old(io),final(io).history(),*file,size,r),
+            retains(old(io),final(io),file.descriptor);
+
+    fn discard(self, io:&mut Self::Io, file:&File)
+        ensures old(io).history().is_prefix_of(final(io).history()),
+            self.retired(old(io),final(io).history(),*file),
             retains(old(io),final(io),file.descriptor);
 }
 
@@ -283,7 +218,7 @@ spec fn inspection(abi:Abi, receipt:(Call,Reply)) -> admission::Observation<File
             admission::Observation::Metadata(File { descriptor },metadata(reply)),
         Call::StatusFlags(_,descriptor,_) if call == flag_call(abi,File { descriptor }) && (reply is Flags || reply is Error) =>
             admission::Observation::Appends(File { descriptor },appended(reply)),
-        _ => admission::Observation::Editor(File { descriptor: -1i32 },0),
+        _ => admission::Observation::Unrelated,
     }
 }
 
@@ -435,36 +370,63 @@ pub(super) fn admit_native<I:NativeIo>(io:&mut Inspect<I>, abi:Abi, file:&File, 
 }
 
 pub(super) open spec fn edit_observed<C:Editor>(
-    abi:Abi,before:History,after:History,file:File,size:u64,editor:C,called:Option<C::Io>,r:EditResult,
+    abi:Abi,before:History,after:History,file:File,size:u64,editor:C,cut:Option<C::Io>,r:EditResult,
 ) -> bool {
-    match r {
-        Err(error) => called is None && exists|cause:admission::Rejection<Error>|
-            #[trigger] admission::admitted(preparation(abi,before,after),file,Some(size),Err(cause))
+    &&& cut matches Some(at)
+    &&& before.is_prefix_of(at.history()) && at.history().is_prefix_of(after)
+    &&& match r {
+        Err(error) => editor.retired(&at,after,file) && exists|cause:admission::Rejection<Error>|
+            #[trigger] admission::admitted(preparation(abi,before,at.history()),file,Some(size),Err(cause))
                 && rejected(cause) == error,
-        Ok(reply) => called matches Some(at) && before.is_prefix_of(at.history()) && at.history().is_prefix_of(after)
-            && admission::admitted(preparation(abi,before,at.history()),file,Some(size),Ok(size))
+        Ok(reply) => admission::admitted(preparation(abi,before,at.history()),file,Some(size),Ok(size))
             && editor.performed(&at,after,file,size,reply),
     }
 }
 
+impl<I:NativeIo,C:Editor<Io=I>> admission::Editing<File,C,Result<(),Error>> for Inspect<I> {
+    type Witness = Ghost<(Abi,I)>;
+
+    closed spec fn ready(&self,file:&File,size:u64,checked:Self::Witness) -> bool {
+        admitted(&checked@.1,&self.kernel,checked@.0,*file,size,Ok(size))
+    }
+
+    closed spec fn completed(&self,after:&Self,file:&File,editor:C,invocation:Option<(u64,Result<(),Error>)>) -> bool {
+        &&& self.abi == after.abi
+        &&& crate::native_commit::retains(&self.kernel,&after.kernel)
+        &&& retains(&self.kernel,&after.kernel,file.descriptor)
+        &&& match invocation {
+            Some((size,reply)) => editor.performed(&self.kernel,after.kernel.history(),*file,size,reply),
+            None => editor.retired(&self.kernel,after.kernel.history(),*file),
+        }
+    }
+
+    fn invoke(&mut self,file:&File,size:u64,editor:C,checked:Self::Witness) -> Result<(),Error> {
+        editor.invoke(&mut self.kernel,file,size,checked)
+    }
+
+    fn discard(&mut self,file:&File,editor:C) {
+        editor.discard(&mut self.kernel,file);
+    }
+}
+
 fn checked_edit<I:NativeIo,C:Editor<Io=I>>(
-    io:&mut Inspect<I>, abi:Abi, file:&File, expected:u64, editor:C, called:&mut Ghost<Option<I>>,
+    io:&mut Inspect<I>, abi:Abi, file:&File, expected:u64, editor:C, cut:&mut Ghost<Option<I>>,
 ) -> (r:EditResult)
-    requires old(called)@ is None, old(io).abi == abi,
+    requires old(io).abi == abi,
     ensures final(io).abi == abi, old(io).kernel.history().is_prefix_of(final(io).kernel.history()),
-        edit_observed(abi,old(io).kernel.history(),final(io).kernel.history(),*file,expected,editor,final(called)@,r),
-        final(called)@ matches Some(at) ==> current_slots(&at)==current_slots(&old(io).kernel)
+        edit_observed(abi,old(io).kernel.history(),final(io).kernel.history(),*file,expected,editor,final(cut)@,r),
+        final(cut)@ matches Some(at) ==> current_slots(&at)==current_slots(&old(io).kernel)
             && crate::native_commit::retains(&at,&final(io).kernel),
         retains(&old(io).kernel,&final(io).kernel,file.descriptor),
 {
     let ghost baseline = io.kernel;
     let verified = Ghost((abi,baseline));
-    let size = admit_native(io,abi,file,expected).map_err(admission_error)?;
+    let observed = admit_native(io,abi,file,expected);
     let ghost prepared = io.kernel;
-    *called = Ghost(Some(prepared));
-    let reply = editor.invoke(&mut io.kernel,file,size,verified);
+    *cut = Ghost(Some(prepared));
+    let reply = admission::complete_edit(io,file,observed,editor,verified);
     proof { retained_after_preparation(&baseline,&prepared,&io.kernel,file.descriptor); }
-    Ok(reply)
+    reply.map_err(admission_error)
 }
 
 pub(super) fn checked_on_actor<I:NativeIo,C:Editor<Io=I>>(
@@ -476,9 +438,9 @@ pub(super) fn checked_on_actor<I:NativeIo,C:Editor<Io=I>>(
         retains(&kernel,&r.0,file.descriptor),
 {
     let mut io = Inspect { kernel,abi,begin:Ghost(0) };
-    let mut called = Ghost(None);
-    let reply = checked_edit(&mut io,abi,file,size,editor,&mut called);
-    (io.kernel,reply,called)
+    let mut cut = Ghost(None);
+    let reply = checked_edit(&mut io,abi,file,size,editor,&mut cut);
+    (io.kernel,reply,cut)
 }
 
 pub(super) open spec fn os_result<T>(r:Result<T,i32>) -> Result<T,Error> {
@@ -535,7 +497,8 @@ spec fn unit(reply:Reply) -> Result<(),i32> {
 
 // A cut stores only the type marker and information erased by the syscall ABI.
 // The driver event carries the publication result and its operands. Its cut
-// locates the Linux evidence, including retries and any callback effects.
+// locates the Linux evidence, including retries and the edit's caller effects.
+// The editor cut ends admission before invocation or destruction begins.
 struct Receipt<P,C:Editor> {
     end: int,
     event: Report<P,C>,
@@ -596,43 +559,6 @@ spec fn observed<P:PublicationPath,C:Editor>(
 
 spec fn cursor<P,C:Editor>(begin:int,receipts:Seq<Receipt<P,C>>, index:int) -> int {
     if index == 0 { begin } else { receipts[index-1].end }
-}
-
-spec fn owner_return<P,C>(event:Report<P,C>,parent:bool) -> Option<i32> {
-    if parent {
-        match event { Event::Parent(_,Ok(file)) => Some(file.descriptor), _ => None }
-    } else {
-        match event { Event::Open(_,Ok(file)) => Some(file.descriptor), _ => None }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Owner { fd:i32, position:Ghost<int> }
-
-spec fn tracks<P,C>(log:Seq<Report<P,C>>, owner:Option<Owner>, parent:bool) -> bool {
-    &&& owner matches Some(o) ==> 0 <= o.position@ < log.len() &&
-        owner_return(log[o.position@],parent) == Some(o.fd)
-    &&& forall|i:int| 0 <= i < log.len() &&
-        (owner is None || i > owner.unwrap().position@) ==>
-            owner_return(#[trigger] log[i],parent) is None
-}
-
-spec fn next_owner<P,C>(log:Seq<Report<P,C>>,event:Report<P,C>,before:Option<Owner>,parent:bool) -> Option<Owner> {
-    match owner_return(event,parent) {
-        None => before,
-        Some(fd) => Some(Owner { fd, position: Ghost(log.len() as int) }),
-    }
-}
-
-proof fn track_append<P,C>(log:Seq<Report<P,C>>, event:Report<P,C>, before:Option<Owner>, after:Option<Owner>, parent:bool)
-    requires tracks(log,before,parent), after == next_owner(log,event,before,parent),
-    ensures tracks(log.push(event),after,parent),
-{
-    let next = log.push(event);
-    assert forall|i:int| 0 <= i < next.len() && (after is None || i > after.unwrap().position@)
-        implies owner_return(#[trigger] next[i],parent) is None by {
-        if i < log.len() { assert(next[i] == log[i]); }
-    }
 }
 
 #[verifier::opaque]
@@ -709,24 +635,6 @@ proof fn keeps_original<I:Observations,P,C:Editor>(
     }
 }
 
-proof fn acquisition_at<P,C>(log:Seq<Report<P,C>>, owner:Option<Owner>, parent:bool)
-    requires tracks(log,owner,parent), publication::owner_operands(log),
-    ensures
-        owner matches Some(o) ==> o.position@ == if parent { 5int } else { 0int },
-        owner is Some == (log.len() > (if parent { 5int } else { 0int })
-            && owner_return(log[if parent { 5int } else { 0int }],parent) is Some),
-{
-    if let Some(o) = owner {
-        let at = o.position@;
-        assert(owner_return(log[at],parent) is Some);
-    } else {
-        let at = if parent { 5int } else { 0int };
-        if at < log.len() {
-            assert(owner_return(log[at],parent) is None);
-        }
-    }
-}
-
 proof fn append_receipt<I:Observations,P:PublicationPath,C:Editor>(old:&I,new:&I,abi:Abi,start:int,prior:Seq<Receipt<P,C>>,receipt:Receipt<P,C>)
     requires journal(old,abi,start,prior), crate::native_commit::retains(old,new),
         cursor(start,prior,prior.len() as int) == old.history().len(),
@@ -749,45 +657,11 @@ proof fn append_receipt<I:Observations,P:PublicationPath,C:Editor>(old:&I,new:&I
     }
 }
 
-spec fn close_at(begin:int,owner:Option<Owner>) -> int {
-    if owner is Some { begin+1 } else { begin }
-}
-
-spec fn close_observed<I:Observations>(io:&I,abi:Abi,begin:int,owner:Option<Owner>) -> bool {
-    match owner {
-        None => true,
-        Some(o) => {
-            let (call,reply) = io.history()[begin];
-            call == close_call(abi,o.fd) && released(io.slots_at(begin),io.slots_at(begin+1),o.fd,reply)
-        },
-    }
-}
-
-fn close_owner<I:NativeIo>(io:&mut I,target:Target,owner:Option<Owner>)
-    ensures old(io).history().is_prefix_of(final(io).history()), carries_slots(old(io),final(io)),
-        final(io).history().len() == close_at(old(io).history().len() as int,owner),
-        close_observed(final(io),target.abi(),old(io).history().len() as int,owner),
-{
-    if let Some(o) = owner {
-        let ghost baseline = *io;
-        retire_file(io,target,File { descriptor: o.fd });
-        proof {
-            let at = baseline.history().len() as int;
-            assert(io.slots_at(at) == baseline.slots_at(at));
-        }
-    }
-}
-
-proof fn carry_close_observation<I:Observations>(before:&I, after:&I,abi:Abi,begin:int,owner:Option<Owner>)
-    requires before.history().is_prefix_of(after.history()), carries_slots(before,after),
-        close_at(begin,owner) <= before.history().len(), 0 <= begin,
-        close_observed(before,abi,begin,owner),
-    ensures close_observed(after,abi,begin,owner),
-{
-    if owner is Some {
-        assert(before.history()[begin] == after.history()[begin]);
-        assert(before.slots_at(begin) == after.slots_at(begin));
-        assert(before.slots_at(begin+1) == after.slots_at(begin+1));
+spec fn close_from<I:Observations>(io:&I,abi:Abi,cut:int) -> bool {
+    forall|i:int| cut <= i < io.history().len() ==> {
+        let (call,reply) = #[trigger] io.history()[i];
+        let fd = call->Close_1;
+        call == close_call(abi,fd) && released(io.slots_at(i),io.slots_at(i+1),fd,reply)
     }
 }
 
@@ -808,45 +682,31 @@ proof fn retain_receipts<I:Observations,P:PublicationPath,C:Editor>(
 pub(super) struct Native<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> {
     io: Inspect<I>,
     target: Target,
-    staged: Option<Owner>,
-    parent: Option<Owner>,
     sealed: Ghost<bool>,
-    start: Ghost<int>,
+    start: Ghost<I>,
     receipts: Ghost<Seq<Receipt<P,C>>>,
 }
 
 impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
-    spec fn end(&self) -> int { cursor(self.start@,self.receipts@,self.receipts@.len() as int) }
+    spec fn begin(&self) -> int { self.start@.history().len() as int }
+
+    spec fn end(&self) -> int { cursor(self.begin(),self.receipts@,self.receipts@.len() as int) }
+
+    spec fn start_retained(&self) -> bool { crate::native_commit::retains(&self.start@,&self.io.kernel) }
 
     pub(super) closed spec fn native_receipts(&self) -> bool {
-        journal(&self.io.kernel,self.io.abi,self.start@,self.receipts@)
-    }
-
-    spec fn owner_tracking(&self) -> bool {
-        &&& tracks(self.events(),self.staged,false)
-        &&& tracks(self.events(),self.parent,true)
+        journal(&self.io.kernel,self.io.abi,self.begin(),self.receipts@)
     }
 
     pub(super) closed spec fn retirement_cut(&self) -> int {
-        close_at(close_at(self.end(),self.parent),self.staged)
+        self.io.kernel.history().len() as int
     }
 
-    spec fn retirement(&self) -> bool {
-        let raw = &self.io.kernel;
-        let middle = close_at(self.end(),self.parent);
-        &&& self.sealed@
-        &&& self.retirement_cut() <= raw.history().len()
-        &&& close_observed(raw,self.io.abi,self.end(),self.parent)
-        &&& close_observed(raw,self.io.abi,middle,self.staged)
-    }
-
-    pub(super) closed spec fn continued(&self, before:&Self) -> bool {
-        &&& self.io.abi == before.io.abi && self.target == before.target
-        &&& self.start == before.start && self.receipts == before.receipts
-        &&& self.parent == before.parent && self.staged == before.staged
-        &&& self.sealed == before.sealed
-        &&& before.io.kernel.history().is_prefix_of(self.io.kernel.history())
-        &&& carries_slots(&before.io.kernel,&self.io.kernel)
+    spec fn returned_calls(&self) -> bool {
+        self.native_receipts() && self.start_retained()
+            && self.target.abi() == self.io.abi
+            && self.end() <= self.io.kernel.history().len()
+            && close_from(&self.io.kernel,self.io.abi,self.end())
     }
 
     pub(super) proof fn prove_native_receipts(&self)
@@ -855,7 +715,7 @@ impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
     {}
 
     spec fn prefix(&self, i:int) -> History {
-        self.io.kernel.history().take(cursor(self.start@,self.receipts@,i))
+        self.io.kernel.history().take(cursor(self.begin(),self.receipts@,i))
     }
 
     spec fn last(&self, i:int) -> (Call,Reply) { self.prefix(i+1).last() }
@@ -882,12 +742,13 @@ impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
     proof fn observed_at(&self, i:int)
         requires self.native_receipts(), 0 <= i < self.receipts@.len(),
         ensures observed::<P,C>(self.io.abi,self.prefix(i),self.prefix(i+1),self.receipts@[i]),
+            slot_step(&self.io.kernel,cursor(self.begin(),self.receipts@,i),self.receipts@[i]),
             self.events()[i] == self.receipts@[i].event,
-            self.start@ <= cursor(self.start@,self.receipts@,i) <= self.receipts@[i].end <= self.end(),
+            self.begin() <= cursor(self.begin(),self.receipts@,i) <= self.receipts@[i].end <= self.end(),
     {}
 
     pub(super) proof fn editor_at(&self,archive:&I)
-        requires self.native_receipts(), self.publication_descriptors(), crate::native_commit::retains(&self.actor(),archive),
+        requires self.native_receipts(), crate::native_commit::retains(&self.actor(),archive),
             publication::owner_operands(self.events()), self.events().len()>2,
         ensures self.events()[2] matches Event::Edit(file,size,editor,Ok(r)) ==>
             self.events()[1] matches Event::Stat(f,Ok(entry)) ==> f==file && entry.version.size==size ==>
@@ -897,16 +758,18 @@ impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
         self.observed_at(2);
         if let Event::Edit(file,size,editor,Ok(r))=self.events()[2] {
             let cut = self.receipts@[2];
-            let from = cursor(self.start@,self.receipts@,2);
-            let prior = cursor(self.start@,self.receipts@,1);
+            let from = cursor(self.begin(),self.receipts@,2);
+            let prior = cursor(self.begin(),self.receipts@,1);
             assert(slot_step(&self.io.kernel,prior,self.receipts@[1]));
             assert(self.io.kernel.history()[from-1]==self.last(1));
             let at=cut.editor->Some_0;
             assert(edit_observed(self.io.abi,self.prefix(2),self.prefix(3),file,size,editor,Some(at),Ok(r)));
             assert(slot_step(&self.io.kernel,from,cut));
             reveal(slot_step);
-            acquisition_at(self.events(),self.staged,false);
-            self.ordered(1,2);
+            assert(self.receipts@[0].end == prior);
+            self.observed_at(0);
+            assert(slot_step(&self.io.kernel,self.begin(),self.receipts@[0]));
+            assert(self.begin() < prior && self.io.kernel.history()[prior-1] == self.last(0));
             assert(has_slot(self.io.kernel.slots_at(from),file.descriptor));
             assert(self.prefix(3).is_prefix_of(self.actor().history()));
             assert(self.actor().history().take(at.history().len() as int) =~= at.history());
@@ -928,240 +791,189 @@ impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
         }
     }
 
-    spec fn description(&self, owner:Owner) -> int {
-        self.io.kernel.slots_at(self.receipts@[owner.position@].end)[owner.fd as u32].descriptor.description
+    spec fn description(&self, fd:i32, opening:int) -> int {
+        self.io.kernel.slots_at(self.receipts@[opening].end)[fd as u32].descriptor.description
     }
 
-    spec fn live_through(&self, owner:Owner, last:int) -> bool {
-        let acquired = self.receipts@[owner.position@].end;
-        let reached = cursor(self.start@,self.receipts@,last);
-        &&& acquired <= reached
-        &&& forall|i:int| acquired <= i <= reached ==>
-            borrowed(#[trigger] self.io.kernel.slots_at(i),owner.fd,self.description(owner))
+    spec fn live(&self, fd:i32, opening:int) -> bool {
+        let born = self.receipts@[opening].end;
+        &&& 0 <= opening < self.receipts@.len()
+        &&& born <= self.end()
+        &&& forall|i:int| born <= i <= self.end() ==>
+            borrowed(#[trigger] self.io.kernel.slots_at(i),fd,self.description(fd,opening))
+    }
+
+    spec fn acquisition(&self, fd:i32, index:int) -> bool {
+        match self.events()[index] {
+            Event::Open(_,Ok(file)) | Event::Parent(_,Ok(file)) => file.descriptor == fd,
+            _ => false,
+        }
     }
 
     #[verifier::spinoff_prover]
-    proof fn owner_opened(&self, owner:Owner, parent:bool)
-        requires self.native_receipts(), self.owner_tracking(),
-            (if parent { self.parent } else { self.staged }) == Some(owner),
-        ensures 0 <= owner.position@ < self.receipts@.len(),
-            borrowed(self.io.kernel.slots_at(self.receipts@[owner.position@].end),owner.fd,self.description(owner)),
+    proof fn allocated_at(&self, fd:i32, index:int)
+        requires self.native_receipts(), 0 <= index < self.events().len(), self.acquisition(fd,index),
+        ensures ({
+            let raw = &self.io.kernel;
+            let from = cursor(self.begin(),self.receipts@,index);
+            let to = self.receipts@[index].end;
+            allocated(raw.slots_at(from),raw.slots_at(to),self.last(index).0,Reply::Opened(fd))
+        }),
     {
-        let pos = owner.position@;
-        let log = self.events();
-        let cut = self.receipts@[pos];
         let raw = &self.io.kernel;
-        assert(0 <= pos < log.len() && log.len() == self.receipts@.len());
-        assert(owner_return(log[pos],parent) == Some(owner.fd));
-        self.observed_at(pos);
-        let from = cursor(self.start@,self.receipts@,pos);
-        assert(cut.event is Open || cut.event is Parent);
-        assert(!invalid(cut.event));
-        assert(from < cut.end) by {
-            assert(self.prefix(pos).len() == from && self.prefix(pos+1).len() == cut.end);
-        }
-        assert(self.last(pos).1 == Reply::Opened(owner.fd));
-        assert(raw.history()[cut.end-1] == self.last(pos));
-        assert(slot_step(raw,from,cut));
-        let before = raw.slots_at(from);
-        let after = raw.slots_at(cut.end);
-        assert(allocated(before,after,self.last(pos).0,Reply::Opened(owner.fd))) by { reveal(slot_step); }
-        assert(after == before.insert(owner.fd as u32,after[owner.fd as u32]));
+        let from = cursor(self.begin(),self.receipts@,index);
+        let to = self.receipts@[index].end;
+        self.observed_at(index);
+        assert(from < to && raw.history()[to-1] == self.last(index));
+        assert(self.last(index).1 == Reply::Opened(fd));
+        assert(slot_step(raw,from,self.receipts@[index]));
+        reveal(slot_step);
     }
 
-    proof fn owner_step(&self, owner:Owner, parent:bool, index:int)
-        requires self.native_receipts(), self.owner_tracking(), publication::owner_operands(self.events()),
-            (if parent { self.parent } else { self.staged }) == Some(owner),
-            0 <= owner.position@ < index < self.receipts@.len(),
-            borrowed(self.io.kernel.slots_at(cursor(self.start@,self.receipts@,index)),owner.fd,self.description(owner)),
-        ensures forall|i:int| cursor(self.start@,self.receipts@,index) <= i <= self.receipts@[index].end ==>
-            borrowed(#[trigger] self.io.kernel.slots_at(i),owner.fd,self.description(owner)),
-    {
-        let log = self.events();
-        let cut = self.receipts@[index];
-        let at = cursor(self.start@,self.receipts@,index);
-        assert(slot_step(&self.io.kernel,at,cut));
-        if let Event::Edit(file,..) = cut.event {
-            self.observed_at(index);
-            acquisition_at(log,Some(owner),parent);
-            assert(log[index] is Edit);
-            assert(index == 2 && !parent);
-            assert(file.descriptor == owner.fd);
-        }
-        keeps_original(&self.io.kernel,at,cut,owner.fd,self.description(owner));
-    }
-
-    proof fn cut_order(&self,i:int)
-        requires self.native_receipts(), 0 <= i < self.receipts@.len(),
-        ensures self.start@ <= cursor(self.start@,self.receipts@,i) <= self.receipts@[i].end <= self.end(),
-    {}
-
-    proof fn owned_at(&self, owner:Owner, parent:bool, n:int, i:int)
-        requires self.native_receipts(), self.owner_tracking(), publication::owner_operands(self.events()),
-            (if parent { self.parent } else { self.staged }) == Some(owner),
-            0 <= owner.position@ < n <= self.receipts@.len(),
-            self.receipts@[owner.position@].end <= i <= cursor(self.start@,self.receipts@,n),
-        ensures borrowed(self.io.kernel.slots_at(i),owner.fd,self.description(owner)),
-        decreases n - owner.position@,
-    {
-        let step = n-1;
-        let boundary = cursor(self.start@,self.receipts@,step);
-        if step == owner.position@ {
-            self.owner_opened(owner,parent);
-        } else {
-            self.cut_order(step);
-            if i <= boundary {
-                self.owned_at(owner,parent,step,i);
-            } else {
-                self.cut_order(owner.position@+1);
-                self.ordered(owner.position@+1,step);
-                self.owned_at(owner,parent,step,boundary);
-                self.owner_step(owner,parent,step);
-            }
-        }
-    }
-
-    proof fn ordered(&self,first:int,last:int)
+    proof fn cursor_ordered(&self, first:int, last:int)
         requires self.native_receipts(), 0 <= first <= last <= self.receipts@.len(),
-        ensures cursor(self.start@,self.receipts@,first) <= cursor(self.start@,self.receipts@,last),
+        ensures cursor(self.begin(),self.receipts@,first) <= cursor(self.begin(),self.receipts@,last),
         decreases last-first,
     {
         if first < last {
-            self.ordered(first,last-1);
-            self.cut_order(last-1);
+            self.observed_at(last-1);
+            self.cursor_ordered(first,last-1);
         }
     }
 
-    proof fn through(&self, owner:Owner, parent:bool, n:int)
-        requires self.native_receipts(), self.owner_tracking(), publication::owner_operands(self.events()),
-            (if parent { self.parent } else { self.staged }) == Some(owner),
-            0 <= owner.position@ < n <= self.receipts@.len(),
-        ensures self.live_through(owner,n),
+    // The per-call receipt supplies the frame for every intermediate kernel cut.
+    // Compose these frames from the owner's acquisition cut to the final body event.
+    #[verifier::spinoff_prover]
+    #[verifier::rlimit(100)]
+    proof fn owner_present(&self, fd:i32, opening:int, count:int, cut:int)
+        requires self.native_receipts(), publication::owner_operands(self.events()),
+            0 <= opening < count <= self.events().len(), opening == 0 || opening == 5,
+            self.acquisition(fd,opening), self.receipts@[opening].end <= cut <= cursor(self.begin(),self.receipts@,count),
+        ensures borrowed(self.io.kernel.slots_at(cut),fd,self.description(fd,opening)),
+        decreases count,
     {
-        let start = owner.position@+1;
-        self.ordered(start,n);
-        let first = cursor(self.start@,self.receipts@,start);
-        let last = cursor(self.start@,self.receipts@,n);
-        assert forall|i:int| first <= i <= last
-            implies borrowed(#[trigger] self.io.kernel.slots_at(i),owner.fd,self.description(owner)) by {
-            self.owned_at(owner,parent,n,i);
+        let raw = &self.io.kernel;
+        let last = count-1;
+        let from = cursor(self.begin(),self.receipts@,last);
+        if last == opening {
+            self.allocated_at(fd,opening);
+            assert(cut == self.receipts@[opening].end);
+        } else if cut <= from {
+            self.owner_present(fd,opening,last,cut);
+        } else {
+            self.cursor_ordered(opening+1,last);
+            self.owner_present(fd,opening,last,from);
+            self.observed_at(last);
+            let receipt = self.receipts@[last];
+            if let Event::Edit(file,..) = receipt.event {
+                assert(self.events()[last] == receipt.event);
+                assert(self.events()[0] is Open);
+                assert(last == 2 && opening == 0 && file.descriptor == fd);
+            }
+            keeps_original(raw,from,receipt,fd,self.description(fd,opening));
+        }
+    }
+
+    proof fn owner_live(&self, fd:i32, opening:int)
+        requires self.native_receipts(), publication::owner_operands(self.events()),
+            0 <= opening < self.events().len(), opening == 0 || opening == 5, self.acquisition(fd,opening),
+        ensures self.live(fd,opening),
+    {
+        let count = self.events().len() as int;
+        assert forall|i:int| self.receipts@[opening].end <= i <= self.end()
+            implies borrowed(#[trigger] self.io.kernel.slots_at(i),fd,self.description(fd,opening)) by {
+            self.owner_present(fd,opening,count,i);
         }
     }
 
     pub(super) closed spec fn publication_descriptors(&self) -> bool {
+        let log = self.events();
         let slots_at_return = self.io.kernel.slots_at(self.retirement_cut());
-        &&& self.native_receipts() && self.owner_tracking() && self.retirement()
-        &&& self.staged matches Some(file) ==> {
-            &&& self.live_through(file,self.receipts@.len() as int)
-            &&& !has_slot(slots_at_return,file.fd)
-        }
-        &&& self.parent matches Some(parent) ==> {
-            &&& self.live_through(parent,self.receipts@.len() as int)
-            &&& !has_slot(slots_at_return,parent.fd)
-            &&& self.staged matches Some(file) &&
-                (file.fd != parent.fd && self.description(file) != self.description(parent))
-        }
+        &&& self.retired() && self.releases() == publication::released(log)
+        &&& (log.len() > 0 ==> (log[0] matches Event::Open(_,Ok(file)) ==>
+            self.live(file.descriptor,0) && !has_slot(slots_at_return,file.descriptor)))
+        &&& (log.len() > 5 ==> (log[5] matches Event::Parent(_,Ok(dir)) ==>
+            self.live(dir.descriptor,5) && !has_slot(slots_at_return,dir.descriptor)
+                && (log[0] matches Event::Open(_,Ok(file)) && file.descriptor != dir.descriptor
+                    && self.description(file.descriptor,0) != self.description(dir.descriptor,5))))
     }
 
-    proof fn preserve_live(&self,before:&Self,owner:Owner)
-        requires self.continued(before), before.native_receipts(),
-            0 <= owner.position@ < before.receipts@.len(),
-            before.live_through(owner,before.receipts@.len() as int),
-        ensures self.live_through(owner,self.receipts@.len() as int),
-            self.description(owner) == before.description(owner),
+    proof fn observed_release(&self, file:File, index:int)
+        requires self.retired(), 0 <= index < self.releases().len(), self.releases()[index] == file,
+        ensures ({
+            let raw = &self.io.kernel;
+            let at = self.end()+index;
+            released(raw.slots_at(at),raw.slots_at(at+1),file.descriptor,raw.history()[at].1)
+        }),
     {
-        before.observed_at(owner.position@);
-        let acquired = before.receipts@[owner.position@].end;
-        assert(self.io.kernel.slots_at(acquired) == before.io.kernel.slots_at(acquired));
-        assert forall|i:int| acquired <= i <= self.end() implies
-            borrowed(#[trigger] self.io.kernel.slots_at(i),owner.fd,self.description(owner)) by {
-            assert(self.io.kernel.slots_at(i) == before.io.kernel.slots_at(i));
-        }
+        let suffix = self.io.kernel.history().skip(self.end());
+        assert(suffix[index] == self.io.kernel.history()[self.end()+index]);
     }
 
-    pub(super) proof fn preserve_publication_descriptors(&self,before:&Self)
-        requires self.continued(before), before.publication_descriptors(),
-        ensures self.publication_descriptors(), self.native_receipts(),
-            self.events() == before.events(), self.retirement_cut() == before.retirement_cut(),
-    {
-        let (old,new) = (&before.io.kernel,&self.io.kernel);
-        retain_receipts(old,new,self.io.abi,self.start@,self.receipts@);
-        carry_close_observation(old,new,self.io.abi,self.end(),self.parent);
-        carry_close_observation(old,new,self.io.abi,close_at(self.end(),self.parent),self.staged);
-        assert(new.slots_at(self.retirement_cut()) == old.slots_at(before.retirement_cut()));
-        if let Some(owner) = self.staged { self.preserve_live(before,owner); }
-        if let Some(owner) = self.parent { self.preserve_live(before,owner); }
-    }
-
-    #[verifier::rlimit(20)]
     #[verifier::spinoff_prover]
-    proof fn different_publication_owners(&self,file:Owner,parent:Owner)
-        requires self.retired(), publication::owner_operands(self.events()),
-            self.staged == Some(file), self.parent == Some(parent),
-            file.position@ == 0, parent.position@ == 5, 5 < self.receipts@.len(),
-        ensures file.fd != parent.fd, self.description(file) != self.description(parent),
+    proof fn distinct_at_parent_open(&self, file:File, dir:File)
+        requires self.native_receipts(), publication::owner_operands(self.events()),
+            self.events().len() > 5, self.events()[0] matches Event::Open(_,Ok(owner)) && owner == file,
+            self.events()[5] matches Event::Parent(_,Ok(owner)) && owner == dir,
+        ensures file.descriptor != dir.descriptor
+            && self.description(file.descriptor,0) != self.description(dir.descriptor,5),
     {
-        self.through(file,false,5);
-        self.observed_at(5);
         let raw = &self.io.kernel;
-        let from = cursor(self.start@,self.receipts@,5);
+        let from = cursor(self.begin(),self.receipts@,5);
         let to = self.receipts@[5].end;
-        let before = raw.slots_at(from);
-        let after = raw.slots_at(to);
-        assert(borrowed(before,file.fd,self.description(file)));
-        assert(self.receipts@[5].event is Parent && from < to && self.last(5).1 == Reply::Opened(parent.fd));
-        assert(raw.history()[to-1] == self.last(5));
-        assert(allocated(before,after,self.last(5).0,Reply::Opened(parent.fd))) by {
-            assert(slot_step(raw,from,self.receipts@[5]));
-            reveal(slot_step);
-        }
-        crate::native_commit::new_open_is_distinct(before,after,self.last(5).0,parent.fd,file.fd,self.description(file));
+        let description = self.description(file.descriptor,0);
+        self.owner_present(file.descriptor,0,5,from);
+        self.allocated_at(dir.descriptor,5);
+        crate::native_commit::new_open_is_distinct(raw.slots_at(from),raw.slots_at(to),
+            self.last(5).0,dir.descriptor,file.descriptor,description);
     }
 
-    #[verifier::rlimit(35)]
+    #[verifier::spinoff_prover]
+    #[verifier::rlimit(100)]
     pub(super) proof fn prove_publication_descriptors(&self)
         requires self.retired(), publication::owner_operands(self.events()),
+            self.releases() == publication::released(self.events()),
         ensures self.publication_descriptors(),
     {
-        let limit = self.receipts@.len() as int;
         let log = self.events();
         let raw = &self.io.kernel;
+        let last = self.retirement_cut();
         let end = self.end();
-        acquisition_at(log,self.staged,false);
-        acquisition_at(log,self.parent,true);
-        if let Some(file) = self.staged {
-            self.through(file,false,limit);
-            assert(borrowed(raw.slots_at(end),file.fd,self.description(file)));
-            if let Some(parent) = self.parent {
-                self.through(parent,true,limit);
-                self.different_publication_owners(file,parent);
-                assert(borrowed(raw.slots_at(end),parent.fd,self.description(parent)));
+        assert(last == end+self.releases().len());
+        if log.len() > 5 {
+            assert(log[1] is Stat);
+            assert(log[0] matches Event::Open(_,Ok(_)));
+        }
+        if let (true,Event::Open(_,Ok(file))) = (log.len() > 0,log[0]) {
+            let fd = file.descriptor;
+            self.owner_live(fd,0);
+            match (log.len() > 5,log[5]) {
+                (true,Event::Parent(_,Ok(dir))) => {
+                    self.owner_live(dir.descriptor,5);
+                    self.distinct_at_parent_open(file,dir);
+                    assert(self.releases() =~= seq![dir,file]);
+                    self.observed_release(dir,0);
+                    assert(borrowed(raw.slots_at(end+1),fd,self.description(fd,0)));
+                    self.observed_release(file,1);
+                    assert(!has_slot(raw.slots_at(last),dir.descriptor));
+                },
+                _ => {
+                    assert(self.releases() =~= seq![file]);
+                    self.observed_release(file,0);
+                },
             }
-        } else if self.parent is Some {
-            assert(log.len() > 5 && log[1] is Stat);
-            assert(owner_return(log[0],false) is Some);
-            assert(false);
+            assert(!has_slot(raw.slots_at(last),fd));
         }
     }
 
-    pub(super) closed spec fn start_scope(actor:&I,target:Target) -> (Target,History,Seq<Slots>) {
-        let history = actor.history();
-        (target,history,Seq::new(history.len()+1, |cut:int| actor.slots_at(cut)))
+    pub(super) closed spec fn start_scope(actor:&I,target:Target) -> (Target,I) {
+        (target,*actor)
     }
 
     pub(super) proof fn retains_start(&self,actor:&I,target:Target)
         requires self.retired(), self.scope() == Self::start_scope(actor,target),
         ensures crate::native_commit::retains(actor,&self.actor()),
-    {
-        let raw = self.actor();
-        let cut = self.start@;
-        let (_,prefix,slots) = self.scope();
-        assert(cut == actor.history().len());
-        assert(prefix.is_prefix_of(raw.history()));
-        assert forall|i:int| 0 <= i <= cut implies #[trigger] raw.slots_at(i) == actor.slots_at(i) by {
-            assert(raw.slots_at(i) == slots[i] && actor.slots_at(i) == slots[i]);
-        }
-    }
+    {}
 
     // Each receipt relates the driver event to its Linux calls and slots.
     proof fn record(&self,before:&Self,receipt:Receipt<P,C>)
@@ -1171,55 +983,27 @@ impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
             observed(self.io.abi,before.io.kernel.history(),self.io.kernel.history(),receipt),
             carries_slots(&before.io.kernel,&self.io.kernel),
             slot_step(&self.io.kernel,before.io.kernel.history().len() as int,receipt),
-            self.staged == next_owner(before.events(),receipt.event,before.staged,false),
-            self.parent == next_owner(before.events(),receipt.event,before.parent,true),
         ensures self.active(), self.scope() == before.scope(),
             self.events() == before.events().push(receipt.event),
     {
         let (old,new) = (&before.io.kernel,&self.io.kernel);
         assert(new.history().take(old.history().len() as int) =~= old.history());
         assert(new.history().take(receipt.end) =~= new.history());
-        append_receipt(old,new,self.io.abi,self.start@,before.receipts@,receipt);
-        self.keep_scope(before);
+        append_receipt(old,new,self.io.abi,self.begin(),before.receipts@,receipt);
+        crate::native_commit::retain(&self.start@,old,new);
         let event = receipt.event;
         assert(self.events() =~= before.events().push(event));
-        track_append(before.events(),event,before.staged,self.staged,false);
-        track_append(before.events(),event,before.parent,self.parent,true);
-    }
 
-    proof fn keep_scope(&self, before:&Self)
-        requires self.start@ == before.start@, self.target == before.target,
-            0 <= self.start@ <= before.io.kernel.history().len(),
-            crate::native_commit::retains(&before.io.kernel,&self.io.kernel),
-        ensures self.scope() == before.scope(),
-    {
-        let prefix = self.start@;
-        let a = before.io.kernel;
-        let b = self.io.kernel;
-        assert(a.history().take(prefix) =~= b.history().take(prefix));
-        assert(Seq::new((prefix+1) as nat,|cut:int| a.slots_at(cut)) =~=
-            Seq::new((prefix+1) as nat,|cut:int| b.slots_at(cut)));
-    }
-
-    spec fn at_actor(&self,actor:I) -> Self {
-        Self { io:Inspect {kernel:actor, ..self.io}, ..*self }
     }
 
     pub(super) closed spec fn archived_on(&self,actor:&I) -> bool {
-        let after = self.at_actor(*actor);
-        &&& after.publication_descriptors() && after.native_receipts()
-        &&& after.events() == self.events() && after.retirement_cut() == self.retirement_cut()
-        &&& after.scope() == self.scope()
+        self.publication_descriptors() && crate::native_commit::retains(&self.actor(),actor)
     }
 
     pub(super) proof fn archive(&self,actor:&I)
         requires self.publication_descriptors(), crate::native_commit::retains(&self.actor(),actor),
         ensures self.archived_on(actor),
-    {
-        let after = self.at_actor(*actor);
-        after.preserve_publication_descriptors(self);
-        after.keep_scope(self);
-    }
+    {}
 
     pub(super) closed spec fn actor(&self) -> I { self.io.kernel }
 
@@ -1251,8 +1035,7 @@ impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
         let ghost begin = io.history().len() as int;
         let abi = architecture(target);
         let result = Self { io: Inspect { kernel: io, abi, begin: Ghost(begin) }, target,
-            staged: None, parent: None, sealed: Ghost(false), start: Ghost(begin), receipts: Ghost(Seq::empty()) };
-        proof { assert(io.history().take(begin) =~= io.history()); }
+            sealed: Ghost(false), start: Ghost(io), receipts: Ghost(Seq::empty()) };
         result
 
     }
@@ -1261,41 +1044,61 @@ impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
 
 verus! {
 impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Publication<P,File,C,Error> for Native<I,P,C> {
-    type Scope = (Target,History,Seq<Slots>);
+    type Scope = (Target,I);
 
-    closed spec fn scope(&self) -> Self::Scope {
-        let cut = self.start@;
-        (self.target,self.io.kernel.history().take(cut),
-            Seq::new((cut+1) as nat, |i:int| self.io.kernel.slots_at(i)))
-    }
+    closed spec fn scope(&self) -> Self::Scope { (self.target,self.start@) }
 
     closed spec fn events(&self) -> Seq<Report<P,C>> {
         receipt_events(self.receipts@)
     }
 
     closed spec fn active(&self) -> bool {
-        self.native_receipts() && self.owner_tracking() && !self.sealed@ && self.end() == self.io.kernel.history().len()
-            && self.target.abi() == self.io.abi
+        self.releasing() && self.end() == self.io.kernel.history().len()
+    }
+
+    closed spec fn releasing(&self) -> bool {
+        self.returned_calls() && !self.sealed@
     }
 
     closed spec fn retired(&self) -> bool {
-        self.native_receipts() && self.owner_tracking() && self.retirement()
-            && self.retirement_cut() == self.io.kernel.history().len()
+        self.returned_calls() && self.sealed@
     }
 
-    fn close_scope(&mut self) {
+    closed spec fn releases(&self) -> Seq<File> {
+        self.io.kernel.history().skip(self.end()).map_values(|item:(Call,Reply)|
+            File { descriptor: item.0->Close_1 })
+    }
+
+    fn seal(&mut self) {
+        proof { self.sealed = Ghost(true); }
+    }
+
+    fn retire(&mut self, file:File) {
         let ghost before = *self;
-        let ghost baseline = self.io.kernel;
-        close_owner(&mut self.io.kernel,self.target,self.parent);
-        let ghost middle = self.io.kernel;
-        close_owner(&mut self.io.kernel,self.target,self.staged);
+        let ghost fd = file.descriptor;
+        let reply = retire_file(&mut self.io.kernel,self.io.abi,file);
         proof {
-            let after = &self.io.kernel;
-            carry_slots(&baseline,&middle,after);
-            carry_close_observation(&middle,after,self.io.abi,self.end(),self.parent);
-            retain_receipts(&baseline,after,self.io.abi,self.start@,self.receipts@);
-            self.sealed = Ghost(true);
-            self.keep_scope(&before);
+            let old = &before.io.kernel;
+            let new = &self.io.kernel;
+            let end = before.end();
+            let cut = old.history().len() as int;
+            crate::native_commit::retain(&self.start@,old,new);
+            retain_receipts(old,new,self.io.abi,self.begin(),self.receipts@);
+            assert(close_from(new,self.io.abi,end)) by {
+                assert forall|i:int| end <= i < new.history().len() implies {
+                    let (call,reply) = #[trigger] new.history()[i];
+                    let fd = call->Close_1;
+                    call==close_call(self.io.abi,fd) && released(new.slots_at(i),new.slots_at(i+1),fd,reply)
+                } by {
+                    if i < cut {
+                        assert(new.history()[i] == old.history()[i]);
+                        assert(new.slots_at(i) == old.slots_at(i));
+                        assert(new.slots_at(i+1) == old.slots_at(i+1));
+                    }
+                }
+            }
+            assert(new.history().skip(end) =~= old.history().skip(end).push((close_call(self.io.abi,fd),unit_word(reply))));
+            assert(self.releases() =~= before.releases().push(File { descriptor: fd }));
         }
     }
 
@@ -1304,27 +1107,27 @@ impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Publication<P,File,C,Error> fo
         let bytes = path.as_bytes();
         let valid = safe_string(bytes);
         observe_call!(self, answer = if valid {
-            os(staged_open(&mut self.io.kernel,self.io.abi,bytes))
+            os(open_output(&mut self.io.kernel,self.io.abi,bytes))
         } else { Err(Error::Os(22)) },
-            Event::Open(*path,answer), None, staged)
+            Event::Open(*path,answer), None)
     }
 
     fn stat(&mut self, file:&File) -> (r:Result<Entry,Error>) {
-        observe_call!(self, answer = os(staged_stat(&mut self.io.kernel,self.io.abi,file)),
+        observe_call!(self, answer = os(entry_from_file(&mut self.io.kernel,self.io.abi,file)),
             Event::Stat(*file,answer), None)
     }
 
     fn edit(&mut self, file:&File, size:u64, edit:C) -> (r:EditResult) {
-        let mut called = Ghost(None);
+        let mut cut = Ghost(None);
         observe_call!(self, answer = {
             let abi = self.io.abi;
             let io = &mut self.io;
-            checked_edit(io,abi,file,size,edit,&mut called)
-        }, Event::Edit(*file,size,edit,answer), called.view())
+            checked_edit(io,abi,file,size,edit,&mut cut)
+        }, Event::Edit(*file,size,edit,answer), cut.view())
     }
 
     fn sync(&mut self, file:&File) -> (r:Result<(),Error>) {
-        observe_call!(self, answer = os(sync(&mut self.io.kernel,self.target,file)),
+        observe_call!(self, answer = os(self.io.kernel.sync_all(self.target,file.descriptor)),
             Event::Sync(*file,answer), None)
     }
 
@@ -1332,7 +1135,7 @@ impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Publication<P,File,C,Error> fo
         let bytes = path.as_bytes();
         let valid = safe_string(bytes);
         observe_call!(self, answer = if valid {
-            lookup_os(staged_lookup(&mut self.io.kernel,self.io.abi,bytes))
+            lookup_os(lookup(entry_at(&mut self.io.kernel,self.io.abi,-100,bytes)))
         } else { Lookup::Failed(Error::Os(22)) },
             Event::Lookup(*path,answer), None)
     }
@@ -1343,14 +1146,14 @@ impl<I:NativeIo,P:PublicationPath,C:Editor<Io=I>> Publication<P,File,C,Error> fo
         observe_call!(self, answer = if valid {
             os(parent(&mut self.io.kernel,self.io.abi,path))
         } else { Err(Error::Os(22)) },
-            Event::Parent(asked,answer), None, parent)
+            Event::Parent(asked,answer), None)
     }
 
     fn destination(&mut self, parent:&File, name:&[u8]) -> (r:Lookup<bool,Error>) {
         let valid = safe_string(name);
         let ghost asked = name@;
         observe_call!(self, answer = if valid {
-            lookup_os(destination(&mut self.io.kernel,self.io.abi,parent,name))
+            lookup_os(lookup(entry_at(&mut self.io.kernel,self.io.abi,parent.descriptor,name).map(Entry::is_regular)))
         } else { Lookup::Failed(Error::Os(22)) },
             Event::Destination(*parent,asked,answer), None)
     }

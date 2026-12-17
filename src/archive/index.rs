@@ -29,10 +29,6 @@ pub(super) type Headers = Vec<Indexed>;
 verus! {
     pub(super) trait NameStorage: VecViews {
         spec fn header(headers:&Headers, i:int) -> *const u8;
-        fn raw(headers:&Headers,i:usize) -> (r:Name<'_>)
-            requires i < headers.len(),
-            ensures r@ == headers@[i as int].raw@,
-                r.pointer() == Self::header(headers,i as int);
     }
 
     pub(super) type Origin = (*const u8,int);
@@ -50,10 +46,19 @@ fn spelling(name: Name<'_>) -> &[u8] {
     name.bytes()
 }
 
+// A selected physical occurrence authorizes a borrow from one source.
+// A GNU reference records the end of the table index in the raw field.
+#[derive(Clone, Copy)]
+pub(super) enum NameMode {
+    Inline,
+    Table(u8),
+    Nested(u8),
+}
+
 pub(super) struct Indexed {
     pub offset: u64,
     pub raw: Raw,
-    pub visit: bool,
+    pub path: Option<NameMode>,
 }
 
 pub(super) struct TableRange {
@@ -67,8 +72,8 @@ pub(super) struct Table {
 }
 
 verus! {
-    // No reader call is made for a failed reservation or an invalid table extent.
-    pub(super) enum Request { Key, Header, Table, Bounds(u64,u64) }
+    // No reader call is made for a failed reservation or an unrepresentable table length.
+    pub(super) enum Request { Key, Header, Table, Length(u64,u64) }
     pub(super) enum Read<E> {
         Header(u64, Result<(),E>),
         // Record the owner after the caller fills it. Equal bytes or a
@@ -102,7 +107,7 @@ verus! {
         } else {
             (size > 0 && after == before.push(Read::Table(start,size,reply))) ||
                 (reply matches Err(e) && (after == before.push(Read::Unissued(Request::Table,e))
-                    || after == before.push(Read::Unissued(Request::Bounds(start,size),e))))
+                    || after == before.push(Read::Unissued(Request::Length(start,size),e))))
         }
     }
 
@@ -139,12 +144,12 @@ proof_trait! {
     trait TableIo: Reader {
         spec { type Placement: NameStorage; }
         fn read(&mut self, start:u64, len:u64) -> (r:Result<Vec<u8>,Self::Error>) {
-            requires old(self).ready(), start >= 8,
+            requires old(self).ready(), start >= 8, start as int + len <= old(self).image().len(),
             ensures table_history(old(self).history(),final(self).history(),start,len,r),
                 retained(old(self),final(self)),
                 measured(old(self).faults(),final(self).faults(),r),
                 r matches Ok(bytes) ==> bytes.len() == len && located(old(self).image(), start as int, bytes@),
-                old(self).resources_available() && len <= usize::MAX && start as int + len <= old(self).image().len() ==> r is Ok,
+                old(self).resources_available() && len <= usize::MAX ==> r is Ok,
         }
     }
 }
@@ -170,7 +175,8 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).ready(), range matches Some(region) ==> region.start >= 8,
+    requires old(io).ready(), range matches Some(region) ==>
+        region.start >= 8 && region.start as int + region.size <= old(io).image().len(),
     ensures match range {
             Some(region) => table_history(old(io).history(),final(io).history(),region.start,region.size,
                 match r {Ok(table) => Ok(table.bytes), Err(e) => Err(e)}),
@@ -180,7 +186,7 @@ verus! {
         measured(old(io).faults(),final(io).faults(),r),
         r matches Ok(table) ==> from_range(old(io).image(), range, &table),
         old(io).resources_available() &&
-            (range matches Some(region) ==> region.size <= usize::MAX && region.start as int + region.size <= old(io).image().len()) ==> r is Ok,
+            (range matches Some(region) ==> region.size <= usize::MAX) ==> r is Ok,
 ))]
 pub(super) fn load_table<I: TableIo>(
     io: &mut I,
@@ -328,9 +334,8 @@ pub(super) fn read_until_snapshot<'a>(
 ) -> Option<&'a [u8]> {
     let len = end.checked_sub(start)?;
     let region = read_snapshot(size, magic, headers, table, start, len)?;
-    let result = read_until(region, 0, len, delimiter);
+    let result = read_until(region, delimiter);
     proof! {
-        assert(region@.subrange(0, len as int) =~= region@);
         assert forall|image:Seq<u8>| image.len() == size && #[trigger] snapshot(image,magic@,headers@,(table.0,table.1@))
             implies image.subrange(start as int,end as int) == region@ &&
                 (result matches Some(name) ==> located(image,start as int,name@) && image[start+name.len()] == delimiter) by {
@@ -344,22 +349,7 @@ pub(super) fn read_until_snapshot<'a>(
     result
 }
 
-// GNU ar uses /table-index:member-offset when a thin member lives inside
-// another archive. Its dependency is the containing archive's name.
 verus! {
-    pub(super) open spec fn nested_offset(field:Seq<u8>) -> Option<u64> {
-        let raw = field.take(header::trim_end(field));
-        let colon = position(raw,b':');
-        let index = raw.subrange(1,colon);
-        let member = raw.skip(colon+1);
-        let at = crate::decimal::number(index);
-        if raw.len() >= 4 && raw[0] == 47 && 1 < colon && colon+1 < raw.len() &&
-            crate::decimal::digits(index) && at <= u64::MAX &&
-            crate::decimal::digits(member) && crate::decimal::number(member) <= u64::MAX {
-            Some(at as u64)
-        } else {None}
-    }
-
     pub(super) open spec fn table_entry(table:Seq<u8>, at:u64) -> Option<Seq<u8>> {
         let suffix = table.skip(at as int);
         let end = position(suffix,b'\n');
@@ -369,32 +359,15 @@ verus! {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == nested_offset(field@),))]
-pub(super) fn nested(field: &[u8]) -> Option<u64> {
-    let raw = header::unpad(field);
-    if raw.len() < 4 || raw[0] != b'/' {
-        return None;
-    }
-    let colon = first(raw, b':');
-    if colon < 2 || colon >= raw.len() - 1 {
-        return None;
-    }
-    let at = crate::decimal::parse(&raw[1..colon])?;
-    crate::decimal::parse(&raw[colon + 1..])?;
-    Some(at)
-}
-
 verus! {
     pub(super) open spec fn table_origin<P:NameStorage>(table:&Table,offset:int) -> Origin {
         (P::allocation(&table.bytes), offset)
     }
 
-    pub(super) open spec fn origin<P:NameStorage>(headers:&Headers,entry:&Indexed,table:&Table) -> Origin {
-        let field = entry.raw@.take(16);
-        match nested_offset(field) {
-            Some(at) => table_origin::<P>(table,at as int),
-            None if field[0] == b'/' => table_origin::<P>(table,name_offset(field)),
-            None => (P::header(headers,headers@.index_of_first(*entry).unwrap()),0),
+    pub(super) open spec fn origin<P:NameStorage>(headers:&Headers,i:int,table:&Table) -> Origin {
+        match headers@[i].path {
+            Some(NameMode::Table(end) | NameMode::Nested(end)) => table_origin::<P>(table,table_offset(headers@[i],end)),
+            _ => (P::header(headers,i),0),
         }
     }
 }
@@ -420,7 +393,7 @@ macro_rules! loan {
             forall|image:Seq<u8>| #[trigger] located(image,table.start as int,table.bytes@) ==>
                 located(image,table.start + at,name@),
 ))]
-pub(super) fn table_path<'a, #[cfg(verus_keep_ghost)] S: TableIo>(
+fn table_path<'a, #[cfg(verus_keep_ghost)] S: TableIo>(
     table: &'a Table,
     at: u64,
     #[cfg(verus_keep_ghost)] _source: Ghost<&S>,
@@ -455,118 +428,130 @@ pub(super) fn table_path<'a, #[cfg(verus_keep_ghost)] S: TableIo>(
     Some(name)
 }
 
+proof_trait! {
+    trait Members<'a> {
+        spec {
+            spec fn candidates(&self) -> spec_fn(u64) -> Option<Seq<u8>>;
+            spec fn address(&self, offset:u64) -> *const u8;
+        }
+        fn candidate(&self, offset:u64) -> (r:Option<Name<'a>>) {
+            ensures (self.candidates())(offset) == match r {Some(name) => Some(name@), None => None},
+                r matches Some(name) ==> name.pointer() == self.address(offset),
+        }
+    }
+}
+
 verus! {
-    /// The decimal GNU name-table index occupies the entire unpadded field
-    /// after the leading slash.
-    pub(super) open spec fn name_offset(field: Seq<u8>) -> int {
-        crate::decimal::number(field.subrange(1,header::trim_end(field)))
-    }
-
-    pub(super) open spec fn table_name(field: Seq<u8>, table: Seq<u8>) -> Option<Seq<u8>> {
-        let end = header::trim_end(field);
-        let at = name_offset(field);
-        if end > 1 && header::trimmed(field,end) && crate::decimal::digits(field.subrange(1,end))
-            && 0 <= at <= u64::MAX { table_entry(table, at as u64) } else { None }
-    }
-
     // GNU gives slash priority so inline names can contain spaces.
     pub(super) open spec fn inline_name(field: Seq<u8>) -> Seq<u8> {
         let delimiter = if field.contains(b'/') { b'/' } else { b' ' };
         field.take(position(field, delimiter))
     }
 
-    /// File coordinates for the name returned by object, measured from the
-    /// physical header for an inline name or the string table for a GNU name.
-    pub(super) open spec fn name_origin(image: Seq<u8>, field: Seq<u8>, header_start: u64,
-        table: &Table, name: Seq<u8>) -> bool {
-        if field[0] == b'/' {
-            table_name(field,table.bytes@) == Some(name) && located(image,table.start + name_offset(field),name)
-        } else { located(image,header_start as int,name) }
+    // Each accepted inline candidate is the delimited prefix of this header allocation.
+    pub(super) open spec fn inline_loans<'a,P:NameStorage,O:Members<'a>>(headers:&Headers, obj:&O) -> bool {
+        forall|i:int| 0 <= i < headers.len() && (#[trigger] headers@[i]).path == Some(NameMode::Inline)
+            ==> match (obj.candidates())(headers@[i].offset) {
+                Some(name) => name == inline_name(headers@[i].raw@.take(16))
+                    && crate::metadata_cache::displaced(obj.address(headers@[i].offset),P::header(headers,i),0),
+                None => true,
+            }
     }
 
-    /// The only ordinary path the raw name field and GNU table can authorize.
-    pub(super) open spec fn wire_name(field: Seq<u8>, table: Seq<u8>) -> Option<Seq<u8>> {
-        if field.len() == 0 { None }
-        else if field[0] == b'/' { table_name(field,table) }
-        else {
-            let name = inline_name(field);
-            if name.len() > 0 && !name.contains(0) { Some(name) } else { None }
+    pub(super) open spec fn table_digits(entry:Indexed, end:u8) -> Seq<u8> {
+        entry.raw@.subrange(1,end as int)
+    }
+
+    pub(super) open spec fn table_offset(entry:Indexed, end:u8) -> int {
+        crate::decimal::number(table_digits(entry,end))
+    }
+
+    pub(super) open spec fn wire_name(entry:Indexed, table:Seq<u8>) -> Option<Seq<u8>> {
+        match entry.path {
+            Some(NameMode::Inline) => {
+                let name = inline_name(entry.raw@.take(16));
+                if name.len() > 0 && !name.contains(0) { Some(name) } else { None }
+            },
+            Some(NameMode::Table(end) | NameMode::Nested(end)) => {
+                let offset = table_offset(entry,end);
+                if 2 <= end <= 16 && crate::decimal::digits(table_digits(entry,end)) && offset <= u64::MAX {
+                    table_entry(table,offset as u64)
+                } else { None }
+            },
+            None => None,
         }
     }
 
-    pub(super) open spec fn named(field: Seq<u8>, table: Seq<u8>, candidate: Seq<u8>) -> bool {
-        wire_name(field,table) == Some(candidate)
+    // A nested reference names the containing archive. Object supplies the
+    // candidate for ordinary paths, which must match the bytes at the authorized source.
+    pub(super) open spec fn resolution(entry:Indexed, table:Seq<u8>, candidate:Option<Seq<u8>>) -> Option<Seq<u8>> {
+        let name = wire_name(entry,table);
+        if entry.path matches Some(NameMode::Nested(_)) || name == candidate { name } else { None }
     }
-}
 
-verus! {
-    pub(super) open spec fn accepted(entry: Indexed, table: &Table, name: Seq<u8>) -> bool {
-        &&& wire_name(entry.raw@.take(16),table.bytes@) == Some(name)
+    pub(super) open spec fn grounded(entry:Indexed, table:&Table, name:Seq<u8>) -> bool {
+        let start = match entry.path {
+            Some(NameMode::Table(end) | NameMode::Nested(end)) => table.start + table_offset(entry,end),
+            _ => entry.offset as int,
+        };
+        &&& wire_name(entry,table.bytes@) == Some(name)
         &&& name.len() > 0 && !name.contains(0)
         &&& forall|image: Seq<u8>| #[trigger] located(image, entry.offset as int, entry.raw@) &&
-            located(image, table.start as int, table.bytes@) ==>
-                name_origin(image,entry.raw@.take(16),entry.offset,table,name)
+            located(image, table.start as int, table.bytes@) ==> located(image,start,name)
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires i < headers.len(), ordered(headers@), nested_offset(headers@[i as int].raw@.take(16)) is None,
-    ensures r matches Some(name) ==> name@ == candidate@ && accepted(headers@[i as int], table, name@) &&
-            borrowed(name,origin::<S::Placement>(headers,&headers@[i as int],table)),
-        r.is_some() == named(headers@[i as int].raw@.take(16),table.bytes@,candidate@),
+    requires i < headers.len(), inline_loans::<S::Placement,O>(headers,obj),
+    ensures r matches Some(name) ==> grounded(headers@[i as int],table,name@)
+            && borrowed(name,origin::<S::Placement>(headers,i as int,table)),
+        resolution(headers@[i as int],table.bytes@,(obj.candidates())(headers@[i as int].offset)) ==
+            match r { Some(name) => Some(name@), None => None },
 ))]
-pub(super) fn path<'a, #[cfg(verus_keep_ghost)] S: TableIo>(
+pub(super) fn path<'a, O: Members<'a>, #[cfg(verus_keep_ghost)] S: TableIo>(
     headers: &'a Headers,
     i: usize,
     table: &'a Table,
-    candidate: &[u8],
+    obj: &O,
     #[cfg(verus_keep_ghost)] source: Ghost<&S>,
 ) -> Option<Name<'a>> {
-    proof! { broadcast use vstd::seq::lemma_seq_subrange_composition; }
     let entry = &headers[i];
-    let field = header::name(&entry.raw);
-    let name = if field[0] == b'/' {
-        let raw = header::unpad(field);
-        if raw.len() < 2 {
-            return None;
+    let (end, candidate) = match entry.path? {
+        NameMode::Inline => {
+            let name = obj.candidate(entry.offset)?;
+            let bytes = spelling(name);
+            if bytes.is_empty() || bytes.contains(&0) {
+                return None;
+            }
+            proof! {
+                let field = entry.raw@.take(16);
+                let delimiter = if field.contains(b'/') { b'/' } else { b' ' };
+                field.index_of_first_ensures(delimiter);
+                assert(name@ =~= entry.raw@.subrange(0,name@.len() as int));
+                assert forall|image:Seq<u8>| #[trigger] located(image,entry.offset as int,entry.raw@) implies
+                    located(image,entry.offset as int,name@) by {
+                    subregion(image,entry.offset as int,entry.raw@,0,name@);
+                }
+            }
+            return Some(name);
         }
-        let digits = &raw[1..];
-        proof! {
-            assert(digits@ =~= field@.subrange(1,header::trim_end(field@)));
-        }
-        table_path(
-            table,
-            crate::decimal::parse(digits)?,
-            #[cfg(verus_keep_ghost)]
-            source,
-        )?
-    } else {
-        // Borrow the wire name at its original coordinate, then check object.
-        let slash = first(field, b'/');
-        let n = if slash < field.len() {
-            slash
-        } else {
-            first(field, b' ')
-        };
-        proof! { field@.index_of_first_ensures(b'/'); }
-        if n == 0 || candidate.len() != n || candidate.contains(&0) {
-            return None;
-        }
-        proof! {
-            assert(field@.take(n as int) =~= entry.raw@.subrange(0,n as int));
-            // Strictly increasing file offsets identify the exact retained slot.
-            headers@.index_of_first_ensures(*entry);
-            assert(headers@.index_of_first(*entry) == Some(i as int));
-        }
-        #[cfg(verus_keep_ghost)]
-        let bytes = S::Placement::raw(headers, i);
-        #[cfg(not(verus_keep_ghost))]
-        let bytes = &entry.raw;
-        loan!(bytes, 0..n)
+        NameMode::Table(end) => (end, Some(obj.candidate(entry.offset)?)),
+        NameMode::Nested(end) => (end, None),
     };
-    if crate::bytes::equal(spelling(name), candidate) {
-        Some(name)
-    } else {
-        None
+    let end = usize::from(end);
+    let digits = header::name(&entry.raw).get(1..end)?;
+    proof! {
+        broadcast use vstd::seq::lemma_seq_subrange_composition;
+        assert(digits@ =~= table_digits(*entry,end as u8));
+    }
+    let name = table_path(
+        table,
+        crate::decimal::parse(digits)?,
+        #[cfg(verus_keep_ghost)]
+        source,
+    )?;
+    match candidate {
+        Some(value) if !crate::bytes::equal(spelling(name), spelling(value)) => None,
+        _ => Some(name),
     }
 }

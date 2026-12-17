@@ -19,7 +19,7 @@ fn entry(offset: u64, name: &[u8], size: &[u8]) -> index::Indexed {
     index::Indexed {
         offset,
         raw,
-        visit: true,
+        path: None,
     }
 }
 

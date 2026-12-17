@@ -7,8 +7,8 @@ use crate::native_commit::{
     open_nonblocking, opening, restored_slots, retain, retains, unchanged_slots,
 };
 use crate::native_direct_output::{
-    PathIo, close_call, drop_file, entry_follow, entry_from_file, entry_reply, entry_value,
-    followed_entry, stat_fd,
+    PathIo, close_call, entry_follow, entry_from_file, entry_reply, entry_value, followed_entry,
+    retire_file, stat_fd,
 };
 use crate::read_budget::{
     self, FileEvent, ReadError, ReadOperation, ReadSource, ReadState, RegularFiles,
@@ -457,7 +457,7 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
     fn close(&mut self,file:Self::File) {
         let ghost event=FileEvent::Closed(file.handle(),file.state());
         self.retired=Ghost(Some(file));
-        drop_file(&mut self.native,self.abi,file.owner);
+        retire_file(&mut self.native,self.abi,file.owner);
         self.append(Ghost(*old(self)),Ghost(event));
     }
 

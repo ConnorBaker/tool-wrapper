@@ -16,10 +16,6 @@ impl Saved {
         ensures final(self).argc == argc, final(self).argv == argv,
     { *self = Saved { argc, argv }; }
 
-    fn coordinates(&self) -> (r: (isize,usize))
-        ensures r == (if self.argv == 0 { 0isize } else { self.argc },self.argv),
-    { (if self.argv == 0 { 0 } else { self.argc }, self.argv) }
-
     pub(super) open spec fn count(self) -> int { if self.argv == 0 { 0 } else { self.argc as int } }
 }
 
@@ -30,12 +26,7 @@ pub(super) trait Memory: Sized {
     fn pointer_at(&self, address: usize) -> (p: usize)
         requires self.slots().contains_key(address),
         ensures p == self.slots()[address];
-    fn strlen(&self, ptr: usize) -> (n: usize)
-        requires ptr != 0, self.region(ptr).contains(0), self.region(ptr).len() <= isize::MAX,
-        ensures first_nul(self.region(ptr),n as int);
-    fn slice(&self, ptr: usize, n: usize) -> (bytes: &[u8])
-        requires ptr != 0, n <= self.region(ptr).len(),
-        ensures bytes@ == self.region(ptr).take(n as int);
+
 }
 
 pub(super) open spec fn first_nul(bytes: Seq<u8>, k: int) -> bool {
@@ -63,10 +54,10 @@ pub(super) open spec fn admitted<M: Memory>(saved: Saved, mem: &M) -> bool {
     }
 }
 
-pub(super) open spec fn original<M: Memory>(saved: Saved, mem: &M, words: Seq<Vec<u8>>) -> bool {
+pub(super) open spec fn original<M: Memory>(saved: Saved, mem: &M, words: Seq<Seq<u8>>) -> bool {
     &&& words.len() <= saved.count()
     &&& words.len() < saved.count() ==> slot(mem,saved.argv,words.len() as int) == 0
-    &&& entries(mem,saved.argv,byte_words(words))
+    &&& entries(mem,saved.argv,words)
 }
 
 pub(super) open spec fn byte_words(words: Seq<Vec<u8>>) -> Seq<Seq<u8>> { words.map_values(|w:Vec<u8>| w@) }
@@ -127,50 +118,6 @@ pub(super) proof fn no_nul<M: Memory>(mem: &M, base: usize, words: Seq<Seq<u8>>,
 {
     let bytes = mem.region(slot(mem,base,i));
     assert forall|j:int| 0 <= j < words[i].len() implies #[trigger] words[i][j] != 0 by { assert(bytes[j] != 0); }
-}
-
-pub(super) fn copy<M: Memory>(saved: &Saved, mem: &M) -> (words: Vec<Vec<u8>>)
-    requires admitted(*saved,mem),
-    ensures original(*saved,mem,words@),
-{
-    let (argc,argv) = saved.coordinates();
-    let mut words: Vec<Vec<u8>> = Vec::with_capacity(argc as usize);
-    let mut i = 0usize;
-    while i < argc as usize
-        invariant argc == saved.count(), argv == saved.argv, admitted(*saved,mem),
-            words.len() == i <= argc, reached(mem,argv,i as int),
-            entries(mem,argv,byte_words(words@)),
-        decreases argc - i,
-    {
-        let ghost prior = words@;
-        let ghost address = (argv + SLOT * i) as usize;
-        proof {
-            assert(SLOT == 8) by (compute);
-            assert(argv + 8 * (i as int) <= usize::MAX);
-            assert(mem.slots().contains_key(address));
-        }
-        let ptr = mem.pointer_at(argv + SLOT * i);
-        if ptr == 0 { return words; }
-        let n = mem.strlen(ptr);
-        words.push(crate::exec_runtime::copy_word(mem.slice(ptr,n)));
-        proof {
-            let region = mem.region(slot(mem,argv,i as int));
-            assert(words@.drop_last() =~= prior);
-            assert(words@.last()@ =~= region.take(words@.last()@.len() as int));
-            assert forall|k:int| 0 <= k < byte_words(words@).len() implies {
-                let p = slot(mem,argv,k);
-                let word = #[trigger] byte_words(words@)[k];
-                &&& p != 0
-                &&& first_nul(mem.region(p),word.len() as int)
-                &&& word == mem.region(p).take(word.len() as int)
-            } by {
-                assert(byte_words(words@)[k] == words@[k]@);
-                if k < i { assert(byte_words(prior)[k] == words@[k]@); }
-            }
-        }
-        i += 1;
-    }
-    words
 }
 
 } // verus!

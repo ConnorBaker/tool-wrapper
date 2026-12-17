@@ -10,7 +10,7 @@ use crate::native_wait as wait;
 use crate::primary;
 use crate::reap::{self, ChildCleanup};
 use crate::signals::{self, SignalIo, UnrestoredStop};
-use crate::supervision::{self as child_io, Admission, Delivery, Slot, Target};
+use crate::supervision::{self as child_io, Admission, Delivery, JobControl, Target};
 use crate::wake::{self, Observation};
 use vstd::prelude::*;
 
@@ -42,8 +42,12 @@ pub(super) open spec fn arrival(prior:Log, log:Log, target:crate::native_fcntl::
     &&& delivery matches Some(d) ==> log.len()>prior.len() && seen(log.last(),d)
 }
 
-pub(super) closed spec fn resting(a:Admission, log:Log) -> bool {
-    exists|s:i32| #[trigger] child_io::stopped(log,a,s)
+pub(super) open spec fn resting(a:Admission,log:Log) -> bool {
+    child_io::last_stop(log,a) is Some
+}
+
+pub(super) open spec fn records_stop(a:Admission,log:Log,signal:Option<i32>) -> bool {
+    child_io::last_stop(log,a) == signal
 }
 
 // A terminal or failed repoll ends the interval without a send. On
@@ -80,8 +84,8 @@ pub(super) open spec fn routed(a:Admission,log:Log) -> bool {
 
 pub(super) proof fn empty(a:Admission,log:Log)
     requires log.len()==a.first,
-    ensures routed(a,log), !resting(a,log),
-{ reveal(routed); }
+    ensures routed(a,log), records_stop(a,log,None),
+{ reveal(routed); reveal(child_io::last_stop); }
 
 proof fn keep(a:Admission,prior:Log,log:Log, i:int)
     requires routed(a,prior), wake::prefix(prior,log), a.first<=i<prior.len(), message(log[i]) || log[i] is Kill,
@@ -133,52 +137,34 @@ pub(super) proof fn dispatch(a:Admission,prior:Log,got:Log,end:Log)
     }
 }
 
-proof fn earlier(a:Admission,prior:Log,log:Log,i:int,s:i32)
-    requires wake::prefix(prior,log), i<prior.len(), child_io::observed_stop(log,i,a,s),
-    ensures resting(a,prior),
-{
-    assert(log[i]==prior[i]);
-    assert forall|j:int| i<j<prior.len() implies !child_io::replaces(#[trigger] prior[j],Slot::Stop) by {
-        assert(prior[j]==log[j]);
-    }
-    assert(child_io::observed_stop(prior,i,a,s));
-    assert(child_io::stopped(prior,a,s));
-}
-
-pub(super) proof fn unchanged(a:Admission,prior:Log,log:Log)
-    requires wake::prefix(prior,log),
+pub(super) proof fn unchanged(a:Admission,prior:Log,log:Log,signal:Option<i32>)
+    requires a.first <= prior.len(), wake::prefix(prior,log), records_stop(a,prior,signal),
         forall|i:int| prior.len()<=i<log.len() ==> !(#[trigger] log[i] is Wait),
-    ensures !resting(a,prior) ==> !resting(a,log),
+    ensures records_stop(a,log,signal),
 {
-    if resting(a,log) {
-        let s=choose|s:i32| child_io::stopped(log,a,s);
-        let i=choose|i:int| child_io::observed_stop(log,i,a,s);
-        earlier(a,prior,log,i,s);
-    }
+    child_io::retain_stop(a,prior,log);
 }
 
-// Interruptions cannot add or supersede a stopped wait. A continued
-// status invalidates every earlier stopped observation of this child.
-pub(super) proof fn polled<E:WaitError>(a:Admission,prior:Log,log:Log,result:Result<Child,E>)
+// The latest owned wait is the only new evidence about the child's stop.
+pub(super) proof fn polled<E:WaitError>(a:Admission,prior:Log,log:Log,result:Result<Child,E>,job:JobControl)
     requires a.pid>0, primary::live(a,prior), primary::poll_due(a,prior), wait::complete(prior,log,(a.handle,a.pid),wait::FLAGS),
-        child_io::observed_wait(a,log,wait::FLAGS,result),
+        child_io::observed_wait(a,log,wait::FLAGS,result), records_stop(a,prior,job.stopped_by),
     ensures primary::sequence(a,log), routed(a,prior) ==> routed(a,log),
         child_io::owned_poll(log,log.len()-1,a) ==> (result matches Ok(c) && !(c is Exited)),
-        result==Ok(Child::Continued) || (result==Ok(Child::Unchanged) && !resting(a,prior)) ==> !resting(a,log),
+        match result { Ok(c) if !(c is Exited) => records_stop(a,log,job.observed(c).0.stopped_by), _ => true },
 {
     wait::poll_events(prior,log,(a.handle,a.pid));
     primary::polled(a,prior,log);
     if routed(a,prior) { silent(a,prior,log); }
-    assert(log[log.len()-1]==log.last());
-    if resting(a,log) && (result==Ok(Child::Continued) || result==Ok(Child::Unchanged)) {
-        let s=choose|s:i32| child_io::stopped(log,a,s);
-        let i=choose|i:int| child_io::observed_stop(log,i,a,s);
-        let last=log.len()-1;
-        assert(log[last]==log.last());
-        assert(i<last);
-        assert(!child_io::replaces(log[last],Slot::Stop));
-        assert(result!=Ok(Child::Continued));
-        earlier(a,prior,log,i,s);
+    let last=log.len()-1;
+    assert(log[last]==log.last());
+    match result {
+        Ok(Child::Stopped(_)) | Ok(Child::Continued) => { reveal(child_io::last_stop); },
+        Ok(Child::Unchanged) => {
+            assert(child_io::current_stop(log,prior.len()-1));
+            child_io::retain_stop(a,prior,log);
+        },
+        _ => {},
     }
 }
 
@@ -195,11 +181,6 @@ pub(super) proof fn suspension<E:WaitError>(a:Admission,prior:Log,log:Log,signal
     primary::between(a,prior,log);
     silent(a,prior,log);
 }
-
-pub(super) proof fn stopped(a:Admission,log:Log,s:i32)
-    requires child_io::stopped(log,a,s),
-    ensures resting(a,log),
-{}
 
 // A caller can identify the matching receipt in the original log. The
 // interval between receipt and send contains just the optional repoll.

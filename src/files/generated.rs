@@ -2,13 +2,12 @@
 
 use super::generated_state::{Error, Tracked};
 use super::{
-    DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry, direct, open_nonblocking,
+    DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry, direct, open_output,
     quoted_path,
 };
 use crate::artifact::Artifact;
 use crate::file_identity::Entry;
 use crate::process::{RunCompletion, RunReport, Tool};
-use rustix::fs::OFlags;
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -24,7 +23,7 @@ use std::process::Command;
 pub struct GeneratedFile(Tracked<PathBuf>);
 
 fn output_metadata(path: &Path) -> io::Result<Option<Entry>> {
-    match Entry::at(path) {
+    match Entry::at(rustix::fs::CWD, path) {
         Ok(entry) => Ok(Some(entry)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -41,7 +40,7 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, Fil
     }
 
     fn open(&mut self, path: &PathBuf) -> io::Result<(File, Entry)> {
-        let file = open_nonblocking(path, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NOCTTY)?;
+        let file = open_output(path)?;
         let entry = Entry::from_file(&file)?;
         Ok((file, entry))
     }
@@ -63,6 +62,10 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, Fil
         } else {
             direct::Close::Released
         }
+    }
+
+    fn abandon(&mut self, file: File) {
+        drop(file);
     }
 
     fn unlink(&mut self, path: &PathBuf, _open_file: &File) -> io::Result<()> {
@@ -207,7 +210,7 @@ mod tests {
                 let Artifact::File(file) = artifact else {
                     unreachable!();
                 };
-                descriptor = Some(file.handle().as_raw_fd());
+                descriptor = Some(file.file.as_raw_fd());
                 artifact.write(1, b"XX")?;
                 std::panic::panic_any("direct editor")
             })
@@ -387,10 +390,24 @@ mod tests {
 
     #[test]
     fn changed_length_before_editor_leaves_direct_output_in_place() -> io::Result<()> {
-        type Editor = fn(&mut Artifact<'_>) -> io::Result<()>;
-        struct TruncatedAfterStat;
+        use std::cell::Cell;
 
-        impl direct::Output<PathBuf, File, Editor, io::Error> for TruncatedAfterStat {
+        struct Capture<'a> {
+            _file: File,
+            retired: &'a Cell<bool>,
+        }
+
+        impl Drop for Capture<'_> {
+            fn drop(&mut self) {
+                self.retired.set(true);
+            }
+        }
+
+        struct TruncatedAfterStat<'a>(&'a Cell<bool>);
+
+        impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
+            direct::Output<PathBuf, File, Editor, io::Error> for TruncatedAfterStat<'_>
+        {
             fn lookup(&mut self, path: &PathBuf) -> io::Result<Option<Entry>> {
                 output_metadata(path)
             }
@@ -418,6 +435,17 @@ mod tests {
                 panic!("close after a successful edit")
             }
 
+            fn abandon(&mut self, file: File) {
+                assert!(
+                    self.0.get(),
+                    "closed output before retiring its unused editor"
+                );
+                <DirectOutput as direct::Output<PathBuf, File, Editor, io::Error>>::abandon(
+                    &mut DirectOutput,
+                    file,
+                );
+            }
+
             fn unlink(&mut self, path: &PathBuf, _open_file: &File) -> io::Result<()> {
                 fs::remove_file(path)
             }
@@ -426,7 +454,13 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("output");
         fs::write(&path, b"produced")?;
-        let result = direct::edit(&mut TruncatedAfterStat, &path, None, |_| {
+        let retired = Cell::new(false);
+        let capture = Capture {
+            _file: tempfile::tempfile()?,
+            retired: &retired,
+        };
+        let result = direct::edit(&mut TruncatedAfterStat(&retired), &path, None, move |_| {
+            drop(capture);
             panic!("called editor after the file changed")
         });
         assert!(

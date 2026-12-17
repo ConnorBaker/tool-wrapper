@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use tool_wrapper::process::{Argument, Arguments};
 use tool_wrapper::{
-    response::{Gnu, Group, Kind, Limits, Syntax, rewrite},
+    response::{Edit, Gnu, Group, Kind, Limits, Syntax, rewrite},
     wrap_tool,
 };
 
@@ -129,7 +129,11 @@ fn main() -> ExitCode {
             return Ok(tool.forward());
         }
         let rewritten = rewrite(&tool.args, ClangConfig, Limits::default(), |word, _| {
-            Ok((word == Some(b"-DWRAPPER_DEMO=0")).then(|| b"-DWRAPPER_DEMO=1".to_vec()))
+            Ok(if word == Some(b"-DWRAPPER_DEMO=0") {
+                Edit::Replace(b"-DWRAPPER_DEMO=1".to_vec())
+            } else {
+                Edit::Keep
+            })
         })
         .map_err(tool_wrapper::response::Error::into_io_error)?;
         Ok(tool.with_prepared_args(rewritten).forward())

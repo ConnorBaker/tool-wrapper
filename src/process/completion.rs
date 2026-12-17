@@ -52,7 +52,7 @@ proof_trait! {
 }
 
 proof_trait! {
-    trait Completion<Callback>: Resources<Callback> {
+    trait Completion<Callback>: Resources<Callback, Discarded = ()> {
         spec {
             #[verifier::prophetic]
             spec fn callable(callback:Callback) -> bool;
@@ -61,20 +61,6 @@ proof_trait! {
             requires old(self).state() is ScratchReleased, Self::callable(callback),
             ensures final(self).state() == CompletionState::Completed(callback,result),
                 final(self).origin() == old(self).origin(),
-        }
-    }
-}
-
-proof_trait! {
-    pub(crate) trait LaunchDiagnostic {
-        spec {
-            spec fn ready(&self) -> bool;
-            spec fn reported(&self, before:&Self, error:Self::Error) -> bool;
-        }
-        type Error;
-        fn report(&mut self, error: &Self::Error) -> (_result: ()) {
-            requires old(self).ready(),
-            ensures final(self).reported(old(self),*error),
         }
     }
 }
@@ -90,18 +76,20 @@ proof_trait! {
     }
 }
 
-verus! {
-    impl TerminalReceipt for Returned {
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl TerminalReceipt for Returned {
+    #[cfg(verus_keep_ghost)]
+    verus_trait_impl! {
         open spec fn possible() -> bool { false }
     }
+}
 
+verus! {
     impl TerminalReceipt for () {
         open spec fn possible() -> bool { true }
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-impl TerminalReceipt for Returned {}
 verus! {
     pub(super) enum ExitPhase {
         Ready,
@@ -233,13 +221,42 @@ pub(super) fn attempt<I: ExitIo>(io: &mut I, status: WaitStatus) -> Result<i32, 
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+// Decide the returning code before entry into the signal boundary. A
+// rejected launch describes status 127 without fabricating a wait word.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) enum ExitDirective {
+    Code(i32),
+    Wait(WaitStatus),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).phase() is Ready,
-    ensures exit_phase(status, final(io).phase()), exit_path(status,old(io),final(io)),
-        result == returning_code(status),
+    ensures match directive {
+        ExitDirective::Code(code) => r == Ok(code) && *final(io) == *old(io),
+        ExitDirective::Wait(status) => match r {
+            Ok(code) => code == returning_code(status) && exit_phase(status,final(io).phase())
+                && exit_path(status,old(io),final(io)),
+            Err(_) => terminal_exit_path(status,old(io),final(io)) && I::Terminated::possible(),
+        },
+    },
 ))]
-pub(super) fn propagate<I: ExitIo<Terminated = Returned>>(io: &mut I, status: WaitStatus) -> i32 {
-    match attempt(io, status) {
+pub(super) fn apply<I: ExitIo>(io: &mut I, directive: ExitDirective) -> Result<i32, I::Terminated> {
+    match directive {
+        ExitDirective::Code(code) => Ok(code),
+        ExitDirective::Wait(status) => attempt(io, status),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(io).phase() is Ready,
+    ensures match directive {
+        ExitDirective::Code(code) => r == code && *final(io) == *old(io),
+        ExitDirective::Wait(status) => r == returning_code(status)
+            && exit_phase(status,final(io).phase()) && exit_path(status,old(io),final(io)),
+    },
+))]
+pub(super) fn returning<I: ExitIo<Terminated = Returned>>(io: &mut I, directive: ExitDirective) -> i32 {
+    match apply(io, directive) {
         Ok(code) => code,
         Err(_) => {
             proof! { assert(false); }
@@ -248,107 +265,36 @@ pub(super) fn propagate<I: ExitIo<Terminated = Returned>>(io: &mut I, status: Wa
     }
 }
 
-proof_trait! {
-    trait ReportExit {
-        spec {
-            spec fn exit_ready(&self) -> bool;
-            spec fn failure_code() -> Self::Code;
-            spec fn propagated(status: WaitStatus, before: &Self, after: &Self, result: Self::Code) -> bool;
-        }
-        type Code;
-        fn launch_failure() -> (code: Self::Code) { ensures code == Self::failure_code(), }
-        fn finish_status(&mut self, status: WaitStatus) -> (code: Self::Code) {
-            requires old(self).exit_ready(),
-            ensures Self::propagated(status,old(self),final(self),code),
-        }
-    }
-}
-
 verus! {
-    impl<I: ExitIo<Terminated = Returned>> ReportExit for I {
-        type Code = i32;
-
-        closed spec fn exit_ready(&self) -> bool { self.phase() is Ready }
-        closed spec fn failure_code() -> i32 { LAUNCH_FAILED }
-        closed spec fn propagated(status: WaitStatus, before: &Self, after: &Self, result: i32) -> bool {
-            exit_path(status,before,after) && result == returning_code(status)
-        }
-
-        fn launch_failure() -> i32 {
-            LAUNCH_FAILED
-        }
-
-        fn finish_status(&mut self, status: WaitStatus) -> i32 {
-            propagate(self, status)
-        }
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-impl<I: ExitIo<Terminated = Returned>> ReportExit for I {
-    type Code = i32;
-
-    fn launch_failure() -> i32 {
-        LAUNCH_FAILED
-    }
-
-    fn finish_status(&mut self, status: WaitStatus) -> i32 {
-        propagate(self, status)
-    }
-}
-
-verus! {
-    pub(super) open spec fn cli_projection<E,I: ReportExit,D:LaunchDiagnostic<Error=E>>(
-        primary: Result<Outcome<E>,E>, initial: &I, exit: &I, before:&D, after:&D, result: Result<I::Code,E>,
+    #[verifier::prophetic]
+    pub(super) open spec fn diagnosed<E,D,F:FnOnce(&mut D,&E)>(
+        write:F,before:&D,after:&D,error:E,
     ) -> bool {
-        match primary {
-            Err(error) => result == Err(error) && *exit == *initial && after == before,
-            Ok(Outcome::LaunchFailed(error)) => result == Ok(I::failure_code())
-                && *exit == *initial && after.reported(before,error),
-            Ok(Outcome::Exited(status)) => result matches Ok(code)
-                && I::propagated(status,initial,exit,code) && after == before,
-        }
+        exists|d:&mut D| *d == *before && *final(d) == *after && #[trigger] write.ensures((d,&error),())
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).exit_ready(), old(diagnostic).ready(),
-    ensures cli_projection(report.result(), old(io), final(io), old(diagnostic), final(diagnostic), result),
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires report.result() matches Ok(Outcome::LaunchFailed(error)) ==>
+        forall|d:&mut D| *d == *old(diagnostic) ==> #[trigger] write.requires((d,&error)),
+    ensures match report.result() {
+        Err(error) => r == Err(error) && *final(diagnostic) == *old(diagnostic),
+        Ok(Outcome::LaunchFailed(error)) => r == Ok(ExitDirective::Code(LAUNCH_FAILED))
+            && diagnosed(write,old(diagnostic),final(diagnostic),error),
+        Ok(Outcome::Exited(status)) => r == Ok(ExitDirective::Wait(status)) && *final(diagnostic) == *old(diagnostic),
+    },
 ))]
-pub(super) fn cli_status<I: ReportExit, D: LaunchDiagnostic>(
-    report: Report<D::Error>,
-    io: &mut I,
+pub(super) fn directive<E, D>(
+    report: Report<E>,
     diagnostic: &mut D,
-) -> Result<I::Code, D::Error> {
-    match report.project()? {
-        Outcome::Exited(status) => Ok(io.finish_status(status)),
+    write: impl FnOnce(&mut D, &E),
+) -> Result<ExitDirective, E> {
+    Ok(match report.project()? {
+        Outcome::Exited(status) => ExitDirective::Wait(status),
         Outcome::LaunchFailed(error) => {
-            diagnostic.report(&error);
-            Ok(I::launch_failure())
+            write(diagnostic, &error);
+            proof! { assert(diagnosed(write,old(diagnostic),diagnostic,error)); }
+            ExitDirective::Code(LAUNCH_FAILED)
         }
-    }
-}
-
-verus! {
-    pub(super) open spec fn completed_exit<E,I: ExitIo>(outcome: Result<Outcome<E>,E>, before: &I, after: &I) -> bool {
-        match outcome {
-            Ok(Outcome::Exited(status)) if status.0 != 0 => exit_path(status,before,after),
-            _ => *before == *after,
-        }
-    }
-
-    pub(super) open spec fn completed<C,E>(outcome: Result<Outcome<E>, E>, state: CompletionState<C,E>,
-        callback: C, phase: ExitPhase, result: Result<i32,E>) -> bool {
-        match outcome {
-            Err(error) => state == CompletionState::ReleasedOnError(callback) && phase is Ready && result == Err(error),
-            Ok(Outcome::LaunchFailed(_)) => state == CompletionState::Discarded(callback) && phase is Ready && result == Ok(LAUNCH_FAILED),
-            Ok(Outcome::Exited(status)) => {
-                &&& if status.0 == 0 { state matches CompletionState::Completed(invoked,_) && invoked == callback } else { state == CompletionState::Discarded(callback) }
-                &&& match state {
-                    CompletionState::Completed(_,Err(error)) => phase is Ready && result == Err(error),
-                    _ => exit_phase(status, phase) && result == Ok(returning_code(status)),
-                }
-            },
-        }
-    }
+    })
 }

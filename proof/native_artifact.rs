@@ -2,6 +2,7 @@
 
 use crate::artifact_admission::{self as admission, Inspection as _};
 use crate::artifact_exact_write::{self as write, pwrite};
+use crate::artifact_storage::{PositionedRead, ReadAt};
 use crate::elf_exact_read as read;
 use crate::file_bytes::positioned_write;
 use crate::rewrite;
@@ -483,18 +484,7 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     pub(crate) fn read_file(&mut self, offset: u64, count: u64) -> (r: Result<Vec<u8>,Error>)
         requires old(self).ready(), offset + count <= old(self).kernel.bytes().len(),
             offset + count <= u64::MAX,
-        ensures final(self).ready(), final(self).operations == old(self).operations,
-            final(self).kernel.bytes() == old(self).kernel.bytes(),
-            retains(&old(self).kernel,&final(self).kernel),
-            same_descriptor(&old(self).kernel,&final(self).kernel),
-            final(self).kernel.buffered() == old(self).kernel.buffered(),
-            exists|exact_result: Result<Vec<u8>,read::Error>|
-                #[trigger] read::exact_effect((old(self).kernel,old(self).allocator),
-                    (final(self).kernel,final(self).allocator),(offset,count),exact_result)
-                && r == read_result(exact_result),
-            count <= usize::MAX && readable(old(self).kernel,final(self).kernel) &&
-                reserved(old(self).allocator,final(self).allocator) ==> r is Ok,
-            r matches Ok(bytes) ==> bytes@ == old(self).kernel.bytes().subrange(offset as int,offset+count),
+        ensures old(self).range_read(final(self), offset, count, r),
     {
         proof { self.kernel.live(); }
         let result = read::read_file(&mut self.kernel, &mut self.allocator, offset, count);
@@ -513,17 +503,9 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     pub(crate) fn read_into(&mut self, into: &mut [u8], offset: u64) -> (r: Result<(),Error>)
         requires offset + old(into).len() <= old(self).kernel.bytes().len(),
             offset + old(into).len() <= u64::MAX,
-        ensures final(self).ready() == old(self).ready(), final(self).operations == old(self).operations,
-            final(self).kernel.bytes() == old(self).kernel.bytes(),
-            retains(&old(self).kernel,&final(self).kernel),
-            same_descriptor(&old(self).kernel,&final(self).kernel),
-            final(self).kernel.buffered() == old(self).kernel.buffered(),
-            final(into).len() == old(into).len(), final(self).allocator == old(self).allocator,
-            old(self).kernel.read_frame() == final(self).kernel.read_frame(),
-            read_attempt(old(self).kernel,final(self).kernel,offset,final(into)@,r),
-            readable(old(self).kernel,final(self).kernel) ==> r is Ok,
-            r is Ok ==> final(into)@ == old(self).kernel.bytes().subrange(offset as int,offset+old(into).len()),
-            r matches Err(e) ==> e is Os || e == Error::UnexpectedEof,
+        ensures final(into).len() == old(into).len(),
+            old(self).exact_read(final(self), offset, final(into)@, r),
+            old(self).frames(final(self)),
     {
         proof { self.kernel.live(); }
         let result = self.kernel.read_exact_at(into, offset);
@@ -665,33 +647,45 @@ impl<K: Kernel,A: read::Allocator> rewrite::Backing for Backing<K,A> {
     }
 }
 
-impl<K: Kernel,A: read::Allocator> crate::artifact_storage::PositionedRead for Backing<K,A> {
+impl<K: Kernel,A: read::Allocator> ReadAt for Backing<K,A> {
     type Error = Error;
-    type State = Backing<K,A>;
-    type Allocator = Option<A>;
 
-    open spec fn state(&self) -> Self::State { *self }
-    open spec fn extent(state: Self::State) -> nat { state.kernel.bytes().len() }
-    open spec fn snapshot_ready(state: Self::State) -> bool { state.ready() }
-    open spec fn outside_error() -> Error { Error::Outside }
+    open spec fn image(&self) -> Seq<u8> { self.kernel.bytes() }
 
-    open spec fn exact_read(a: Self::State, b: Self::State, at: u64, output: Seq<u8>,
+    open spec fn frames(&self, end: &Self) -> bool {
+        &&& self.allocator == end.allocator && self.operations == end.operations
+        &&& self.kernel.bytes() == end.kernel.bytes() && self.kernel.read_frame() == end.kernel.read_frame()
+        &&& same_descriptor(&self.kernel,&end.kernel) && self.kernel.buffered() == end.kernel.buffered()
+        &&& retains(&self.kernel,&end.kernel)
+    }
+
+    proof fn keep(&self, middle: &Self, end: &Self) {}
+
+    open spec fn exact_read(&self, end: &Self, at: u64, output: Seq<u8>,
         r: Result<(),Error>) -> bool {
-        &&& a.ready() == b.ready()
-        &&& b.kernel.bytes() == a.kernel.bytes()
-        &&& a.allocator == b.allocator && a.operations == b.operations
-        &&& same_descriptor(&a.kernel,&b.kernel) && a.kernel.buffered() == b.kernel.buffered()
-        &&& retains(&a.kernel,&b.kernel) && read_attempt(a.kernel,b.kernel,at,output,r)
-        &&& readable(a.kernel,b.kernel) ==> r is Ok
-        &&& r is Ok ==> output == a.kernel.bytes().subrange(at as int,at+output.len())
+        &&& self.frames(end)
+        &&& read_attempt(self.kernel,end.kernel,at,output,r)
+        &&& readable(self.kernel,end.kernel) ==> r is Ok
+        &&& r is Ok ==> output == self.kernel.bytes().subrange(at as int,at+output.len())
         &&& r matches Err(e) ==> e is Os || e == Error::UnexpectedEof
     }
+
+    fn read_into(&mut self, offset: u64, into: &mut [u8]) -> Result<(),Error> {
+        Backing::read_into(self,into,offset)
+    }
+}
+
+impl<K: Kernel,A: read::Allocator> PositionedRead for Backing<K,A> {
+    type Allocator = Option<A>;
+
+    open spec fn snapshot_ready(&self) -> bool { self.ready() }
+    open spec fn outside_error() -> Error { Error::Outside }
 
     open spec fn memory_allocator_ready(allocator: &Option<A>) -> bool {
         *allocator matches Some(a) && a.permitted_reservations().contains(a.reservations())
     }
 
-    open spec fn memory_allocated(before: &Option<A>, after: &Option<A>, count: usize,
+    open spec fn memory_allocated(before: &Option<A>, after: &Option<A>, count: u64,
         r: Result<Vec<u8>,Error>) -> bool {
         let a = before.unwrap();
         let b = after.unwrap();
@@ -705,18 +699,18 @@ impl<K: Kernel,A: read::Allocator> crate::artifact_storage::PositionedRead for B
         &&& if r is Ok { event.1 is Some } else { r == Err(Error::Allocation) && event.1 is None }
     }
 
-    open spec fn range_read(a: Self::State, b: Self::State, at: u64, count: u64,
+    open spec fn range_read(&self, end: &Self, at: u64, count: u64,
         r: Result<Vec<u8>,Error>) -> bool {
-        &&& b.ready()
-        &&& a.operations == b.operations
-        &&& a.kernel.bytes() == b.kernel.bytes() && a.kernel.buffered() == b.kernel.buffered()
-        &&& retains(&a.kernel,&b.kernel) && same_descriptor(&a.kernel,&b.kernel)
+        &&& end.ready()
+        &&& self.operations == end.operations
+        &&& self.kernel.bytes() == end.kernel.bytes() && self.kernel.buffered() == end.kernel.buffered()
+        &&& retains(&self.kernel,&end.kernel) && same_descriptor(&self.kernel,&end.kernel)
         &&& r != Err(Error::Outside)
-        &&& r matches Ok(bytes) ==> bytes@ == a.kernel.bytes().subrange(at as int,at+count)
-        &&& count <= usize::MAX && readable(a.kernel,b.kernel) && reserved(a.allocator,b.allocator) ==> r is Ok
+        &&& r matches Ok(bytes) ==> bytes@ == self.kernel.bytes().subrange(at as int,at+count)
+        &&& count <= usize::MAX && readable(self.kernel,end.kernel) && reserved(self.allocator,end.allocator) ==> r is Ok
         &&& exists|raw:Result<Vec<u8>,read::Error>|
-            #[trigger] read::exact_effect((a.kernel,a.allocator),
-                (b.kernel,b.allocator),(at,count),raw) && r == read_result(raw)
+            #[trigger] read::exact_effect((self.kernel,self.allocator),
+                (end.kernel,end.allocator),(at,count),raw) && r == read_result(raw)
     }
 
     fn reserve(allocator: &mut Option<A>, count: usize) -> Result<Vec<u8>,Error> {
@@ -729,9 +723,6 @@ impl<K: Kernel,A: read::Allocator> crate::artifact_storage::PositionedRead for B
 
     fn outside() -> Error { outside() }
 
-    fn read_into(&mut self, offset: u64, into: &mut [u8]) -> Result<(),Error> {
-        Backing::read_into(self,into,offset)
-    }
 }
 
 impl<K: Kernel,A: read::Allocator> crate::artifact_storage::Positioned for Backing<K,A> {
@@ -975,24 +966,18 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
     { self.check_storage_mode() }
 
     pub(crate) fn read_exact_at(&mut self, offset:u64, into:&mut [u8]) -> (r:Result<(),Error>)
-        requires old(self).ready(),
+        requires old(self).ready(), offset + old(into).len() <= old(self).image().len(),
         ensures final(self).image() == old(self).image(), final(self).ready(),
             final(self).descriptor() == old(self).descriptor(),
             final(self).memory() == old(self).memory(), final(self).buffered() == old(self).buffered(),
             final(into).len() == old(into).len(),
-            if offset + old(into).len() <= old(self).image().len() {
-                (old(self).memory() ==> r is Ok) &&
-                (r is Ok ==> final(into)@ == old(self).image().subrange(offset as int,offset+old(into).len())) &&
-                (r matches Err(e) ==> e is Os || e == Error::UnexpectedEof) &&
-                match (&*old(self),&*final(self)) {
-                    (Self::File(before),Self::File(after)) => before.file.allocator == after.file.allocator &&
-                        before.file.operations == after.file.operations &&
-                        retains(&before.file.kernel,&after.file.kernel) &&
-                        read_attempt(before.file.kernel,after.file.kernel,offset,final(into)@,r) &&
-                        (readable(before.file.kernel,after.file.kernel) ==> r is Ok),
-                    _ => true,
-                }
-            } else { r == Err(Error::Outside) && final(into)@ == old(into)@ && *final(self) == *old(self) },
+            old(self).memory() ==> r is Ok,
+            r is Ok ==> final(into)@ == old(self).image().subrange(offset as int,offset+old(into).len()),
+            r matches Err(e) ==> e is Os || e == Error::UnexpectedEof,
+            match (&*old(self),&*final(self)) {
+                (Self::File(before),Self::File(after)) => before.file.exact_read(&after.file,offset,final(into)@,r),
+                _ => true,
+            },
     {
         let mut reader = match self {
             Self::Bytes(bytes) => crate::artifact_storage::Storage::Bytes(&**bytes),

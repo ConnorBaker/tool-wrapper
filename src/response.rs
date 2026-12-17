@@ -28,13 +28,14 @@ pub use crate::staged::StageError;
 pub use bounds::IncludeField;
 pub use gnu::Gnu;
 pub use issue::GrammarError;
+use issue::{Cause, contextual};
 pub use load::{FileError, LoadError};
 pub use option::{Group, Kind, OptionArg, OptionError, OptionKind, option_group};
+pub use replay::Edit;
 
 use crate::files::{InputFiles, RegularInput};
 use crate::process::{Argument, Arguments, PreparedArgs};
-use std::borrow::Cow;
-use std::ffi::{CStr, OsStr, OsString};
+use std::ffi::{CStr, OsStr};
 use std::io;
 use std::ops::ControlFlow;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -171,34 +172,14 @@ impl Default for Limits {
     }
 }
 
-/// Visit effective arguments in command-line order, reporting inspection errors.
-///
-/// A later error can follow earlier calls to the visitor.
-///
-/// # Errors
-///
-/// Returns errors from argument grouping, file inspection, or parsing.
-pub fn visit<S: Syntax>(
-    args: &[Argument],
-    syntax: S,
-    limits: Limits,
-    mut visit: impl FnMut(S::Word<'_>),
-) -> Result<(), Error> {
-    visit_until(args, syntax, limits, move |word| {
-        crate::invoke::one(&mut visit, word);
-        ControlFlow::Continue(())
-    })
-    .map(|_| ())
-}
-
 /// Visit effective arguments until the callback returns `Break(())`.
 /// A response file is decoded and prepared in full before visiting its
 /// arguments. A break stops further visits and prevents opening later includes.
 ///
 /// # Errors
 ///
-/// Returns the same inspection errors as [`visit`] for the arguments reached.
-pub fn visit_until<S: Syntax>(
+/// Returns errors from argument grouping, file inspection, or parsing.
+pub fn visit<S: Syntax>(
     args: &[Argument],
     syntax: S,
     limits: Limits,
@@ -215,35 +196,19 @@ pub fn visit_until<S: Syntax>(
 /// empty staging collection. The walker retains its descriptors only when
 /// the replacement is applied.
 ///
-/// # Errors
-///
-/// Returns errors from inspection, the callback, replacement validation, or
-/// staging. An error drops the walker's staged descriptors. The caller is
-/// responsible for separately retained handles and other callback effects.
-pub fn rewrite<S: Syntax>(
-    args: &[Argument],
-    syntax: S,
-    limits: Limits,
-    mut edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<Option<Argument>>,
-) -> Result<Option<PreparedArgs>, Error> {
-    rewrite_until(args, syntax, limits, move |word, files| {
-        replay::proposed(crate::invoke::two(&mut edit, word, files))
-    })
-}
-
-/// Rewrite like [`rewrite`], with an option to stop at any effective argument.
-///
-/// Returning `Break(())` drops all staged replacements, stops traversal,
+/// Returning [`Edit::Stop`] drops all staged replacements, stops traversal,
 /// and returns `Ok(None)` so the caller can launch with the original argv.
 ///
 /// # Errors
 ///
-/// Returns the same errors as [`rewrite`] for the arguments reached.
-pub fn rewrite_until<S: Syntax>(
+/// Returns errors from inspection, the callback, replacement validation, or
+/// staging. An error drops the walker's staged descriptors. The caller
+/// remains responsible for separately retained handles and other callback effects.
+pub fn rewrite<S: Syntax>(
     args: &[Argument],
     syntax: S,
     limits: Limits,
-    edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
+    edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<Edit>,
 ) -> Result<Option<PreparedArgs>, Error> {
     replay::rewritten(walk(args, syntax, limits, true, edit))
 }
@@ -253,7 +218,7 @@ fn walk<S: Syntax>(
     syntax: S,
     limits: Limits,
     replay: bool,
-    edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
+    edit: impl FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<Edit>,
 ) -> Result<ControlFlow<(), Option<PreparedArgs>>, Error> {
     let depth = limits.depth;
     let walker = Walker {
@@ -264,7 +229,7 @@ fn walk<S: Syntax>(
         edit,
     };
     let frame = Frame {
-        args: Cow::Borrowed(args),
+        args: replay::Args::Borrowed(args),
         source: None,
     };
     let output = replay::session(walker, frame, depth)?;
@@ -275,7 +240,7 @@ fn walk<S: Syntax>(
 ///
 /// The same path and OS error can originate from different operations.
 /// Match this value before projecting it to a consumer's diagnostic.
-pub type Error = issue::Cause<io::Error, io::Error, io::Error, io::Error>;
+pub type Error = Cause<io::Error, io::Error, io::Error, io::Error>;
 type Halt = replay::Failure<Error>;
 
 struct Walker<S, F> {
@@ -287,33 +252,33 @@ struct Walker<S, F> {
 }
 
 struct Frame<'a> {
-    args: Cow<'a, [Argument]>,
-    source: Option<std::path::PathBuf>,
+    args: replay::Args<'a>,
+    source: Option<Vec<u8>>,
 }
 
 impl Frame<'_> {
-    fn source_bytes(&self) -> Option<&[u8]> {
+    fn source_path(&self) -> Option<&Path> {
         self.source
             .as_deref()
-            .map(|path| path.as_os_str().as_bytes())
+            .map(|path| Path::new(OsStr::from_bytes(path)))
     }
 
     fn context(&self, error: GrammarError<io::Error>) -> issue::Contextual<io::Error> {
-        issue::contextual(self.source_bytes(), error)
+        issue::contextual(self.source.as_deref(), error)
     }
 }
 
 impl<'a, S, F> replay::Traversal<Frame<'a>> for Walker<S, F>
 where
     S: Syntax,
-    F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
+    F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<Edit>,
 {
     type Error = Halt;
     type File = std::fs::File;
     type Word<'w> = S::Word<'w>;
 
     fn len(&self, frame: &Frame<'a>) -> usize {
-        frame.args.len()
+        replay::args_slice(&frame.args).len()
     }
 
     fn group<'w>(
@@ -323,45 +288,37 @@ where
     ) -> Result<(usize, Group<'w, S::Word<'w>>), Halt> {
         let group = self
             .syntax
-            .next_in(&frame.args[index..], frame.source.as_deref())
+            .next_in(
+                &replay::args_slice(&frame.args)[index..],
+                frame.source_path(),
+            )
             .map_err(|e| frame.context(GrammarError::Group(e)))?;
-        replay::group_step(index, frame.args.len(), group)
+        replay::group_step(index, replay::args_slice(&frame.args).len(), group)
             .ok_or_else(|| frame.context(GrammarError::InvalidGroup).into())
     }
 
-    fn apply(
+    fn edit(
         &mut self,
-        _frame: &Frame<'a>,
+        frame: &Frame<'a>,
         _index: usize,
         word: S::Word<'_>,
+        prefix: &[u8],
     ) -> Result<Option<Argument>, Halt> {
-        let mut staged = InputFiles::default();
-        let decision = crate::invoke::two(&mut self.edit, word, &mut staged);
-        let result = replay::apply(&mut self.files, &mut staged, decision);
-        drop(staged);
-        result
-    }
-
-    fn validate(&mut self, frame: &Frame<'a>, word: &[u8]) -> Result<(), Halt> {
-        if !bounds::nul_free(word) {
-            return Err(frame.context(GrammarError::Nul).into());
-        }
-        self.syntax
-            .validate_replacement(word)
-            .map_err(|e| frame.context(GrammarError::Replacement(e)).into())
+        replay::edit_word!(output, &mut self.files, prefix, frame.source.as_deref();
+            call(staged, decision) { let (staged, decision) = replay::propose(&mut self.edit, word); }
+            release { drop(staged); }
+            check(value) { self.syntax.validate_replacement(&value) }
+            observed(_checked) {}
+        );
+        output
     }
 
     fn replace(&self, frame: &mut Frame<'a>, index: usize, word: Argument) {
-        replay::replace_word(frame.args.to_mut(), index, word);
+        replay::replace_word(&mut frame.args, index, word);
     }
 
     fn base<'w>(frame: &'w Frame<'a>) -> Option<&'w [u8]> {
-        let base = if S::FILE_RELATIVE {
-            frame.source.as_deref().and_then(Path::parent)
-        } else {
-            None
-        };
-        base.map(|dir| dir.as_os_str().as_bytes())
+        load::base(frame.source.as_deref(), S::FILE_RELATIVE)
     }
 
     fn replaying(&self, _frame: &Frame<'a>) -> bool {
@@ -385,7 +342,6 @@ where
         &mut self,
         _frame: &Frame<'a>,
         _group: usize,
-        _start: usize,
         path: Vec<u8>,
         separator: Option<u8>,
     ) -> Option<Vec<u8>> {
@@ -401,14 +357,14 @@ where
     ) -> Result<Frame<'a>, Halt> {
         let (path, words) = load::run(
             &mut RegularInput,
-            &mut LoadGrammar(&self.syntax),
+            &mut &self.syntax,
             spelling,
             S::FILE_RELATIVE,
             &mut self.limits.bytes,
         )?;
         Ok(Frame {
-            args: Cow::Owned(words),
-            source: Some(OsString::from_vec(path).into()),
+            args: replay::Args::Owned(words),
+            source: Some(path),
         })
     }
 
@@ -417,17 +373,17 @@ where
         self.files
             .stage_encoded(
                 S::STAGED_NAME,
-                &frame.args,
+                replay::args_slice(&frame.args),
                 |word| self.syntax.can_encode(word),
                 |words| self.syntax.encode(words),
             )
-            .map_err(|e| load::at(path.into_os_string().into_vec(), e).into())
+            .map_err(|e| load::at(path, e).into())
     }
 
     fn reject(&mut self, reason: replay::Rejection<'_, Frame<'a>>) -> Halt {
         let frame = match reason {
             replay::Rejection::InvalidSpan(frame) | replay::Rejection::InvalidFrame(frame) => {
-                frame.source_bytes()
+                frame.source.as_deref()
             }
             _ => None,
         };
@@ -438,10 +394,10 @@ where
 impl<'a, S, F> replay::Session<Frame<'a>, Error> for Walker<S, F>
 where
     S: Syntax,
-    F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<ControlFlow<(), Option<Argument>>>,
+    F: FnMut(S::Word<'_>, &mut InputFiles) -> io::Result<Edit>,
 {
     fn into_argv(frame: Frame<'a>) -> Arguments {
-        frame.args.into_owned()
+        replay::args_owned(frame.args)
     }
 
     fn discard(self) {
@@ -453,9 +409,7 @@ where
     }
 }
 
-struct LoadGrammar<'a, S>(&'a S);
-
-impl<S: Syntax> load::Grammar for LoadGrammar<'_, S> {
+impl<S: Syntax> load::Grammar for &S {
     type Error = io::Error;
 
     fn absolute(&mut self, spelling: &[u8]) -> io::Result<Vec<u8>> {
@@ -465,12 +419,11 @@ impl<S: Syntax> load::Grammar for LoadGrammar<'_, S> {
     }
 
     fn decode(&mut self, bytes: &[u8]) -> io::Result<Arguments> {
-        self.0.decode(bytes)
+        (*self).decode(bytes)
     }
 
     fn prepare(&mut self, path: &[u8], words: &mut [Argument]) -> io::Result<()> {
-        self.0
-            .prepare_file(Path::new(OsStr::from_bytes(path)), words)
+        (*self).prepare_file(Path::new(OsStr::from_bytes(path)), words)
     }
 }
 

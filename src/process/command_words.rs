@@ -1,20 +1,22 @@
 //! Assemble Unix command names and pass byte arguments to the vendor in order.
 
 #[cfg(verus_keep_ghost)]
-use super::entry::Executable;
-use super::{caller::CallerState, entry};
-use crate::unix_path::directory_prefix;
+use crate::native_arguments::byte_words;
+#[cfg(verus_keep_ghost)]
+use crate::path_coordinates::{name_bytes, parent_bytes};
+#[cfg(verus_keep_ghost)]
+use crate::std_path::path_bytes;
+use crate::unix_path::file_name;
 #[cfg(verus_keep_ghost)]
 use crate::unix_path::prefix;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::{ffi::{OsStrExt, OsStringExt}, process::CommandExt};
+use std::path::PathBuf;
+use std::process::Command;
+#[cfg(verus_keep_ghost)]
+use crate::{std_command as unix, std_os_str};
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, std_specs::iter::IteratorSpec};
-
-pub(super) struct Names<'a> {
-    pub name: &'a [u8],
-    pub argv0: Vec<u8>,
-    pub installed: Vec<u8>,
-    pub vendor: Vec<u8>,
-}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[allow(
@@ -29,49 +31,9 @@ verus! {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(
-    ensures match replacement {
-        None => *final(args) == *old(args) && *final(owners) == *old(owners),
-        Some((words, files)) => *final(args) == words && final(owners)@ == old(owners)@ + files@,
-    },
-))]
-pub(crate) fn prepared<F>(
-    args: &mut Vec<Vec<u8>>,
-    owners: &mut Vec<F>,
-    replacement: Option<(Vec<Vec<u8>>, Vec<F>)>,
-) {
-    if let Some((words, mut files)) = replacement {
-        *args = words;
-        owners.append(&mut files);
-    }
-}
-
-verus! {
-    pub(super) enum Setting<F> {
-        Arg0(Seq<u8>),
-        Restore(CallerState),
-        Inherit(F),
-        Arg(Seq<u8>),
-    }
-}
-
-// The first supplied word is argv[0], including when it is empty.
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires original.obeys_prophetic_iter_laws(),
-    ensures match r.0 {
-        None => original.remaining().len() == 0 && r.1.len() == 0,
-        Some(first) => original.remaining() == seq![first] + r.1@,
-    },
-))]
-pub(super) fn capture(
-    mut original: impl Iterator<Item = Vec<u8>>,
-) -> (Option<Vec<u8>>, Vec<Vec<u8>>) {
-    (original.next(), original.collect())
-}
-
-pub(super) struct LauncherArgs<P = Vec<u8>> {
+pub(super) struct LauncherArgs {
     pub options: Vec<Vec<u8>>,
-    pub path: P,
+    pub path: PathBuf,
     pub arguments: Vec<Vec<u8>>,
 }
 
@@ -98,50 +60,34 @@ impl<N> Mode<N> {
     }
 }
 
-pub(super) enum LaunchError<E> {
-    Executable(E),
-    LauncherOperand,
-}
-
 proof_trait! {
     trait LaunchSource {
         spec {
-            spec fn spelling(path: Self::Path) -> Seq<u8>;
-            spec fn lookup_receipt(&self, after: &Self, observation: Result<Self::Path, Self::Error>) -> bool;
+            spec fn read_ready(&self) -> bool;
+            spec fn lookup_receipt(&self, after: &Self, observation: Result<PathBuf, Self::Error>) -> bool;
         }
-        type Path: UnixName;
         type Error;
 
-        fn executable(&mut self) -> (r: Result<Self::Path, Self::Error>) {
+        fn executable(&mut self) -> (r: Result<PathBuf, Self::Error>) {
+            requires old(self).read_ready(),
             ensures old(self).lookup_receipt(final(self), r),
         }
 
-        fn path(word: Vec<u8>) -> (path: Self::Path) {
-            ensures Self::spelling(path) == word@,
-        }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires mode is Standalone ==> old(io).read_ready(),
+        mode is Launcher ==> invalid.requires(()),
     ensures match mode {
         Mode::Standalone(_) => match r {
             Ok(launch) => old(io).lookup_receipt(final(io), Ok(launch.path))
                 && launch.options.len() == 0 && launch.arguments == args,
-            Err(LaunchError::Executable(error)) => old(io).lookup_receipt(final(io), Err(error)),
-            _ => false,
+            Err(error) => old(io).lookup_receipt(final(io), Err(error)),
         },
         Mode::Launcher => *final(io) == *old(io) && match r {
-            Ok(launch) => {
-                let path = S::spelling(launch.path);
-                &&& exists|word:Vec<u8>| #[trigger] word@ == path
-                    && args@ == launch.options@ + seq![word] + launch.arguments@
-                &&& path.len() > 0 && path[0] == b'/' && S::Path::named(path)
-                &&& forall|i:int| 0 <= i < launch.options.len()
-                    ==> launcher_option(#[trigger] launch.options@[i]@)
-            },
-            Err(LaunchError::LauncherOperand) => forall|i:int| #[trigger] first_operand(args@,i)
-                ==> args@[i].len() == 0 || args@[i]@[0] != b'/' || !S::Path::named(args@[i]@),
-            _ => false,
+            Ok(launch) => launcher_arguments(byte_words(args@),Some(launch)),
+            Err(error) => invalid.ensures((), error) && launcher_arguments(byte_words(args@),None),
         },
     },
 ))]
@@ -149,7 +95,8 @@ pub(super) fn launch<N, S: LaunchSource>(
     mode: Mode<N>,
     args: Vec<Vec<u8>>,
     io: &mut S,
-) -> Result<LauncherArgs<S::Path>, LaunchError<S::Error>> {
+    invalid: impl FnOnce() -> S::Error,
+) -> Result<LauncherArgs, S::Error> {
     match mode {
         Mode::Standalone(_) => match io.executable() {
             Ok(path) => Ok(LauncherArgs {
@@ -157,19 +104,9 @@ pub(super) fn launch<N, S: LaunchSource>(
                 options: Vec::new(),
                 arguments: args,
             }),
-            Err(error) => Err(LaunchError::Executable(error)),
+            Err(error) => Err(error),
         },
-        Mode::Launcher => {
-            let Some(parts) = launcher::<S::Path>(args) else {
-                return Err(LaunchError::LauncherOperand);
-            };
-            let path = S::path(parts.path);
-            Ok(LauncherArgs {
-                path,
-                options: parts.options,
-                arguments: parts.arguments,
-            })
-        }
+        Mode::Launcher => launcher(args).ok_or_else(invalid),
     }
 }
 
@@ -178,33 +115,27 @@ verus! {
         word.len() >= 2 && word[0] == b'-' && word[1] == b'-'
     }
 
-    pub(super) open spec fn first_operand(input: Seq<Vec<u8>>, i: int) -> bool {
-        0 <= i < input.len() && !launcher_option(input[i]@)
-            && forall|j:int| 0 <= j < i ==> launcher_option(#[trigger] input[j]@)
+    pub(super) open spec fn first_operand(input: Seq<Seq<u8>>, i: int) -> bool {
+        0 <= i < input.len() && !launcher_option(input[i])
+            && forall|j:int| 0 <= j < i ==> launcher_option(#[trigger] input[j])
     }
-}
 
-proof_trait! {
-    trait UnixName {
-        spec { spec fn named(path: Seq<u8>) -> bool; }
-        fn has_name(path: &[u8]) -> (r: bool) {
-            ensures r == Self::named(path@),
+    pub(super) open spec fn launcher_arguments(input: Seq<Seq<u8>>, result: Option<LauncherArgs>) -> bool {
+        match result {
+            Some(parts) => {
+                let path = path_bytes(&parts.path);
+                &&& input == byte_words(parts.options@) + seq![path] + byte_words(parts.arguments@)
+                &&& path.len() > 0 && path[0] == b'/' && name_bytes(path) is Some
+                &&& forall|i:int| 0 <= i < parts.options.len() ==> launcher_option(#[trigger] parts.options@[i]@)
+            },
+            None => forall|i:int| #[trigger] first_operand(input,i) ==>
+                input[i].len() == 0 || input[i][0] != b'/' || name_bytes(input[i]) is None,
         }
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures match r {
-        Some(parts) => {
-            &&& input@ == parts.options@ + seq![parts.path] + parts.arguments@
-            &&& parts.path.len() > 0 && parts.path@[0] == b'/' && P::named(parts.path@)
-            &&& forall|i:int| 0 <= i < parts.options.len() ==> launcher_option(#[trigger] parts.options@[i]@)
-        },
-        None => forall|i:int| #[trigger] first_operand(input@,i) ==>
-            input@[i].len() == 0 || input@[i]@[0] != b'/' || !P::named(input@[i]@),
-    },
-))]
-pub(super) fn launcher<P: UnixName>(input: Vec<Vec<u8>>) -> Option<LauncherArgs> {
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures launcher_arguments(byte_words(input@), r),))]
+fn launcher(input: Vec<Vec<u8>>) -> Option<LauncherArgs> {
     let mut options = input;
     let i = options.iter().position({
         #[cfg_attr(verus_keep_ghost, verus_spec(r: bool => ensures r == !launcher_option(word@),))]
@@ -213,15 +144,18 @@ pub(super) fn launcher<P: UnixName>(input: Vec<Vec<u8>>) -> Option<LauncherArgs>
     let arguments = options.split_off(i + 1);
     let path = options.pop()?;
     proof! {
-        assert(input@ =~= options@ + seq![path] + arguments@);
+        assert(byte_words(input@) =~= byte_words(options@) + seq![path@] + byte_words(arguments@));
         assert forall|j:int| 0 <= j < options.len() implies launcher_option(#[trigger] options@[j]@) by {
             assert(options@[j] == input@[j]);
         }
-        assert forall|j:int| #[trigger] first_operand(input@,j) implies j == i by {
-            if i < j { assert(launcher_option(input@[i as int]@)); }
+        assert forall|j:int| #[trigger] first_operand(byte_words(input@),j) implies j == i by {
+            if i < j { assert(launcher_option(byte_words(input@)[i as int])); }
         }
     }
-    if path.first() == Some(&b'/') && P::has_name(&path) {
+    if path.first() == Some(&b'/') && file_name(&path).is_some() {
+        let word = path;
+        let path = PathBuf::from(OsString::from_vec(word));
+        proof! { assert(path_bytes(&path) == word@); }
         Some(LauncherArgs {
             options,
             path,
@@ -232,74 +166,122 @@ pub(super) fn launcher<P: UnixName>(input: Vec<Vec<u8>>) -> Option<LauncherArgs>
     }
 }
 
-proof_trait! {
-    trait Image: entry::Executable {
-        spec {
-            spec fn materialized(&self) -> bool;
-            spec fn settings(&self) -> Seq<Setting<Self::Inputs>>;
+verus! {
+    pub(super) open spec fn same_words(before: &Command, after: &Command) -> bool {
+        &&& unix::readable(before) == unix::readable(after)
+        &&& unix::program(before) == unix::program(after)
+        &&& unix::first(before) == unix::first(after)
+        &&& unix::tail(before) == unix::tail(after)
+        &&& unix::rejected(before) == unix::rejected(after)
+    }
+
+    pub(super) open spec fn rejected(program: Seq<u8>, first: Seq<u8>, words: Seq<Seq<u8>>) -> bool {
+        ||| program.contains(0u8)
+        ||| first.contains(0u8)
+        ||| exists|i: int| 0 <= i < words.len() && (#[trigger] words[i]).contains(0u8)
+    }
+
+    pub(super) open spec fn words_of(command: &Command, program: Seq<u8>, first: Seq<u8>, words: Seq<Seq<u8>>) -> bool {
+        &&& unix::readable(command)
+        &&& unix::program(command) == unix::stored(program)
+        &&& unix::first(command) == unix::stored(first)
+        &&& unix::tail(command) == words.map_values(|word: Seq<u8>| unix::stored(word))
+        &&& unix::rejected(command) == rejected(program, first, words)
+    }
+
+    proof fn rejected_push(program: Seq<u8>, first: Seq<u8>, words: Seq<Seq<u8>>, word: Seq<u8>)
+        ensures rejected(program, first, words.push(word)) == (rejected(program, first, words) || word.contains(0u8)),
+    {
+        if rejected(program,first,words.push(word)) && !rejected(program,first,words) {
+            let i = choose|i: int| 0 <= i < words.push(word).len() && (#[trigger] words.push(word)[i]).contains(0u8);
+            if i < words.len() { assert(words[i] == words.push(word)[i]); }
         }
-        type Inputs;
-        fn create(program: &[u8]) -> (r: Self) {
-            ensures r.materialized(), r.program() == program@, r.settings().len() == 0,
+        if rejected(program,first,words) && !program.contains(0u8) && !first.contains(0u8) {
+            let i = choose|i: int| 0 <= i < words.len() && (#[trigger] words[i]).contains(0u8);
+            assert(words[i] == words.push(word)[i]);
         }
-        fn arg0(&mut self, word: &[u8]) -> (r: ()) {
-            requires old(self).materialized(),
-            ensures final(self).materialized(), final(self).program() == old(self).program(),
-                final(self).settings() == old(self).settings().push(Setting::Arg0(word@)),
-        }
-        fn restore(&mut self, state: CallerState) -> (r: ()) {
-            requires old(self).materialized(),
-            ensures final(self).materialized(), final(self).program() == old(self).program(),
-                final(self).settings() == old(self).settings().push(Setting::Restore(state)),
-        }
-        fn inherit(&mut self, inputs: &Self::Inputs) -> (r: ()) {
-            requires old(self).materialized(),
-            ensures final(self).materialized(), final(self).program() == old(self).program(),
-                final(self).settings() == old(self).settings().push(Setting::Inherit(*inputs)),
-        }
-        fn argument(&mut self, word: &[u8]) -> (r: ()) {
-            requires old(self).materialized(),
-            ensures final(self).materialized(), final(self).program() == old(self).program(),
-                final(self).settings() == old(self).settings().push(Setting::Arg(word@)),
-        }
+        if word.contains(0u8) { assert(words.push(word)[words.len() as int] == word); }
     }
 }
 
-verus! {
-    pub(super) open spec fn settings<F>(argv0: Seq<u8>, state: CallerState, owners: F, words: Seq<Seq<u8>>) -> Seq<Setting<F>> {
-        seq![Setting::Arg0(argv0), Setting::Restore(state), Setting::Inherit(owners)]
-            + words.map_values(|w:Seq<u8>| Setting::Arg(w))
-    }
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures std_os_str::os_bytes(r) == word@, std_os_str::transparent_argument(r),
+))]
+fn borrowed_word(word: &[u8]) -> &OsStr {
+    let word = OsStr::from_bytes(word);
+    proof! { std_os_str::borrowed_argument(word); }
+    word
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires words.obeys_prophetic_iter_laws(), words.decrease() is Some,
-    ensures r.materialized(), r.program() == vendor@, words.produces().all(|p| p),
-        r.settings() == settings(argv0@,state,*inputs,words.remaining().map_values(|w: &[u8]| w@)),
+        forall|command: Command| #[trigger] words_of(&command, vendor@, argv0@, Seq::empty()) ==> restore.requires((command,)) && inherit.requires((command,)),
+        forall|command: Command, reply: (Command, A)| #[trigger] restore.ensures((command,), reply)
+            ==> same_words(&command, &reply.0),
+        forall|command: Command, reply: (Command, B)| #[trigger] inherit.ensures((command,), reply)
+            ==> same_words(&command, &reply.0),
+    ensures words_of(&r.0, vendor@, argv0@, words.remaining().map_values(|w: &[u8]| w@)),
+        words.produces().all(|p| p),
+        final(hooks)@ matches Some((bare, restored, inherited)) && {
+            &&& words_of(&bare, vendor@, argv0@, Seq::empty())
+            &&& unix::callbacks(&bare).len() == 0
+            &&& unix::callbacks(&r.0) == unix::callbacks(&inherited)
+            &&& unix::process_group(&r.0) == unix::process_group(&inherited)
+            &&& restore.ensures((bare,), (restored, r.1))
+            &&& inherit.ensures((restored,), (inherited, r.2))
+        },
 ))]
-pub(super) fn command<'a, C: Image>(
+pub(super) fn command<'a, A, B>(
     vendor: &[u8],
     argv0: &[u8],
-    state: CallerState,
-    inputs: &C::Inputs,
     words: impl Iterator<Item = &'a [u8]>,
-) -> C {
-    let mut command = C::create(vendor);
-    command.arg0(argv0);
-    command.restore(state);
-    command.inherit(inputs);
+    restore: impl FnOnce(Command) -> (Command, A),
+    inherit: impl FnOnce(Command) -> (Command, B),
+    #[cfg(verus_keep_ghost)] hooks: &mut Ghost<Option<(Command, Command, Command)>>,
+) -> (Command, A, B) {
+    proof! {
+        let input = words.remaining();
+        let view = |word: &[u8]| word@;
+        assert(input.take(0).map_values(view) =~= Seq::<Seq<u8>>::empty());
+        assert(input.take(input.len() as int).map_values(view) =~= input.map_values(view));
+    }
+    let mut command = Command::new(borrowed_word(vendor));
+    command.arg0(borrowed_word(argv0));
+    proof! {
+        assert(Seq::<Seq<u8>>::empty().map_values(|word: Seq<u8>| unix::stored(word)) =~= Seq::<Seq<u8>>::empty());
+        assert(words_of(&command, vendor@, argv0@, Seq::empty()));
+    }
+    proof_decl! { let ghost bare = command; }
+    let (command, restored_receipt) = restore(command);
+    proof_decl! { let ghost after_restore = command; }
+    proof! {
+        assert(restore.ensures((bare,), (after_restore, restored_receipt)));
+        assert(words_of(&command, vendor@, argv0@, Seq::empty()));
+    }
+    let (mut command, inherited_receipt) = inherit(command);
+    proof_decl! { let ghost after_inherit = command; }
+    proof! {
+        assert(inherit.ensures((after_restore,), (after_inherit, inherited_receipt)));
+        assert(words_of(&command, vendor@, argv0@, Seq::empty()));
+    }
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-        invariant iter.iter.obeys_prophetic_iter_laws(), iter.iter.decrease() is Some, command.materialized(), command.program() == vendor@,
-            command.settings() == settings(argv0@,state,*inputs,iter.seq().take(iter.index()).map_values(|w: &[u8]| w@)),
+        invariant iter.iter.obeys_prophetic_iter_laws(), iter.iter.decrease() is Some,
+            words_of(&command, vendor@, argv0@, iter.seq().take(iter.index()).map_values(|w: &[u8]| w@)),
+            unix::callbacks(&command) == unix::callbacks(&after_inherit),
+            unix::process_group(&command) == unix::process_group(&after_inherit),
     ))]
     for word in words {
-        command.argument(word);
+        proof_decl! { let ghost prior = iter.seq().take(iter.index()).map_values(|w: &[u8]| w@); }
+        command.arg(borrowed_word(word));
         proof! {
             broadcast use Seq::lemma_push_map_commute;
             iter.seq().lemma_map_take_succ(|w: &[u8]| w@,iter.index());
+            rejected_push(vendor@, argv0@, prior, word@);
         }
     }
-    command
+    proof! { *hooks = Ghost(Some((bare, after_restore, after_inherit))); }
+    (command, restored_receipt, inherited_receipt)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -310,100 +292,26 @@ pub(super) fn borrowed(args: &[Vec<u8>]) -> impl Iterator<Item = &[u8]> {
     args.iter().map(Vec::as_slice)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(image =>
-    ensures image.materialized() && image.program() == vendor@ &&
-        image.settings() == settings(argv0@,state,*inputs,args@.map_values(|w: Vec<u8>| w@)),
-))]
-pub(super) fn command_slice<C: Image>(
-    vendor: &[u8],
-    argv0: &[u8],
-    state: CallerState,
-    inputs: &C::Inputs,
-    args: &[Vec<u8>],
-) -> C {
-    let words = borrowed(args);
-    let command = command(vendor, argv0, state, inputs, words);
-    proof! { assert(words.remaining().map_values(|w: &[u8]| w@) =~= args@.map_values(|w: Vec<u8>| w@)); }
-    command
-}
-
-proof_trait! {
-    trait Location {
-        spec {
-            spec fn base(&self) -> Seq<u8>;
-            spec fn name(&self) -> Option<Seq<u8>>;
-        }
-        fn directory(&self) -> (r: &[u8]) {
-            ensures r@ == self.base(),
-        }
-        fn basename(&self) -> (r: Option<&[u8]>) {
-            ensures self.name() == match r {Some(s) => Some(s@), None => None},
+verus! {
+    pub(super) open spec fn tool_directory(location: Seq<u8>) -> Seq<u8> {
+        match (name_bytes(location),parent_bytes(location)) {
+            (Some(_),Some(parent)) => parent,
+            _ => location,
         }
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures match r {
-        None => explicit is None && location.name() is None,
-        Some(n) => {
-            &&& match explicit { Some(x) => n.name == x, None => location.name() == Some(n.name@) }
-            &&& n.argv0@ == match caller { Some(x) => x@, None => n.name@ }
-            &&& n.installed@ == installed(location.base(), n.name@)
-            &&& n.vendor@ == vendor_path(location.base(),n.name@)
-        },
-    },
-))]
-pub(super) fn tool_names<'a, L: Location>(
-    location: &'a L,
-    explicit: Option<&'a [u8]>,
-    caller: Option<Vec<u8>>,
-) -> Option<Names<'a>> {
-    let dir = location.directory();
-    let inferred = location.basename();
-    let name = match explicit {
-        Some(name) => name,
-        None => inferred?,
-    };
-    let argv0 = match caller {
-        Some(word) => word,
-        None => {
-            let mut word = Vec::new();
-            word.extend_from_slice(name);
-            word
-        }
-    };
-    let mut vendor = directory_prefix(dir);
-    let mut installed = if name.first() == Some(&b'/') {
-        Vec::new()
-    } else {
-        vendor.clone()
-    };
-    installed.extend_from_slice(name);
-    vendor.push(b'.');
-    vendor.extend_from_slice(name);
-    vendor.extend_from_slice(&WRAPPED);
-    Some(Names {
-        name,
-        argv0,
-        installed,
-        vendor,
-    })
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == label(
-    mode.explicit(), match launcher { Some(p) => p.name(), None => None },
+    explicit, match launcher { Some(p) => name_bytes(p@), None => None },
 ),))]
-pub(super) fn diagnostic_label<'a, P: Location>(
-    mode: Mode<&'a [u8]>,
-    launcher: Option<&'a P>,
-) -> &'a [u8] {
+pub(super) fn diagnostic_label<'a>(explicit: Option<&'a [u8]>, launcher: Option<&'a [u8]>) -> &'a [u8] {
     let basename = match launcher {
-        Some(path) => path.basename(),
+        Some(path) => file_name(path),
         None => None,
     };
     match basename {
         Some(name) => name,
-        None => mode.name().unwrap_or(b"tool"),
+        None => explicit.unwrap_or(b"tool"),
     }
 }
 
@@ -419,7 +327,7 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures *final(slot) == if mode is Launcher { Some(path) } else { *old(slot) },
 ))]
-pub(super) fn remember_launcher<N, P>(mode: Mode<N>, slot: &mut Option<P>, path: P) {
+pub(super) fn remember_launcher<N>(mode: Mode<N>, slot: &mut Option<PathBuf>, path: PathBuf) {
     if matches!(mode, Mode::Launcher) {
         *slot = Some(path);
     }
@@ -428,108 +336,5 @@ pub(super) fn remember_launcher<N, P>(mode: Mode<N>, slot: &mut Option<P>, path:
 verus! {
     pub(super) open spec fn vendor_path(directory: Seq<u8>, name: Seq<u8>) -> Seq<u8> {
         prefix(directory).push(b'.') + name + WRAPPED@
-    }
-}
-
-pub(super) struct StandalonePlan {
-    pub vendor: Vec<u8>,
-    pub argv0: Vec<u8>,
-    pub arguments: Vec<Vec<u8>>,
-    pub name: Vec<u8>,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl StandalonePlan {
-    #[cfg_attr(verus_keep_ghost, verus_spec(parts =>
-        ensures parts.0@ == self.vendor@, parts.1@ == self.argv0@, parts.2@ == self.arguments@,
-    ))]
-    pub(super) fn command_arguments(&self) -> (&[u8], &[u8], &[Vec<u8>]) {
-        (&self.vendor, &self.argv0, &self.arguments)
-    }
-}
-
-// Selection depends only on the captured words and the executable lookup.
-// A missing name is distinct from a failed lookup.
-verus! {
-    pub(super) open spec fn standalone<L: Location, E>(
-        captured: (Option<Vec<u8>>, Vec<Vec<u8>>), executable: Result<L,E>,
-        result: Result<StandalonePlan,Option<E>>,
-    ) -> bool {
-        match executable {
-        Err(error) => result == Err(Some(error)),
-        Ok(path) => match path.name() {
-            None => result == Err(None),
-            Some(name) => result matches Ok(plan) &&
-                plan.name@ == name && plan.vendor@ == vendor_path(path.base(),name)
-                && plan.argv0@ == (match captured.0 {Some(w)=>w@, None=>name})
-                && plan.arguments == captured.1,
-        },
-        }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures standalone(captured,executable,result),
-))]
-fn prepare_standalone<L: Location, E>(
-    captured: (Option<Vec<u8>>, Vec<Vec<u8>>),
-    executable: Result<L, E>,
-) -> Result<StandalonePlan, Option<E>> {
-    proof_decl! { let ghost observed = captured; }
-    let path = match executable {
-        Ok(path) => path,
-        Err(error) => return Err(Some(error)),
-    };
-    let Some(names) = tool_names(&path, None, captured.0) else {
-        return Err(None);
-    };
-    let mut name = Vec::new();
-    name.extend_from_slice(names.name);
-    let plan = StandalonePlan {
-        name,
-        vendor: names.vendor,
-        argv0: names.argv0,
-        arguments: captured.1,
-    };
-    proof! {
-        assert(executable == Ok(path));
-        assert(path.name() == Some(names.name@));
-        assert(plan.name@ =~= names.name@);
-        assert(plan.argv0@ == match observed.0 { Some(w) => w@, None => names.name@ });
-    }
-    Ok(plan)
-}
-
-proof_trait! {
-    trait ForwardDiagnostic<E> {
-        spec {
-            spec fn ready(&self) -> bool;
-            spec fn reported(&self, after: &Self, error: Option<E>, failure: Self::Failure) -> bool;
-        }
-        type Failure;
-
-        fn startup_failed(&mut self, error: Option<E>) -> (failure: Self::Failure) {
-            requires old(self).ready(),
-            ensures old(self).reported(final(self),error,failure),
-        }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(plan =>
-    requires old(diagnostic).ready(),
-    ensures match plan {
-        Ok(p) => standalone(captured,executable,Ok(p)) && *final(diagnostic) == *old(diagnostic),
-        Err(failure) => exists|error:Option<E>| #[trigger] standalone(captured,executable,Err(error))
-            && old(diagnostic).reported(final(diagnostic),error,failure),
-    },
-))]
-pub(super) fn forward_plan<L: Location, E, D: ForwardDiagnostic<E>>(
-    captured: (Option<Vec<u8>>, Vec<Vec<u8>>),
-    executable: Result<L, E>,
-    diagnostic: &mut D,
-) -> Result<StandalonePlan, D::Failure> {
-    match prepare_standalone(captured, executable) {
-        Ok(plan) => Ok(plan),
-        Err(error) => Err(diagnostic.startup_failed(error)),
     }
 }

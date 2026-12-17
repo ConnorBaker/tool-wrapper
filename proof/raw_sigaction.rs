@@ -7,6 +7,17 @@ pub(crate) use crate::signals::{KernelAction, Restorer};
 use crate::wake::{self, Observation, PendingSample, Scheduled};
 use vstd::{iset::ISet, prelude::*};
 
+#[verus_verify(dual_spec(default_input), open)]
+#[verus_spec(r => ensures r == default_input(), no_unwind)]
+pub(crate) fn default_action() -> Action {
+    Action {
+        sa_sigaction: 0,
+        sa_mask: Mask { word: 0 },
+        sa_flags: 0,
+        sa_restorer: Restorer::Absent,
+    }
+}
+
 verus! {
 
 #[derive(Clone, Copy)]

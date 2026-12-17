@@ -1,5 +1,6 @@
 //! Launch an adjacent or configured executable while preserving caller state.
 
+mod arguments;
 mod caller;
 mod child;
 mod command_words;
@@ -10,6 +11,7 @@ mod forwarding;
 mod group;
 mod invocation;
 mod launch;
+pub(crate) use launch::register_hook;
 mod linux;
 pub(crate) mod producer;
 mod reap;
@@ -23,9 +25,10 @@ pub use caller::CallerState;
 #[cfg(kani)]
 #[doc(hidden)]
 pub use invocation::set_descriptor_flags;
-pub use invocation::{Invocation, caller_state, forward_main, save_invocation, wrapper_main};
+pub use invocation::{Invocation, caller_state, save_invocation, wrapper_main};
 
 use crate::artifact::Artifact;
+use crate::diagnostic;
 use crate::files::InputFiles;
 use crate::scratch::ScratchDirectory;
 use exec::{LinuxExec, launch_failed};
@@ -33,12 +36,13 @@ use linux::LinuxExit;
 #[cfg(kani)]
 #[doc(hidden)]
 pub use linux::check_signal_setup_and_restoration;
-use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+#[cfg(feature = "publish")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 /// A single Unix argument's bytes, without a terminating NUL.
@@ -48,13 +52,6 @@ pub type Arguments = Vec<Argument>;
 
 /// Replacement arguments and the files they refer to.
 pub type PreparedArgs = tool::PreparedArgs<InputFiles>;
-
-impl PreparedArgs {
-    /// Pair argument bytes with the staged descriptors they name.
-    pub const fn new(args: Arguments, inputs: InputFiles) -> Self {
-        Self::assemble(args, inputs)
-    }
-}
 
 /// The terminal status or launch failure observed for a command.
 pub type RunOutcome = launch::CommandResult<io::Error>;
@@ -71,21 +68,15 @@ impl RunReport {
     /// # Errors
     /// Returns any setup or supervision error, or a restoration error after exact success.
     pub fn into_cli_status(self) -> io::Result<i32> {
-        completion::cli_status(self, &mut LinuxExit, &mut ReportLaunchFailure)
+        let directive = completion::directive(self, &mut (), |(), error| {
+            diagnostic::stderr(diagnostic::Line::Producer(error));
+        })?;
+        Ok(apply_exit(directive))
     }
 }
 
-struct ReportLaunchFailure;
-
-impl completion::LaunchDiagnostic for ReportLaunchFailure {
-    type Error = io::Error;
-
-    fn report(&mut self, error: &io::Error) {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "wrapper: error launching producer: {error}"
-        );
-    }
+fn apply_exit(directive: completion::ExitDirective) -> i32 {
+    completion::returning(&mut LinuxExit, directive)
 }
 
 impl<E: std::fmt::Display> std::fmt::Display for ChildCleanup<E> {
@@ -101,21 +92,9 @@ impl<E: std::fmt::Display> std::fmt::Display for ChildCleanup<E> {
 }
 
 /// The installed wrapper, vendor executable, caller arguments, and staged inputs.
-pub type Tool = tool::Tool<InputFiles, OsString, PathBuf>;
+pub type Tool = tool::Tool<InputFiles>;
 
 impl Tool {
-    /// Use staged arguments when available and retain their files for subsequent launches.
-    #[must_use = "the returned tool owns the prepared invocation"]
-    pub fn with_prepared_args(self, prepared: Option<PreparedArgs>) -> Self {
-        self.prepare_args(prepared)
-    }
-
-    /// The tool's logical name, also used for wrapper diagnostics.
-    #[must_use]
-    pub fn name(&self) -> &OsStr {
-        &self.name
-    }
-
     /// Private options supplied before the installed path by a shared launcher.
     /// These bytes are never forwarded to the wrapped program.
     #[must_use]
@@ -133,37 +112,26 @@ impl Tool {
     /// Configure a command from borrowed argument bytes. This accepts
     /// composed iterators without copying the arguments into a temporary list.
     pub fn command_from<'a>(&self, args: impl IntoIterator<Item = &'a [u8]>) -> Command {
-        command_words::command(
-            self.vendor.as_os_str().as_bytes(),
-            self.argv0.as_bytes(),
-            caller_state(),
-            &self.inputs,
+        let state = caller_state();
+        let (command, (), ()) = command_words::command(
+            self.vendor().as_os_str().as_bytes(),
+            self.argv0().as_bytes(),
             args.into_iter(),
-        )
+            |mut command| {
+                state.restore(&mut command);
+                (command, ())
+            },
+            |mut command| {
+                self.inputs.attach(&mut command);
+                (command, ())
+            },
+        );
+        command
     }
 
     /// Pass the shim's public path to the executable as `argv[0]`.
     pub fn use_installed_name(&mut self) {
         self.argv0 = self.installed.clone().into_os_string();
-    }
-
-    /// The shim's public path: the directory it is installed in and the tool's name.
-    #[must_use]
-    pub fn installed_path(&self) -> &Path {
-        &self.installed
-    }
-
-    /// The `argv[0]` that commands of this tool pass on: the caller's, byte for byte,
-    /// unless `use_installed_name` replaced it.
-    #[must_use]
-    pub fn argv0(&self) -> &OsStr {
-        &self.argv0
-    }
-
-    /// The executable that commands of this tool launch.
-    #[must_use]
-    pub fn vendor(&self) -> &Path {
-        &self.vendor
     }
 
     /// Launch another executable than the adjacent `.<name>-wrapped` file. Use this for
@@ -178,13 +146,7 @@ impl Tool {
     /// On failure, return the status immediately as described by [`Tool::exec`].
     #[must_use = "return the failed-exec status from the adapter"]
     pub fn forward(&self) -> i32 {
-        self.exec(command_words::command_slice(
-            self.vendor.as_os_str().as_bytes(),
-            self.argv0.as_bytes(),
-            caller_state(),
-            &self.inputs,
-            &self.args,
-        ))
+        self.exec(self.command(&self.args))
     }
 
     /// Replace the wrapper with the configured command.
@@ -196,7 +158,7 @@ impl Tool {
     /// status from the adapter so the wrapper exits with it.
     #[must_use = "return the failed-exec status from the adapter"]
     pub fn exec(&self, command: Command) -> i32 {
-        entry::overlay(&mut LinuxExec(Cow::Borrowed(self.name())), command)
+        entry::overlay(&mut LinuxExec(self.name()), command)
     }
 
     /// Run with the current arguments and propagate the tool's exit code or terminating signal.
@@ -249,10 +211,17 @@ impl Tool {
         diagnostic_name: Option<&OsStr>,
     ) -> RunReport {
         let report = linux::supervise(&mut command, lease);
-        if let Some((name, error)) = producer::launch_diagnostic_error(diagnostic_name, &report) {
-            launch_failed(name, command.get_program(), error);
-        }
-        drop(command);
+        let _ = producer::retire_command(
+            (),
+            command,
+            diagnostic_name,
+            &report,
+            |(), command, name, error| {
+                launch_failed(name, command.get_program(), error);
+                ((), ())
+            },
+            |(), command| drop(command),
+        );
         report
     }
 
@@ -271,14 +240,7 @@ impl Tool {
         complete: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<i32> {
         let mut tool = self;
-        producer::run(
-            &mut tool,
-            &mut RunCompletion,
-            &mut LinuxExit,
-            command,
-            scratch,
-            complete,
-        )
+        producer::run(&mut tool, &mut RunCompletion, command, scratch, complete).map(apply_exit)
     }
 
     /// Run a producer against a private output path, then publish its edited file.
@@ -389,7 +351,7 @@ impl<C: FnOnce() -> io::Result<()>> completion::Completion<C> for RunCompletion 
 /// Run this after releasing resources.
 #[must_use = "if no signal terminates the wrapper, exit with this status"]
 pub fn exit_status(status: WaitStatus) -> i32 {
-    completion::propagate(&mut LinuxExit, status)
+    apply_exit(completion::ExitDirective::Wait(status))
 }
 
 // Exercise the actual rustix conversion used by the receipt adapter on the

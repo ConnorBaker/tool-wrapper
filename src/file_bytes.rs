@@ -58,25 +58,17 @@ pub(crate) fn within(region: &[u8], start: u64, offset: u64, len: u64) -> Option
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures
-        r.is_some() == (start <= end <= bytes.len() &&
-            bytes@.subrange(start as int, end as int).contains(delimiter)),
-        r matches Some(prefix) ==> located(bytes@, start as int, prefix@) &&
-            start + prefix.len() < end && bytes@[start + prefix.len()] == delimiter &&
+    ensures r.is_some() == region@.contains(delimiter),
+        r matches Some(prefix) ==> located(region@, 0, prefix@) &&
+            prefix.len() < region.len() && region@[prefix.len() as int] == delimiter &&
             !prefix@.contains(delimiter),
 ))]
-pub(crate) fn read_until(bytes: &[u8], start: u64, end: u64, delimiter: u8) -> Option<&[u8]> {
-    let region = within(bytes, 0, start, end.checked_sub(start)?)?;
+pub(crate) fn read_until(region: &[u8], delimiter: u8) -> Option<&[u8]> {
     let n = crate::bytes::first(region, delimiter);
     if n == region.len() {
         return None;
     }
-    let prefix = &region[..n];
-    proof! {
-        assert(region@.subrange(0, n as int) =~= prefix@);
-        subregion(bytes@, start as int, region@, 0, prefix@);
-    }
-    Some(prefix)
+    Some(&region[..n])
 }
 
 verus! {

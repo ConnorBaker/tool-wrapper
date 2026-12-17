@@ -1,19 +1,20 @@
 //! Linux adapters for launch, job control, and signal termination.
 
 use super::{
-    RunReport, UnrestoredStop, child, completion, forwarding, group, launch, reap, signals, stdio,
+    RunReport, UnrestoredStop, child, completion, forwarding, group, launch, signals, stdio,
     supervision, waiting, wake,
 };
 use libc::SIGCHLD;
-use rustix::io::retry_on_intr;
-use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
+use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group};
 use rustix::termios::tcgetpgrp;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::Command;
 use supervision::Delivery;
+
+mod child_hook;
 
 #[cfg(kani)]
 #[path = "../../proof/producer_runner.rs"]
@@ -47,7 +48,7 @@ const _: () = {
 pub(super) fn watched_signals() -> libc::sigset_t {
     // SAFETY: The storage is valid for sigemptyset and subsequent sigaddset calls.
     unsafe {
-        let mut watched = std::mem::zeroed();
+        let mut watched = zeroed_mask();
         libc::sigemptyset(&raw mut watched);
         for number in wake::WATCHED.members() {
             libc::sigaddset(&raw mut watched, number);
@@ -94,11 +95,8 @@ impl launch::Parent for LinuxLaunch {
         // SAFETY: the hook owns its copies of the saved signal state and uses
         // only the parent-death prctl, getppid, signal-state syscalls and _exit.
         unsafe {
-            command.pre_exec(move || {
-                match launch::before_exec(&mut LinuxParentDeath, &mut LinuxSignalIo, &setup)? {
-                    launch::ChildStep::Exec => Ok(()),
-                    launch::ChildStep::Exit(code) => libc::_exit(code),
-                }
+            launch::register_hook(command, move || {
+                child_hook::run(&mut LinuxSignalIo, &setup)
             });
         }
     }
@@ -109,13 +107,7 @@ impl launch::Parent for LinuxLaunch {
         watched: &Self::Mask,
         _: &mut Self::Signals,
     ) -> io::Result<Self::Child> {
-        let mut handle = stdio::spawn(command)?;
-        drop(handle.stdin.take());
-        Ok(LinuxChild {
-            handle,
-            watched: *watched,
-            unrestored_stop: None,
-        })
+        Ok(stdio::admit(stdio::spawn(command)?, watched))
     }
 
     fn pipe_error() -> io::Error {
@@ -149,22 +141,6 @@ impl Drop for LinuxLaunch {
     }
 }
 
-struct LinuxParentDeath;
-
-impl launch::ParentDeath for LinuxParentDeath {
-    type Error = io::Error;
-
-    fn arm_kill(&mut self) -> io::Result<()> {
-        Ok(rustix::process::set_parent_process_death_signal(Some(
-            Signal::KILL,
-        ))?)
-    }
-
-    fn parent(&mut self) -> Option<i32> {
-        rustix::process::getppid().map(Pid::as_raw_pid)
-    }
-}
-
 struct LinuxSignalIo;
 
 /// Exercise both verified drivers with the native signal adapter.
@@ -189,7 +165,7 @@ impl signals::SignalIo for LinuxSignalIo {
         // SAFETY: Both pointers name initialized, disjoint storage. Zero the saved
         // mask before libc writes its possibly smaller kernel representation.
         unsafe {
-            let mut original = std::mem::zeroed();
+            let mut original = zeroed_mask();
             check(libc::sigprocmask(
                 libc::SIG_BLOCK,
                 watched,
@@ -202,29 +178,50 @@ impl signals::SignalIo for LinuxSignalIo {
     fn default_child(&mut self) -> io::Result<Self::Child> {
         // SIG_IGN or SA_NOCLDWAIT inherited by the supervisor would
         // cause the kernel to reap the vendor before we can wait for it.
-        // SAFETY: SIGCHLD is catchable and both sigaction buffers are disjoint.
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&raw mut action.sa_mask);
-            let mut original = std::mem::zeroed();
-            check(libc::sigaction(
-                SIGCHLD,
-                &raw const action,
-                &raw mut original,
-            ))?;
-            Ok(original)
-        }
+        save_and_default(SIGCHLD).map_err(io::Error::from_raw_os_error)
     }
 
     fn restore_child(&mut self, child: &Self::Child) -> io::Result<()> {
-        // SAFETY: SignalMask saved the previous SIGCHLD disposition.
-        check(unsafe { libc::sigaction(SIGCHLD, child, std::ptr::null_mut()) })
+        check(install_action(SIGCHLD, child))
     }
 
     fn restore_mask(&mut self, mask: &Self::Mask) -> io::Result<()> {
-        // SAFETY: SignalMask saved the previous thread signal mask.
-        check(unsafe { libc::sigprocmask(libc::SIG_SETMASK, mask, std::ptr::null_mut()) })
+        check(change_mask(libc::SIG_SETMASK, mask))
+    }
+}
+
+fn save_and_default(signal: i32) -> Result<libc::sigaction, i32> {
+    // SAFETY: The input and output actions are initialized and disjoint.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        let mut saved = std::mem::zeroed();
+        check_errno(libc::sigaction(signal, &raw const action, &raw mut saved))?;
+        Ok(saved)
+    }
+}
+
+fn install_action(signal: i32, action: &libc::sigaction) -> libc::c_int {
+    // SAFETY: The action is initialized and no old state is requested.
+    unsafe { libc::sigaction(signal, action, std::ptr::null_mut()) }
+}
+
+fn change_mask(how: libc::c_int, mask: &libc::sigset_t) -> libc::c_int {
+    // SAFETY: The mask is initialized and no old state is requested.
+    unsafe { libc::sigprocmask(how, mask, std::ptr::null_mut()) }
+}
+
+fn zeroed_mask() -> libc::sigset_t {
+    // SAFETY: Zero initializes all words of the Linux libc signal set.
+    unsafe { std::mem::zeroed() }
+}
+
+fn fill_singleton(set: &mut libc::sigset_t, signal: i32) -> bool {
+    // SAFETY: Both calls use the same initialized, writable storage.
+    unsafe {
+        libc::sigemptyset(set);
+        libc::sigaddset(set, signal) == 0
     }
 }
 
@@ -275,17 +272,7 @@ impl group::Terminal for LinuxLaunch {
     }
 }
 
-impl group::GroupRequest for Command {
-    fn request_group(&mut self, pgid: i32) {
-        self.process_group(pgid);
-    }
-}
-
-struct LinuxChild {
-    handle: std::process::Child,
-    watched: libc::sigset_t,
-    unrestored_stop: Option<UnrestoredStop<io::Error>>,
-}
+type LinuxChild = stdio::Supervised<libc::sigset_t, io::Error>;
 
 impl child::WaitError for io::Error {
     fn invalid(reason: child::InvalidWait) -> Self {
@@ -297,14 +284,17 @@ impl child::WaitError for io::Error {
     }
 }
 
-fn owned_wait(pid: Pid, flags: WaitOptions) -> rustix::io::Result<Option<(i32, i32)>> {
-    waitpid(Some(pid), flags)
-        .map(|pair| pair.map(|(actual, status)| (actual.as_raw_pid(), status.as_raw())))
-}
+const _: () = {
+    assert!(WaitOptions::NOHANG.bits() == 1);
+    assert!(
+        WaitOptions::UNTRACED.bits() | WaitOptions::CONTINUED.bits() | WaitOptions::NOHANG.bits()
+            == waiting::SUPERVISE_FLAGS
+    );
+};
 
 struct LinuxWait;
 
-impl waiting::BlockingWait for LinuxWait {
+impl waiting::WaitIo for LinuxWait {
     type Error = io::Error;
     type Pid = Pid;
 
@@ -312,8 +302,8 @@ impl waiting::BlockingWait for LinuxWait {
         child.as_raw_pid()
     }
 
-    fn blocking(&mut self, child: Pid) -> io::Result<Option<(i32, i32)>> {
-        retry_on_intr(|| owned_wait(child, WaitOptions::empty())).map_err(io::Error::from)
+    fn wait(&mut self, child: Pid, request: waiting::Request) -> io::Result<Option<(i32, i32)>> {
+        waiting::wait_native(child, request)
     }
 }
 
@@ -340,19 +330,12 @@ impl supervision::DirectChild for LinuxChild {
     type Signal = Signal;
     type Error = io::Error;
 
-    fn pid(&self) -> i32 {
-        Pid::from_child(&self.handle).as_raw_pid()
-    }
-
     fn has_output_pipes(&self) -> bool {
-        self.handle.stdout.is_some() || self.handle.stderr.is_some()
+        stdio::has_output(&self.handle)
     }
 
-    fn wait_raw(&mut self) -> io::Result<Option<(i32, i32)>> {
-        let pid = Pid::from_child(&self.handle);
-        let flags = WaitOptions::NOHANG | WaitOptions::UNTRACED | WaitOptions::CONTINUED;
-        let observed = retry_on_intr(|| owned_wait(pid, flags));
-        observed.map_err(io::Error::from)
+    fn wait(&mut self) -> io::Result<child::Child> {
+        waiting::poll(&mut LinuxWait, stdio::child_pid(&self.handle))
     }
 
     fn receive(&mut self) -> io::Result<wake::Notice<Delivery<Signal>>> {
@@ -366,7 +349,7 @@ impl supervision::DirectChild for LinuxChild {
     fn forward(&mut self, target: supervision::Target, delivery: Delivery<Signal>) {
         forwarding::send(
             &mut LinuxKill,
-            Pid::from_child(&self.handle),
+            stdio::child_pid(&self.handle),
             target,
             delivery.signal,
         );
@@ -380,18 +363,16 @@ impl supervision::DirectChild for LinuxChild {
         error.raw_os_error() == Some(libc::ESRCH)
     }
 
-    fn poll(&mut self, _: &io::Error) -> io::Result<Option<child::WaitStatus>> {
-        let pid = Pid::from_child(&self.handle);
-        let observed = owned_wait(pid, WaitOptions::NOHANG).map_err(io::Error::from);
-        reap::terminal(pid.as_raw_pid(), observed)
+    fn poll(&mut self) -> io::Result<Option<child::WaitStatus>> {
+        waiting::probe(&mut LinuxWait, stdio::child_pid(&self.handle))
     }
 
     fn terminate(&mut self) -> io::Result<()> {
-        kill_process(Pid::from_child(&self.handle), Signal::KILL).map_err(io::Error::from)
+        kill_process(stdio::child_pid(&self.handle), Signal::KILL).map_err(io::Error::from)
     }
 
     fn reap(&mut self) -> io::Result<child::WaitStatus> {
-        waiting::reap(&mut LinuxWait, Pid::from_child(&self.handle))
+        waiting::reap(&mut LinuxWait, stdio::child_pid(&self.handle))
     }
 }
 
@@ -415,8 +396,8 @@ pub(super) fn suspend_linux(
     signal: i32,
     unrestored_stop: &mut Option<UnrestoredStop<io::Error>>,
 ) -> io::Result<()> {
-    let (result, failed) =
-        signals::report_stop(signals::suspend(&mut LinuxStop::new(signal)), signal);
+    let mut failed = None;
+    let result = signals::suspend(&mut LinuxStop::new(signal), signal, &mut failed);
     if let Some(UnrestoredStop { signal, error }) = failed {
         *unrestored_stop = Some(UnrestoredStop {
             signal,
@@ -458,13 +439,8 @@ struct LinuxStop {
 
 impl LinuxStop {
     fn new(signal: i32) -> Self {
-        // SAFETY: The supervisor supplies a catchable job-control signal.
-        let only = unsafe {
-            let mut set = std::mem::zeroed();
-            libc::sigemptyset(&raw mut set);
-            libc::sigaddset(&raw mut set, signal);
-            set
-        };
+        let mut only = zeroed_mask();
+        fill_singleton(&mut only, signal);
         Self { signal, only }
     }
 }
@@ -473,19 +449,7 @@ impl signals::StopIo for LinuxStop {
     type Action = libc::sigaction;
 
     fn install_default(&mut self) -> Result<Self::Action, i32> {
-        // SAFETY: The initialized buffers are disjoint and the signal is catchable.
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&raw mut action.sa_mask);
-            let mut saved = std::mem::zeroed();
-            check_errno(libc::sigaction(
-                self.signal,
-                &raw const action,
-                &raw mut saved,
-            ))?;
-            Ok(saved)
-        }
+        save_and_default(self.signal)
     }
 
     fn raise(&mut self) -> Result<(), i32> {
@@ -496,26 +460,15 @@ impl signals::StopIo for LinuxStop {
     }
 
     fn unblock(&mut self) -> Result<(), i32> {
-        // SAFETY: The initialized mask contains only the selected signal.
-        check_errno(unsafe {
-            libc::sigprocmask(
-                libc::SIG_UNBLOCK,
-                &raw const self.only,
-                std::ptr::null_mut(),
-            )
-        })
+        check_errno(change_mask(libc::SIG_UNBLOCK, &self.only))
     }
 
     fn reblock(&mut self) -> Result<(), i32> {
-        // SAFETY: The initialized mask contains only the selected signal.
-        check_errno(unsafe {
-            libc::sigprocmask(libc::SIG_BLOCK, &raw const self.only, std::ptr::null_mut())
-        })
+        check_errno(change_mask(libc::SIG_BLOCK, &self.only))
     }
 
     fn restore(&mut self, action: &Self::Action) -> Result<(), i32> {
-        // SAFETY: install_default saved this disposition for the same signal.
-        check_errno(unsafe { libc::sigaction(self.signal, action, std::ptr::null_mut()) })
+        check_errno(install_action(self.signal, action))
     }
 }
 
@@ -531,16 +484,12 @@ impl completion::ExitIo for LinuxExit {
     }
 
     fn unblock(&mut self, signal: i32) -> Result<bool, Self::Terminated> {
-        // SAFETY: The singleton mask is initialized before it is used.
-        unsafe {
-            let mut only = std::mem::zeroed();
-            libc::sigemptyset(&raw mut only);
-            if libc::sigaddset(&raw mut only, signal) != 0 {
-                return Ok(false);
-            }
-            libc::sigprocmask(libc::SIG_UNBLOCK, &raw const only, std::ptr::null_mut());
+        let mut only = zeroed_mask();
+        let included = fill_singleton(&mut only, signal);
+        if included {
+            change_mask(libc::SIG_UNBLOCK, &only);
         }
-        Ok(true)
+        Ok(included)
     }
 
     fn raise(&mut self, signal: i32) -> Result<(), Self::Terminated> {

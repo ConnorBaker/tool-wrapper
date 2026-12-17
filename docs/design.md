@@ -68,11 +68,13 @@ side of a slash. An empty source matches every path. Replace just the
 matched bytes. No match gives `None`.
 
 **Store references.** A [candidate](../src/nix_store.rs) is any 32-byte Nix
-base32 window. A file shorter than this needs no read. Otherwise, scan
-complete blocks until the first match or read error, counting matches across
-blocks. A store path must begin with the supplied Unix components, followed
-by a candidate, hyphen and nonempty name in one component. No later `..` is
-allowed. The caller decides which references are incidental.
+base32 window. Scan the sampled length of the selected file description from
+offset zero. A length shorter than 32 needs no read. Otherwise, scan complete
+blocks until the first match or read error, counting matches across blocks.
+Strip the supplied store directory as a Unix component prefix. The first
+remaining component must contain a candidate, hyphen and nonempty name. No
+later `..` is allowed.
+The caller decides which references are incidental.
 [Blanking](../src/nix_store/blank.rs) replaces leftmost nonoverlapping
 matches in the original bytes with 32 copies of `e`. Match either a
 particular hash or any candidate. Length is unchanged and the result reports
@@ -121,7 +123,9 @@ rows starting with a null row. The name table must be a distinct string
 table. Reject compression before checking its bounds or later tables.
 Its bytes must fit and be empty or begin and end in NUL.
 A nonzero program count requires a nonzero offset and a complete table of
-56-byte rows. A zero count requires offset zero.
+56-byte rows. A zero count requires offset zero. The ELF header and both table spans
+must fit the sampled image. Planning uses those endpoints and the same
+sampled length.
 
 Each nonempty metadata borrow starts at its declared offset. Names run from
 the row's index to the first NUL. An empty table permits only index zero
@@ -140,17 +144,25 @@ approvals survive and bytes outside approved ranges stay unchanged.
 
 ### Archives
 
-[Archive](../src/archive.rs) recognizes regular and thin archive magic. A
-short or unrecognized input gives `Ok(None)`. A header visit follows
+[Archive](../src/archive.rs) and metadata normalization share one archive
+format decision. A short or unrecognized input gives `Ok(None)` when
+opening and leaves metadata untouched. A header visit follows
 physical member extents, including special members. A break or error leaves
 later headers unread. `date` trims ASCII padding.
 
+For a stable image, thin selection and normalization use the same admitted
+physical prefix. EOF and a short trailing header issue no further read.
+A rejected full header consumes the positioned read that exposed it.
+
 For stable GNU thin archives, validate layout before delivering paths. Visit
 the first occurrence of each distinct external name field in order.
-Borrow each name from its retained header or the exact offset in the table
-filled by the reader. An equal spelling at another offset is a different
-borrow. A nested reference names the containing archive. A bad name can
-end delivery after earlier visits.
+Admission keeps the name form and the extent of any table index. Delivery
+projects the offset from that extent. The table read uses the file range
+already admitted by physical layout and checks that its length fits the
+buffer size type. Borrow each name from its retained header or the exact
+offset in the table filled by the reader. An equal spelling at another
+offset is a different borrow. A nested reference names
+the containing archive. A bad name can end delivery after earlier visits.
 
 [Normalization](../src/artifact/metadata.rs) plans all changes before
 writing. Set date, UID and GID to padded zero in physical order. Preserve
@@ -195,12 +207,18 @@ Use the descriptor table as the editor left it, including on failure.
 
 [ScratchDirectory](../src/scratch.rs) anchors a relative path at
 acquisition. Require an ordinary final directory name and a single ordinary
-marker component. The locked directory must match the anchored entry, belong
-to the effective user and have permission bits `0700`. Accept an unmarked
-directory only if empty. An existing marker must be a regular empty file
-with the same owner and one link. A valid marker allows clearing old
-entries. Progress requires eventual lock acquisition and a stable binding.
-Failure may leave partial cleanup or a new marker.
+marker component. Open the anchored entry after creation succeeds or reports
+`EEXIST`. A subsequent open returning `ENOENT` retries without a lease.
+Other terminal errors preserve the original cause. Check for the effective
+user and permission bits `0700` on the same open directory before and after
+the blocking lock. The next lookup of the anchored entry must match the
+post-lock identity. Each candidate records the checks reached on its open
+description, any preparation through that descriptor, and its retirement
+if acquisition continues or fails. A refused mode or owner ends the checks
+at that observation. Accept an unmarked directory only if empty. An existing
+marker must be a regular empty file with the same owner and one link. A valid
+marker allows clearing old entries. Progress requires eventual lock acquisition
+and a stable binding. Failure may leave partial cleanup or a new marker.
 
 Release may remove the tree only after acquiring an independent lock and
 matching the reopened directory to the anchored entry. A descendant can keep
@@ -235,28 +253,32 @@ flowchart TD
   from that group to the callback. Inline equals suppresses lookahead even
   for empty operands. Plain include fields take consecutive nonempty runs
   between separators.
-- **Replacement.** Each editor gets an empty staging collection. A selected
-  replacement counts even with identical bytes. Reject NUL before validating
-  the prefixed word. Transfer selected owners with the arguments.
+- **Replacement.** Each editor gets an empty staging collection and may move
+  in owners it already holds. Earlier accepted and internal stage owners stay
+  private to the walker. A selected replacement counts even with identical
+  bytes. Transfer every offered owner in order before checking the prefixed
+  word. Retire declined owners before resuming traversal. Reject NUL before
+  calling the validator. Keep selected owners live through the editor's
+  destructor on a returning error.
 - **Replay.** Preserve group positions and file boundaries. Stage a file
   only from the completed, changed replay of that occurrence. Rebase
   unchanged relative references on relocation.
   Validate final words in order to the first refusal. Encode a fully accepted
   list once, even if empty. The supported [GNU decoder](../src/response/gnu.rs)
   recovers those words. Child replay needs compatible syntax and stable files.
-- **Stop or error.** Only `until` permits a successful break. Visits report
-  it. Stopped or unchanged rewrites return `Ok(None)`. Break or error
+- **Stop or error.** A visit reports a callback break. An editor chooses
+  `Keep`, `Replace` or `Stop`. Stopped or unchanged rewrites return
+  `Ok(None)`. Break or error
   discards pending edits and releases their owners. Earlier callback effects
   survive. A failed write can leave a prefix. The first failure keeps its
   phase, available path and cause or refusal position. Format the cause
   only after writing the quoted path, when present.
 
-An occurrence contains the groups it reached in order. Each include field
-owns the child it actually entered, including a child that stopped partway.
-A stopped frame keeps its completed siblings and its reached frontier.
-Project the chronological observations in depth-first order. Render arguments
-from the same groups and fields, using offsets into the original operands.
-The occurrence tree lives in Verus ghost code and is erased at runtime.
+The reply ledger records the depth-first prefix, including completed siblings
+and the group or field where traversal stopped. A field's raw scan cursor
+identifies its encode reply. Its span start identifies the child it actually
+entered. Verus checks those intervals and renders arguments directly from
+the ledger and original operands.
 
 ## Commands
 
@@ -267,16 +289,21 @@ executable and an explicit name or its basename. Launcher mode consumes
 leading `--` options and requires an absolute launcher path with a file
 name. Private options stay out of vendor arguments. Preserve the captured
 `argv[0]`, even if empty. Only a missing word defaults to the selected name.
-The normal vendor path is `.<name>-wrapped` beside the shim.
+The [argument cursor](../src/process/arguments.rs) supplies these words once.
+The [launcher partition](../src/process/command_words.rs) supplies the
+admitted path and both command word lists. Both modes construct a
+[Tool](../src/process/tool.rs) directly from that path. The normal vendor
+path is `.<name>-wrapped` beside the shim.
 
 Startup failure skips the adapter. Otherwise call it once. A returning
 success supplies the low eight bits of its integer. A startup or adapter
 error gets a diagnostic attempt and byte 1.
 
-[Tool](../src/process.rs) keeps vendor, installed path and argument zero
-distinct. Prepared arguments replace the words and add their owners. A
+Tool keeps the vendor path, installed path and argument zero distinct.
+Prepared arguments replace the words and add their owners. A
 command uses the selected program, argument zero and supplied words in
-order. `forward` uses the stored words. Successful exec replaces the image
+order. `forward` calls the same command builder with the stored words.
+Successful exec replaces the image
 at the same PID. A returning exec failure retains completed hook effects,
 guards the diagnostic by ignoring `SIGPIPE` and returns 127. A failed guard
 suppresses that diagnostic.
@@ -336,6 +363,10 @@ channel alone cannot establish that the vendor ran.
 
 - A terminal wait consumes that child once. Preserve the full wait word,
   including signal and core-dump bits, through Unix status conversion.
+  Request job events with `WNOHANG | WUNTRACED | WCONTINUED`, probe
+  cleanup ownership once with `WNOHANG`, or block after the termination
+  request with no flags. Retry `EINTR` when monitoring or reaping.
+  An interrupted ownership probe ends cleanup with its error.
 - Forward to the private group or, in a shared job, the child. In a
   shared job, skip kernel interrupts, quit and stop broadcasts and poll
   again before forwarding continue. A user-sent continue in that job needs
@@ -352,12 +383,17 @@ channel alone cannot establish that the vendor ran.
   after stops. Once a wait samples a waitable child, finishing requires no
   further signal receipt.
 
-[Completion callbacks](../src/process/completion.rs) require the exact wait
-word zero and successful restoration. `run_then` releases scratch before
-calling the completion once or propagating status. It preserves the
-callback's error. Drop an unused callback before signal propagation.
-When the report rules out editing, the output helpers preserve it in
-`ProducerReturned`.
+[Completion](../src/process/producer.rs) starts after command retirement.
+The report selects the remaining effects in this order.
+
+| Report | Effects |
+| --- | --- |
+| Setup failure, supervision failure, or zero wait word with failed restoration | Retire the callback, release scratch, then return the primary error. |
+| Launch failure or nonzero wait word | Release scratch, retire the callback, then return 127 or propagate the wait word. |
+| Zero wait word with successful restoration | Release scratch, invoke the callback once, then return 0 or the callback error. |
+
+The output helpers use the same admission and retirement order, and retain the
+complete report in `ProducerReturned` when it rules out editing.
 
 `into_cli_status` maps setup and supervision failures to their primary
 errors, launch failure to a diagnostic and 127, and a zero word with failed
@@ -372,9 +408,12 @@ exit nor signal status yields 1.
 
 Both routes require finished writes and exclusive access. Admit a regular file
 of the expected length with append clear, then call the editor once. Preserve
-its reply through artifact replacement or cleanup failure. An editor panic
-can leave writes. Unwind drops the descriptor and attempts staged cleanup.
-Direct unlink and staged rename require a returning editor.
+its reply through artifact replacement or cleanup failure. Rejection by the
+artifact admission step destroys the unused editor while the wrapper's file is
+live. The staged route can reject an inspection earlier and close the file
+before dropping the unused editor. An editor panic can leave writes. Unwind
+drops the descriptor and attempts staged cleanup. Direct unlink and staged
+rename require a returning editor.
 
 ### Direct editing
 
@@ -382,9 +421,10 @@ Direct unlink and staged rename require a returning editor.
 regular file before production. `edit_output` resolves relative names in the
 command's cwd. Require a new or changed version and a matching opened file.
 After successful editing, an interrupted close counts as release. Other
-close errors return `CloseFailed` and keep the path.
+close errors return `CloseFailed` and keep the path. A rejected open or editor
+admission releases any acquired owner without replacing the primary error.
 
-After editor error, keep the descriptor open. Unlink only if a fresh lookup
+After editor error, keep the descriptor open through cleanup and then release it. Unlink only if a fresh lookup
 finds the same singly linked regular file. Assume a stable binding from
 lookup to unlink. Report the primary error and cleanup separately. Existing
 handles may still see earlier writes after unlink.

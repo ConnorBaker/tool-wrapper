@@ -158,7 +158,7 @@ fn publication_editor_unwind_releases_stage_and_does_not_install() -> TestResult
                 let Artifact::File(file) = artifact else {
                     unreachable!();
                 };
-                descriptor = Some(file.handle().as_raw_fd());
+                descriptor = Some(file.file.as_raw_fd());
                 artifact.write(0, b"bad")?;
                 std::panic::panic_any("staged editor")
             })

@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import select
 import signal
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -163,17 +164,36 @@ def interrupted_receive(probe, *, musl):
 
 
 def interrupted_wait(probe):
-    # Trace the supervisor only. The executed vendor reports its own PID.
+    # Follow the returned stdin writer and the same child into the first wait.
+    vendor = """
+import os, select
+assert select.select([0], [], [], 2)[0] and os.read(0, 1) == b""
+print(os.getpid(), flush=True)
+os._exit(43)
+"""
     run = subprocess.run(
-        ["strace", "-qq", "-X", "raw", "-e", "trace=wait4", "-e", "inject=wait4:error=EINTR:when=1",
-         probe, "supervise-child", sys.executable, "-IS", "-c",
-         "import os; print(os.getpid(), flush=True); os._exit(43)"],
+        ["strace", "--kill-on-exit", "-qq", "-X", "raw",
+         "-e", "trace=pipe2,socketpair,clone,clone3,fork,vfork,recvfrom,close,wait4",
+         "-e", "inject=wait4:error=EINTR:when=1", probe, "stdin", sys.executable, "-IS", "-c", vendor],
         capture_output=True, text=True, timeout=TIMEOUT,
     )
-    assert run.returncode == 43, (run.returncode, run.stderr)
-    pid = int(run.stdout)
+    trace = run.stderr.splitlines()
+    pipe, writer = next((i, m[1]) for i, line in enumerate(trace) if (m := re.fullmatch(
+        rf"pipe2\(\[\d+, (\d+)\], {os.O_CLOEXEC:#x}\)\s+= 0", line)))
+    channel, reader = next((i, m[1]) for i, line in enumerate(trace) if (m := re.fullmatch(
+        rf"socketpair\({socket.AF_UNIX:#x}, {socket.SOCK_SEQPACKET:#x}\|{socket.SOCK_CLOEXEC:#x}, "
+        r"0, \[(\d+), \d+\]\)\s+= 0", line)))
+    fork, pid = next((i, m[1]) for i, line in enumerate(trace) if (m := re.fullmatch(
+        r"(?:clone3?|fork|vfork)\(.*\)\s+= ([1-9]\d*)", line)))
+    eof = next(i for i, line in enumerate(trace) if re.fullmatch(
+        rf'recvfrom\({reader}, "", 8, 0, NULL, NULL\)\s+= 0', line))
+    retire = next(i for i, line in enumerate(trace) if i > eof and re.fullmatch(
+        rf"close\({writer}\)\s+= 0", line))
+    first = next(i for i, line in enumerate(trace) if line.startswith("wait4("))
+    assert pipe < channel < fork < eof < retire < first, trace
+    assert run.returncode == 43 and run.stdout.strip() == pid, run
     flags = os.WNOHANG | os.WUNTRACED | os.WCONTINUED
-    waits = [line for line in run.stderr.splitlines() if line.startswith("wait4(")]
+    waits = [line for line in trace[first:] if line.startswith("wait4(")]
     assert len(waits) >= 2, waits
     for line in waits:
         assert line.startswith(f"wait4({pid}, ") and f", {flags:#x}, NULL)" in line, line

@@ -46,7 +46,7 @@ directory = "$vendor"
 TOML
 # ABI executables need separate links because their C models replace some of
 # the same symbols. This temporary manifest only adds binary target metadata.
-binaries=(exit_status check_sigwaitinfo signal_restore caller_state positioned_io check_direct_close check_elf_allocation)
+binaries=(exit_status check_sigwaitinfo signal_restore caller_state positioned_io check_direct_close check_elf_allocation check_publication_sync)
 mkdir abi
 cd abi
 cat "$source/Cargo.toml" > Cargo.toml
@@ -58,7 +58,9 @@ for file in "${binaries[@]}"; do
 done
 for file in "${binaries[@]}"; do
     boundary=${file#check_}
-    cargo kani --bin "verify-${boundary//_/-}" --features wrapper -Z stubbing -Z c-ffi \
+    features=wrapper
+    if [[ $boundary == publication_sync ]]; then features=publish; fi
+    cargo kani --bin "verify-${boundary//_/-}" --features "$features" -Z stubbing -Z c-ffi \
         -Z unstable-options --c-lib "proof/$boundary.c" --export-json "$reports/$boundary.json" \
         --solver kissat --output-format terse
     check_report "$boundary"

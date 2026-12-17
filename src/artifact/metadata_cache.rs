@@ -235,23 +235,40 @@ verus! {
     }
 }
 
+/// Check the recorded size before returning or loading file bytes.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires (*old(pending)) is None ==> owns(slots@,old(state)@@),
-        (*old(pending)) is None && needs_load(old(state)@@,slots.len() as nat,at,len) ==>
-            positioned(load,*old(io),old(state)@@.image,at,len),
-    ensures file_reply::<C,S,E,F>(at,len,*old(io),*final(io),slots.len() as nat,old(state)@@,final(state)@@,
-        *old(pending),*final(pending),load,r),
+    requires
+        old(state)@@.image.len() == size,
+        len > 0 && at as int+len <= size && (*old(pending)) is None ==> owns(slots@,old(state)@@),
+        len > 0 && at as int+len <= size && (*old(pending)) is None &&
+            needs_load(old(state)@@,slots.len() as nat,at,len) ==> positioned(load,*old(io),old(state)@@.image,at,len),
+    ensures
+        r matches Ok(part) ==> part@.len() == len && located(old(state)@@.image,at as int,part@),
+        if at as int+len <= size && len > 0 {
+            file_reply::<C,S,E,F>(at,len,*old(io),*final(io),slots.len() as nat,old(state)@@,final(state)@@,
+                *old(pending),*final(pending),load,r)
+        } else {
+            *final(io) == *old(io) && *final(pending) == *old(pending) && final(state)@@ == old(state)@@ &&
+                r.is_ok() == (at as int+len <= size)
+        },
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
-pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<Vec<u8>, E>>(
-    slots: &'a [C],
+pub(super) fn bytes_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<Vec<u8>, E>>(
+    size: u64,
     at: u64,
     len: u64,
+    slots: &'a [C],
     pending: &mut Option<E>,
     io: &mut S,
     load: F,
     #[cfg(verus_keep_ghost)] state: &mut Tracked<CacheState>,
 ) -> Result<Slice<'a>, ()> {
+    range_end(at, len, size).ok_or(())?;
+    if len == 0 {
+        let empty = C::empty();
+        proof! { assert(empty@ =~= state@@.image.subrange(at as int,at as int)); }
+        return Ok(empty);
+    }
     if pending.is_some() {
         return Err(());
     }
@@ -318,51 +335,6 @@ pub(super) fn file_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<V
         }
     }
     Err(())
-}
-
-/// Check the recorded size before returning or loading file bytes.
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires
-        old(state)@@.image.len() == size,
-        len > 0 && at as int+len <= size && (*old(pending)) is None ==> owns(slots@,old(state)@@),
-        len > 0 && at as int+len <= size && (*old(pending)) is None &&
-            needs_load(old(state)@@,slots.len() as nat,at,len) ==> positioned(load,*old(io),old(state)@@.image,at,len),
-    ensures
-        r matches Ok(part) ==> part@.len() == len && located(old(state)@@.image,at as int,part@),
-        if at as int+len <= size && len > 0 {
-            file_reply::<C,S,E,F>(at,len,*old(io),*final(io),slots.len() as nat,old(state)@@,final(state)@@,
-                *old(pending),*final(pending),load,r)
-        } else {
-            *final(io) == *old(io) && *final(pending) == *old(pending) && final(state)@@ == old(state)@@ &&
-                r.is_ok() == (at as int+len <= size)
-        },
-))]
-pub(super) fn bytes_at<'a, C: Slot, S, E, F: FnOnce(&mut S, u64, u64) -> Result<Vec<u8>, E>>(
-    size: u64,
-    at: u64,
-    len: u64,
-    slots: &'a [C],
-    pending: &mut Option<E>,
-    io: &mut S,
-    load: F,
-    #[cfg(verus_keep_ghost)] state: &mut Tracked<CacheState>,
-) -> Result<Slice<'a>, ()> {
-    range_end(at, len, size).ok_or(())?;
-    if len == 0 {
-        let empty = C::empty();
-        proof! { assert(empty@ =~= state@@.image.subrange(at as int,at as int)); }
-        return Ok(empty);
-    }
-    file_at(
-        slots,
-        at,
-        len,
-        pending,
-        io,
-        load,
-        #[cfg(verus_keep_ghost)]
-        state,
-    )
 }
 
 /// Surface a positioned error even if the object reader recovered from it.

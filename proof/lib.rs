@@ -1,4 +1,4 @@
-#![feature(proc_macro_hygiene)]
+#![feature(proc_macro_hygiene, sized_hierarchy)]
 
 //! Verify the Rust modules shared with the production crate.
 
@@ -104,6 +104,10 @@ mod raw_sigaction;
 mod raw_signals;
 
 #[verus_verify]
+#[path = "../src/diagnostic.rs"]
+mod diagnostic;
+
+#[verus_verify]
 mod native_diagnostic;
 
 #[verus_verify]
@@ -125,8 +129,6 @@ mod static_exit;
 mod native_child;
 #[verus_verify]
 mod native_wait;
-#[path = "../src/process/waiting.rs"]
-mod waiting;
 
 #[verus_verify]
 mod native_delivery;
@@ -169,6 +171,16 @@ mod elf_wire_admission;
 mod elf_wire_rows;
 #[verus_verify]
 mod elf_wire_tables;
+#[verus::trusted]
+mod object_contracts;
+#[verus::trusted]
+mod object_header_contract;
+#[verus_verify]
+#[path = "../src/artifact/object_header.rs"]
+mod object_header;
+#[verus_verify]
+#[path = "../src/artifact/object_row.rs"]
+mod object_row;
 #[verus_verify]
 mod exec_runtime;
 mod execvp;
@@ -192,6 +204,14 @@ mod response_walker;
 mod scratch_lease;
 #[verus_verify]
 mod slice;
+mod std_child;
+mod linux_hook_abi;
+#[path = "../src/process/linux/child_hook.rs"]
+mod child_hook;
+mod std_command;
+mod std_os_str;
+mod std_path;
+mod std_wait;
 #[verus_verify]
 mod store_scan;
 #[verus_verify]
@@ -211,6 +231,7 @@ verified_modules! {
     artifact_admission => "../src/artifact/admission.rs",
     artifact_storage => "../src/artifact/storage.rs",
     blank => "../src/nix_store/blank.rs",
+    arguments => "../src/process/arguments.rs",
     bounds => "../src/response/bounds.rs",
     byte_edits => "../src/byte_edits.rs",
     bytes => "../src/bytes.rs",
@@ -261,6 +282,7 @@ verified_modules! {
     reservation => "../src/output/reservation.rs",
     rewrite => "../src/artifact/rewrite.rs",
     scan => "../src/nix_store/scan.rs",
+    scratch_cursor => "../src/scratch/cursor.rs",
     sections => "../src/artifact/sections.rs",
     signals => "../src/process/signals.rs",
     stable_id => "../src/scratch/stable_id.rs",
@@ -270,39 +292,42 @@ verified_modules! {
     tool => "../src/process/tool.rs",
     thin => "../src/archive/thin.rs",
     unix_path => "../src/unix_path.rs",
+    waiting => "../src/process/waiting.rs",
     wake => "../src/process/wake.rs",
 }
 
 use vstd::prelude::*;
 
 verus! {
-    spec fn owned_wait_status<M,E>(stage: launch::Stage<M,E>, status:child::WaitStatus) -> bool {
+    spec fn owned_wait_status<M,E:child::WaitError>(stage: launch::Stage<M,E>, status:child::WaitStatus) -> bool {
         &&& stage matches launch::Stage::Spawned(admitted, _, Some(launch::Finished {
             completed: Ok(reaped), stop: None, chronology, schedule, ..
         }))
             && reaped == status && admitted.pid > 0 && admitted.pipes() == (false,false)
-            && native_wait::reaped_at(chronology,schedule,status)
-            && (chronology.last() matches wake::Observation::Wait(attempt)
-                && native_wait::consumed(attempt,(admitted.handle,admitted.pid),native_wait::FLAGS,status))
-        &&& child::decoded(status.0) == Some(child::Child::Exited(status))
+            && supervision::returned_wait::<E>(admitted,chronology,schedule,native_wait::FLAGS,Ok(child::Child::Exited(status)))
     }
 
-    spec fn reaped_status<M,E>(stage: launch::Stage<M,E>, report: launch::Report<E>, status:child::WaitStatus) -> bool {
+    spec fn reaped_status<M,E:child::WaitError>(stage: launch::Stage<M,E>, report: launch::Report<E>, status:child::WaitStatus) -> bool {
         &&& owned_wait_status(stage,status)
         &&& status.0 == 0 ==> (report.restoration matches signals::SignalRestoration::Attempted { disposition, mask } && disposition is Ok && mask is Ok)
     }
 
     /// A returning application that passes through run_then's result. The inputs
     /// are the postconditions of the actual launch, completion and entry drivers.
-    proof fn supervised_process<P:launch::Parent<Error=E>,L,T,C,K,E: child::WaitError>(
+    proof fn supervised_process<P:launch::Parent<Error=E>,L,T,C,K,E:child::WaitError>(
         stage: launch::Stage<P::Mask,E>, watched: P::Mask,
         report: launch::Report<E>, outcome: Result<child::Outcome<E>,E>,
         entry: Seq<entry::Event<L,T,C,E>>, callback: C, byte: u8,
-        state: completion::CompletionState<K,E>, completed_callback: K, phase: completion::ExitPhase, forwarded: Result<i32,E>,
+        state: completion::CompletionState<K,E>, completed_callback: K, directive:Result<completion::ExitDirective,E>, forwarded: Result<i32,E>,
     )
         requires
             launch::reported(stage,watched,P::pipe_diagnostic(),report), outcome == report.result(),
-            completion::completed(outcome, state, completed_callback, phase, forwarded),
+            producer::finished(outcome,state,completed_callback,directive),
+            forwarded == match directive {
+                Err(error) => Err(error),
+                Ok(completion::ExitDirective::Code(code)) => Ok(code),
+                Ok(completion::ExitDirective::Wait(status)) => Ok(completion::returning_code(status)),
+            },
             entry::returned(entry, callback, byte), entry.len() >= 3,
             entry[2] matches entry::Event::Called(_, _, r) && r == forwarded,
         ensures
@@ -321,7 +346,9 @@ verus! {
                 _ => 1,
             },
             outcome matches Ok(child::Outcome::Exited(status)) ==> reaped_status(stage,report,status),
-    {}
+    {
+        assert(child::WaitStatus(0).cause() == child::Termination::Code(0)) by(compute_only);
+    }
 
     /// Even an output lookup after preflight requires the direct child's exact zero wait word.
     proof fn edited_producer<L:launch::Parent<Error=E>,P,H,C,E: child::WaitError,Cmd,S>(
@@ -347,13 +374,19 @@ verus! {
             &&& reaped_status(stage,report,child::WaitStatus(0))
             &&& log[1] matches direct::Event::Lookup(name,_) && name == path
             &&& (log.len() > 2) == (selected is Some)
-            &&& (log.len() > 3) == (log.len() > 2 && admitted is Some)
+            &&& (log.len() > 3 && log[3] is Edit) == (log.len() > 2 && admitted is Some)
+            &&& log.len() > 2 ==> (log[2] matches direct::Event::Open(_,Ok((owner,_))) ==>
+                match log.last() {
+                    direct::Event::Close(file,_) | direct::Event::Abandon(file,()) => file == owner,
+                    _ => false,
+                })
             &&& (forall|i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
                 direct::Event::Edit(..) => i == 3,
-                direct::Event::Unlink(..) => i + 1 == log.len(),
+                direct::Event::Unlink(..) => i + 2 == log.len(),
+                direct::Event::Abandon(..) => i + 1 == log.len(),
                 _ => true,
             })
-            &&& log.len() > 3 ==> (log[3] matches direct::Event::Edit(file,size,called,_) &&
+            &&& log.len() > 3 ==> (log[3] matches direct::Event::Edit(file,size,called,_) ==>
                 called == editor && admitted == Some((file,size)))
             &&& result == Ok(direct::DirectEditOutcome::Edited) ==> log.len() == 5 && (log[3] matches direct::Event::Edit(file,_,_,Ok(Ok(()))) &&
                 (log[4] matches direct::Event::Close(h, direct::Close::Released | direct::Close::Interrupted) && h == file))
@@ -362,11 +395,11 @@ verus! {
                 &&& log[3] matches direct::Event::Edit(h,_,_,Ok(Ok(()))) && file == h
             }
             &&& log.len() > 3 ==> (log[3] matches direct::Event::Edit(_,_,_,Ok(Err(error))) ==> {
-                &&& log.len() >= 5
+                &&& log.len() >= 6
                 &&& result matches Err(direct::DirectEditCause::EditFailed {error: e, ..}) && e == error
             })
-            &&& log.last() matches direct::Event::Unlink(p,file,reply) ==> {
-                &&& p == path && log.len() == 6
+            &&& log.len() == 7 ==> (log[5] matches direct::Event::Unlink(p,file,reply) ==> {
+                &&& p == path
                 &&& log[2] matches direct::Event::Open(_,Ok((opened_file,opened))) && file == opened_file &&
                     (log[4] matches direct::Event::Lookup(name,Ok(Some(current))) && name == path &&
                         current.regular && current.links == 1 && current.version.identity == opened.version.identity)
@@ -374,7 +407,7 @@ verus! {
                     result == Err(direct::DirectEditCause::EditFailed { error, cleanup: match reply {
                         Ok(()) => direct::DirectCleanup::Unlinked, Err(e) => direct::DirectCleanup::UnlinkFailed(e),
                     } })
-            }
+            })
         },
     {}
 
@@ -394,7 +427,7 @@ verus! {
             &&& log[0] matches publication::Event::Open(p,_) && p == *reserved.staged.path_value()
             &&& log.len() > 1 && (log[1] matches publication::Event::Stat(_,Ok(entry)) && entry.regular && entry.links == 1)
                 ==> log.len() > 2
-            &&& log.len() > 2 && (log[2] matches publication::Event::Edit(_,_,_,Ok(Ok(())))) ==> log.len() > 3
+            &&& log.len() > 2 ==> (log[2] matches publication::Event::Edit(_,_,_,Ok(Ok(())))) ==> log.len() > 3
             &&& log.len() > 6 && (log[6] matches publication::Event::Destination(_,_,seen) && publication::authorized(reserved.mode,seen) is Ok)
                 ==> log.len() > 7
             &&& (forall|i:int| 0 <= i < log.len() && (#[trigger] log[i]) is Rename ==> i == 7)

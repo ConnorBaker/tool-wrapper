@@ -1,16 +1,17 @@
 //! Public Tool overlay with arbitrary caller hooks and a whole Rust error.
 
+use std::os::unix::ffi::OsStrExt;
 use crate::caller;
 use crate::command_drop::{self, Receipt};
 use crate::command_runtime::{materialization, native_word};
-use crate::command_words;
+use crate::diagnostic::Line;
 use crate::diagnostic_exit::{self, WriteResult};
 use crate::entry::{self, ExecEvent, ExecFailure, Executable};
 use crate::exec_runtime::copy_word;
 use crate::execvp::Observed;
 use crate::inheritance::{self, DescriptorFlags, DescriptorTable, Hook, HookTarget, Table};
 use crate::native_commit;
-use crate::native_diagnostic::{self as diag, Linux};
+use crate::native_diagnostic::{self as diag, FormatError, Linux, WriteLine};
 use crate::native_directory::descriptors;
 use crate::native_invocation::Linux as Invocation;
 use crate::native_invocation::{self, Errno, Running, libc::SIG_ERR};
@@ -22,7 +23,7 @@ use crate::public_producer::tool_image;
 use crate::quoting::word_bytes;
 use crate::response_stage::SetFd;
 use crate::staged::{OpenFile, Owners};
-use crate::supervised_command::{self as native, ChildState, End, Failure, InPlace, Ordered};
+use crate::supervised_command::{self as native, ChildState, End, Failure, InPlace};
 use std::sync::Arc;
 use vstd::{
     atomic::{PAtomicU8, PermissionU8},
@@ -39,8 +40,7 @@ pub(super) open spec fn usable<K: Linux>(io: &K) -> bool {
     !(io.errno_state() is Pending) && io.installed() is None && io.image().1 != SIG_ERR
 }
 
-pub(super) trait Kernel: Linux + InPlace + FormatError<<Self as InPlace>::Error> {
-    type Map: Ordered;
+pub(super) trait Kernel: InPlace + WriteLine<<Self as InPlace>::Error> {
     type Destruction: command_drop::Runtime + Bounds;
     spec fn destruction(&self) -> Self::Destruction;
 
@@ -74,16 +74,6 @@ pub(super) trait Kernel: Linux + InPlace + FormatError<<Self as InPlace>::Error>
             final(self).tail().table() == scope.table(),
             retained_attempt(old(self),final(self));
 
-}
-
-pub(super) trait FormatError<E> {
-    spec fn lossy(bytes: Seq<u8>) -> Seq<u8>;
-    spec fn display(error: E) -> Seq<u8>;
-
-    fn fragments(&self, name: &[u8], program: &[u8], error: &E,
-        after_name: &[u8], after_program: &[u8]) -> (r: Vec<Vec<u8>>)
-        ensures diag::joined(r@) == Self::lossy(name@) + after_name@ + Self::lossy(program@)
-            + after_program@ + Self::display(*error) + (b"\n")@;
 }
 
 pub(super) open spec fn project<E>(failure: Failure<E>, invalid:E) -> E {
@@ -129,7 +119,7 @@ fn command_exec<K: Kernel>(kernel: &mut K, command: NativeCommand) -> (r: Result
 {
     let ghost before = *kernel;
     proof { kernel.observe_process(); }
-    let (end,updated) = native::in_place_exec::<K,K::Map>(command,kernel);
+    let (end,updated) = native::in_place_exec(command,kernel);
     match end {
         End::Failure(failure) => {
             proof {
@@ -188,8 +178,7 @@ fn drop_command<K:Kernel>(kernel:&mut K, command:NativeCommand)
 }
 
 pub(super) open spec fn text<K: FormatError<E>,E>(name: Seq<u8>, program: Seq<u8>, error: E) -> Seq<u8> {
-    K::lossy(name) + (b" wrapper: error: exec ")@ + K::lossy(program) + (b": ")@
-        + K::display(error) + (b"\n")@
+    diag::line_text::<K,E>(Line::Exec(name,program,error))
 }
 
 pub(super) struct Overlay<'a, K: Kernel> {
@@ -306,7 +295,7 @@ impl<K: Kernel> ExecFailure for Overlay<'_, K> {
 
     fn report(&mut self, program: Vec<u8>, error: Self::Error) -> (r: ()) {
         let ghost guarded = self.kernel;
-        let receipt = launch_failed(&mut self.kernel,self.name,program.as_slice(),&error);
+        let receipt = self.kernel.write_line(Line::Exec(self.name,program.as_slice(),&error));
         proof {
             diag::through_guard(&self.dropped@,&guarded,&self.kernel,text::<K,_>(self.name@,program@,error),receipt);
             self.receipt = Ghost(Some(receipt));
@@ -315,26 +304,17 @@ impl<K: Kernel> ExecFailure for Overlay<'_, K> {
     }
 }
 
-pub(super) fn launch_failed<K: Linux + FormatError<E>,E>(io: &mut K, name: &[u8], program: &[u8], error: &E)
-    -> (r: WriteResult)
-    requires diag::returning_ready(old(io)),
-    ensures diag::stderr_returned(old(io),final(io)), diag::printed(old(io),final(io),text::<K,_>(name@,program@,*error),r),
-{
-    let parts = io.fragments(name,program,error,b" wrapper: error: exec ",b": ");
-    diag::write_fragments(io,parts.as_slice())
-}
-
 pub(super) use crate::tool::Tool;
 
 impl<F> Tool<F> {
     pub(super) fn exec<K: Kernel>(&self, kernel: K, command: NativeCommand)
         -> (r: (Overlay<'_, K>, Result<i32,End<K::Error>>, Ghost<NativeCommand>))
         requires usable(&kernel), native::admissible_native(&command),
-        ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name@, r.2@ == command,
+        ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name_bytes(), r.2@ == command,
             outcome(&r.0,command,r.1),
     {
         let ghost supplied = command;
-        let mut io = Overlay::new(self.name.as_slice(),kernel);
+        let mut io = Overlay::new(self.name().as_bytes(),kernel);
         let result = attempt(&mut io,command);
         (io,result,Ghost(supplied))
     }
@@ -347,17 +327,16 @@ impl CommandTool {
         permission: Tracked<&PermissionU8>, identity:Ghost<int>)
         -> (r: (Overlay<'a, K>, Result<i32,End<K::Error>>, Ghost<NativeCommand>))
         requires usable(&kernel), word.id() == permission@.id(),
-        ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name@,
+        ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name_bytes(),
             tool_image(self,word_bytes(self.args@),permission@.value(),identity@,&r.2@),
-            r.2@.program() == native_word(self.vendor@), outcome(&r.0,r.2@,r.1),
+            r.2@.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
     {
         let ghost capture = permission@.value();
-        let ghost words = word_bytes(self.args@);
-        let image = command_words::command_slice(
-            self.vendor.as_slice(),self.argv0.as_slice(),native_invocation::load(word,permission),
+        let image = materialization::assemble_slice(
+            self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),native_invocation::load(word,permission),
             &self.inputs,&self.args,
         );
-        self.exec(kernel,self.finish_command(identity,Ghost(capture),Ghost(words),image))
+        self.exec(kernel,self.finish_command(identity,Ghost(capture),&self.args,image))
     }
 }
 
@@ -383,14 +362,14 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
     capture:u8,identity:int,cmd:NativeCommand,io:&Overlay<K>,result:Result<i32,End<K::Error>>,
 )
     requires tool.prepared(prior,args,owners), tool_image(tool,word_bytes(tool.args@),capture,identity,&cmd),
-        io.diagnostic_name() == tool.name@, outcome(io,cmd,result),
+        io.diagnostic_name() == tool.name_bytes(), outcome(io,cmd,result),
     ensures ({
         let all = prior.inputs.0@ + owners.0@.map_values(|f:Arc<F>| Lease::view_of(f));
-        let invalid = materialization::rejected(prior.vendor@,prior.argv0@,word_bytes(args@));
+        let invalid = materialization::rejected(prior.vendor_bytes(),prior.argv0_bytes(),word_bytes(args@));
         &&& cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) }
         &&& match result {
             Ok(code) => {
-                &&& code == 127 && entry::overlay_failure(io.events(),cmd,prior.name@)
+                &&& code == 127 && entry::overlay_failure(io.events(),cmd,prior.name_bytes())
                 &&& invalid ==> io.attempt_steps().len() == 0
                     && (io.events()[0] matches ExecEvent::Failed(e,_,_)
                         && e == K::Error::embedded_nul() && e.os_errno() is None)
@@ -402,7 +381,7 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
                 &&& !invalid && end is Replaced && image.5.0 == io.initial().caller()
                 &&& steps.len() >= 3 && steps[2] is Run && effects.len() > 0
                 &&& effects.last() matches native::Effect::Exec(program,argv,lookup,Ok(installed))
-                    && installed == image && (program,argv) == (prior.vendor@,seq![prior.argv0@] + word_bytes(args@))
+                    && installed == image && (program,argv) == (prior.vendor_bytes(),seq![prior.argv0_bytes()] + word_bytes(args@))
                     && native::image_arguments::<K::Task>(program,argv,image,lookup)
                 &&& forall|i:int| 0 <= i < all.len() ==>
                     crate::exec_runtime::installed_fd(image.3,(#[trigger] all[i]).slot()) == Some(all[i].description())

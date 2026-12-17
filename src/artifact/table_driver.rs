@@ -1,6 +1,9 @@
 //! ELF admission from the header, version policy and positioned observations.
 
-use super::elf::{Headers, ObjectRow, Tables};
+use super::elf::{Headers, Tables};
+use super::object_row::{self, kind as read_kind};
+#[cfg(verus_keep_ghost)]
+use crate::{elf_wire_rows::row_kind, object_contracts::row_bytes};
 #[cfg(verus_keep_ghost)]
 use super::{
     elf::{TableValues, values},
@@ -61,7 +64,8 @@ proof_trait! {
                 final(state).calls() == seq![(0u64, 64u64)],
                 refines((self.identified(),seq![(0u64,64u64)]), r,
                     final(state).calls(), final(state).terminal(), |e| Self::Observed::read_failure(e)),
-                r matches Ok(h) ==> h.source.ready(final(state)),
+                r matches Ok(h) ==> h.source.ready(final(state)) && h.declared.file_size == self.size()
+                    && h.source.section_file() == (h.declared.section_offset,h.declared.file_size),
         }
         fn allows(self, fields: ElfHeaderVersion,
             #[cfg(verus_keep_ghost)] state: &<Self::Observed as Source<'a>>::State,
@@ -80,8 +84,6 @@ proof_trait! {
     }
 }
 
-type ObservedTables<'a, S> = Tables<'a, <<S as Start<'a>>::Observed as Source<'a>>::Raw>;
-
 verus! {
 
 pub(super) struct PolicyVisit {
@@ -96,7 +98,7 @@ pub(super) open spec fn policy_visit<'a,S:Start<'a>>(start:S, calls:Seq<Request>
 }
 
 pub(super) open spec fn admission<'a, S: Start<'a>>(start: S)
-    -> (Observation<TableValues<<<S as Start<'a>>::Observed as Source<'a>>::Raw>,S::Error>,Option<PolicyVisit>)
+    -> (Observation<TableValues,S::Error>,Option<PolicyVisit>)
 {
     let header = seq![(0u64,64u64)];
     let malformed = Err(S::diagnostic(Rejection::Malformed));
@@ -122,6 +124,7 @@ pub(super) open spec fn admission<'a, S: Start<'a>>(start: S)
     requires start.ready(old(state)), old(state).calls() == Seq::empty(), old(state).terminal() is None,
         old(visit)@ is None,
     ensures start.ready(final(state)), final(visit)@ == policy_visit(start,final(state).calls(),final(state).terminal()),
+        r matches Ok(t) ==> t.headers.valid() && t.headers.size == start.size(),
         refines(admission(start).0, values(r),
         final(state).calls(), final(state).terminal(), |e| S::Observed::read_failure(e)),
 ))]
@@ -129,7 +132,7 @@ pub(super) fn admit<'a, S: Start<'a>>(
     start: S,
     #[cfg(verus_keep_ghost)] state: &mut <S::Observed as Source<'a>>::State,
     #[cfg(verus_keep_ghost)] visit: &mut Ghost<Option<PolicyVisit>>,
-) -> Result<ObservedTables<'a, S>, S::Error> {
+) -> Result<Tables<'a>, S::Error> {
     if start.length() < 64 {
         return Err(S::reject(Rejection::Malformed));
     }
@@ -175,32 +178,27 @@ pub(super) struct Declared {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const PROGRAM_HEADER_SIZE: u64 = 56;
 
-pub(super) struct RowKind {
-    pub kind: u32,
-    pub compressed: bool,
-}
-
 proof_trait! {
     trait Source<'a> {
         spec {
             type State: Trace;
             spec fn ready(&self, state: &Self::State) -> bool;
             spec fn read_failure(error: Self::Error) -> Option<ReadFailure>;
-            spec fn section_rows(&self) -> Observation<Seq<Self::Raw>, Self::Error>;
+            spec fn section_file(&self) -> (u64,u64);
+            spec fn section_rows(&self) -> Observation<Seq<Seq<u8>>, Self::Error>;
             spec fn index(&self) -> Observation<usize, Self::Error>;
-            spec fn row_kind(&self, row: Self::Raw) -> RowKind;
-            spec fn string_bytes(&self, row: Self::Raw) -> Observation<Seq<u8>, Self::Error>;
+            spec fn string_bytes(&self, row: Seq<u8>) -> Observation<Seq<u8>, Self::Error>;
             spec fn resolved_program_count(&self) -> Observation<u32, Self::Error>;
             spec fn format_error() -> Self::Error;
             spec fn compressed_names_error() -> Self::Error;
         }
         type Error;
-        type Raw: ObjectRow;
-        fn sections(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<&'a [Self::Raw], Self::Error>) {
+        fn sections(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<&'a [object_row::Header], Self::Error>) {
             requires self.ready(old(state)), old(state).terminal() is None,
                 old(state).calls() == seq![(0u64,64u64)],
-            ensures self.ready(final(state)), r matches Ok(rows) ==> 64 * rows.len() <= u64::MAX,
-                step_refines(self.section_rows(), map_ok(r, |rows:&[Self::Raw]| rows@), old(state), final(state), |e| Self::read_failure(e)),
+            ensures self.ready(final(state)),
+                r matches Ok(rows) ==> rows.len() > 0 ==> self.section_file().0 + 64 * rows.len() <= self.section_file().1,
+                step_refines(self.section_rows(), map_ok(r, |rows:&[object_row::Header]| rows@.map_values(|row:object_row::Header| row_bytes(&row))), old(state), final(state), |e| Self::read_failure(e)),
         }
         fn name_index(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<usize, Self::Error>) {
             requires self.ready(old(state)), old(state).terminal() is None,
@@ -209,13 +207,12 @@ proof_trait! {
             ensures self.ready(final(state)),
                 step_refines(self.index(), r, old(state), final(state), |e| Self::read_failure(e)),
         }
-        fn kind(&self, row: &Self::Raw) -> (r: RowKind) { ensures r == self.row_kind(*row), }
-        fn strings(&self, row: &Self::Raw, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<&'a [u8], Self::Error>) {
+        fn strings(&self, row: &object_row::Header, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<&'a [u8], Self::Error>) {
             requires self.ready(old(state)), old(state).terminal() is None,
                 self.section_rows().0 matches Ok(rows) && self.index().0 matches Ok(i) &&
-                i < rows.len() && *row == rows[i as int],
+                i < rows.len() && row_bytes(row) == rows[i as int],
             ensures self.ready(final(state)),
-                step_refines(self.string_bytes(*row), map_ok(r, |bytes:&[u8]| bytes@), old(state), final(state), |e| Self::read_failure(e)),
+                step_refines(self.string_bytes(row_bytes(row)), map_ok(r, |bytes:&[u8]| bytes@), old(state), final(state), |e| Self::read_failure(e)),
         }
         fn program_count(&self, #[cfg(verus_keep_ghost)] state: &mut Self::State) -> (r: Result<u32, Self::Error>) {
             requires self.ready(old(state)), old(state).terminal() is None,
@@ -233,13 +230,13 @@ macro_rules! table_steps {
     ($mode:ident, $s:ident, $h:ident, $state:ident) => {
         table_steps!(@$mode $state;
             reject($h.header_size < 64 || $h.direct_sections >= 0xff00, $s.malformed(), S::format_error());
-            rows: Seq<S::Raw> = $s.sections() / $s.section_rows();
+            rows: Seq<Seq<u8>> = $s.sections() / $s.section_rows();
             reject(rows.len() == 0, $s.malformed(), S::format_error());
-            first = $s.kind(&rows[0]) / $s.row_kind(rows[0]);
+            first = read_kind(&rows[0]) / row_kind(rows[0]);
             reject(first.kind != 0, $s.malformed(), S::format_error());
             index: usize = $s.name_index() / $s.index();
             reject(index == 0 || index >= rows.len(), $s.malformed(), S::format_error());
-            kind = $s.kind(&rows[index]) / $s.row_kind(rows[index as int]);
+            kind = read_kind(&rows[index]) / row_kind(rows[index as int]);
             reject(kind.kind != 3, $s.malformed(), S::format_error());
             reject(kind.compressed, $s.compressed_names(), S::compressed_names_error());
             names: Seq<u8> = $s.strings(&rows[index]) / $s.string_bytes(rows[index as int]);
@@ -252,9 +249,10 @@ macro_rules! table_steps {
             reject($h.program_offset > $h.file_size ||
                 (PROGRAM_HEADER_SIZE * count as u64) as u64 > $h.file_size - $h.program_offset,
                 $s.malformed(), S::format_error());
+            reject($h.header_size > $h.file_size, $s.malformed(), S::format_error());
             result(Headers { size: $h.file_size, header_size: $h.header_size,
-                section_headers: ($h.section_offset, (64 * rows.len() as u64) as u64),
-                program_headers: ($h.program_offset, (PROGRAM_HEADER_SIZE * count as u64) as u64) }, rows, names)
+                section_headers: $h.section_offset..($h.section_offset + 64 * rows.len() as u64) as u64,
+                program_headers: $h.program_offset..($h.program_offset + PROGRAM_HEADER_SIZE * count as u64) as u64 }, rows, names)
         )
     };
     (@spec $calls:ident; reject($guard:expr, $exec:expr, $err:expr); $($next:tt)*) => {
@@ -352,7 +350,7 @@ pub(super) open spec fn terminated(names: Seq<u8>) -> bool {
 // The result and logical read prefix are two projections of one admission.
 pub(super) open spec fn inspection<'a, S: Source<'a>>(
     s: &S, h: Declared, before: Seq<Request>,
-) -> Observation<TableValues<S::Raw>,S::Error> {
+) -> Observation<TableValues,S::Error> {
     table_steps!(spec, s, h, before)
 }
 
@@ -360,7 +358,8 @@ pub(super) open spec fn inspection<'a, S: Source<'a>>(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => requires source.ready(old(state)), old(state).terminal() is None,
     old(state).calls() == seq![(0u64,64u64)],
-    ensures source.ready(final(state)),
+    source.section_file() == (header.section_offset,header.file_size),
+    ensures source.ready(final(state)), r matches Ok(t) ==> t.headers.valid() && t.headers.size == header.file_size,
         final(state).terminal() is Some ==> old(state).calls().len() < final(state).calls().len(),
         refines(inspection(source,header,old(state).calls()),values(r),final(state).calls(),final(state).terminal(),|e| S::read_failure(e)),
 ))]
@@ -368,7 +367,7 @@ pub(super) fn tables<'a, S: Source<'a>>(
     source: &S,
     header: Declared,
     #[cfg(verus_keep_ghost)] state: &mut S::State,
-) -> Result<Tables<'a, S::Raw>, S::Error> {
+) -> Result<Tables<'a>, S::Error> {
     proof! { broadcast use append_has_prefix, prefix_transitive; }
     table_steps!(exec, source, header, state)
 }

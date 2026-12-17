@@ -1,14 +1,14 @@
 //! Compose Rustix wait receipts and the supervisor’s observation history.
 
 use crate::child::{self, Child, InvalidWait, WaitError, WaitStatus};
-use crate::reap;
-use crate::supervision::{Slot, current, wait_timing};
-use crate::waiting::{self, BlockingWait};
+use crate::waiting::{self, Request, WaitIo};
 use crate::wake::{self, Observation, Schedule, Scheduled, Timeline};
+use crate::{std_child::number, std_wait};
+use rustix::process::Pid;
 use vstd::prelude::*;
 
-pub(super) const FLAGS: u32 = 1 | 2 | 8;
-pub(super) const EINTR: i32 = 4;
+pub(super) use crate::waiting::SUPERVISE_FLAGS as FLAGS;
+pub(super) use std_wait::EINTR;
 type Reply<E> = Result<Option<(i32, i32)>, E>;
 
 verus! {
@@ -87,7 +87,7 @@ verus! {
         crate::supervision::from_os(r)
     }
 
-    pub(super) closed spec fn sample(before: Schedule, after: Schedule, a: Attempt) -> bool {
+    pub(super) open spec fn sample(before: Schedule, after: Schedule, a: Attempt) -> bool {
         &&& before.now <= a.at < after.now
         &&& eligible(before,a)
     }
@@ -173,48 +173,45 @@ verus! {
         }
     }
 
-    // The pinned Rustix Linux adapter supplies these contracts. Pid/WaitStatus
-    // preserve the child ID and full wait word. Errno converts without loss.
-    pub(super) trait Kernel: Timeline {
-        fn probe(&mut self, pid: i32) -> (r: Reply<Error>)
-            requires pid > 0, pid == old(self).owner().1,
-            ensures final(self).owner() == old(self).owner(), wake::same_configuration(old(self),final(self)),
-                wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).chronology() == old(self).chronology().push(Observation::Wait(last_wait(final(self).chronology()))),
-                sample(old(self).schedule(),final(self).schedule(),last_wait(final(self).chronology())),
-                last_wait(final(self).chronology()).owner == old(self).owner(),
-                last_wait(final(self).chronology()).flags == 1,
-                r == as_error(receipt(last_wait(final(self).chronology()))),
-                timed(old(self).chronology().len(),final(self).chronology(),old(self).schedule(),final(self).schedule());
-
-        // retry_on_intr does not return until the first non-EINTR outcome.
-        // A returning prefix needs finite interruptions. Blocking completion
-        // also needs a terminal or failed wait at the platform boundary.
-        fn retrying_wait(&mut self, pid: i32, flags: u32) -> (r: Reply<Error>)
-            requires pid > 0, pid == old(self).owner().1, flags == FLAGS || flags == 0,
-            ensures final(self).owner() == old(self).owner(), wake::same_configuration(old(self),final(self)),
-                wake::undrained(old(self).schedule(),final(self).schedule()),
-                complete(old(self).chronology(),final(self).chronology(),old(self).owner(),flags),
-                final(self).chronology().last() is Wait,
-                r == as_error(receipt(last_wait(final(self).chronology()))),
-                sample(old(self).schedule(),final(self).schedule(),last_wait(final(self).chronology())),
-                last_wait(final(self).chronology()).owner == old(self).owner(),
-                last_wait(final(self).chronology()).flags == flags,
-                timed(old(self).chronology().len(),final(self).chronology(),old(self).schedule(),final(self).schedule());
+    pub(super) trait Kernel: Sized + Timeline {
+        // The kernel supplies chronology and the actor frame for a real
+        // Rustix return and its attempts. Replies already supply their status and errno.
+        fn waited(&mut self, pid: Pid, request: Request, reply: std::io::Result<Option<(i32,i32)>>,
+            attempts: Ghost<Seq<std_wait::Reply>>)
+            -> (r: Reply<Error>)
+            requires number(pid) > 0, number(pid) == old(self).owner().1,
+                std_wait::observed(number(pid),request.bits(),request.retries(),attempts@,reply),
+            ensures waiting::observed(old(self),final(self),request,r),
+                received_attempts(old(self).chronology(),final(self).chronology(),attempts@),
+                r == as_error(std_wait::value(reply));
     }
 
-    impl<I: Kernel> BlockingWait for I {
-        type Pid = i32;
+    pub(super) open spec fn received_attempts(before: Seq<Observation>, after: Seq<Observation>,
+        attempts: Seq<std_wait::Reply>) -> bool {
+        &&& after.len() == before.len() + attempts.len()
+        &&& forall|i:int| 0 <= i < attempts.len() ==> (
+            #[trigger] after[before.len() + i] matches Observation::Wait(a)
+            && receipt(a) == std_wait::raw_value(attempts[i]))
+    }
+
+    pub(super) struct Waiter<K> {
+        pub(super) kernel: K,
+    }
+
+    impl<K: Kernel> WaitIo for Waiter<K> {
+        type Frame = K;
+        type Pid = Pid;
         type Error = Error;
-        type Frame = I;
 
-        closed spec fn timeline(&self) -> I { *self }
-        closed spec fn pid(child: i32) -> i32 { child }
+        open spec fn timeline(&self) -> K { self.kernel }
+        open spec fn pid(pid: Pid) -> i32 { number(pid) }
 
-        fn raw(child: i32) -> i32 { child }
+        fn raw(pid: Pid) -> i32 { pid.as_raw_pid() }
 
-        fn blocking(&mut self, child: i32) -> Reply<Error> {
-            self.retrying_wait(child,0)
+        fn wait(&mut self, pid: Pid, request: Request) -> Reply<Error> {
+            let mut attempts = Ghost(Seq::empty());
+            let reply = waiting::wait_native(pid, request, &mut attempts);
+            self.kernel.waited(pid, request, reply, attempts)
         }
     }
 
@@ -263,7 +260,7 @@ verus! {
 
     pub(super) proof fn poll_abi()
         ensures FLAGS==11, EINTR==4,
-    { assert(FLAGS==11) by(compute); }
+    { crate::waiting::supervise_flags_abi(); }
 
     pub(super) proof fn reap_events(prior:Seq<Observation>,log:Seq<Observation>,owner:(int,i32))
         requires reaping(prior,log,owner),
@@ -295,88 +292,4 @@ verus! {
             ==> (#[trigger] log[i] matches Observation::Wait(a) && a.owner == owner && a.flags == flags)
         &&& last_wait(log).raw != -(EINTR as i64) && valid_poll(last_wait(log))
     }
-}
-
-#[verus_spec(r =>
-    requires child_id > 0, child_id == old(io).owner().1,
-    ensures final(io).owner() == old(io).owner(), wake::same_configuration(old(io),final(io)),
-        complete(old(io).chronology(), final(io).chronology(), old(io).owner(), FLAGS),
-        crate::supervision::outside_stop(old(io).chronology(),final(io).chronology()),
-        match child::interpreted(old(io).owner().1,r) {
-            Ok(Child::Continued) => true,
-            Ok(Child::Stopped(_)) => current(final(io).chronology(),old(io).chronology().len()-1,Slot::Request),
-            _ => current(final(io).chronology(),old(io).chronology().len()-1,Slot::Request)
-                && current(final(io).chronology(),old(io).chronology().len()-1,Slot::Stop),
-        },
-        wake::prefix(old(io).chronology(), final(io).chronology()),
-        final(io).chronology().last() is Wait,
-        final(io).chronology().len() > old(io).chronology().len(),
-        r == as_error(receipt(last_wait(final(io).chronology()))),
-        sample(old(io).schedule(),final(io).schedule(),last_wait(final(io).chronology())),
-        ({
-            let last = last_wait(final(io).chronology());
-            &&& last.owner == old(io).owner() && last.flags == FLAGS
-            &&& r is Ok ==> last.raw >= 0
-            &&& last.raw > 0 ==> last.raw == old(io).owner().1 && last.status is Some
-            &&& child::interpreted(old(io).owner().1,r) matches Ok(Child::Stopped(signal)) ==>
-                last.raw == old(io).owner().1 && (last.status matches Some(word)
-                    && child::decoded(word) == Some(Child::Stopped(signal)))
-        }),
-        child::interpreted(old(io).owner().1,r) matches Ok(Child::Exited(status)) ==>
-            consumed(last_wait(final(io).chronology()),old(io).owner(),FLAGS,status)
-            && reaped_at(final(io).chronology(),final(io).schedule(),status),
-        wait_timing(old(io).schedule(), final(io).schedule(), child::interpreted(old(io).owner().1, r)),
-        timed(old(io).chronology().len(),final(io).chronology(),old(io).schedule(),final(io).schedule()),
-)]
-pub(super) fn native_wait<I: Kernel>(io: &mut I, child_id: i32) -> Reply<Error> {
-    io.retrying_wait(child_id, FLAGS)
-}
-
-#[verus_spec(r =>
-    requires child_id > 0, child_id == old(io).owner().1,
-    ensures final(io).owner() == old(io).owner(), wake::same_configuration(old(io),final(io)),
-        final(io).chronology() == old(io).chronology().push(Observation::Wait(last_wait(final(io).chronology()))),
-        last_wait(final(io).chronology()).owner == old(io).owner(),
-        last_wait(final(io).chronology()).flags == 1, valid_poll(last_wait(final(io).chronology())),
-        forall|slot:Slot| #[trigger] current(final(io).chronology(),old(io).chronology().len()-1,slot),
-        r matches Err(error) ==> failed_at(final(io).chronology(),final(io).schedule(),error),
-        r matches Ok(Some(status)) ==> reaped_at(final(io).chronology(),final(io).schedule(),status)
-            && consumed(last_wait(final(io).chronology()),old(io).owner(),1,status),
-        wake::undrained(old(io).schedule(), final(io).schedule()),
-        r == match child::interpreted(old(io).owner().1, as_error(receipt(last_wait(final(io).chronology())))) {
-            Ok(Child::Exited(status)) => Ok(Some(status)),
-            Ok(_) => Ok(None),
-            Err(error) => Err(error),
-        },
-        timed(old(io).chronology().len(),final(io).chronology(),old(io).schedule(),final(io).schedule()),
-)]
-pub(super) fn cleanup_probe<I: Kernel>(
-    io: &mut I,
-    child_id: i32,
-) -> Result<Option<child::WaitStatus>, Error> {
-    proof! { assert(FLAGS != 1) by(compute); }
-    let observed = io.probe(child_id);
-    reap::terminal(child_id, observed)
-}
-
-#[verus_spec(r =>
-    requires child_id > 0, child_id == old(io).owner().1,
-    ensures wake::undrained(old(io).schedule(), final(io).schedule()),
-        final(io).owner() == old(io).owner(), wake::same_configuration(old(io),final(io)),
-        final(io).chronology().len() > old(io).chronology().len(), wake::prefix(old(io).chronology(),final(io).chronology()),
-        final(io).chronology().last() is Wait,
-        last_wait(final(io).chronology()).owner == old(io).owner(),
-        last_wait(final(io).chronology()).flags == 0,
-        forall|slot:Slot| #[trigger] current(final(io).chronology(),old(io).chronology().len()-1,slot),
-        reaping(old(io).chronology(),final(io).chronology(),old(io).owner()),
-        r matches Ok(status) ==> reaped_at(final(io).chronology(),final(io).schedule(),status)
-            && consumed(last_wait(final(io).chronology()),old(io).owner(),0,status),
-        r matches Err(error) ==> failed_at(final(io).chronology(),final(io).schedule(),error),
-        timed(old(io).chronology().len(),final(io).chronology(),old(io).schedule(),final(io).schedule()),
-)]
-pub(super) fn cleanup_reap<I: Kernel>(
-    io: &mut I,
-    child_id: i32,
-) -> Result<child::WaitStatus, Error> {
-    waiting::reap(io, child_id)
 }

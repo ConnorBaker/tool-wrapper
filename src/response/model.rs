@@ -89,14 +89,21 @@ verus! {
         let accepts = |w: &Vec<u8>| -> (r: bool)
             ensures r == !w@.contains(0),
         { super::bounds::nul_free(w.as_slice()) };
+        let encode = crate::quoting::double_quoted_lines;
+        let observe = |storage:&mut D, _live:&crate::staged::Owners<Arc<D::File>>, _image:&Result<Vec<u8>,usize>,
+            _checked:Ghost<nat>, _context:&mut ()| -> (r:())
+            ensures *final(storage)==*old(storage),
+        {};
         let ghost before = files.0@;
-        let mut calls = Ghost(Seq::empty());
-        let Ok(bytes) = crate::staged::accepted_image(words, accepts, crate::quoting::double_quoted_lines, &mut calls) else { return; };
-        if let Ok(path) = crate::staged::store(storage, &mut files.0, name, &bytes) {
+        let mut ready = Ghost(*storage);
+        if let Ok(path) = crate::staged::stage_encoded(storage,files,name,words,accepts,encode,observe,&mut (),&mut ready) {
             assert forall|i:int| 0 <= i < words.len() implies !(#[trigger] words@[i]@.contains(0)) by {
                 assert(accepts.ensures((&words@[i],), true));
             }
             let ghost owner = files.0@.last();
+            let ghost bytes = choose|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes)
+                && crate::staged::stored(before,files.0@,bytes@,Ok::<_,crate::staged::StoreError<D::Error>>(path))
+                && crate::staged::store_success(&ready@,storage,name,bytes@,*owner);
             assert(files.0@ == before.push(owner));
             assert(owner.slot() >= 3 && owner.offset() == 0 && crate::staged::names_slot(path@, owner.slot()));
             let ghost argv = crate::quoting::word_bytes(words@);

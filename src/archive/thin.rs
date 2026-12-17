@@ -3,7 +3,7 @@
 use super::header::{self, Raw};
 #[cfg(verus_keep_ghost)]
 use super::index::Request;
-use super::index::{self, Indexed, Name, Table, TableRange};
+use super::index::{self, Indexed, Members, Name, NameMode, Table, TableRange};
 use super::layout;
 use std::collections::HashSet;
 #[cfg(verus_keep_ghost)]
@@ -15,8 +15,7 @@ pub(super) const PROBE_HEADERS: usize = 4;
 pub(super) enum Kind {
     Symbol,
     Names,
-    Ordinary,
-    Reference,
+    Path(NameMode),
     Invalid,
 }
 
@@ -27,12 +26,25 @@ verus! {
         else if raw == header::NAMES@ { Kind::Names }
         else if raw.len() >= 3 && raw[0] == 35 && raw[1] == 49 && raw[2] == 47 { Kind::Invalid }
         else if raw.len() > 0 && raw[0] == 47 {
-            if crate::decimal::digits(raw.skip(1)) || index::nested_offset(field) is Some {Kind::Reference} else {Kind::Invalid}
-        } else { Kind::Ordinary }
+            let end = crate::bytes::position(raw,b':');
+            if end < 2 || !crate::decimal::digits(raw.subrange(1,end)) { Kind::Invalid }
+            else if end == raw.len() { Kind::Path(NameMode::Table(end as u8)) }
+            else if end + 1 < raw.len() && crate::decimal::digits(raw.skip(end+1)) {
+                Kind::Path(NameMode::Nested(end as u8))
+            } else { Kind::Invalid }
+        } else { Kind::Path(NameMode::Inline) }
+    }
+
+    pub(super) open spec fn mode(kind:Kind) -> Option<NameMode> {
+        match kind { Kind::Path(mode) => Some(mode), _ => None }
+    }
+
+    pub(super) open spec fn uses_table(kind:Kind) -> bool {
+        match kind { Kind::Path(mode) => !(mode is Inline), _ => false }
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == kind(field@),))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => requires field.len() == 16, ensures r == kind(field@),))]
 fn classify(field: &[u8]) -> Kind {
     let raw = header::unpad(field);
     if crate::bytes::equal(raw, header::SYMBOL32) || crate::bytes::equal(raw, header::SYMBOL64) {
@@ -45,10 +57,18 @@ fn classify(field: &[u8]) -> Kind {
         return Kind::Invalid;
     }
     if raw.is_empty() || raw[0] != b'/' {
-        return Kind::Ordinary;
+        return Kind::Path(NameMode::Inline);
     }
-    if raw[1..].iter().all(crate::decimal::is_digit) || index::nested(field).is_some() {
-        Kind::Reference
+    // Each decimal token has at most fifteen digits in a fixed name field.
+    // Admission checks syntax. Delivery converts the selected table index.
+    let end = crate::bytes::first(raw, b':');
+    if end < 2 || !raw[1..end].iter().all(crate::decimal::is_digit) {
+        return Kind::Invalid;
+    }
+    if end == raw.len() {
+        Kind::Path(NameMode::Table(end as u8))
+    } else if end + 1 < raw.len() && raw[end + 1..].iter().all(crate::decimal::is_digit) {
+        Kind::Path(NameMode::Nested(end as u8))
     } else {
         Kind::Invalid
     }
@@ -66,37 +86,45 @@ verus! {
 
     proof fn read_at(image:Seq<u8>, at:u64, raw:Raw)
         requires index::located(image,at as int,raw@),
-        ensures raw_at(image,at) == raw,
+        ensures raw_at(image,at) == raw, name_field_at(image,at) == raw@.take(16),
     {
         assert(exists|r:Raw| r@ == image.subrange(at as int,at+header::LENGTH));
         assert(raw_at(image,at) =~= raw);
+        assert(name_field_at(image,at) =~= raw@.take(16));
+    }
+
+    pub(super) open spec fn name_field_at(image:Seq<u8>, at:u64) -> Seq<u8> {
+        image.subrange(at as int,at+16)
     }
 
     // Select by physical ordinal. Deduplication compares all sixteen wire
     // bytes, so distinct fields resolving to the same path are both visited.
     pub(super) open spec fn field_at(log:Seq<layout::Member>, image:Seq<u8>, i:int) -> Seq<u8> {
-        raw_at(image,log[i].offset)@.take(16)
+        name_field_at(image,log[i].offset)
     }
-    pub(super) open spec fn ordinary(field:Seq<u8>) -> bool { kind(field) is Ordinary || kind(field) is Reference }
 
     pub(super) open spec fn earlier(log:Seq<layout::Member>, image:Seq<u8>, n:int, key:Seq<u8>) -> bool {
         exists|j:int| 0 <= j < n && #[trigger] field_at(log,image,j) == key
     }
-    pub(super) open spec fn table_at(log:Seq<layout::Member>, image:Seq<u8>, i:int) -> bool {
-        kind(field_at(log,image,i)) is Names
+    pub(super) open spec fn is_names(image:Seq<u8>) -> spec_fn(layout::Member) -> bool {
+        |member:layout::Member| kind(name_field_at(image,member.offset)) is Names
     }
-    pub(super) open spec fn preceding_table(log:Seq<layout::Member>, image:Seq<u8>, n:int) -> bool {
-        exists|j:int| 0 <= j < n && #[trigger] table_at(log,image,j)
-    }
+
     pub(super) open spec fn stored_range(m:layout::Member) -> TableRange {
         TableRange {start:(m.offset+header::LENGTH) as u64, size:m.declared}
     }
+    pub(super) open spec fn selected(log:Seq<layout::Member>, image:Seq<u8>, i:int) -> Option<NameMode> {
+        let field = field_at(log,image,i);
+        if earlier(log,image,i,field) { None } else { mode(kind(field)) }
+    }
+
     pub(super) open spec fn retained(log:Seq<layout::Member>, image:Seq<u8>) -> spec_fn(int) -> Option<Indexed> {
         |i:int| {
             let m = log[i];
-            let field = field_at(log,image,i);
-            let visit = ordinary(field) && !earlier(log,image,i,field);
-            if i < PROBE_HEADERS || visit { Some(Indexed {offset:m.offset,raw:raw_at(image,m.offset),visit}) }
+            let path = selected(log,image,i);
+            if i < PROBE_HEADERS || path is Some {
+                Some(Indexed {offset:m.offset,raw:raw_at(image,m.offset),path})
+            }
             else { None }
         }
     }
@@ -105,25 +133,54 @@ verus! {
     pub(super) open spec fn admitted(k:Kind, has_table:bool) -> bool {
         &&& !(k is Invalid)
         &&& (k is Names ==> !has_table)
-        &&& (k is Reference ==> has_table)
+        &&& (uses_table(k) ==> has_table)
     }
 
     pub(super) open spec fn valid_at(log:Seq<layout::Member>, image:Seq<u8>, i:int) -> bool {
-        let m = log[i];
-        let k = kind(field_at(log,image,i));
-        &&& header::describes(raw_at(image,m.offset)@,m.declared,m.table)
-        &&& admitted(k,preceding_table(log,image,i))
+        admitted(kind(field_at(log,image,i)),log.take(i).filter(is_names(image)).len() > 0)
     }
+
     pub(super) open spec fn positions(n:nat) -> Seq<int> {Seq::new(n,|i:int| i)}
-    pub(super) open spec fn project(log:Seq<layout::Member>, image:Seq<u8>) -> Plan {
-        let n = log.len() as int;
+
+    pub(super) open spec fn prefix_plan(log:Seq<layout::Member>, image:Seq<u8>, n:int) -> Plan {
+        let tables = log.take(n).filter(is_names(image));
         Plan {
             valid: forall|i:int| 0 <= i < n ==> #[trigger] valid_at(log,image,i),
-            entries: positions(log.len()).filter_map(retained(log,image)),
-            table: if preceding_table(log,image,n) {
-                let i=choose|i:int| 0 <= i < n && #[trigger] table_at(log,image,i);
-                Some(stored_range(log[i]))
-            } else { None },
+            entries: positions(log.len()).take(n).filter_map(retained(log,image)),
+            table: if tables.len() == 0 { None } else { Some(stored_range(tables.last())) },
+        }
+    }
+
+    pub(super) open spec fn project(log:Seq<layout::Member>, image:Seq<u8>) -> Plan {
+        prefix_plan(log,image,log.len() as int)
+    }
+
+    proof fn advance_plan(log:Seq<layout::Member>, image:Seq<u8>, i:int)
+        requires 0 <= i < log.len(),
+        ensures ({
+            let p = prefix_plan(log,image,i);
+            let q = prefix_plan(log,image,i+1);
+            let field = field_at(log,image,i);
+            let k = kind(field);
+            &&& valid_at(log,image,i) == admitted(k,p.table is Some)
+            &&& q.valid == (p.valid && valid_at(log,image,i))
+            &&& q.entries == match retained(log,image)(i) {
+                Some(member) => p.entries.push(member), None => p.entries,
+            }
+            &&& q.table == if k is Names { Some(stored_range(log[i])) } else { p.table }
+            &&& forall|key:Seq<u8>| #[trigger] earlier(log,image,i+1,key) == (earlier(log,image,i,key) || field == key)
+        }),
+    {
+        let ids = positions(log.len());
+        assert(ids[i] == i);
+        ids.lemma_filter_map_take_succ(retained(log,image),i);
+        assert(log.take(i+1) =~= log.take(i).push(log[i]));
+        log.take(i).lemma_filter_push(log[i],is_names(image));
+        assert forall|key:Seq<u8>| #[trigger] earlier(log,image,i+1,key) == (earlier(log,image,i,key) || field_at(log,image,i) == key) by {
+            if earlier(log,image,i+1,key) {
+                let prev=choose|j:int| 0 <= j < i+1 && #[trigger] field_at(log,image,j) == key;
+                if prev < i { assert(earlier(log,image,i,key)); }
+            }
         }
     }
 
@@ -143,21 +200,14 @@ verus! {
 
     #[verifier::opaque]
     pub(super) open spec fn wire(log:Seq<layout::Member>, image:Seq<u8>, first:u64, size:u64) -> bool {
-        &&& layout::members(image,first,size,true) == Some(log)
+        &&& layout::physical(image,first,size,true) == (log,size)
         &&& project(log,image).valid
     }
 
     pub(super) open spec fn modeled(image:Seq<u8>, first:u64, size:u64) -> Seq<layout::Member> {
-        match layout::members(image,first,size,true) {Some(log) => log, None => Seq::empty()}
+        layout::physical(image,first,size,true).0
     }
 
-    proof fn valid_prefix(prefix: Seq<layout::Member>, tail: Seq<layout::Member>, image: Seq<u8>)
-        requires project(prefix + tail, image).valid,
-        ensures project(prefix, image).valid,
-    {
-        assert(prefix.take(prefix.len() as int) =~= (prefix + tail).take(prefix.len() as int));
-        same_prefix(prefix,prefix+tail,image,prefix.len() as int);
-    }
 
 }
 
@@ -179,13 +229,14 @@ proof_trait! {
             spec fn keys_ready(&self, seen:&HashSet<[u8;16]>) -> bool;
             spec fn object_accepts(image:Seq<u8>, size:u64, headers:Seq<Indexed>, start:u64, table:Seq<u8>) -> bool;
         }
-        type Object<'a>: Members;
-        fn parse<'a>(&self, size:u64, headers:&'a [Indexed], table:&'a Table) -> (r:Option<Self::Object<'a>>) {
+        type Object<'a>: Members<'a>;
+        fn parse<'a>(&self, size:u64, headers:&'a index::Headers, table:&'a Table,
+            #[cfg(verus_keep_ghost)] range:Ghost<Option<TableRange>>) -> (r:Option<Self::Object<'a>>) {
             requires self.image().len() == size, 8 <= size, self.image().take(8) == Self::thin_magic(),
-                index::ordered(headers@), index::headers_located(self.image(),headers@),
-                index::located(self.image(),table.start as int,table.bytes@),
+                scanned(self.image(),8,size,headers@,range@), index::from_range(self.image(),range@,table),
             ensures r.is_some() == Self::object_accepts(self.image(),size,headers@,table.start,table.bytes@),
-                r matches Some(obj) ==> obj.candidates() == Self::candidates(self.image(),size,headers@,table.start,table.bytes@),
+                r matches Some(obj) ==> obj.candidates() == Self::candidates(self.image(),size,headers@,table.start,table.bytes@)
+                    && index::inline_loans::<Self::Placement,Self::Object<'a>>(headers,&obj),
         }
         fn new_seen(&self) -> (r:HashSet<[u8;16]>) {
             ensures self.keys_ready(&r), r@ == Set::<[u8;16]>::empty(),
@@ -223,78 +274,58 @@ proof_trait! {
 }
 
 verus! {
-    type Position = (u64,bool);
-
-    pub(super) open spec fn next_header<E>(image:Seq<u8>, size:u64, seen:bool, reply:index::Read<E>) -> Option<Position> {
-        match reply {
-            index::Read::Header(at,Ok(())) => match layout::decoded_at(
-                image.subrange(at as int,at+header::LENGTH),at,size,true) {
-                Some((_,next)) => {
-                    let k = kind(image.subrange(at as int,at+header::LENGTH).take(16));
-                    if admitted(k,seen) { Some((next,seen || k is Names)) } else { None }
-                },
-                None => None,
-            },
-            _ => None,
-        }
+    // A successful read prefix names exactly the admitted physical members
+    // already examined. Thin name admission determines whether it can continue.
+    pub(super) open spec fn read_prefix<E>(log:Seq<layout::Member>, prior:Seq<index::Read<E>>,
+        trace:Seq<index::Read<E>>, n:int) -> bool {
+        &&& 0 <= n <= log.len()
+        &&& trace.len() == prior.len() + n
+        &&& prior.is_prefix_of(trace)
+        &&& forall|i:int| 0 <= i < n ==> #[trigger] trace[prior.len()+i] == index::Read::Header(log[i].offset,Ok(()))
     }
 
-    // Fold the chronological observer over the original image. The outer
-    // option recognizes a legal request history. The inner option stops it.
-    pub(super) open spec fn transition<E>(image:Seq<u8>,size:u64) -> spec_fn(Option<Option<Position>>,index::Read<E>) -> Option<Option<Position>> {
-        |previous:Option<Option<Position>>, event:index::Read<E>| {
-            match (previous,event) {
-                (Some(Some((at,seen))),index::Read::Header(request,_))
-                    if request == at && layout::wants_header(at,size) => Some(next_header(image,size,seen,event)),
-                _ => None,
-            }
-        }
-    }
-    #[verifier::opaque]
-    pub(super) open spec fn read_cursor<E>(image:Seq<u8>,first:u64,size:u64,
-        prior:Seq<index::Read<E>>, trace:Seq<index::Read<E>>) -> Option<Option<Position>> {
-        if prior.is_prefix_of(trace) {
-            trace.skip(prior.len() as int).fold_left(Some(Some((first,false))),transition::<E>(image,size))
-        } else { None }
+    pub(super) open spec fn request_at(log:Seq<layout::Member>, stop:u64, n:int) -> u64 {
+        if n < log.len() { log[n].offset } else { stop }
     }
 
-    proof fn next_read<E>(image:Seq<u8>, first:u64, size:u64, prior:Seq<index::Read<E>>, trace:Seq<index::Read<E>>,
-        at:u64, seen:bool, reply:Result<(),E>)
-        requires read_cursor(image,first,size,prior,trace) == Some(Some((at,seen))), layout::wants_header(at,size),
-        ensures read_cursor(image,first,size,prior,trace.push(index::Read::Header(at,reply)))
-            == Some(next_header(image,size,seen,index::Read::Header(at,reply))),
+    proof fn append_read<E>(log:Seq<layout::Member>, prior:Seq<index::Read<E>>, trace:Seq<index::Read<E>>, n:int)
+        requires read_prefix(log,prior,trace,n), n < log.len(),
+        ensures read_prefix(log,prior,trace.push(index::Read::Header(log[n].offset,Ok(()))),n+1),
     {
-        reveal(read_cursor);
-        let event = index::Read::Header(at,reply);
-        let after = trace.push(event);
-        let older = trace.skip(prior.len() as int);
-        let newer = after.skip(prior.len() as int);
-        let start = Some(Some((first,false)));
-        let step = transition::<E>(image,size);
-        assert(after.take(prior.len() as int) =~= prior);
-        assert(newer =~= older + seq![event]);
-        newer.lemma_fold_left_split(start,step,older.len() as int);
-        assert(newer.take(older.len() as int) =~= older);
-        assert(newer.skip(older.len() as int) =~= seq![event]);
+        let next = trace.push(index::Read::Header(log[n].offset,Ok(())));
+        assert(next.take(prior.len() as int) =~= prior);
     }
 
     pub(super) open spec fn required_table(image:Seq<u8>,first:u64,size:u64) -> Option<TableRange> {
-        let plan = project(modeled(image,first,size),image);
-        if plan.table matches Some(region) && region.size > 0 &&
-            (exists|i:int| 0 <= i < plan.entries.len() && (#[trigger] plan.entries[i]).visit)
+        let (log,stop) = layout::physical(image,first,size,true);
+        let plan = project(log,image);
+        if plan.table matches Some(region) && stop == size && region.size > 0 &&
+            (exists|i:int| 0 <= i < plan.entries.len() && (#[trigger] plan.entries[i]).path is Some)
         { plan.table } else { None }
+    }
+
+    pub(super) open spec fn reserves_at(request:Request, log:Seq<layout::Member>, image:Seq<u8>, i:int) -> bool {
+        match request {
+            Request::Key => mode(kind(field_at(log,image,i))) is Some,
+            Request::Header => retained(log,image)(i) is Some,
+            _ => false,
+        }
     }
 
     #[verifier::opaque]
     pub(super) open spec fn scan_reads<E>(image:Seq<u8>,first:u64,size:u64,
         prior:Seq<index::Read<E>>,trace:Seq<index::Read<E>>) -> bool {
-        ||| match read_cursor(image,first,size,prior,trace) {
-            Some(Some((at,_))) => !layout::wants_header(at,size),
-            Some(None) => true,
-            None => false,
-        }
-        ||| trace.len() > prior.len() && (trace.last() matches index::Read::Unissued(kind,_) && (kind is Key || kind is Header))
-            && (read_cursor(image,first,size,prior,trace.drop_last()) matches Some(Some((next,_))) && first < next)
+        let (log,stop) = layout::physical(image,first,size,true);
+        let n = trace.len() - prior.len();
+        ||| read_prefix(log,prior,trace,n) && prefix_plan(log,image,n).valid
+            && n == log.len() && !layout::wants_header(stop,size)
+        ||| n > 0 && read_prefix(log,prior,trace.drop_last(),n-1) && prefix_plan(log,image,n-1).valid
+            && match trace.last() {
+                index::Read::Header(at,reply) => at == request_at(log,stop,n-1) && layout::wants_header(at,size)
+                    && (reply is Err || n-1 == log.len() || !valid_at(log,image,n-1)),
+                index::Read::Unissued(request,_) => n > 1 && reserves_at(request,log,image,n-2),
+                _ => false,
+            }
     }
 
     #[verifier::opaque]
@@ -303,16 +334,17 @@ verus! {
         ||| scan_reads(image,first,size,prior,trace)
         ||| {
             let headers = trace.drop_last();
-            let plan = project(modeled(image,first,size),image);
+            let log = modeled(image,first,size);
+            let plan = project(log,image);
             &&& prior.len() < trace.len()
-            &&& read_cursor(image,first,size,prior,headers) == Some(Some((size,true)))
-            &&& wire(modeled(image,first,size),image,first,size)
+            &&& read_prefix(log,prior,headers,log.len() as int)
+            &&& wire(log,image,first,size)
             &&& plan.table matches Some(region)
-            &&& (exists|i:int| 0 <= i < plan.entries.len() && (#[trigger] plan.entries[i]).visit)
+            &&& (exists|i:int| 0 <= i < plan.entries.len() && (#[trigger] plan.entries[i]).path is Some)
             &&& match trace.last() {
                 index::Read::Table(at,len,_) => at == region.start && len == region.size && len > 0,
                 index::Read::Unissued(Request::Table,_) => true,
-                index::Read::Unissued(Request::Bounds(at,len),_) => at == region.start && len == region.size,
+                index::Read::Unissued(Request::Length(at,len),_) => at == region.start && len == region.size,
                 _ => false,
             }
         }
@@ -324,7 +356,10 @@ verus! {
     requires 8 <= first <= size, size == old(io).image().len(), old(io).ready(),
     ensures index::retained(old(io),final(io)),
         scan_reads(old(io).image(),first,size,old(io).history(),final(io).history()),
-        r matches Ok((_,range)) ==> read_cursor(old(io).image(),first,size,old(io).history(),final(io).history()) == Some(Some((size,range is Some))),
+        r is Ok ==> {
+            let log = modeled(old(io).image(),first,size);
+            read_prefix(log,old(io).history(),final(io).history(),log.len() as int)
+        },
         index::propagated(old(io).faults(),final(io).faults(),r),
         old(io).resources_available() ==> final(io).resources_available(),
         old(io).resources_available() ==> old(io).faults() == final(io).faults(),
@@ -333,7 +368,7 @@ verus! {
             old(io).image(),first,size) ==> r is Ok,
         r matches Ok((headers,range)) ==> scanned(old(io).image(),first,size,headers@,range),
 ))]
-#[cfg_attr(verus_keep_ghost, verifier::rlimit(25))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover, verifier::rlimit(25))]
 pub(super) fn collect<S: Source>(
     io: &mut S,
     first: u64,
@@ -343,27 +378,33 @@ pub(super) fn collect<S: Source>(
     let mut headers: Vec<Indexed> = Vec::new();
     let mut range: Option<TableRange> = None;
     let mut offset = first;
-    proof_decl! { let ghost mut log = Seq::<layout::Member>::empty(); }
+    proof_decl! {
+        let ghost log = modeled(io.image(),first,size);
+        let ghost stop = layout::physical(io.image(),first,size,true).1;
+        let ghost mut ordinal = 0int;
+    }
     proof! {
-        reveal(read_cursor);
-        assert(io.history().skip(io.history().len() as int) =~= Seq::empty());
-        assert(read_cursor(io.image(),first,size,io.history(),io.history()) == Some(Some((first,false))));
+        reveal(Seq::filter_map);
+        assert(log.skip(0) =~= log);
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant 8 <= first <= offset <= size, index::retained(old(io),io),
             range matches Some(region) ==> first <= region.start && region.start as int + region.size <= offset,
             size == old(io).image().len(),
             old(io).resources_available() ==> io.resources_available(),
-            layout::members(io.image(),first,size,true) == layout::prepend(log,layout::members(io.image(),offset,size,true)),
-            read_cursor(io.image(),first,size,old(io).history(),io.history()) == Some(Some((offset,range is Some))),
+            layout::physical(io.image(),first,size,true) == (log,stop),
+            0 <= ordinal <= log.len() && layout::physical(io.image(),offset,size,true) == (log.skip(ordinal),stop),
+            read_prefix(log,old(io).history(),io.history(),ordinal),
             io.faults() == old(io).faults(),
-            project(log,io.image()).valid,
+            ({
+                let plan = prefix_plan(log,io.image(),ordinal);
+                &&& plan.valid && plan.entries == headers@ && plan.table == range
+                &&& forall|key:[u8;16]| #[trigger] seen@.contains(key) == (mode(kind(key@)) is Some && earlier(log,io.image(),ordinal,key@))
+            }),
             io.keys_ready(&seen),
             first as int + seen@.len() * header::LENGTH <= offset,
             first as int + headers@.len() * header::LENGTH <= offset,
-            forall|key:[u8;16]| #[trigger] seen@.contains(key) == (ordinary(key@) && earlier(log,io.image(),log.len() as int,key@)),
-            project(log,io.image()).entries == headers@, project(log,io.image()).table == range,
-            (headers.len() < PROBE_HEADERS || log.len() < PROBE_HEADERS) ==> headers.len() == log.len(),
+            (headers.len() < PROBE_HEADERS || ordinal < PROBE_HEADERS) ==> headers.len() == ordinal,
             index::ordered(headers@),
             headers.len() > 0 ==> headers@.last().offset < offset,
             index::headers_located(io.image(),headers@),
@@ -373,46 +414,46 @@ pub(super) fn collect<S: Source>(
         proof! {
             reveal(scan_reads);
             reveal(wire);
-            if size - offset >= header::LENGTH {
-                assert forall|reply:Result<(),S::Error>| read_cursor(io.image(),first,size,old(io).history(),
-                    #[trigger] io.history().push(index::Read::Header(offset,reply))) ==
-                        Some(next_header(io.image(),size,range is Some,index::Read::Header(offset,reply))) by {
-                    next_read(io.image(),first,size,old(io).history(),io.history(),offset,range is Some,reply);
-                }
+            let frontier = layout::physical(io.image(),offset,size,true);
+            assert(if frontier.0.len() == 0 { frontier.1 == offset } else { frontier.0[0].offset == offset });
+            assert(request_at(log,stop,ordinal) == offset);
+            assert forall|reply:Result<(),S::Error>| layout::wants_header(offset,size)
+                && (reply is Err || ordinal == log.len()) implies
+                scan_reads(io.image(),first,size,old(io).history(),
+                    #[trigger] io.history().push(index::Read::Header(offset,reply))) by {
+                assert(io.history().push(index::Read::Header(offset,reply)).drop_last() =~= io.history());
             }
         }
         proof_decl! { let ghost before_read = io.history(); }
         let (raw, member, next) = layout::read_member!(io.read_header, offset, size, true)?;
         proof! {
-            assert(old(io).history().len() <= before_read.len());
-            assert(io.history() == before_read.push(index::Read::Header(offset,Ok(()))));
-            assert(io.history().last() == index::Read::Header(offset,Ok(())));
             assert(layout::decoded_at(raw@,offset,size,true) == Some((member,next)));
-            let k = kind(raw@.take(16));
-            assert(next_header(io.image(),size,range is Some,io.history().last()) ==
-                if admitted(k,range is Some) {Some((next,range is Some || k is Names))} else {None});
+            let tail = layout::physical(io.image(),next,size,true);
+            assert(log.skip(ordinal) == seq![member] + tail.0);
+            assert(log.skip(ordinal)[0] == log[ordinal]);
+            assert(log.skip(ordinal).skip(1) =~= tail.0);
+            vstd::seq_lib::lemma_seq_skip_of_skip(log,ordinal,1);
+            append_read(log,old(io).history(),before_read,ordinal);
+            assert(io.history().drop_last() =~= before_read);
             read_at(io.image(),offset,raw);
-            append_member(log,member,io.image());
-            let prefix = log.push(member);
-            assert(prefix.drop_last() =~= log);
-            if let Some(tail) = layout::members(io.image(),next,size,true) {
-                assert(log + (seq![member] + tail) =~= prefix + tail);
-                if wire(modeled(io.image(),first,size),io.image(),first,size) {
-                    valid_prefix(prefix,tail,io.image());
-                }
+            assert(field_at(log,io.image(),ordinal) == raw@.take(16));
+            advance_plan(log,io.image(),ordinal);
+            if wire(log,io.image(),first,size) {
+                assert(valid_at(log,io.image(),ordinal));
             }
-        }
-        proof! {
-            if admitted(kind(raw@.take(16)),range is Some) {
-                assert forall|kind:Request,e:S::Error| (kind is Key || kind is Header) implies scan_reads(io.image(),first,size,old(io).history(),
+            if !valid_at(log,io.image(),ordinal) {
+                assert(scan_reads(io.image(),first,size,old(io).history(),io.history()));
+            } else {
+                assert forall|kind:Request,e:S::Error| reserves_at(kind,log,io.image(),ordinal) implies
+                    scan_reads(io.image(),first,size,old(io).history(),
                     #[trigger] io.history().push(index::Read::Unissued(kind,e))) by {
                     assert(io.history().push(index::Read::Unissued(kind,e)).drop_last() =~= io.history());
                 }
             }
         }
         let field = header::name(&raw);
-        let visit = match classify(field) {
-            Kind::Symbol => false,
+        let path = match classify(field) {
+            Kind::Symbol => None,
             Kind::Names => {
                 if range.is_some() {
                     return Err(io.malformed());
@@ -425,44 +466,39 @@ pub(super) fn collect<S: Source>(
                     start: offset + header::LENGTH as u64,
                     size: member.declared,
                 });
-                false
+                None
             }
             Kind::Invalid => return Err(io.malformed()),
-            Kind::Reference if range.is_none() => return Err(io.malformed()),
-            Kind::Reference | Kind::Ordinary => {
+            Kind::Path(mode) => {
+                if range.is_none() && !matches!(mode, NameMode::Inline) {
+                    return Err(io.malformed());
+                }
                 let mut key = [0; 16];
                 key.copy_from_slice(field);
-                io.remember(&mut seen, key)?
+                if io.remember(&mut seen, key)? {
+                    Some(mode)
+                } else {
+                    None
+                }
             }
         };
-        if headers.len() < PROBE_HEADERS || visit {
+        if headers.len() < PROBE_HEADERS || path.is_some() {
             io.reserve(&mut headers)?;
             proof! { assert(io.header_room(&headers) >= 1); }
             proof_decl! { let ghost before = headers@; }
-            headers.push(Indexed { offset, raw, visit });
+            headers.push(Indexed { offset, raw, path });
             proof! { index::retain(io.image(),before,headers@.last()); }
         }
-        proof! { log = log.push(member); }
+        proof! { ordinal = ordinal + 1; }
         offset = next;
     }
     proof! {
         reveal(scan_reads);
         reveal(scanned);
         reveal(wire);
-        assert(log + Seq::<layout::Member>::empty() =~= log);
-        assert(modeled(io.image(),first,size) == log);
-
+        assert(ordinal == log.len() && stop == size);
     }
     Ok((headers, range))
-}
-
-proof_trait! {
-    trait Members {
-        spec { spec fn candidates(&self) -> spec_fn(u64) -> Option<Seq<u8>>; }
-        fn candidate(&self, offset:u64) -> (r:Option<&[u8]>) {
-            ensures (self.candidates())(offset) == match r {Some(name) => Some(name@), None => None},
-        }
-    }
 }
 
 // Consume the reborrow so the one call accounts for the caller's state change.
@@ -499,46 +535,30 @@ verus! {
     }
 
     pub(super) open spec fn resolution(entry:Indexed, table:Seq<u8>, candidates:spec_fn(u64)->Option<Seq<u8>>) -> Option<Seq<u8>> {
-        let field = entry.raw@.take(16);
-        if let Some(at) = index::nested_offset(field) {index::table_entry(table,at)}
-        else {match candidates(entry.offset) {
-            Some(name) if index::named(field,table,name) => Some(name),
-            _ => None,
-        }}
-    }
-
-    pub(super) open spec fn grounded(entry:Indexed, table:&Table, name:Seq<u8>) -> bool {
-        match index::nested_offset(entry.raw@.take(16)) {
-            None => index::accepted(entry,table,name),
-            Some(at) => name.len() > 0 && !name.contains(0) &&
-                forall|image:Seq<u8>| #[trigger] index::located(image,table.start as int,table.bytes@) ==>
-                    index::located(image,table.start + at,name),
-        }
+        index::resolution(entry,table,candidates(entry.offset))
     }
 
     pub(super) open spec fn paths_valid(entries:Seq<Indexed>, table:Seq<u8>,
         candidates:spec_fn(u64)->Option<Seq<u8>>) -> bool {
-        forall|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit ==> resolution(entries[i],table,candidates) is Some
+        forall|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).path is Some ==>
+            resolution(entries[i],table,candidates) is Some
     }
 
-    // Preserve the selected order. Delivery reaches the first selected
-    // entry without a name, or exhausts the retained headers.
-    pub(super) open spec fn selected_name<P:index::NameStorage>(headers:&index::Headers,table:&Table, candidates:spec_fn(u64)->Option<Seq<u8>>)
-        -> spec_fn(Indexed) -> Option<Loan> {
-        |entry:Indexed| if entry.visit {
-            match resolution(entry,table.bytes@,candidates) {
-                Some(name) => Some((name,index::origin::<P>(headers,&entry,table))),
-                None => None,
-            }
-        } else { None }
+    // Delivery reaches the first selected entry without a name, or exhausts the retained headers.
+    pub(super) open spec fn selected_name<P:index::NameStorage>(headers:&index::Headers,table:&Table,
+        candidates:spec_fn(u64)->Option<Seq<u8>>) -> spec_fn(int) -> Option<Loan> {
+        |i:int| match resolution(headers@[i],table.bytes@,candidates) {
+            Some(name) => Some((name,index::origin::<P>(headers,i,table))),
+            None => None,
+        }
     }
 
     pub(super) open spec fn delivered<P:index::NameStorage>(headers:&index::Headers, n:int, table:&Table,
         candidates:spec_fn(u64)->Option<Seq<u8>>, paths:Seq<Loan>) -> bool {
         let entries = headers@;
-        &&& paths == entries.take(n).filter_map(selected_name::<P>(headers,table,candidates))
-        &&& forall|i:int| 0 <= i < n && (#[trigger] entries[i]).visit ==>
-            (resolution(entries[i],table.bytes@,candidates) matches Some(name) && grounded(entries[i],table,name))
+        &&& paths == positions(entries.len()).take(n).filter_map(selected_name::<P>(headers,table,candidates))
+        &&& forall|i:int| 0 <= i < n && (#[trigger] entries[i]).path is Some ==>
+            (resolution(entries[i],table.bytes@,candidates) matches Some(name) && index::grounded(entries[i],table,name))
     }
 
     pub(super) open spec fn delivery<P:index::NameStorage>(headers:&index::Headers, table:&Table,
@@ -546,7 +566,7 @@ verus! {
         let entries = headers@;
         if ok { delivered::<P>(headers,entries.len() as int,table,candidates,paths) }
         else {
-            exists|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit
+            exists|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).path is Some
                 && (resolution(entries[i],table.bytes@,candidates) is None)
                 && delivered::<P>(headers,i,table,candidates,paths)
         }
@@ -554,60 +574,50 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires accepts_paths::<V>(), index::ordered(headers@),
+    requires accepts_paths::<V>(), index::inline_loans::<S::Placement,O>(headers,obj),
     ensures exists|paths:Seq<Loan>| #[trigger] path_calls::<V>(*old(visitor),paths,*final(visitor)) &&
-            delivery::<S::Placement>(headers,table,obj.candidates(),paths,r),
-        r == paths_valid(headers@,table.bytes@,obj.candidates()),
+            delivery::<S::Placement>(headers,table,obj.candidates(),paths,r is Some),
+        (r is Some) == paths_valid(headers@,table.bytes@,obj.candidates()),
 ))]
-fn dispatch<O: Members, V: FnMut(Name<'_>), #[cfg(verus_keep_ghost)] S: index::TableIo>(
+fn dispatch<'a, O: Members<'a>, V: FnMut(Name<'_>), #[cfg(verus_keep_ghost)] S: index::TableIo>(
     obj: &O,
-    headers: &index::Headers,
-    table: &Table,
+    headers: &'a index::Headers,
+    table: &'a Table,
     visitor: &mut V,
     #[cfg(verus_keep_ghost)] source: Ghost<&S>,
-) -> bool {
-    let mut i = 0;
-    proof_decl! { let ghost mut paths = Seq::<Loan>::empty(); }
+) -> Option<()> {
+    proof_decl! { let ghost mut paths = Seq::<Loan>::empty(); let ghost ordinals = positions(headers@.len()); }
     proof! {
         reveal(Seq::filter_map);
-        assert(paths =~= headers@.take(0).filter_map(selected_name::<S::Placement>(headers,table,obj.candidates())));
+        assert(paths =~= ordinals.take(0).filter_map(selected_name::<S::Placement>(headers,table,obj.candidates())));
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= headers.len(), index::ordered(headers@), delivered::<S::Placement>(headers,i as int,table,obj.candidates(),paths),
+        invariant ordinals == positions(headers@.len()),
+            index::inline_loans::<S::Placement,O>(headers,obj),
+            delivered::<S::Placement>(headers,i as int,table,obj.candidates(),paths),
             path_calls::<V>(*old(visitor),paths,*visitor),
             accepts_paths::<V>(),
-        decreases headers.len()-i,
     ))]
-    while i < headers.len() {
-        let header = &headers[i];
-        proof! { headers@.lemma_filter_map_take_succ(selected_name::<S::Placement>(headers,table,obj.candidates()),i as int); }
-        if header.visit {
-            let resolved = if let Some(at) = index::nested(header::name(&header.raw)) {
-                index::table_path(
-                    table,
-                    at,
-                    #[cfg(verus_keep_ghost)]
-                    source,
-                )
-            } else {
-                let Some(candidate) = obj.candidate(header.offset) else {
-                    return false;
-                };
-                index::path(
-                    headers,
-                    i,
-                    table,
-                    candidate,
-                    #[cfg(verus_keep_ghost)]
-                    source,
-                )
-            };
-            let Some(name) = resolved else { return false };
+    for i in 0..headers.len() {
+        proof! {
+            assert(ordinals[i as int] == i);
+            ordinals.lemma_filter_map_take_succ(selected_name::<S::Placement>(headers,table,obj.candidates()),i as int);
+        }
+        if headers[i].path.is_some() {
+            let name = index::path(
+                headers,
+                i,
+                table,
+                obj,
+                #[cfg(verus_keep_ghost)]
+                source,
+            )?;
             proof_decl! { let ghost previous = *visitor; }
             let active = &mut *visitor;
             visit_path(active, name);
             proof! {
-                let loan = (name@,index::origin::<S::Placement>(headers,header,table));
+                let loan = (name@,index::origin::<S::Placement>(headers,i as int,table));
+                assert(selected_name::<S::Placement>(headers,table,obj.candidates())(i as int) == Some(loan));
                 assert(path_call::<V>(previous,*visitor,loan));
                 assert(paths.push(loan) =~= paths + seq![loan]);
                 assert(paths.push(loan).drop_last() =~= paths);
@@ -619,12 +629,11 @@ fn dispatch<O: Members, V: FnMut(Name<'_>), #[cfg(verus_keep_ghost)] S: index::T
             }
         }
         proof! {
-            assert forall|j:int| 0 <= j < i+1 && (#[trigger] headers@[j]).visit implies
-                (resolution(headers@[j],table.bytes@,obj.candidates()) matches Some(name) && grounded(headers@[j],table,name)) by {}
+            assert forall|j:int| 0 <= j < i+1 && (#[trigger] headers@[j]).path is Some implies
+                (resolution(headers@[j],table.bytes@,obj.candidates()) matches Some(name) && index::grounded(headers@[j],table,name)) by {}
         }
-        i += 1;
     }
-    true
+    Some(())
 }
 
 verus! {
@@ -635,7 +644,7 @@ verus! {
         let (start, len) = match plan.table { Some(r) => (r.start, r.size), None => (0u64,0u64) };
         let bytes = image.subrange(start as int,start as int + len);
         if !wire(log,image,first,size) { None }
-        else if !(exists|i:int| 0 <= i < plan.entries.len() && (#[trigger] plan.entries[i]).visit) { Some(true) }
+        else if !(exists|i:int| 0 <= i < plan.entries.len() && (#[trigger] plan.entries[i]).path is Some) { Some(true) }
         else if len <= usize::MAX && start as int + len <= image.len()
             && S::object_accepts(image,size,plan.entries,start,bytes) {
             Some(paths_valid(plan.entries,bytes,S::candidates(image,size,plan.entries,start,bytes)))
@@ -644,7 +653,7 @@ verus! {
     pub(super) open spec fn visited<S:Source>(reads:Seq<index::Read<S::Error>>,image:Seq<u8>,
         first:u64, size:u64, entries:Seq<Indexed>, range:Option<TableRange>, paths:Seq<Loan>, ok:bool) -> bool {
         &&& scanned(image,first,size,entries,range)
-        &&& if exists|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).visit {
+        &&& if exists|i:int| 0 <= i < entries.len() && (#[trigger] entries[i]).path is Some {
             exists|held:index::Headers,table:Table| held@ == entries && index::from_range(image,range,&table)
                 && index::received(reads,&table)
                 && #[trigger] delivery::<S::Placement>(&held,&table,S::candidates(image,size,entries,table.start,table.bytes@),paths,ok)
@@ -704,8 +713,8 @@ pub(super) fn visit<S: Source, V: FnMut(Name<'_>)>(
     let (headers, range) = collect(io, first, size)?;
     proof! { reveal(scanned); }
     if !headers.iter().any({
-        #[cfg_attr(verus_keep_ghost, verus_spec(r: bool => ensures r == h.visit,))]
-        |h: &Indexed| h.visit
+        #[cfg_attr(verus_keep_ghost, verus_spec(r: bool => ensures r == (h.path is Some),))]
+        |h: &Indexed| h.path.is_some()
     }) {
         proof! { assert(visited::<S>(io.history(),io.image(),first,size,headers@,range,Seq::empty(),true)); }
         return Ok(());
@@ -717,7 +726,7 @@ pub(super) fn visit<S: Source, V: FnMut(Name<'_>)>(
         if before_table != io.history() {
             assert(io.history().drop_last() =~= before_table);
             assert(range is Some);
-            assert(exists|i:int| 0 <= i < headers@.len() && (#[trigger] headers@[i]).visit);
+            assert(exists|i:int| 0 <= i < headers@.len() && (#[trigger] headers@[i]).path is Some);
             assert(visit_reads(image,first,size,old(io).history(),io.history()));
         }
     }
@@ -728,10 +737,16 @@ pub(super) fn visit<S: Source, V: FnMut(Name<'_>)>(
         }
     }
     let table = loaded?;
-    let Some(archive) = io.parse(size, &headers, &table) else {
+    let Some(archive) = io.parse(
+        size,
+        &headers,
+        &table,
+        #[cfg(verus_keep_ghost)]
+        verus_exec_expr!(Ghost(range)),
+    ) else {
         return Err(io.malformed());
     };
-    let ok = dispatch(
+    let delivered = dispatch(
         &archive,
         &headers,
         &table,
@@ -741,14 +756,12 @@ pub(super) fn visit<S: Source, V: FnMut(Name<'_>)>(
     );
     proof! {
         let paths = choose|paths:Seq<Loan>| #[trigger] path_calls::<V>(*old(visitor),paths,*visitor) &&
-            delivery::<S::Placement>(&headers,&table,archive.candidates(),paths,ok);
-        assert(visited::<S>(io.history(),image,first,size,headers@,range,paths,ok));
+            delivery::<S::Placement>(&headers,&table,archive.candidates(),paths,delivered is Some);
+        assert(visited::<S>(io.history(),image,first,size,headers@,range,paths,delivered is Some));
     }
-    if ok { Ok(()) } else { Err(io.malformed()) }
+    if delivered.is_some() {
+        Ok(())
+    } else {
+        Err(io.malformed())
+    }
 }
-
-#[cfg(verus_keep_ghost)]
-#[path = "../../proof/thin_archive.rs"]
-mod witness;
-#[cfg(verus_keep_ghost)]
-use witness::{append_member, same_prefix};

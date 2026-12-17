@@ -2,7 +2,7 @@
 
 use super::{
     Arguments, CStr, ControlFlow, Group, IncludeField, InputFiles, Kind, Limits, OsStrExt, Path,
-    Syntax, io, visit_until,
+    Syntax, io, visit,
 };
 use crate::read_budget::RegularFiles;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -157,7 +157,7 @@ fn staging_during_visit<A, E>(
 fn public_visit_uses_observed_include_and_stops_before_next_field() {
     let observed = kani::any();
     OBSERVED.store(observed, Relaxed);
-    let result = visit_until(
+    let result = visit(
         &[OPERAND.to_vec()],
         Grammar,
         Limits { depth: 2, bytes: 2 },

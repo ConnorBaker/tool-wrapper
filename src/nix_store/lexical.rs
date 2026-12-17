@@ -46,11 +46,10 @@ pub(super) fn bare(bytes: &[u8]) -> Option<[u8; HASH_LEN]> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures (match r { Some(hash) => Some(hash@), None => None })
-        == if has_parent { None } else { item_hash(item@) },
+    ensures (match r { Some(hash) => Some(hash@), None => None }) == item_hash(item@),
 ))]
-pub(super) fn from_component(item: &[u8], has_parent: bool) -> Option<[u8; HASH_LEN]> {
-    if has_parent || item.len() <= HASH_LEN + 1 || item[HASH_LEN] != b'-' {
+pub(super) fn from_component(item: &[u8]) -> Option<[u8; HASH_LEN]> {
+    if item.len() <= HASH_LEN + 1 || item[HASH_LEN] != b'-' {
         return None;
     }
     bare(&item[..HASH_LEN])

@@ -28,8 +28,9 @@ fn visited_words(
     syntax: impl for<'a> Syntax<Word<'a> = &'a [u8]>,
 ) -> Result<Arguments, Error> {
     let mut words = Arguments::new();
-    visit(args, syntax, Limits::default(), |word| {
-        words.push(word.to_vec())
+    let _ = visit(args, syntax, Limits::default(), |word| {
+        words.push(word.to_vec());
+        ControlFlow::Continue(())
     })?;
     Ok(words)
 }
@@ -39,10 +40,12 @@ fn replace_test_word(
     syntax: impl for<'a> Syntax<Word<'a> = &'a [u8]>,
     limits: Limits,
 ) -> Result<Option<PreparedArgs>, Error> {
-    rewrite_until(args, syntax, limits, |word, _| {
-        Ok(ControlFlow::Continue(
-            (word == b"replace").then(|| b"new \"value\"".to_vec()),
-        ))
+    rewrite(args, syntax, limits, |word, _| {
+        Ok(if word == b"replace" {
+            Edit::Replace(b"new \"value\"".to_vec())
+        } else {
+            Edit::Keep
+        })
     })
 }
 
@@ -85,9 +88,10 @@ fn repeated_includes_spend_bytes_but_start_at_the_same_depth() {
     let bytes = 2 * (index.len() + b"word".len());
 
     let mut seen = 0;
-    visit(&args, Gnu, Limits { depth: 2, bytes }, |word| {
+    let _ = visit(&args, Gnu, Limits { depth: 2, bytes }, |word| {
         assert_eq!(word, b"word");
         seen += 1;
+        ControlFlow::Continue(())
     })
     .unwrap();
     assert_eq!(seen, 2);
@@ -100,7 +104,10 @@ fn repeated_includes_spend_bytes_but_start_at_the_same_depth() {
             depth: 2,
             bytes: bytes - 1,
         },
-        |_| seen += 1,
+        |_| {
+            seen += 1;
+            ControlFlow::Continue(())
+        },
     )
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
@@ -158,7 +165,13 @@ fn refusal_names_the_first_unencodable_child_occurrence() {
         &[reference(&input)],
         RejectSecond(std::cell::Cell::new(0)),
         Limits::default(),
-        |w, _| Ok((w == b"replace").then(|| b"same".to_vec())),
+        |w, _| {
+            Ok(if w == b"replace" {
+                Edit::Replace(b"same".to_vec())
+            } else {
+                Edit::Keep
+            })
+        },
     );
     let error = error.err().unwrap();
     assert_eq!(
@@ -203,12 +216,47 @@ fn rejects_invalid_group_sizes_after_a_valid_word() {
         let args = [b"valid".to_vec(), b"invalid".to_vec()];
         let mut visited = Vec::new();
         let error = visit(&args, GroupSize(size), Limits::default(), |word| {
-            visited.push(word.to_vec())
+            visited.push(word.to_vec());
+            ControlFlow::Continue(())
         })
         .unwrap_err();
         assert_eq!(visited, [b"valid"]);
         assert_eq!(error.to_string(), "invalid response-file argument group");
     }
+}
+
+#[test]
+fn edits_the_last_slot_of_each_group_of_equal_words() {
+    struct Pairs;
+
+    impl Syntax for Pairs {
+        type Word<'a> = &'a [u8];
+        const STAGED_NAME: &'static CStr = Gnu::STAGED_NAME;
+
+        fn next<'a>(&self, words: &'a [Argument]) -> io::Result<Group<'a, Self::Word<'a>>> {
+            let mut group = Gnu.next(&words[1..])?;
+            group.words = 2;
+            Ok(group)
+        }
+
+        fn decode(&self, contents: &[u8]) -> io::Result<Arguments> {
+            Gnu.decode(contents)
+        }
+
+        fn encode(&self, words: &[Argument]) -> Vec<u8> {
+            Gnu.encode(words)
+        }
+    }
+
+    let args = [(); 4].map(|_| b"same".to_vec());
+    let mut replacements = [b"first".as_slice(), b"second"].into_iter();
+    let rewritten = rewrite(&args, Pairs, Limits::default(), |word, _| {
+        assert_eq!(word, b"same");
+        Ok(Edit::Replace(replacements.next().unwrap().to_vec()))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(rewritten.args, [b"same".as_slice(), b"first", b"same", b"second"]);
 }
 
 #[test]
@@ -335,9 +383,9 @@ fn repeated_gnu_includes_keep_each_rewritten_image() -> Result<(), Box<dyn std::
         Limits::default(),
         |word, _| {
             Ok(if word == b"edit" {
-                replacements.next().map(<[u8]>::to_vec)
+                Edit::Replace(replacements.next().unwrap().to_vec())
             } else {
-                None
+                Edit::Keep
             })
         },
     )?
@@ -378,6 +426,27 @@ fn preserves_list_separators_and_untouched_paths() {
 }
 
 #[test]
+fn equal_paths_in_distinct_list_fields_each_deliver_their_word() {
+    let child = response(b"same");
+    let path = descriptor_path(&child);
+    let parent = response(format!("@{path},{path}").as_bytes());
+    let args = [reference(&parent)];
+    let mut seen = Vec::new();
+    let prepared = rewrite(
+        &args,
+        FileRelative(Some(b',')),
+        Limits::default(),
+        |word, _| {
+            seen.push(word.to_vec());
+            Ok(Edit::Keep)
+        },
+    )
+    .unwrap();
+    assert!(prepared.is_none());
+    assert_eq!(seen, [b"same", b"same"]);
+}
+
+#[test]
 fn rewrite_reports_inspection_and_edit_errors() {
     let inner = response(b"replace");
     let args = [reference(&inner)];
@@ -400,7 +469,13 @@ fn rewrite_reports_inspection_and_edit_errors() {
         depth: 0,
         ..Limits::default()
     };
-    let error = visit(&malformed_args, Gnu, no_files, |_| {}).unwrap_err();
+    let error = visit(
+        &malformed_args,
+        Gnu,
+        no_files,
+        |_| ControlFlow::Continue(()),
+    )
+    .unwrap_err();
     assert!(
         error
             .to_string()
@@ -411,12 +486,14 @@ fn rewrite_reports_inspection_and_edit_errors() {
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
-    let unchanged = rewrite(&args, Gnu, Limits::default(), |_, _| Ok(None)).unwrap();
+    let unchanged = rewrite(&args, Gnu, Limits::default(), |_, _| Ok(Edit::Keep)).unwrap();
     assert!(unchanged.is_none());
 
-    let error = rewrite(&args, Gnu, Limits::default(), |_, _| Ok(Some(vec![0])))
-        .err()
-        .unwrap();
+    let error = rewrite(&args, Gnu, Limits::default(), |_, _| {
+        Ok(Edit::Replace(vec![0]))
+    })
+    .err()
+    .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -435,7 +512,7 @@ fn replacements_keep_their_word_role_in_argv_and_response_files() {
                         .stage(c"invalid-replacement-test", word)
                         .map_err(|e| e.source)?,
                 );
-                Ok(Some(word.to_vec()))
+                Ok(Edit::Replace(word.to_vec()))
             })
             .err()
             .unwrap();
@@ -452,7 +529,7 @@ fn replacements_keep_their_word_role_in_argv_and_response_files() {
         }
         for word in [b"@".as_slice(), b"./@candidate"] {
             let prepared = rewrite(&args, Gnu, Limits::default(), |_, _| {
-                Ok(Some(word.to_vec()))
+                Ok(Edit::Replace(word.to_vec()))
             })
             .unwrap()
             .unwrap();
@@ -471,7 +548,11 @@ fn discards_inputs_staged_by_rejected_edits() {
     let args = [b"drop".to_vec(), b"keep".to_vec()];
     let prepared = rewrite(&args, Gnu, Limits::default(), |word, files| {
         let path = files.stage(c"tentative-edit", word).map_err(|e| e.source)?;
-        Ok((word == b"keep").then_some(path))
+        Ok(if word == b"keep" {
+            Edit::Replace(path)
+        } else {
+            Edit::Keep
+        })
     })
     .unwrap()
     .unwrap();
@@ -493,7 +574,7 @@ fn later_edits_cannot_clear_earlier_staged_inputs() -> Result<(), Box<dyn std::e
         files
             .stage(c"retained-edit", word)
             .map_err(|e| e.source)
-            .map(Some)
+            .map(Edit::Replace)
     })?
     .unwrap();
 
@@ -508,7 +589,7 @@ fn later_edits_cannot_clear_earlier_staged_inputs() -> Result<(), Box<dyn std::e
 fn break_in_nested_file_discards_edits_and_stops_traversal() {
     let files = response(b"edit stop unexpected");
     let args = [b"edit".to_vec(), reference(&files), b"unexpected".to_vec()];
-    let visited = visit_until(&args, Gnu, Limits::default(), |word| match word {
+    let visited = visit(&args, Gnu, Limits::default(), |word| match word {
         b"edit" => ControlFlow::Continue(()),
         b"stop" => ControlFlow::Break(()),
         _ => panic!("visited a word after break"),
@@ -517,15 +598,15 @@ fn break_in_nested_file_discards_edits_and_stops_traversal() {
     assert!(visited.is_break());
 
     let mut staged = Vec::new();
-    let prepared = rewrite_until(&args, Gnu, Limits::default(), |word, files| match word {
+    let prepared = rewrite(&args, Gnu, Limits::default(), |word, files| match word {
         b"edit" => {
             let path = files
                 .stage(c"discard-on-break", b"replacement")
                 .map_err(|e| e.source)?;
             staged.push(path.clone());
-            Ok(ControlFlow::Continue(Some(path)))
+            Ok(Edit::Replace(path))
         }
-        b"stop" => Ok(ControlFlow::Break(())),
+        b"stop" => Ok(Edit::Stop),
         _ => panic!("visited a word after break"),
     })
     .unwrap();
@@ -599,7 +680,7 @@ fn rebases_unchanged_relative_includes_only_when_replaying_an_edit() {
     let args = [reference(&root)];
     assert!(
         rewrite(&args, FileRelative(None), Limits::default(), |_, _| Ok(
-            None
+            Edit::Keep
         ))
         .unwrap()
         .is_none()
@@ -623,25 +704,35 @@ fn validates_relative_list_rebases_only_when_replaying() -> Result<(), Box<dyn s
     fs::write(directory.path().join("leaf"), b"leaf")?;
     let args = [[b"@", path.as_os_str().as_bytes()].concat()];
     let syntax = || FileRelative(Some(b','));
-    let edit = |word: &[u8]| (word == b"replace").then(|| b"edited".to_vec());
+    let edit = |word: &[u8]| {
+        if word == b"replace" {
+            Edit::Replace(b"edited".to_vec())
+        } else {
+            Edit::Keep
+        }
+    };
 
-    assert!(rewrite(&args, syntax(), Limits::default(), |_, _| Ok(None))?.is_none());
+    assert!(rewrite(&args, syntax(), Limits::default(), |_, _| Ok(Edit::Keep))?.is_none());
     let error = rewrite(&args, syntax(), Limits::default(), |word, _| Ok(edit(word)))
         .err()
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("cannot preserve the path"));
-    let stopped = rewrite_until(&args, syntax(), Limits::default(), |word, _| {
+    let stopped = rewrite(&args, syntax(), Limits::default(), |word, _| {
         Ok(if word == b"stop" {
-            ControlFlow::Break(())
+            Edit::Stop
         } else {
-            ControlFlow::Continue(edit(word))
+            edit(word)
         })
     })?;
     assert!(stopped.is_none());
     assert!(
         rewrite(&args, syntax(), Limits::default(), |word, _| {
-            Ok((word == b"leaf").then(|| b"edited".to_vec()))
+            Ok(if word == b"leaf" {
+                Edit::Replace(b"edited".to_vec())
+            } else {
+                Edit::Keep
+            })
         })?
         .is_some()
     );
@@ -693,7 +784,7 @@ fn nested_gnu_walks_match_the_depth_first_prefix_at_every_stop()
                         ControlFlow::Continue(())
                     }
                 };
-                let result = visit_until(&args, Gnu, Limits::default(), |word| {
+                let result = visit(&args, Gnu, Limits::default(), |word| {
                     record(&mut seen, word)
                 });
                 assert_eq!(seen, prefix);
@@ -704,8 +795,12 @@ fn nested_gnu_walks_match_the_depth_first_prefix_at_every_stop()
                 }
 
                 seen.clear();
-                let result = rewrite_until(&args, Gnu, Limits::default(), |word, _| {
-                    Ok(record(&mut seen, word).map_continue(|()| Some([b"+", word].concat())))
+                let result = rewrite(&args, Gnu, Limits::default(), |word, _| {
+                    Ok(if record(&mut seen, word).is_break() {
+                        Edit::Stop
+                    } else {
+                        Edit::Replace([b"+", word].concat())
+                    })
                 });
                 assert_eq!(seen, prefix);
                 if stopped {
@@ -793,7 +888,7 @@ fn include_closes_before_decode_and_charges_before_prepare_errors()
     let mut remaining = input.len() + 7;
     let result = load::run(
         &mut RegularInput,
-        &mut LoadGrammar(&Reject(&path, false)),
+        &mut &Reject(&path, false),
         path.as_os_str().as_bytes(),
         true,
         &mut remaining,
@@ -803,7 +898,7 @@ fn include_closes_before_decode_and_charges_before_prepare_errors()
     assert!(matches!(failure.source, LoadError::Prepare(e) if e.raw_os_error() == Some(libc::EIO)));
     assert_eq!(remaining, 7);
 
-    let error = visit_until(
+    let error = visit(
         &[[b"@", path.as_os_str().as_bytes()].concat()],
         Reject(&path, false),
         Limits::default(),
@@ -883,7 +978,7 @@ fn failed_response_prefix_suppresses_source_display() {
 
 #[test]
 fn empty_absolute_spelling_retains_the_native_resolution_failure() {
-    let mut grammar = LoadGrammar(&Gnu);
+    let mut grammar = &Gnu;
     let error = load::Grammar::absolute(&mut grammar, b"").unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert!(error.raw_os_error().is_none());
@@ -973,7 +1068,8 @@ fn field_parser_stops_at_the_first_reached_error() -> Result<(), Box<dyn std::er
     let words = [format!("@[{}];[unterminated", file.display()).into_bytes()];
     let inspect = |seen: &mut Vec<Vec<u8>>| {
         visit(&words, FieldSyntax(bracketed), Limits::default(), |w| {
-            seen.push(w.to_vec())
+            seen.push(w.to_vec());
+            ControlFlow::Continue(())
         })
     };
     let mut seen = Vec::new();
@@ -1028,21 +1124,35 @@ fn rewrite_drops_the_editor_before_discarding_retained_inputs() {
         }
     }
 
-    let observed = Cell::new(false);
-    let mut editor = Editor {
-        retained: Weak::new(),
-        alive_at_drop: &observed,
-    };
-    let args = [b"stage".to_vec(), b"fail".to_vec()];
-    let result = rewrite(&args, Gnu, Limits::default(), move |word, files| {
-        if word == b"fail" {
-            assert_eq!(editor.retained.strong_count(), 1);
-            return Err(io::Error::other("later failure"));
+    for reject_replacement in [false, true] {
+        let observed = Cell::new(false);
+        let mut editor = Editor {
+            retained: Weak::new(),
+            alive_at_drop: &observed,
+        };
+        let args = [b"stage".to_vec(), b"fail".to_vec()];
+        let result = rewrite(&args, Gnu, Limits::default(), move |word, files| {
+            if word == b"fail" {
+                assert!(!reject_replacement);
+                assert_eq!(editor.retained.strong_count(), 1);
+                return Err(io::Error::other("later failure"));
+            }
+            let path = files.stage(c"editor-drop", word).map_err(|e| e.source)?;
+            editor.retained = Arc::downgrade(&files.0[0]);
+            Ok(Edit::Replace(if reject_replacement {
+                vec![0]
+            } else {
+                path
+            }))
+        });
+        if reject_replacement {
+            assert!(matches!(
+                result,
+                Err(Error::Grammar((None, GrammarError::Nul)))
+            ));
+        } else {
+            assert!(matches!(result, Err(Error::Callback(e)) if e.to_string() == "later failure"));
         }
-        let path = files.stage(c"editor-drop", word).map_err(|e| e.source)?;
-        editor.retained = Arc::downgrade(&files.0[0]);
-        Ok(Some(path))
-    });
-    assert!(result.is_err());
-    assert!(observed.get());
+        assert!(observed.get());
+    }
 }

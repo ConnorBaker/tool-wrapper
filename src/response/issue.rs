@@ -70,6 +70,7 @@ pub(super) enum Reason<'a, E> {
     Read(&'a ReadError<E>),
     Io(&'a E),
     Message(&'static str),
+    Limit(&'static str),
     Index(usize),
 }
 
@@ -115,16 +116,6 @@ impl<E> Cause<E,E,E,E> {
 }
 
 impl<E> Cause<E, E, E, E> {
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        ensures r == (self matches Self::Grammar((_, GrammarError::Depth | GrammarError::InvalidGroup))),
-    ))]
-    pub(super) fn is_structural_limit(&self) -> bool {
-        matches!(
-            self,
-            Self::Grammar((_, GrammarError::Depth | GrammarError::InvalidGroup))
-        )
-    }
-
     #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(reported_reason), open))]
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.reported_reason(),))]
     pub(super) fn reason(&self) -> Reason<'_, E> {
@@ -141,10 +132,10 @@ impl<E> Cause<E, E, E, E> {
                 Reason::Message("replacement argument contains a NUL byte")
             }
             Self::Grammar((_, GrammarError::Depth)) => {
-                Reason::Message("options files are nested too deeply")
+                Reason::Limit("options files are nested too deeply")
             }
             Self::Grammar((_, GrammarError::InvalidGroup)) => {
-                Reason::Message("invalid response-file argument group")
+                Reason::Limit("invalid response-file argument group")
             }
             Self::Grammar((_, GrammarError::InvalidSpan)) => {
                 Reason::Message("invalid response-file field span")
@@ -171,21 +162,10 @@ impl<E> Cause<E, E, E, E> {
     /// The original error, if the failing operation supplied one.
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.original(),))]
     pub fn io_error(&self) -> Option<&E> {
-        match self {
-            Self::Callback(e) => Some(e),
-            Self::Load(file) => match &file.source {
-                LoadError::Resolve(e) | LoadError::Decode(e) | LoadError::Prepare(e) => Some(e),
-                LoadError::Read(read) => read.io_error(),
-            },
-            Self::Stage(file) => match &file.source {
-                StageError::Store(StoreError { source: e, .. }) => Some(e),
-                StageError::Word(_) => None,
-            },
-            Self::Grammar((
-                _,
-                GrammarError::Group(e) | GrammarError::Field(e) | GrammarError::Replacement(e),
-            )) => Some(e),
-            Self::Grammar(_) => None,
+        match self.reason() {
+            Reason::Read(read) => read.io_error(),
+            Reason::Io(error) => Some(error),
+            _ => None,
         }
     }
 
@@ -228,7 +208,7 @@ mod diagnostic {
             match self.reason() {
                 Reason::Read(read) => read.kind(),
                 Reason::Io(error) => error.kind(),
-                Reason::Message(_) if self.is_structural_limit() => io::ErrorKind::Other,
+                Reason::Limit(_) => io::ErrorKind::Other,
                 _ => io::ErrorKind::InvalidData,
             }
         }
@@ -246,7 +226,7 @@ mod diagnostic {
                 write!(f, "{PATH_PREFIX}{}{PATH_SUFFIX}", quoted_path(path))?;
             }
             match self.reason() {
-                Reason::Message(text) => f.write_str(text),
+                Reason::Message(text) | Reason::Limit(text) => f.write_str(text),
                 Reason::Index(i) => write!(f, "{INDEX_PREFIX}{i}"),
                 Reason::Read(read) => read.fmt(f),
                 Reason::Io(e) => e.fmt(f),

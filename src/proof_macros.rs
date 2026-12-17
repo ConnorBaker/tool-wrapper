@@ -13,6 +13,11 @@ macro_rules! proof_decl {
     ($($tokens:tt)*) => {};
 }
 
+#[cfg(all(not(verus_keep_ghost), feature = "wrapper"))]
+macro_rules! verus_exec_expr {
+    (move || -> ($result:ident: $typ:ty) ensures $contract:expr, $body:block) => { move || $body };
+}
+
 // Share the Rust effect declarations with the verifier. Only the contracts
 // and their logical state are erased from the normal build.
 macro_rules! proof_trait {
@@ -52,15 +57,15 @@ macro_rules! proof_trait {
 // Each primitive contributes one event containing its arguments and its reply.
 #[cfg(any(verus_keep_ghost, feature = "wrapper"))]
 macro_rules! observed_trait {
-    (trait $trait:ident <$($parameter:ident),+> observes $event:ident $(scope $active:ident $($retired:ident $finish:ident)?)? {
+    (trait $trait:ident <$($parameter:ident),+> observes $event:ident $(scope $active:ident $($retired:ident $finish:ident ($owner:ident))?)? {
         $(fn $fn:ident($($arg:ident: $pass:ident $ty:ty),*) -> $reply:ty => $variant:ident;)*
     }) => {
-        observed_trait!(@spec [$($active $($retired $finish)?)?] [$($active)?]
+        observed_trait!(@spec [$($active $($retired $finish ($owner))?)?] [$($active $($owner)?)?]
             trait $trait <$($parameter),+> observes $event {
             $(fn $fn($($arg: $pass $ty),*) -> $reply => $variant;)*
         });
     };
-    (@spec [$($active:ident $($retired:ident $finish:ident)?)?] $guard:tt
+    (@spec [$($active:ident $($retired:ident $finish:ident ($owner:ident))?)?] $guard:tt
         trait $trait:ident <$($parameter:ident),+> observes $event:ident {
         $(fn $fn:ident($($arg:ident: $pass:ident $ty:ty),*) -> $reply:ty => $variant:ident;)*
     }) => {
@@ -83,27 +88,41 @@ macro_rules! observed_trait {
                       spec fn scope(&self) -> Self::Scope;
                       spec fn $active(&self) -> bool;
                       $(spec fn $retired(&self) -> bool;
+                      spec fn releasing(&self) -> bool;
+                      spec fn releases(&self) -> Seq<$owner>;
                       fn $finish(&mut self)
-                        requires old(self).$active(),
+                        requires old(self).$active() || old(self).releasing(),
                         ensures final(self).$retired(), final(self).events() == old(self).events(), final(self).scope() == old(self).scope(),
+                            final(self).releases() == old(self).releases(),
                       ;)? )?
                 }
+                $( $(fn retire(&mut self, owner: $owner) -> (r: ()) {
+                    requires old(self).$active() || old(self).releasing(),
+                    ensures final(self).releasing(), final(self).events() == old(self).events(),
+                        final(self).scope() == old(self).scope(),
+                        final(self).releases() == old(self).releases().push(owner),
+                })? )?
                 $(fn $fn(&mut self $(, $arg: observed_trait!(@type $pass $ty))*) -> (r: $reply) {
                     requires observed_trait!(@active [old(self)] $guard),
                     ensures final(self).events() ==
                         old(self).events().push($event::$variant($(observed_trait!(@value $pass $arg),)* r)),
                         observed_trait!(@active [final(self)] $guard),
                         observed_trait!(@scope [old(self)] [final(self)] $guard),
+                        observed_trait!(@unreleased [final(self)] $guard),
                 })*
             }
         }
     };
     (@active [$($io:tt)*] []) => { true };
-    (@active [$($io:tt)*] [$active:ident]) => { ::vstd::prelude::verus_proof_expr!(($($io)*).$active()) };
+    (@active [$($io:tt)*] [$active:ident $($owner:ident)?]) => { ::vstd::prelude::verus_proof_expr!(($($io)*).$active()) };
     (@scope [$($before:tt)*] [$($after:tt)*] []) => { true };
-    (@scope [$($before:tt)*] [$($after:tt)*] [$active:ident]) => {
+    (@scope [$($before:tt)*] [$($after:tt)*] [$active:ident $($owner:ident)?]) => {
         ::vstd::prelude::verus_proof_expr!(($($after)*).scope() == ($($before)*).scope())
     };
+    (@unreleased [$($io:tt)*] [$active:ident $owner:ident]) => {
+        ::vstd::prelude::verus_proof_expr!(($($io)*).releases().len() == 0)
+    };
+    (@unreleased [$($io:tt)*] $guard:tt) => { true };
     (@trace bytes $ty:ty) => { ::vstd::seq::Seq<u8> };
     (@trace $pass:ident $ty:ty) => { $ty };
     (@type bytes $ty:ty) => { &$ty };
@@ -125,10 +144,6 @@ macro_rules! effect_flow {
         effect_flow!($mode $source;
             take $reply = $method($($args)*); check $value = $decision; $($rest)*)
     };
-    (run $io:ident; take $reply:pat = $method:ident($($pass:tt $arg:ident),*); $($rest:tt)*) => {{
-        let $reply = $io.$method($(effect_flow!(@argument $pass $arg)),*);
-        effect_flow!(run $io; $($rest)*)
-    }};
     (trace $trace:ident; take $reply:pat = $method:ident($($pass:tt $arg:ident),*); $($rest:tt)*) => {{
         let expected = ($($arg,)*);
         crate::trace::pending($trace) && match crate::trace::event($trace).$method() {
@@ -140,10 +155,36 @@ macro_rules! effect_flow {
             _ => false,
         }
     }};
+    ($mode:ident $io:ident; take $reply:pat = $method:ident($($pass:tt $arg:ident),*); $($rest:tt)*) => {{
+        let $reply = $io.$method($(effect_flow!(@argument $pass $arg)),*);
+        effect_flow!($mode $io; $($rest)*)
+    }};
     (run $io:ident; check $value:pat = $decision:expr; $($rest:tt)*) => {{
         let $value = $decision?;
         effect_flow!(run $io; $($rest)*)
     }};
+    (scoped $io:ident; check $value:pat = $decision:expr; $($rest:tt)*) => {{
+        match $decision {
+            Ok($value) => effect_flow!(scoped $io; $($rest)*),
+            Err(error) => Err(error),
+        }
+    }};
+    (scoped $io:ident; own $owner:ident =
+        $method:ident ($($pass:tt $arg:ident),*) => |$reply:ident| $decision:expr; $($rest:tt)*) => {{
+        let $reply = $io.$method($(effect_flow!(@argument $pass $arg)),*);
+        match $decision {
+            Ok($owner) => {
+                let result = effect_flow!(scoped $io; $($rest)*);
+                $io.retire($owner);
+                result
+            }
+            Err(error) => Err(error),
+        }
+    }};
+    (trace $trace:ident; own $owner:ident =
+        $method:ident ($($args:tt)*) => |$reply:ident| $decision:expr; $($rest:tt)*) => {
+        effect_flow!(trace $trace; request $owner = $method($($args)*) => |$reply| $decision; $($rest)*)
+    };
     (trace $trace:ident; check $value:pat = $decision:expr; $($rest:tt)*) => {{
         match $decision {
             Ok($value) => effect_flow!(trace $trace; $($rest)*),
@@ -166,8 +207,8 @@ macro_rules! effect_flow {
     (@branch [$($header:tt)*] $($branch:tt)*) => { effect_flow!($($header)*; $($branch)*) };
     ($mode:ident $source:ident; continue $continuation:ident($($arg:tt)*)) =>
         { $continuation!($mode $source; $($arg)*) };
-    (run $io:ident; done $result:expr) => { $result };
     (trace $trace:ident; done $result:expr) => { crate::trace::end($trace, $result) };
+    ($mode:ident $io:ident; done $result:expr) => { $result };
     (@argument @ $arg:ident) => { $arg };
     (@argument & $arg:ident) => { &$arg };
     (@argument = $arg:ident) => { $arg };

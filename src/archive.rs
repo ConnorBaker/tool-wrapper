@@ -70,7 +70,7 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
         &mut self,
         mut visit: impl FnMut(&MemberHeader<'_>) -> io::Result<ControlFlow<()>>,
     ) -> io::Result<ControlFlow<()>> {
-        read::headers_read(self, &mut visit, malformed)
+        layout::visit_headers(self, &mut visit, malformed)
     }
 
     /// Visit the external paths a GNU thin archive depends on. Relative names
@@ -98,7 +98,7 @@ impl<R> index::Reader for Archive<R> {
 
 impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> index::TableIo for Archive<R> {
     fn read(&mut self, start: u64, size: u64) -> io::Result<Vec<u8>> {
-        let len = read::table_length(self.size, start, size).ok_or_else(malformed)?;
+        let len = usize::try_from(size).map_err(|_| malformed())?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).map_err(io::Error::other)?;
         bytes.resize(len, 0);
@@ -148,8 +148,8 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
     }
 }
 
-impl<'a> thin::Members for ArchiveFile<'a, Snapshot<'a>> {
-    fn candidate(&self, offset: u64) -> Option<&[u8]> {
+impl<'a> index::Members<'a> for ArchiveFile<'a, Snapshot<'a>> {
+    fn candidate(&self, offset: u64) -> Option<&'a [u8]> {
         let member = self.member(ArchiveOffset(offset)).ok()?;
         member.is_thin().then(|| member.name())
     }
@@ -425,7 +425,7 @@ mod sparse_tests {
         let headers = [index::Indexed {
             offset: 28,
             raw,
-            visit: true,
+            path: None,
         }];
         let table = index::Table {
             start: 90,

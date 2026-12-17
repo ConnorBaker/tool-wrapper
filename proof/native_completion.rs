@@ -5,7 +5,6 @@ use crate::native_commit;
 use crate::native_diagnostic;
 use crate::native_fcntl::Target;
 use crate::native_wait::Error;
-use crate::scratch_diagnostic::Formatter;
 use crate::scratch_lease::{
     ReleaseKernel,
     public::{ProducerScratch, ReleaseCut, drop_owner, holds_owner, release_ready, used_owner},
@@ -14,8 +13,7 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(crate) trait CallbackEffects<C>: ReleaseKernel + native_diagnostic::Actor<Stderr=Self::Diagnostic> {
-    type Diagnostic: Formatter;
+pub(crate) trait CallbackEffects<C>: ReleaseKernel + native_diagnostic::Actor {
     spec fn discarded(&self,before:&Self,callback:C) -> bool;
     spec fn completed(&self,before:&Self,callback:C,result:Result<(),Error>) -> bool;
 
@@ -61,10 +59,7 @@ impl Invoke for EmptyCompletion {
     }
 }
 
-impl<K:ReleaseKernel+native_diagnostic::Actor> CallbackEffects<EmptyCompletion> for K
-    where K::Stderr:Formatter,
-{
-    type Diagnostic = K::Stderr;
+impl<K:ReleaseKernel+native_diagnostic::Actor> CallbackEffects<EmptyCompletion> for K {
     open spec fn discarded(&self,before:&Self,_:EmptyCompletion) -> bool { *self == *before }
     open spec fn completed(&self,before:&Self,_:EmptyCompletion,_:Result<(),Error>) -> bool {
         *self == *before

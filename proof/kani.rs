@@ -23,6 +23,8 @@ mod index;
 mod inheritance;
 #[path = "../src/archive/layout.rs"]
 mod layout;
+#[path = "../src/archive/read.rs"]
+mod read;
 #[path = "../src/files/staged.rs"]
 mod staged;
 
@@ -73,12 +75,12 @@ fn sparse_reads_return_the_requested_file_bytes() {
         index::Indexed {
             offset: base,
             raw: FIRST,
-            visit: true,
+            path: None,
         },
         index::Indexed {
             offset: base + 64,
             raw: SECOND,
-            visit: true,
+            path: None,
         },
     ];
     let table = index::Table {

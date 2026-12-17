@@ -80,14 +80,6 @@ verus! {
         }
     }
 
-    pub(super) open spec fn completed<C: DirectChild>(phase: Phase<C::Error>) -> Option<Completed<C::Error>> {
-        match phase {
-            Phase::Reaped(status) => Some(Ok(status)),
-            Phase::Cleaned(error, report) if !C::lost(error) => Some(Err((error, report))),
-            Phase::Failed(error) if C::lost(error) => Some(Err((error, ChildCleanup::OwnershipLost))),
-            _ => None,
-        }
-    }
 }
 
 /// Project a wait observation onto a consuming terminal status.
@@ -109,50 +101,26 @@ pub(super) fn terminal<E: WaitError>(
     })
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(probed), open))]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == probed(observed), r is None <==> observed == Ok(None),
-        observed matches Ok(Some(status)) ==> r == Some(ChildCleanup::Reaped(status)),
-        observed matches Err(error) ==> r == Some(ChildCleanup::ProbeFailed(error)),
-))]
-pub(super) fn after_probe<E>(observed: Result<Option<WaitStatus>, E>) -> Option<ChildCleanup<E>> {
-    match observed {
-        Ok(None) => None,
-        Ok(Some(status)) => Some(ChildCleanup::Reaped(status)),
-        Err(error) => Some(ChildCleanup::ProbeFailed(error)),
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(waited), open))]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == waited(observed),
-        observed matches Ok(status) ==> r == ChildCleanup::Reaped(status),
-        observed matches Err(error) ==> r == ChildCleanup::WaitFailed(error),
-))]
-pub(super) fn after_wait<E>(observed: Result<WaitStatus, E>) -> ChildCleanup<E> {
-    match observed {
-        Ok(status) => ChildCleanup::Reaped(status),
-        Err(error) => ChildCleanup::WaitFailed(error),
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(child).consistent(), old(child).state().permits_cleanup(*error), C::lost(*error) ==> old(child).state().phase is Failed,
+    requires old(child).consistent(),
+        if *error == C::Error::os(10) { old(child).state().phase is Lost } else { old(child).state().permits_probe() },
     ensures final(child).consistent(), wake::undrained(old(child).schedule(),final(child).schedule()),
         wake::prefix(old(child).chronology(),final(child).chronology()),
-        C::lost(*error) ==> final(child).chronology() == old(child).chronology(),
-        !C::lost(*error) ==> final(child).chronology().len() > old(child).chronology().len(),
+        *error == C::Error::os(10) ==> final(child).chronology() == old(child).chronology(),
+        *error != C::Error::os(10) ==> final(child).chronology().len() > old(child).chronology().len(),
         reported_wait(final(child).chronology(),final(child).schedule(),r),
         cleanup(old(child).state().admission,old(child).chronology(),final(child).chronology(),*error,r),
-        completed::<C>(final(child).state().phase) == Some(Err((*error,r))),
+        final(child).state().phase == if *error == C::Error::os(10) { Phase::Lost } else { Phase::Cleaned },
         final(child).state() == (Observations { phase: final(child).state().phase, ..old(child).state() }),
 ))]
 pub(super) fn finish<C: DirectChild>(child: &mut C, error: &C::Error) -> ChildCleanup<C::Error> {
     if C::lost_child(error) {
         return ChildCleanup::OwnershipLost;
     }
-    if let Some(report) = after_probe(child.poll(error)) {
-        return report;
+    match child.poll() {
+        Ok(None) => (),
+        Ok(Some(status)) => return ChildCleanup::Reaped(status),
+        Err(error) => return ChildCleanup::ProbeFailed(error),
     }
     proof_decl! { let ghost after_probe = child.schedule(); let ghost probe_trace = child.chronology(); }
     let killed = child.terminate();
@@ -176,5 +144,8 @@ pub(super) fn finish<C: DirectChild>(child: &mut C, error: &C::Error) -> ChildCl
         assert(probe_trace == old(child).chronology().push(log[old(child).chronology().len() as int]));
         assert(kill_trace == probe_trace.push(log[probe_trace.len() as int]));
     }
-    after_wait(waited)
+    match waited {
+        Ok(status) => ChildCleanup::Reaped(status),
+        Err(error) => ChildCleanup::WaitFailed(error),
+    }
 }

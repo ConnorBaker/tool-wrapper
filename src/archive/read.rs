@@ -1,10 +1,6 @@
 //! Open an archive by classifying the bytes returned from the first positioned read.
 
-use super::{
-    header::{MAGIC, MemberHeader, THIN_MAGIC},
-    layout,
-};
-use std::ops::ControlFlow;
+use super::{header, layout};
 #[cfg(verus_keep_ghost)]
 use vstd::{assert_seqs_equal, prelude::*};
 
@@ -20,12 +16,6 @@ pub struct Archive<R> {
 
 verus! {
 pub(super) type MagicCall<R,E> = (R,R,Seq<u8>,Result<(),E>);
-
-pub(super) closed spec fn format(bytes:Seq<u8>) -> Option<bool> {
-    if bytes == MAGIC@ { Some(false) }
-    else if bytes == THIN_MAGIC@ { Some(true) }
-    else { None }
-}
 
 #[verifier::prophetic]
 pub(super) closed spec fn called<R:FnMut(u64,&mut [u8])->Result<(),E>,E>(call: MagicCall<R,E>) -> bool {
@@ -71,7 +61,7 @@ fn observe<R: FnMut(u64, &mut [u8]) -> Result<(), E>, E>(
             final(observed)@ matches Some(call) && call.0 == read && called(call)
                 && match call.3 {
                     Err(error) => result == Err(error),
-                    Ok(()) => match format(call.2) {
+                    Ok(()) => match header::format(call.2) {
                         None => result == Ok(None),
                         Some(thin) => result matches Ok(Some(archive)) &&
                             archive.size == size && archive.thin == thin && archive.read == call.1,
@@ -96,58 +86,8 @@ pub(super) fn open_read<R: FnMut(u64, &mut [u8]) -> Result<(), E>, E>(
         #[cfg(verus_keep_ghost)]
         observed,
     )?;
-    let thin = if crate::bytes::equal(&magic, &MAGIC) {
-        false
-    } else if crate::bytes::equal(&magic, &THIN_MAGIC) {
-        true
-    } else {
+    let Some(thin) = header::format_of(&magic) else {
         return Ok(None);
     };
     Ok(Some(Archive { size, thin, read }))
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-        requires old(archive).size >= 8, malformed.requires(()),
-            layout::accepts_headers::<E,R,F>(8,old(archive).size),
-        ensures final(archive).size == old(archive).size, final(archive).thin == old(archive).thin,
-            exists|events:Seq<layout::HeaderEvent<E>>|
-                #[trigger] layout::calls(old(archive).read,*old(visit),final(archive).read,*final(visit),events)
-                && match layout::cursor(events,8,old(archive).size,old(archive).thin) {
-                    Some(layout::Cursor::End(reply)) => result == reply,
-                    Some(layout::Cursor::Malformed) => result matches Err(e) && malformed.ensures((),e),
-                    _ => false,
-                },
-))]
-pub(super) fn headers_read<R, E, F, M>(
-    archive: &mut Archive<R>,
-    visit: &mut F,
-    malformed: M,
-) -> Result<ControlFlow<()>, E>
-where
-    R: FnMut(u64, &mut [u8]) -> Result<(), E>,
-    F: FnMut(&MemberHeader<'_>) -> Result<ControlFlow<()>, E>,
-    M: Fn() -> E,
-{
-    layout::visit_headers(
-        &mut archive.read,
-        visit,
-        MAGIC_SIZE,
-        archive.size,
-        archive.thin,
-        malformed,
-    )
-}
-
-// Convert only a range contained in the declared archive into a buffer length.
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures match r {
-        Some(len) => len == count && start as int + count <= size,
-        None => count > usize::MAX || start as int + count > size,
-    },
-))]
-pub(super) fn table_length(size: u64, start: u64, count: u64) -> Option<usize> {
-    if start.checked_add(count)? > size {
-        return None;
-    }
-    usize::try_from(count).ok()
 }
