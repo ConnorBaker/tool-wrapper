@@ -45,7 +45,7 @@ fn the_relocated_vendor_inherits_the_installed_name_and_staged_input() -> io::Re
         argv0: OsString::from("some name"),
         installed: PathBuf::from(INSTALLED),
         vendor: PathBuf::from("/adjacent/.probe-wrapped"),
-        inputs: InputFiles::default(),
+        inputs: Default::default(),
     };
     tool = tool.with_prepared_args(Some(PreparedArgs::new(
         PROBE.map(|arg| arg.as_bytes().to_vec()).into(),
@@ -371,4 +371,52 @@ fn returns_127() {
     if env::var_os("TOOL_WRAPPER_TEST_EXIT_127").is_some() {
         std::process::exit(127);
     }
+}
+
+#[test]
+fn commands_keep_only_the_batches_captured_at_construction() -> io::Result<()> {
+    fn make_batch() -> io::Result<(OsString, PreparedArgs)> {
+        let mut inputs = InputFiles::default();
+        let path = inputs
+            .stage(c"prepared-batch", b"contents")
+            .map_err(|e| e.source)?;
+        Ok((
+            OsString::from_vec(path.clone()),
+            PreparedArgs::new(vec![path], inputs),
+        ))
+    }
+
+    for drop_older_first in [false, true] {
+        let tool = Tool::named(Path::new(INSTALLED), None, None, Vec::new(), Vec::new()).unwrap();
+        let (first, first_batch) = make_batch()?;
+        let tool = tool.with_prepared_args(Some(first_batch));
+        let old_command = tool.command(&tool.args);
+        let (second, second_batch) = make_batch()?;
+        let tool = tool.with_prepared_args(Some(second_batch));
+        let new_command = tool.command(&tool.args);
+        let identity = |path: &OsStr| {
+            fs::metadata(path)
+                .ok()
+                .map(|meta| crate::files::file_identity(&meta))
+        };
+        let [first_file, second_file] = [identity(&first), identity(&second)];
+        assert!(first_file.is_some() && second_file.is_some() && first_file != second_file);
+        drop(tool);
+        assert_eq!(identity(&first), first_file);
+        assert_eq!(identity(&second), second_file);
+        if drop_older_first {
+            drop(old_command);
+            assert_eq!(identity(&first), first_file);
+            assert_eq!(identity(&second), second_file);
+            drop(new_command);
+        } else {
+            drop(new_command);
+            assert_eq!(identity(&first), first_file);
+            assert_ne!(identity(&second), second_file);
+            drop(old_command);
+        }
+        assert_ne!(identity(&first), first_file);
+        assert_ne!(identity(&second), second_file);
+    }
+    Ok(())
 }

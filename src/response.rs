@@ -27,13 +27,13 @@ mod response_loader;
 pub use crate::staged::StageError;
 pub use bounds::IncludeField;
 pub use gnu::Gnu;
+use issue::Cause;
 pub use issue::GrammarError;
-use issue::{Cause, contextual};
 pub use load::{FileError, LoadError};
 pub use option::{Group, Kind, OptionArg, OptionError, OptionKind, option_group};
 pub use replay::Edit;
 
-use crate::files::{InputFiles, RegularInput};
+use crate::files::{InputFiles, LinuxDescriptors, RegularInput};
 use crate::process::{Argument, Arguments, PreparedArgs};
 use std::ffi::{CStr, OsStr};
 use std::io;
@@ -304,13 +304,16 @@ where
         word: S::Word<'_>,
         prefix: &[u8],
     ) -> Result<Option<Argument>, Halt> {
-        replay::edit_word!(output, &mut self.files, prefix, frame.source.as_deref();
-            call(staged, decision) { let (staged, decision) = replay::propose(&mut self.edit, word); }
-            release { drop(staged); }
-            check(value) { self.syntax.validate_replacement(&value) }
-            observed(_checked) {}
-        );
-        output
+        let (offered, decision) = replay::propose(&mut self.edit, word);
+        replay::apply_edit(
+            &mut LinuxDescriptors,
+            &mut self.files,
+            offered,
+            decision,
+            prefix,
+            frame.source.as_deref(),
+            |value| self.syntax.validate_replacement(value),
+        )
     }
 
     fn replace(&self, frame: &mut Frame<'a>, index: usize, word: Argument) {
@@ -401,7 +404,7 @@ where
     }
 
     fn discard(self) {
-        drop(self.into_files());
+        crate::staged::retire(&mut LinuxDescriptors, self.into_files());
     }
 
     fn into_files(self) -> InputFiles {

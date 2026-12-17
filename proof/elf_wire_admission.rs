@@ -12,7 +12,8 @@ use crate::{
     },
     native_artifact::{self as artifact, Artifact, Backing, FileArtifact, Kernel},
     object_header,
-    object_header_contract::{admitted, header_bytes},
+    object_layout as layout,
+    object_header_contract::{admission_prefix, admitted, header_bytes},
     sections,
     slice::{MemoryViews, VecViews},
     staged::{OpenFile, same_descriptor},
@@ -35,10 +36,10 @@ spec fn wire_header(raw: Seq<u8>) -> Header {
         e_phoff: declared.program_offset,
         e_shoff: declared.section_offset,
         e_phentsize: declared.program_stride,
-        e_phnum: wire_value!(raw,56,u16),
-        e_shentsize: wire_value!(raw,58,u16),
+        e_phnum: wire_value!(raw,layout::E_PHNUM,u16),
+        e_shentsize: wire_value!(raw,layout::E_SHENTSIZE,u16),
         e_shnum: declared.direct_sections,
-        e_shstrndx: wire_value!(raw,62,u16),
+        e_shstrndx: wire_value!(raw,layout::E_SHSTRNDX,u16),
     }
 }
 
@@ -95,7 +96,10 @@ impl<'a, R: Image<'a>> Start<'a> for Initial<R> {
 
     fn header(&self, state: &mut R::State) -> Result<Identified<Self::Observed>, Error> {
         let bytes = self.data.read_bytes_at(0,64,state)?;
-        proof { assert(bytes@ =~= self.data.image().take(64)); }
+        proof {
+            assert(bytes@ =~= self.data.image().take(64));
+            admission_prefix(self.data.image());
+        }
         let Ok(header) = object_header::parse(bytes.bytes()) else { return Err(Error::Identification); };
         proof { assert(bytes@.take(64) =~= self.data.image().take(64)); }
         let ghost observed = wire_header(header_bytes(header));
@@ -157,22 +161,27 @@ impl<C,V,D:exact::Reader,A,P:Copy> wire::ImageData for FileImage<'_,C,V,D,A,P> {
     closed spec fn size(self) -> u64 { self.size }
 }
 
-// Compose the effects of successful loads and the optional last failure.
-spec fn loaded<D: exact::Reader, A: exact::Allocator>(
-    origin: (D,A), current: (D,A), blocks: Seq<cache::Retained>, failed: Terminal,
+spec fn loaded_prefix<D:exact::Reader,A:exact::Allocator>(
+    origin:(D,A), current:(D,A), blocks:Seq<cache::Retained>,
 ) -> bool
-    decreases blocks.len(), if failed matches Some((_,Some(_))) { 1int } else { 0int },
+    decreases blocks.len(),
 {
-    if let Some((request,Some(error))) = failed {
-        exists|prior: (D,A)| loaded(origin,prior,blocks,None) &&
-            #[trigger] exact::exact_effect(prior,current,request,Err(error))
-    } else if blocks.len() == 0 {
-        origin == current
-    } else {
+    if blocks.len() == 0 { origin == current }
+    else {
         let block = blocks.last();
-        exists|prior: (D,A)| loaded(origin,prior,blocks.drop_last(),None) &&
+        exists|prior:(D,A)| loaded_prefix(origin,prior,blocks.drop_last()) &&
             #[trigger] exact::exact_effect(prior,current,cache::interval(block),Ok(block.1))
     }
+}
+
+// A terminal failure follows the successful cache prefix without adding a block.
+spec fn loaded<D:exact::Reader,A:exact::Allocator>(
+    origin:(D,A), current:(D,A), blocks:Seq<cache::Retained>, failed:Terminal,
+) -> bool {
+    if let Some((request,Some(error))) = failed {
+        exists|prior:(D,A)| loaded_prefix(origin,prior,blocks) &&
+            #[trigger] exact::exact_effect(prior,current,request,Err(error))
+    } else { loaded_prefix(origin,current,blocks) }
 }
 
 // Carry the native frame and the terminal failure fact from each primitive.
@@ -254,10 +263,15 @@ impl<'a,C:Slot,V:Views<'a>,D:Kernel,A:exact::Allocator<Placement = C::Placement>
                     assert(next_kept.to_set() =~= kept.to_set().insert((at,n)));
                 } else {
                     assert(blocks == before.cache@@.blocks);
-                    assert(exact::exact_effect(before.io,state.io,(at,n),Err(pending.unwrap())));
-                    assert(terminal == Some(((at,n),pending)));
-                    reveal_with_fuel(loaded,2);
-                    assert(loaded(self.origin@,state.io,blocks,terminal));
+                    let error = pending.unwrap();
+                    assert(terminal == Some(((at,n),Some(error))));
+                    assert(loaded(self.origin@,state.io,blocks,terminal)) by {
+                        reveal(loaded);
+                        assert(loaded_prefix(self.origin@,before.io,blocks));
+                        assert(exact::exact_effect(before.io,state.io,(at,n),Err(error)));
+                        assert(exists|prior:(D,A)| loaded_prefix(self.origin@,prior,blocks) &&
+                            #[trigger] exact::exact_effect(prior,state.io,(at,n),Err(error)));
+                    }
                     if artifact::readable(self.origin@.0,state.io.0) && artifact::reserved(self.origin@.1,state.io.1) {
                         artifact::snapshot_progress(before.io,state.io,(at,n),Err(pending.unwrap()));
                     }
@@ -338,27 +352,25 @@ impl<'a,V:Views<'a>,P:Versions> Image<'a> for MemoryImage<'a,V,P> {
     }
 }
 
-// Full storage cannot reject one of the four windows in the admission prefix.
+// Exhaustion would require one more distinct key than the whole itinerary.
 proof fn no_exhaustion<'a,C:Slot,V:Views<'a>,D:Kernel,A:exact::Allocator<Placement = C::Placement>,P:Versions>(
-    source: &WireTables<FileImage<'a,C,V,D,A,P>>, state: &FileState<D,A>,
+    data: FileImage<'a,C,V,D,A,P>, state: &FileState<D,A>, planned: Seq<Request>,
 )
-    requires source.data.ready(state), wire::trace_law(source,state.calls(),state.terminal()),
+    requires data.ready(state), state.calls().is_prefix_of(planned), planned.to_set().len() <= cache::SLOTS,
     ensures !(state.terminal() matches Some((_,None))),
 {
     if state.terminal() matches Some((_,None)) {
-        wire::request_bound(source);
-        let allowed = wire::requests(source);
+        broadcast use Seq::to_set_ensures;
         let kept = state.cache@@.keys();
         let calls = state.calls();
-        assert forall|key:Request| #[trigger] calls.to_set().contains(key) implies allowed.contains(key) by {
+        assert forall|key:Request| #[trigger] calls.to_set().contains(key) implies planned.to_set().contains(key) by {
             let i = choose|i:int| 0 <= i < calls.len() && calls[i] == key;
-            assert(allowed.contains(calls[i]));
+            assert(planned[i] == key);
         }
         let (at,n) = calls.last();
-        assert(allowed.contains(calls[calls.len()-1]));
         kept.unique_seq_to_set();
         history::cold_key(kept,at,n);
-        kept.to_set().lemma_subset_not_in_lt(allowed,(at,n));
+        kept.to_set().lemma_subset_not_in_lt(planned.to_set(),(at,n));
     }
 }
 
@@ -370,7 +382,7 @@ spec fn metadata(image:Seq<u8>, policy:spec_fn(ElfHeaderVersion)->bool) -> Resul
     else if !admitted(image) { Err(Error::Identification) }
     else if v == 0 { Err(Error::Malformed) }
     else if v > 1 && !policy(version) { Err(Error::UnsupportedVersion) }
-    else { wire::layout(wire_header(raw),&image,object_header::declaration(raw,0).header_size) }
+    else { wire::layout(wire_header(raw),&image,object_header::declaration(raw,image.len() as u64)) }
 }
 
 spec fn admission_result(image:Seq<u8>, policy:spec_fn(ElfHeaderVersion)->bool,
@@ -390,7 +402,8 @@ fn admit_image<'a,R:Image<'a>>(data:R, state:&mut R::State, visit:&mut Ghost<Opt
             final(state).calls(), final(state).terminal(), |e| wire::read_failure(e)),
         final(visit)@ == table_driver::policy_visit(Initial { data },final(state).calls(),final(state).terminal()),
         data.ready(final(state)),
-        wire::trace_law(&candidate(data).source,final(state).calls(),final(state).terminal()),
+        table_driver::admission(Initial { data }).0.1.len() <= 6,
+        table_driver::admission(Initial { data }).0.1.to_set().len() <= 4,
         admission_result(data.image(),|f| data.accepts(f),final(state).terminal(),
             editor::values(metadata)),
         metadata matches Ok(t) ==> t.headers.valid() && t.headers.size == data.image().len(),
@@ -399,12 +412,12 @@ fn admit_image<'a,R:Image<'a>>(data:R, state:&mut R::State, visit:&mut Ghost<Opt
     proof {
         let h = candidate(data);
         let v = h.version.version;
-        wire::request_bound(&h.source);
         if data.size() >= 64 && admitted(data.image()) && (v == 1 || v > 1 && data.accepts(h.version)) {
-            wire::structural_trace(&h.source,h.declared);
+            wire::inspection_bound(&h.source,h.declared);
             wire::inspection_law(&h.source,h.declared);
+        } else {
+            table_driver::admission(Initial { data }).0.1.lemma_cardinality_of_set();
         }
-        assert(wire::trace_law(&h.source,state.calls(),state.terminal()));
     }
     tables
 }
@@ -855,7 +868,7 @@ fn prepare_artifact<'cache,C:Slot<Placement=A::Placement>,V:for<'a> Views<'a>,K:
     }
     let mut version = Ghost(None);
     let tables = admit_image(data,&mut state,&mut version);
-    proof { no_exhaustion(&candidate(data).source,&state); }
+    proof { no_exhaustion(data,&state,table_driver::admission(Initial { data }).0.1); }
     let ghost observed = editor::values(tables);
     let ghost terminal = state.terminal();
     let ghost endpoint = state.io;
@@ -969,12 +982,14 @@ fn edit_elf_sections_with_versions<V:for<'a> Views<'a>,
         old(output).visits().len() == 0, old(output).payload() is Ready,
     ensures finished::<cache::witness::Indexed<A::Placement>,V,K,A,F,B,_>(old(output),final(output),name@,accept_additional_version,r),
 {
-    sections::edit_admitted!(output, |editor| {
-        let (slots, cache) = cache::witness::empty::<A::Placement>(verus_exec_expr!(Ghost(editor.image())));
+    output.check_edit_mode()?;
+    let plan = {
+        let (slots, cache) = cache::witness::empty::<A::Placement>(verus_exec_expr!(Ghost(output.image())));
         prepare_artifact::<cache::witness::Indexed<A::Placement>,V,K,A,F,B,P>(
-            editor,name,accept_additional_version,&slots,cache,
-        )
-    })
+            output,name,accept_additional_version,&slots,cache,
+        )?
+    };
+    sections::edit(output,plan)
 }
 
 

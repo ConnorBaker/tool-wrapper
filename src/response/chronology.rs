@@ -2,7 +2,7 @@
 
 use super::{
     load,
-    model::Address,
+    model::{Address, Words},
     observations::{self as obs, History, Reply, Shape},
     paths::{self, PathEdit},
     render,
@@ -48,23 +48,37 @@ pub(super) struct Occurrence {
     pub(super) replay: bool,
 }
 
-#[verifier::opaque]
-pub(super) open spec fn walk_prefix(before: History, log: History, here: Occurrence, width: nat, end: End) -> bool
-    decreases log.len(), 7int,
-{
-    if log.len() == 0 { end == End::At(0) || end is Cut }
-    else {
-        exists|split: int| 0 <= split < log.len() && (#[trigger] log[split]) is Group && group_step(before, log, here, width, end, split)
+/// A successful frame prefix carries the words derived from its completed groups.
+pub(super) enum FrameEnd { At(int, Words), Complete(int), Cut }
+
+impl FrameEnd {
+    pub(super) open spec fn cursor(self) -> End {
+        match self { Self::At(index, _) | Self::Complete(index) => End::At(index), Self::Cut => End::Cut }
     }
 }
 
-pub(super) open spec fn group_step(before: History, log: History, here: Occurrence, width: nat, end: End, split: int) -> bool
+#[verifier::opaque]
+pub(super) open spec fn walk_prefix(before: History, log: History, here: Occurrence, original: Words, end: FrameEnd) -> bool
+    decreases log.len(), 7int,
+{
+    if log.len() == 0 { end == FrameEnd::At(0, original) || end == FrameEnd::Complete(0) || end is Cut }
+    else {
+        exists|witness: (int, Words)| 0 <= witness.0 < log.len() && (#[trigger] log[witness.0]) is Group
+            && group_step(before, log, here, original, end, witness.0, witness.1)
+    }
+}
+
+pub(super) open spec fn group_step(before: History, log: History, here: Occurrence, original: Words, end: FrameEnd, split: int, prior: Words) -> bool
     decreases log.len(), 6int,
 {
     &&& 0 <= split < log.len()
     &&& log[split] matches Reply::Group(_, index, _)
-    &&& walk_prefix(before, log.take(split), here, width, End::At(index))
-    &&& group_tail(before + log.take(split), log.skip(split), here, width, index, end)
+    &&& group_tail(before + log.take(split), log.skip(split), here, original.len(), index, end.cursor())
+    &&& walk_prefix(before, log.take(split), here, original, FrameEnd::At(index, prior))
+    &&& match end {
+        FrameEnd::At(_, revised) => revised == render::group_output(before + log, log.skip(split), prior),
+        FrameEnd::Complete(_) | FrameEnd::Cut => true,
+    }
 }
 
 pub(super) open spec fn group_tail(before: History, log: History, here: Occurrence, width: nat, index: int, end: End) -> bool
@@ -170,18 +184,19 @@ pub(super) open spec fn child_visit(
                     let changed = obs::edited(body);
                     let child_before = before.push(log[0]);
                     let child_log = child_before + body;
-                    let complete = walk_prefix(child_before, body, child, input.prepared.len(), End::At(input.prepared.len() as int));
+                    let complete = walk_prefix(child_before, body, child, input.prepared, FrameEnd::Complete(input.prepared.len() as int));
                     &&& load::opened(input, here.relative, requested)
                     &&& if stage {
-                        &&& complete && changed && !render::missed(child_log,at,child_before.len() as int)
+                        &&& changed && !render::missed(child_log,at,child_before.len() as int)
                         &&& match log.last() {
-                            Reply::FailedStage(_) => decision is None,
+                            Reply::FailedStage(_) => decision is None && complete,
                             Reply::Stage(reg) => decision == Some(PathEdit::Stage(reg.image.path))
-                                && reg.depth == child.depth && reg.image.words == render::frame_words(child_log,at,input.prepared),
+                                && reg.depth == child.depth && walk_prefix(child_before, body, child, input.prepared,
+                                    FrameEnd::At(input.prepared.len() as int, reg.image.words)),
                             _ => false,
                         }
                     } else if decision is None {
-                        walk_prefix(child_before, body, child, input.prepared.len(), End::Cut)
+                        walk_prefix(child_before, body, child, input.prepared, FrameEnd::Cut)
                     } else {
                         complete && !changed
                             && decision == Some(paths::use_child(None::<Seq<u8>>, here.replay, rebased))
@@ -193,18 +208,21 @@ pub(super) open spec fn child_visit(
 }
 
 #[verifier::opaque]
-pub(super) open spec fn ledger_closed(log: History, start: int, at: Address, width: nat, depth: nat, cwd: bool, replay: bool) -> bool {
+pub(super) open spec fn ledger_closed(log: History, start: int, at: Address, original: Words,
+    depth: nat, cwd: bool, replay: bool, revised: Words) -> bool {
     &&& 0 <= start <= log.len()
     &&& obs::grows(log.take(start), log, obs::group_suffix(at, 0))
     &&& walk_prefix(log.take(start), log.skip(start), Occurrence {
         at, source: obs::origin(log.take(start), at), depth, relative: !cwd, replay,
-    }, width, End::At(width as int))
+    }, original, FrameEnd::At(original.len() as int, revised))
 }
 
-pub(super) proof fn append_walk(before: History, previous: History, item: History, here: Occurrence, width: nat, index: int, end: End)
-    requires walk_prefix(before, previous, here, width, End::At(index)),
-        group_tail(before + previous, item, here, width, index, end),
-    ensures walk_prefix(before, previous + item, here, width, end),
+pub(super) proof fn append_walk(before: History, previous: History, item: History, here: Occurrence,
+    original: Words, index: int, prior: Words, end: FrameEnd)
+    requires walk_prefix(before, previous, here, original, FrameEnd::At(index, prior)),
+        group_tail(before + previous, item, here, original.len(), index, end.cursor()),
+        end matches FrameEnd::At(_, words) ==> words == render::group_output(before + (previous + item), item, prior),
+    ensures walk_prefix(before, previous + item, here, original, end),
 {
     reveal(walk_prefix);
     let combined = previous + item;
@@ -212,8 +230,13 @@ pub(super) proof fn append_walk(before: History, previous: History, item: Histor
     assert(combined.take(split) =~= previous);
     assert(combined.skip(split) =~= item);
     assert(combined[split] == item[0]);
-    assert(group_step(before, combined, here, width, end, split));
-    assert(exists|i: int| 0 <= i < combined.len() && (#[trigger] combined[i]) is Group && group_step(before, combined, here, width, end, i));
+    assert(combined[split] is Group);
+    assert(exists|candidate: (int, Words)| 0 <= candidate.0 < combined.len() && (#[trigger] combined[candidate.0]) is Group
+        && group_step(before, combined, here, original, end, candidate.0, candidate.1)) by {
+        let witness = (split, prior);
+        assert(0 <= witness.0 < combined.len() && combined[witness.0] is Group);
+        assert(group_step(before, combined, here, original, end, witness.0, witness.1));
+    }
 }
 
 pub(super) proof fn append_fields(
@@ -246,28 +269,44 @@ proof fn done_then_cut(before: History, log: History, here: Occurrence, group: i
     assert(exists|i: int| 0 <= i < log.len() && (#[trigger] log[i]) is Field && scan_step(before, log, here, group, input, End::Cut, i));
 }
 
-pub(super) proof fn closed_then_cut(before: History, log: History, here: Occurrence, width: nat, index: int)
-    requires walk_prefix(before, log, here, width, End::At(index)),
-    ensures walk_prefix(before, log, here, width, End::Cut),
+pub(super) proof fn forget_words(before: History, log: History, here: Occurrence, original: Words, index: int, revised: Words)
+    requires walk_prefix(before, log, here, original, FrameEnd::At(index, revised)),
+    ensures walk_prefix(before, log, here, original, FrameEnd::Complete(index)),
 {
     reveal(walk_prefix);
     if log.len() > 0 {
-        assert(exists|i: int| 0 <= i < log.len() && (#[trigger] log[i]) is Group && group_step(before, log, here, width, End::At(index), i));
-        let split = choose|i: int| 0 <= i < log.len() && (#[trigger] log[i]) is Group && group_step(before, log, here, width, End::At(index), i);
-        assert(group_step(before, log, here, width, End::At(index), split));
+        let witness = choose|witness: (int, Words)| 0 <= witness.0 < log.len() && (#[trigger] log[witness.0]) is Group
+            && group_step(before, log, here, original, FrameEnd::At(index, revised), witness.0, witness.1);
+        assert(group_step(before, log, here, original, FrameEnd::Complete(index), witness.0, witness.1));
+        assert(exists|witness: (int, Words)| 0 <= witness.0 < log.len() && (#[trigger] log[witness.0]) is Group
+            && group_step(before, log, here, original, FrameEnd::Complete(index), witness.0, witness.1));
+    }
+}
+
+pub(super) proof fn closed_then_cut(before: History, log: History, here: Occurrence, original: Words, index: int, revised: Words)
+    requires walk_prefix(before, log, here, original, FrameEnd::At(index, revised)),
+    ensures walk_prefix(before, log, here, original, FrameEnd::Cut),
+{
+    reveal(walk_prefix);
+    if log.len() > 0 {
+        let complete = FrameEnd::At(index, revised);
+        let (split, prior) = choose|witness: (int, Words)| 0 <= witness.0 < log.len() && (#[trigger] log[witness.0]) is Group
+            && group_step(before, log, here, original, complete, witness.0, witness.1);
+        assert(group_step(before, log, here, original, complete, split, prior));
         let item = log.skip(split);
         let prefix = before + log.take(split);
         let group = log[split]->Group_1;
         assert(item[0] == log[split]);
-        assert(group_tail(prefix, item, here, width, group, End::At(index)));
+        assert(group_tail(prefix,item,here,original.len(),group,End::At(index)));
         if let Reply::Group(_, _, Some((_, _, Shape::Fields(input, _)))) = item[0] {
             reveal(fields_prefix);
-            assert(fields_prefix(prefix.push(item[0]), item.skip(1), here, group, input, End::Done));
+            assert(fields_prefix(prefix.push(item[0]),item.skip(1),here,group,input,End::Done));
             done_then_cut(prefix.push(item[0]), item.skip(1), here, group, input);
         }
-        assert(group_tail(prefix, item, here, width, group, End::Cut));
-        assert(group_step(before, log, here, width, End::Cut, split));
-        assert(exists|i: int| 0 <= i < log.len() && (#[trigger] log[i]) is Group && group_step(before, log, here, width, End::Cut, i));
+        assert(group_tail(prefix, item, here, original.len(), group, End::Cut));
+        assert(group_step(before, log, here, original, FrameEnd::Cut, split, prior));
+        assert(exists|witness: (int, Words)| 0 <= witness.0 < log.len() && (#[trigger] log[witness.0]) is Group
+            && group_step(before, log, here, original, FrameEnd::Cut, witness.0, witness.1));
     }
 }
 

@@ -1,11 +1,11 @@
 //! Publish a newly generated artifact through a same-filesystem rename.
 
 use crate::artifact::Artifact;
-use crate::file_identity::Entry;
-use crate::files::{open_nonblocking, open_output};
+use crate::file_identity::{Entry, StatusSource, status};
+use crate::files::{OpenMode, open_file, retire_file, sync_file};
 use crate::process::{RunReport, Tool, completion};
 use crate::scratch::ScratchDirectory;
-use rustix::fs::{CWD, OFlags, RenameFlags, renameat, renameat_with};
+use rustix::fs::{CWD, RenameFlags, renameat, renameat_with};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
 use std::io;
@@ -228,7 +228,10 @@ impl reservation::Reservation for Filesystem {
     }
 
     fn lookup(&mut self, path: &PathBuf) -> Lookup<bool, io::Error> {
-        lookup(Entry::at(CWD, path).map(Entry::is_regular))
+        lookup(
+            status(StatusSource::Path(None, path.as_os_str().as_bytes(), false))
+                .map(Entry::is_regular),
+        )
     }
 
     fn create(&mut self, parent: &[u8], stem: &[u8], mode: u32) -> io::Result<TempDir> {
@@ -251,15 +254,15 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
     publication::Publication<PathBuf, File, Editor, io::Error> for Filesystem
 {
     fn open(&mut self, path: &PathBuf) -> io::Result<File> {
-        open_output(path)
+        open_file(path, OpenMode::Generated)
     }
 
     fn retire(&mut self, file: File) {
-        drop(file);
+        retire_file(file);
     }
 
     fn stat(&mut self, file: &File) -> io::Result<Entry> {
-        Entry::from_file(file)
+        status(StatusSource::Descriptor(file))
     }
 
     fn edit(&mut self, file: &File, size: u64, edit: Editor) -> io::Result<io::Result<()>> {
@@ -267,22 +270,23 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
     }
 
     fn sync(&mut self, file: &File) -> io::Result<()> {
-        file.sync_all()
+        sync_file(file)
     }
 
     fn lookup(&mut self, path: &PathBuf) -> Lookup<Entry, io::Error> {
-        lookup(Entry::at(CWD, path))
+        lookup(status(StatusSource::Path(
+            None,
+            path.as_os_str().as_bytes(),
+            false,
+        )))
     }
 
     fn parent(&mut self, directory: &[u8]) -> io::Result<File> {
-        open_nonblocking(
-            OsStr::from_bytes(directory),
-            OFlags::RDONLY | OFlags::DIRECTORY,
-        )
+        open_file(Path::new(OsStr::from_bytes(directory)), OpenMode::Directory)
     }
 
     fn destination(&mut self, parent: &File, name: &[u8]) -> Lookup<bool, io::Error> {
-        lookup(Entry::at(parent, name).map(Entry::is_regular))
+        lookup(status(StatusSource::Path(Some(parent), name, false)).map(Entry::is_regular))
     }
 
     fn rename(

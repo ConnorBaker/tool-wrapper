@@ -7,6 +7,7 @@ verus! {
 pub(crate) const READ_LIMIT: usize = i64::MAX as usize;
 pub(crate) mod libc { pub(crate) const EINTR: i32 = 4; }
 
+#[verus::trusted]
 pub(crate) struct Raw<B> {
     pub(crate) fd: i32, pub(crate) offset: i64, pub(crate) count: usize, pub(crate) buf: B,
     pub(crate) raw: i64, pub(crate) errno: i32,
@@ -25,19 +26,13 @@ pub(crate) open spec fn advancing<B>(prior:nat, trace:Seq<Raw<B>>) -> bool {
     forall|i:int| prior <= i < trace.len() ==> (#[trigger] trace[i]).interrupted() || trace[i].raw > 0
 }
 
-// A transfer extends the physical history as well as the projected cursor.
-// Each appended native attempt uses this slot and samples errno exactly on -1.
-pub(crate) trait History: Sized {
-    spec fn follows(&self, earlier:&Self) -> bool;
-    proof fn initial(&self) ensures self.follows(self);
-}
-
 pub(crate) open spec fn admitted<B>(c:Raw<B>, fd:int, offered:spec_fn(B)->nat) -> bool {
     &&& c.fd == fd
     &&& c.count == if offered(c.buf) < READ_LIMIT { offered(c.buf) } else { READ_LIMIT as nat }
     &&& c.raw == -1 || (0 <= c.raw <= c.count && (c.raw > 0 ==> c.offset >= 0))
 }
 
+#[verus::trusted(spec)]
 pub(crate) open spec fn recorded<B>(start:(Seq<Raw<B>>,nat), end:(Seq<Raw<B>>,nat), fd:int, offered:spec_fn(B)->nat) -> bool {
     let n = start.0.len();
     &&& start.0.is_prefix_of(end.0)

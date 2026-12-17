@@ -542,7 +542,11 @@ fn object_elf64_table_extents_and_row_origins() {
         let trace = Cell::new([None; 2]);
         let rows = h.section_headers(
             LittleEndian,
-            SectionReads { data, trace: &trace, fail_at },
+            SectionReads {
+                data,
+                trace: &trace,
+                fail_at,
+            },
         );
         let requests = if zero.is_some() {
             [zero, table]
@@ -1248,5 +1252,109 @@ fn file_backed_typed_elf_reads_share_a_positioned_cache() {
     kani::cover!(
         fault_at > i64::MAX as u64 && offset == 2,
         "high-offset miss with interior typed borrows"
+    );
+}
+
+#[derive(Clone, Copy)]
+struct SectionRead {
+    wide: bool,
+    stop: u8,
+    attempted: u8,
+    last_allocation: *const u8,
+}
+
+thread_local! {
+    static SECTION_READ: Cell<Option<SectionRead>> = const { Cell::new(None) };
+}
+
+fn read_installed_sections(file: &File, at: u64, len: u64) -> io::Result<Vec<u8>> {
+    let mut state = SECTION_READ.get().unwrap();
+    assert!(file.as_raw_fd() == DESCRIPTOR && at == 64);
+    assert!(state.attempted < state.stop);
+    assert!(match state.attempted {
+        0 => len == 64,
+        1 => state.wide && len == 128,
+        _ => false,
+    });
+    state.attempted += 1;
+    if state.attempted == state.stop {
+        SECTION_READ.set(Some(state));
+        return Err(Errno::ACCESS.into());
+    }
+    let mut bytes = if state.attempted == 1 {
+        vec![0; 64]
+    } else {
+        vec![0; 128]
+    };
+    bytes[32] = if state.wide { 2 } else { 1 };
+    state.last_allocation = bytes.as_ptr();
+    SECTION_READ.set(Some(state));
+    Ok(bytes)
+}
+
+#[kani::proof]
+#[kani::stub(super::super::read_file, read_installed_sections)]
+#[kani::solver(cadical)]
+#[kani::unwind(6)]
+fn installed_elf_sections_use_one_positioned_cache() {
+    use super::table_driver::Source as _;
+
+    let wide = kani::any();
+    let loads = if wide { 2 } else { 1 };
+    let stop: u8 = kani::any();
+    kani::assume((1..=loads + 1).contains(&stop));
+    SECTION_READ.set(Some(SectionRead {
+        wide,
+        stop,
+        attempted: 0,
+        last_allocation: std::ptr::null(),
+    }));
+
+    let mut fields = [0; 64];
+    fields[40] = 64;
+    fields[58] = 64;
+    let handle = model_file();
+    let file = super::Artifact::File(super::FileArtifact {
+        file: &handle,
+        size: 192,
+    });
+    let cache = super::Cache::new();
+    let data = super::Metadata {
+        file: &file,
+        cache: &cache,
+    };
+    let header = fields
+        .as_slice()
+        .read_at::<FileHeader64<LittleEndian>>(0)
+        .unwrap();
+
+    // With an extended count of one, object requests the same row twice.
+    // With a count of two, the second request needs a fresh covering block.
+    let observed = (super::Decoded { header, data }).sections();
+    let state = SECTION_READ.take().unwrap();
+    assert!(state.attempted == stop.min(loads));
+    assert!(cache.read_error.take().is_none());
+    match observed {
+        Ok(rows) => {
+            assert!(stop > loads && rows.len() == usize::from(loads));
+            assert!(rows.as_ptr().cast() == state.last_allocation);
+        }
+        Err(error) => {
+            assert!(stop <= loads);
+            assert!(error.raw_os_error() == Some(Errno::ACCESS.raw_os_error()));
+        }
+    }
+    kani::cover!(
+        !wide && stop > loads,
+        "repeated logical read uses the first allocation"
+    );
+    kani::cover!(
+        wide && stop > loads,
+        "larger read supplies the returned rows"
+    );
+    kani::cover!(stop == 1, "terminal error while loading section zero");
+    kani::cover!(
+        wide && stop == 2,
+        "terminal error while loading the complete table"
     );
 }

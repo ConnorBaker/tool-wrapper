@@ -1,4 +1,4 @@
-/* One pre-main capture and one invocation of its selected restoration hook.
+/* Each capture and any invocation of its selected restoration hook.
  * A failure publishes this thread's errno. A successful call can leave it stale. */
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +17,9 @@ static int thread_errno, unread_errno;
 
 size_t caller_script(const uint16_t *queries, const uint16_t *restores, unsigned interruptions,
                      unsigned fd_flags, unsigned handler) {
+    __CPROVER_assert((slot == 0 || slot == 4) && !unread_errno,
+                     "begin the next capture after finishing the previous one");
+    slot = marked = signaled = 0;
     query_errors = queries;
     restore_errors = restores;
     interrupts = interruptions;

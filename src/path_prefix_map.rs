@@ -102,7 +102,8 @@ struct Directories;
 #[cfg(all(feature = "wrapper", not(verus_keep_ghost)))]
 impl remap::Directories for Directories {
     fn identity(&mut self, path: &[u8]) -> Option<crate::file_identity::FileIdentity> {
-        let info = crate::file_identity::Entry::follow(path).ok()?;
+        use crate::file_identity::{StatusSource, status};
+        let info = status(StatusSource::Path(None, path, true)).ok()?;
         Some(info.version.identity())
     }
 }

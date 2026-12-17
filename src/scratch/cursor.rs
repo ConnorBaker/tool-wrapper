@@ -1,21 +1,23 @@
 //! Native directory listing operations used by scratch preparation.
 
-use std::ffi::OsString;
-use std::fs::{DirEntry, ReadDir};
+use std::ffi::{OsStr, OsString};
+use std::fs::{DirEntry, Metadata, ReadDir};
 use std::io;
-use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use super::prepare::MarkerFile;
 
 #[cfg(verus_keep_ghost)]
 use super::prepare::component;
 #[cfg(verus_keep_ghost)]
 use crate::{
-    std_os_str::os_owned_bytes,
+    std_os_str::{os_bytes, os_owned_bytes},
     std_path::{path_bytes, spelling},
+    std_wait::io_errno,
     unix_path::prefix,
 };
-#[cfg(verus_keep_ghost)]
-use std::path::Path;
 #[cfg(verus_keep_ghost)]
 pub(super) use std_contracts::*;
 #[cfg(verus_keep_ghost)]
@@ -39,6 +41,39 @@ verus! {
         #[verifier::external_type_specification]
         #[verifier::external_body]
         pub struct ExError(io::Error);
+
+        #[verifier::external_type_specification]
+        #[verifier::external_body]
+        pub struct ExMetadata(Metadata);
+
+        pub uninterp spec fn nofollow(path: Seq<u8>, reply: io::Result<Metadata>) -> bool;
+        pub uninterp spec fn marker_fields(info: &Metadata) -> (bool, u32, u64, u64);
+
+        pub assume_specification[Path::symlink_metadata](path: &Path) -> (r: io::Result<Metadata>)
+            ensures nofollow(spelling(path), r);
+
+        pub uninterp spec fn borrowed_path<P>(path: P) -> Option<Seq<u8>>;
+
+        #[verifier::external_body]
+        pub proof fn path_from_string(name: &OsStr)
+            ensures borrowed_path(name) == Some(os_bytes(name)),
+        {}
+
+        pub assume_specification<P: AsRef<Path>>[Path::join::<P>](base: &Path, name: P) -> (r: PathBuf)
+            requires borrowed_path(name) matches Some(bytes) && bytes.len() > 0 && bytes[0] != b'/',
+            ensures path_bytes(&r) == prefix(spelling(base)) + borrowed_path(name).unwrap();
+
+        pub assume_specification[Metadata::is_file](info: &Metadata) -> (r: bool)
+            ensures r == marker_fields(info).0;
+
+        pub assume_specification[<Metadata as MetadataExt>::uid](info: &Metadata) -> (r: u32)
+            ensures r == marker_fields(info).1;
+
+        pub assume_specification[<Metadata as MetadataExt>::nlink](info: &Metadata) -> (r: u64)
+            ensures r == marker_fields(info).2;
+
+        pub assume_specification[Metadata::len](info: &Metadata) -> (r: u64)
+            ensures r == marker_fields(info).3;
 
         pub uninterp spec fn origin(cursor: &ReadDir) -> Seq<u8>;
         pub uninterp spec fn entry_origin(entry: &DirEntry) -> Seq<u8>;
@@ -107,3 +142,66 @@ pub(super) fn next(cursor: &mut ReadDir) -> io::Result<Option<(DirEntry, Vec<u8>
 pub(super) fn entry_path(entry: &DirEntry) -> PathBuf {
     entry.path()
 }
+
+verus! {
+    pub(super) open spec fn project_marker(reply: io::Result<Metadata>) -> io::Result<Option<MarkerFile>> {
+        match reply {
+            Ok(info) => {
+                let (regular, uid, links, size) = marker_fields(&info);
+                Ok(Some(MarkerFile { regular, uid, links, size }))
+            }
+            Err(error) if io_errno(&error) == Some(super::acquire::ENOENT) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    (r.regular,r.uid,r.links,r.size) == marker_fields(&info),
+))]
+pub(super) fn marker_file(info: Metadata) -> MarkerFile {
+    MarkerFile {
+        regular: info.is_file(),
+        uid: info.uid(),
+        links: info.nlink(),
+        size: info.len(),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires component(marker@),
+    ensures nofollow(prefix(spelling(directory)) + marker@, final(sample)@),
+        r == project_marker(final(sample)@),
+))]
+pub(super) fn inspect_marker(
+    directory: &Path,
+    marker: &[u8],
+    #[cfg(verus_keep_ghost)] sample: &mut Ghost<io::Result<Metadata>>,
+) -> io::Result<Option<MarkerFile>> {
+    let name = OsStr::from_bytes(marker);
+    proof! { path_from_string(name); }
+    let path = directory.join(name);
+    let reply = path.as_path().symlink_metadata();
+    proof! { *sample = Ghost(reply); }
+    match reply {
+        Ok(info) => {
+            let marker = marker_file(info);
+            proof! { assert(project_marker(reply) == Ok(Some(marker))); }
+            Ok(Some(marker))
+        }
+        Err(error) => {
+            let code = error.raw_os_error();
+            proof! { assert(code == io_errno(&error)); }
+            if code == Some(super::acquire::ENOENT) {
+                proof! { assert(project_marker(reply) == Ok(None)); }
+                Ok(None)
+            } else {
+                proof! { assert(project_marker(reply) == Err(error)); }
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+const _: () = assert!(libc::ENOENT == super::acquire::ENOENT);

@@ -5,7 +5,8 @@ use crate::child::{self, Child, WaitError, WaitStatus};
 use crate::job;
 use crate::launch::{CommandResult, Report, Stage};
 use crate::native_delivery as receive;
-use crate::native_signals::{Linux, LinuxSignalIo};
+use crate::native_signals::LinuxSignalIo;
+use crate::raw_sigaction::Kernel as SignalKernel;
 use crate::native_wait as wait;
 use crate::reap::{self, ChildCleanup};
 use crate::signals::SignalIo;
@@ -431,9 +432,9 @@ proof fn only_waits(a:Admission,r:reap::Completed<wait::Error>,log:Log,end:wake:
 
 // At the public boundary there is a unique position for each reported
 // terminal word. It precedes restoration, including on cleanup.
-pub(super) proof fn caller<S:Linux,K:crate::native_pipes::native_parent::ForkTimeline>(
-    before:&K, command:&crate::native_pipes::Command, leased:bool, prior:&LinuxSignalIo<S>,
-    release:&crate::native_pipes::native_parent::ParentRelease<LinuxSignalIo<S>,K>,
+pub(super) proof fn caller<S:SignalKernel,K:crate::native_pipes::native_parent::ForkTimeline,const MUSL:bool>(
+    before:&K, command:&crate::native_pipes::Command, leased:bool, prior:&LinuxSignalIo<S,MUSL>,
+    release:&crate::native_pipes::native_parent::ParentRelease<LinuxSignalIo<S,MUSL>,K>,
     report:Report<wait::Error>, j:int,word:WaitStatus)
     requires release.session(before,command,leased,prior,report),
     ensures ({
@@ -442,7 +443,7 @@ pub(super) proof fn caller<S:Linux,K:crate::native_pipes::native_parent::ForkTim
         &&& crate::launch::notifications(&release.restored,release.stage)
         &&& !(release.stage is Initial) ==> {
             let calls=release.restored.observations();
-            let pending=calls[calls.len()-3].schedules.1.pending;
+            let pending=calls[calls.len()-3].schedules().1.pending;
             let sample=log[log.len()-2]->Action_2;
             match release.stage {
                 Stage::Spawned(a,_,Some(done)) => pending || a.start.notify_at() <= sample.at ==>

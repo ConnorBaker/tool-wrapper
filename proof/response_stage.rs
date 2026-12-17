@@ -1,8 +1,7 @@
 //! Refine staged response ownership at the pinned Rustix/std handoff.
 
 use crate::artifact_exact_write::{
-    Error,
-    pwrite::{self, Scoped, fill_file},
+    Error, completed, fill, pwrite,
 };
 use crate::inheritance::{self, Calls, Descriptor, DescriptorFlags, DescriptorTable, Table};
 use crate::native_commit::{self, Call, Observations, carries_slots, current_slots, unit_word};
@@ -12,24 +11,16 @@ use crate::native_wait::Error as ProcessError;
 use crate::response_diagnostic::{Category, IoDiagnostic, Literal, literal};
 use crate::response_input::response_open::{Namespace, Os};
 use crate::staged::{self, Duplicate, OpenFile, Storage, StoreError, StoreOperation};
+use pwrite::Kernel as _;
 use vstd::prelude::*;
 
 verus! {
-const MFD_CLOEXEC: u32 = 1;
 const F_DUPFD_CLOEXEC: u32 = 1030;
 
-#[cfg(target_arch = "aarch64")]
-pub(super) const LINUX_MEMFD: u32 = 279;
-#[cfg(target_arch = "x86_64")]
-pub(super) const LINUX_MEMFD: u32 = 319;
 #[cfg(target_arch = "aarch64")]
 pub(super) const LINUX_FCNTL: u32 = 25;
 #[cfg(target_arch = "x86_64")]
 pub(super) const LINUX_FCNTL: u32 = 72;
-
-pub(super) trait Memfd: pwrite::Kernel {
-    proof fn buffered_memfd(&self) ensures self.buffered();
-}
 
 // A successful Rustix allocation transfers the live slot. A refused
 // allocation carries the kernel's errno into the public I/O adapter.
@@ -121,7 +112,7 @@ pub(super) proof fn failed<K:Kernel>(start:&LinuxDescriptors<K>, end:&LinuxDescr
         let e=failure.source;
         let rejected=native_commit::Reply::Error(e.raw_errno()->Some_0);
         &&& start.0.history().is_prefix_of(log) && log.len()>i
-        &&& log[i].0==Call::Memfd(LINUX_MEMFD,name@,1)
+        &&& log[i].0==native_commit::memfd_call(crate::native_task::HOST,name@)
         &&& if failure.operation is Create {
             fd_error::<K>(e) && log.len()==i+1 && log[i].1==rejected
         } else {
@@ -158,64 +149,25 @@ pub(super) open spec fn appended<K:Observations>(
         prior.submap_of(#[trigger] after.slots_at(i))
 }
 
-pub(super) trait Kernel: Namespace + Sized + Fcntl<Scoped<Self::File>, DuplicateFrame=Seq<(u32,int)>> {
-    type File: Memfd;
-    fn memfd(&mut self, nr:u32, name:&[u8], flags:u32) -> (r:Result<Scoped<Self::File>,Error>)
-        requires nr == LINUX_MEMFD, flags == 1,
-        ensures opened(r), final(self).duplicate_frame() == old(self).duplicate_frame(),
+pub(super) trait Kernel: Namespace + Sized + Fcntl<Self::File> {
+    type File: pwrite::Kernel;
+    fn memfd(&mut self, name:&[u8]) -> (r:Result<Self::File,Error>)
+        ensures opened(r),
             r matches Ok(file) ==> file.bytes().len() == 0 && file.offset() == 0 && file.close_on_exec()
+                && file.buffered()
                 && native_commit::borrowed(current_slots(final(self)),file.slot() as i32,file.description())
                 && current_slots(final(self))[file.slot()].directory is None,
             final(self).history() == old(self).history().push((
-                Call::Memfd(nr,name@,flags),copy_reply(r))),
-            native_commit::opening(old(self),final(self),Call::Memfd(nr,name@,flags),copy_reply(r));
+                native_commit::memfd_call(crate::native_task::HOST,name@),copy_reply(r))),
+            native_commit::opening(old(self),final(self),native_commit::memfd_call(crate::native_task::HOST,name@),copy_reply(r));
 
-    fn close(&mut self, file:Scoped<Self::File>)
+    fn close(&mut self, file:Self::File)
         requires file.slot() <= i32::MAX,
             native_commit::borrowed(current_slots(old(self)),file.slot() as i32,file.description()),
-        ensures final(self).duplicate_frame() == old(self).duplicate_frame().push((file.slot(),file.description())),
-            crate::command_drop::closed_owner(old(self),final(self),file.slot(),file.description());
+        ensures crate::command_drop::closed_owner(old(self),final(self),file.slot(),file.description());
 }
 
 pub(super) struct LinuxDescriptors<K>(pub(super) K);
-
-impl<K: Kernel> LinuxDescriptors<K> {
-    fn make(&mut self, name:&[u8], flags:u32) -> (r:Result<Scoped<K::File>,Os<K>>)
-        requires flags == 1,
-        ensures old(self).creates(final(self),name,r), final(self).releases() == old(self).releases(),
-            staged::created_table(old(self).table(),final(self).table(),r),
-    {
-        let r = descriptor::<K,_>(self.0.memfd(LINUX_MEMFD,name,flags));
-        proof {
-            let ghost result = r;
-            if let Ok(file) = result {
-                let descriptor = Descriptor { description:file.description(), close_on_exec:true };
-                assert((1u32 & 1u32) == 1u32) by (bit_vector);
-                assert(self.table() =~= old(self).table().insert(file.slot(),descriptor));
-                assert forall|s:u32| old(self).table().contains_key(s) implies
-                    (#[trigger] old(self).table()[s]).description != file.description() by {
-                    assert(current_slots(&old(self).0).contains_key(s));
-                }
-            }
-        }
-        r
-    }
-
-    fn close_owned(&mut self, file:Scoped<K::File>)
-        requires file.slot() <= i32::MAX, old(self).table().contains_key(file.slot()),
-            old(self).table()[file.slot()].description == file.description(),
-        ensures final(self).0.duplicate_frame() == old(self).0.duplicate_frame().push((file.slot(),file.description())),
-            old(self).closes(final(self),file),
-            final(self).table() == old(self).table().remove(file.slot()),
-    {
-        let ghost owner = file;
-        self.0.close(file);
-        proof {
-            crate::command_drop::kept_on_close(&old(self).0,&self.0,owner.slot(),owner.description());
-            native_directory::project_close(current_slots(&old(self).0),owner.slot() as i32);
-        }
-    }
-}
 
 pub(super) open spec fn copied<F: OpenFile,K: Fcntl<F>>(io: &K, file: F, r: Result<F,Error>) -> bool {
     io.duplicated(LINUX_FCNTL,file.slot(),1030,3,r)
@@ -394,7 +346,7 @@ impl<K: SetFd<F>, F: OpenFile> DescriptorFlags for LinuxFlags<K,F> {
 impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
     type Native = K;
     open spec fn descriptor_actor(&self) -> Self::Native { self.0 }
-    type File = Scoped<K::File>;
+    type File = K::File;
     type Error = Os<K>;
 
     closed spec fn duplicates(&self, file:Self::File, r:Result<Self::File,Os<K>>) -> bool {
@@ -404,13 +356,11 @@ impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
     open spec fn table(&self) -> DescriptorTable { descriptor_table(&self.0) }
     open spec fn duplicate_scope(&self, after: &Self, file:&Self::File, result:Result<Self::File,Os<K>>) -> bool {
         &&& native_commit::retains(&self.0,&after.0)
-        &&& self.0.duplicate_frame() == after.0.duplicate_frame()
         &&& copy_slots(&self.0,&after.0,file,result)
         &&& result matches Err(error) ==> fd_error::<K>(error)
         &&& after.0.history() == self.0.history().push((
             copy_call(file.slot()),copy_reply(raw::<K,_>(result))))
     }
-    closed spec fn releases(&self) -> Seq<(u32,int)> { self.0.duplicate_frame() }
 
     fn above_stdio(&mut self, file:&Self::File) -> Result<Self::File,Os<K>> {
         descriptor::<K,_>(above_stdio(&mut self.0,file))
@@ -418,15 +368,18 @@ impl<K: Kernel> Duplicate for LinuxDescriptors<K> {
 }
 
 impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
+    open spec fn buffered(file:Self::File) -> bool { file.buffered() }
+
     open spec fn creates(&self, after:&Self, name:&'a [u8], r:Result<Self::File,Os<K>>) -> bool {
         &&& r matches Err(error) ==> fd_error::<K>(error)
         &&& r matches Ok(file) ==> current_slots(&after.0)[file.slot()].directory is None
-        &&& after.0.history() == self.0.history().push((Call::Memfd(LINUX_MEMFD,name@,1),copy_reply(raw::<K,_>(r))))
-        &&& native_commit::opening(&self.0,&after.0,Call::Memfd(LINUX_MEMFD,name@,1),copy_reply(raw::<K,_>(r)))
+        &&& after.0.history() == self.0.history().push((native_commit::memfd_call(crate::native_task::HOST,name@),copy_reply(raw::<K,_>(r))))
+        &&& native_commit::opening(&self.0,&after.0,native_commit::memfd_call(crate::native_task::HOST,name@),copy_reply(raw::<K,_>(r)))
     }
 
     open spec fn closes(&self, after:&Self,file:Self::File) -> bool {
         &&& crate::command_drop::closed_owner(&self.0,&after.0,file.slot(),file.description())
+        &&& crate::command_drop::close_attempt(&self.0,&after.0,file.slot())
         &&& native_commit::retains(&self.0,&after.0)
         &&& after.0.history()==self.0.history().push(after.0.history().last())
         &&& crate::command_drop::attempted(&after.0,self.0.history().len(),0,file.slot())
@@ -434,19 +387,31 @@ impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
 
     open spec fn writes(&self, prior:Self::File, file:Self::File, contents:Seq<u8>, r:Result<(),Os<K>>) -> bool {
         match r {
-            Ok(()) => pwrite::filling(&prior,&file,contents,Ok(())),
-            Err(e) => exists|raw:Error| #[trigger] pwrite::filling(&prior,&file,contents,Err(raw)) && write_error::<K>(raw,e),
+            Ok(()) => completed(&prior,&file,0,contents,Ok(())),
+            Err(e) => exists|raw:Error| #[trigger] completed(&prior,&file,0,contents,Err(raw)) && write_error::<K>(raw,e),
         }
     }
 
     fn create(&mut self, name:&'a [u8]) -> Result<Self::File,Os<K>> {
-        self.make(name,MFD_CLOEXEC)
+        let r = descriptor::<K,_>(self.0.memfd(name));
+        proof {
+            let ghost result = r;
+            if let Ok(file) = result {
+                let descriptor = Descriptor { description:file.description(), close_on_exec:true };
+                assert((1u32 & 1u32) == 1u32) by (bit_vector);
+                assert(self.table() =~= old(self).table().insert(file.slot(),descriptor));
+                assert forall|s:u32| old(self).table().contains_key(s) implies
+                    (#[trigger] old(self).table()[s]).description != file.description() by {
+                    assert(current_slots(&old(self).0).contains_key(s));
+                }
+            }
+        }
+        r
     }
 
     fn write_at_zero(&self, file:&mut Self::File, contents:&[u8]) -> Result<(),Os<K>> {
         let ghost before = *file;
-        proof { file.0.buffered_memfd(); }
-        let reply = fill_file(file,contents,0);
+        let reply = fill(file,contents);
         match reply {
             Ok(unit) => { assert(unit==()); Ok(()) },
             Err(e) => {
@@ -461,7 +426,12 @@ impl<'a,K: Kernel> Storage<&'a [u8]> for LinuxDescriptors<K> {
     }
 
     fn release(&mut self, file:Self::File) {
-        self.close_owned(file)
+        let ghost owner = file;
+        self.0.close(file);
+        proof {
+            crate::command_drop::kept_on_close(&old(self).0,&self.0,owner.slot(),owner.description());
+            native_directory::project_close(current_slots(&old(self).0),owner.slot() as i32);
+        }
     }
 }
 

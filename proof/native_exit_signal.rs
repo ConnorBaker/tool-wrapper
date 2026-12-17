@@ -608,7 +608,7 @@ proof fn compose<K:Boundary>(a:&Exit<K>,z:&Exit<K>,status:WaitStatus,result:Resu
     }
 }
 
-pub(super) type Frame<K,const MUSL:bool> = native_signals::LinuxSignalIo<native_signals::Bound<K,MUSL>>;
+pub(super) type Frame<K,const MUSL:bool> = native_signals::LinuxSignalIo<K,MUSL>;
 pub(super) type Receipt<K> = Option<(K,K)>;
 pub(super) type CliResult<E> = Result<Option<i32>,E>;
 

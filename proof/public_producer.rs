@@ -54,20 +54,6 @@ verus! {
         &&& release.returned(before,&command,selected_lease(scratch),prior,report,after)
         &&& release.diagnosed::<StderrWriter>(native_parent::launch_message(name,release.command.line.program(),report))
     }
-    fn native_supervise<K,S,P,const MUSL:bool>(
-        pipes:K, name:&[u8], command:NativeCommand, scratch:&Scratch, diagnose_launch:bool,
-        signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
-    ) -> (r:(RunResult<Error>,Ghost<ParentRelease<Signals<S,MUSL>,K>>,K))
-        where K:StderrActor<Child=S>, S:native_child::Kernel, P:ProcessId<Task=K::Task>,
-        requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
-            files::captured_bindings(command.captures(),pipes.table()), crate::native_task::matches_target::<K>(target,MUSL),
-        ensures supervised(&pipes,old(signals),command,*scratch,if diagnose_launch { Some(name) } else { None },r.0,r.1@,&r.2),
-            *final(signals) == r.1@.restored, !(final(signals).phase() is Supervising),
-    {
-        let lease = match scratch { Some(value) => value.file_lease(), None => None };
-        let diagnostic_name = producer::launch_diagnostic(name, diagnose_launch);
-        native_parent::run_command(pipes,command,lease,signals,process,target,StderrWriter,diagnostic_name)
-    }
     pub(crate) open spec fn separate<K:StderrActor>(command:&NativeCommand,scratch:Scratch) -> bool {
         selected_lease(scratch) matches Some(file) ==>
             K::borrowed(file.slot()) && command_drop::apart(command,file.slot())
@@ -172,21 +158,6 @@ verus! {
         }
         (result,Ghost(after),Ghost((report,release@,observed@)))
     }
-    fn native_run<K,S,P,C:Invoke,const MUSL:bool>(
-        pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
-        name:&[u8], exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, callback:C,
-    ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
-        where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+Boundary, P:ProcessId<Task=K::Task>,
-        requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
-            crate::native_task::matches_target::<K>(target,MUSL),
-            files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
-            separate::<K>(&command,scratch), release_spelling(scratch), callback.callable(),
-        ensures settled(&pipes,old(signals),command,scratch,name,callback,final(signals),final(exit)@,r),
-    {
-        let original = Ghost((pipes,command,*signals));
-        let (report,release,after) = native_supervise(pipes, name, command, &scratch, true, signals, process, target);
-        finish_retired(after, original, release, name, target, signals, exit, report, scratch, callback)
-    }
     pub(crate) fn native_run_then<K,S,P,C:Invoke,const MUSL:bool>(
         pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
         name:&[u8], exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, complete:C,
@@ -200,11 +171,16 @@ verus! {
             r.2@.1.stage matches Stage::Spawned(admission,_,_) ==>
                 native_parent::launched(&pipes,&command,selected_lease(scratch),&r.2@.1,admission),
     {
-        native_run(pipes, signals, process, target, name, exit, command, scratch, complete)
+        let original = Ghost((pipes,command,*signals));
+        let lease = match &scratch { Some(value) => value.file_lease(), None => None };
+        let (report,release,after) = native_parent::run_command(
+            pipes,command,lease,signals,process,target,StderrWriter,Some(name),
+        );
+        finish_retired(after, original, release, name, target, signals, exit, report, scratch, complete)
     }
-    type SupervisedTool = Tool<Owners<Arc<Lease>>>;
-    pub(crate) open spec fn tool_captures(tool:&SupervisedTool) -> Seq<Seq<Arc<Lease>>> {
-        if tool.inputs.0.len()==0 { Seq::empty() } else { seq![tool.inputs.0@] }
+    type SupervisedTool = Tool<Owners<Arc<Vec<Lease>>>>;
+    pub(crate) open spec fn tool_captures(tool:&SupervisedTool) -> Seq<Seq<Lease>> {
+        if tool.inputs.0.len()==0 { Seq::empty() } else { seq![files::batch_owners(tool.inputs.0@)] }
     }
     pub(crate) open spec fn tool_image(
         tool:&SupervisedTool, args:Seq<Seq<u8>>, capture:u8, identity:int, command:&NativeCommand,
@@ -236,13 +212,13 @@ verus! {
         &&& hooks.len() > 0 && hooks.last() is Supervisor && native_parent::no_callers(hooks)
         &&& exists|state:caller::CallerState| #[trigger] caller::decodes(capture,state) && {
             let first = if caller::restore_needed(state) {seq![Capture::Restore(state)]} else {Seq::empty()};
-            let inputs = if tool.inputs.0.len() == 0 {Seq::empty()} else {seq![Capture::Lease(tool.inputs.0@)]};
+            let inputs = if tool.inputs.0.len() == 0 {Seq::empty()} else {seq![Capture::Lease(files::batch_owners(tool.inputs.0@))]};
             prefix == first + inputs
         }
         &&& lease matches Some(file) ==> captured_lease(hooks,1) matches Some(extra) && {
-            &&& extra.len() == 1 && crate::staged::duplicate_of(&file,&*extra[0])
+            &&& extra.len() == 1 && crate::staged::duplicate_of(&file,&extra[0])
             &&& files::marked(extra[0],origin.2,true)
-            &&& !files::captured(tool.inputs.0@,extra[0].slot())
+            &&& !files::captured(files::batch_owners(tool.inputs.0@),extra[0].slot())
         }
     }
 
@@ -264,16 +240,17 @@ verus! {
         assert(materialization::expected(tool.vendor_bytes(),tool.argv0_bytes(),words).arguments =~= words);
         let state = choose|s:caller::CallerState| #[trigger] caller::decodes(capture,s)
             && cmd.tool_caller(if caller::restore_needed(s) {Some(s)} else {None});
-        assert(cmd.captures().map_values(|files:Seq<Arc<Lease>>| Capture::Lease(files)) =~=
-            if tool.inputs.0.len() == 0 {Seq::empty()} else {seq![Capture::Lease(tool.inputs.0@)]});
+        assert(cmd.captures().map_values(|files:Seq<Lease>| Capture::Lease(files)) =~=
+            if tool.inputs.0.len() == 0 {Seq::empty()} else {seq![Capture::Lease(files::batch_owners(tool.inputs.0@))]});
         if lease is Some {
+            let all = files::batch_owners(tool.inputs.0@);
             let actual = release.command.captures();
             let extra = actual.last();
             assert(origin.1.1.drop_last().last() == origin.1.1[origin.1.1.len()-2]);
             assert(origin.1.1.drop_last().drop_last() =~= cmd.fork_fields().1);
-            assert forall|j:int| 0 <= j < tool.inputs.0.len() implies
-                (#[trigger] tool.inputs.0@[j]).slot() != extra[0].slot() by {
-                assert(cmd.captures()[0][j] == tool.inputs.0@[j]);
+            assert forall|j:int| 0 <= j < all.len() implies
+                (#[trigger] all[j]).slot() != extra[0].slot() by {
+                assert(cmd.captures()[0][j] == all[j]);
             }
             if tool.inputs.0.len() > 0 { assert(actual[0] == cmd.captures()[0]); }
         }
@@ -285,7 +262,7 @@ verus! {
             }
         }
     }
-    impl Tool<Owners<Arc<Lease>>> {
+    impl Tool<Owners<Arc<Vec<Lease>>>> {
         pub(crate) fn build_for_supervise(&self,word:&PAtomicU8,permission:&mut Tracked<PermissionU8>,
             args:&[Vec<u8>],identity:Ghost<int>,
         ) -> (command:NativeCommand)
@@ -304,6 +281,7 @@ verus! {
                 && image.matches(self.vendor_bytes(),self.argv0_bytes(),s,self.inputs,args@.map_values(|w:Vec<u8>| w@)),
             ensures tool_image(self,args@.map_values(|w:Vec<u8>| w@),capture@,identity@,&command),
                 crate::supervised_command::admissible_native(&command),
+                command.line.restores(image.caller_snapshot()),
         {
             let ghost words = args@.map_values(|w:Vec<u8>| w@);
             let ghost state = choose|state:caller::CallerState| #[trigger] caller::decodes(capture@,state)

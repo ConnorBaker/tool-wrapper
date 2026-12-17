@@ -104,13 +104,14 @@ pub(super) struct Directory {
 }
 
 verus! {
-    pub(super) struct Preparation<E> {
+    pub(super) struct Preparation<E,K> {
+        pub after: K,
         pub initial: prepare::Listing<E>,
         pub listing: prepare::Listing<E>,
         pub result: Result<(), ScratchFailure<E>>,
     }
 
-    pub(super) open spec fn prepared<E>(p: Preparation<E>, id: FileIdentity, name: Seq<u8>) -> bool {
+    pub(super) open spec fn prepared<E,K>(p: Preparation<E,K>, id: FileIdentity, name: Seq<u8>) -> bool {
         &&& p.listing.context.directory == id && p.listing.context.marker_name == name
         &&& p.initial.removals.len() == 0 && p.initial.selected is None
         &&& prepare::prepared(p.initial, p.listing, p.result)
@@ -195,6 +196,7 @@ proof_trait! {
             spec fn locked(&self) -> Option<Self::Handle>;
             spec fn candidate(&self) -> Option<Self::Handle>;
             spec fn listing_cursor(&self) -> Option<<Self::Listing as Entries>::Cursor>;
+            spec fn listed(actor: &Self::Actor, directory: Self::Handle, listing: prepare::Listing<Self::Error>) -> bool;
             // Count lost bindings, never successful acquisitions. An open can
             // race immediately. A later mismatch retries only after close.
             spec fn rebindings(actor:&Self::Actor, path:Seq<u8>) -> nat;
@@ -296,16 +298,18 @@ proof_trait! {
                 result matches Ok(list) ==> list.connected() && list.failed() is None &&
                     list@.context.directory == Self::identity(*h) &&
                     list@.context.marker_name == marker@ && list@.context.owner == owner && list@.selected is None &&
-                    list@.removals.len() == 0,
+                    list@.removals.len() == 0 && Self::listed(&old(self).physical(),*h,list@),
         }
 
         fn finish_entries(&mut self, list:Self::Listing) -> (r:()) {
             requires old(self).consistent(), list.connected(), old(self).listing_cursor()==Some(list.cursor()),
+                old(self).locked() is Some,
             ensures native_commit::retains(&old(self).physical(),&final(self).physical()),
                 final(self).consistent(), final(self).place()==old(self).place(),
                 final(self).candidate()==old(self).candidate(), final(self).descriptors()==old(self).descriptors(),
                 final(self).listing_cursor() is None,
                 final(self).locked()==old(self).locked(),
+                Self::listed(&final(self).physical(),old(self).locked().unwrap(),list@),
         }
     }
 }
@@ -340,7 +344,7 @@ verus! {
         pub origin:A::Actor, pub before:A::Actor, pub after:A::Actor,
         pub binding:Option<(A::Actor,Result<Option<FileIdentity>,A::Error>)>,
         pub checks:Checks<A::Error,A::Actor>,
-        pub preparation:Option<Preparation<A::Error>>,
+        pub preparation:Option<Preparation<A::Error,A::Actor>>,
         pub retirement:Option<(A::Actor,A::Actor)>,
     }
 
@@ -364,8 +368,12 @@ verus! {
             match self.binding { Some((after,_))=>after, None=>self.after }
         }
 
+        pub(super) open spec fn after_preparation(self)->A::Actor {
+            match self.preparation { Some(p)=>p.after, None=>self.checked() }
+        }
+
         pub(super) open spec fn end(self)->A::Actor {
-            match self.retirement { Some((_,after))=>after, None=>self.checked() }
+            match self.retirement { Some((_,after))=>after, None=>self.after_preparation() }
         }
 
         pub(super) open spec fn matches_binding(self)->bool {
@@ -382,11 +390,13 @@ verus! {
             &&& native_commit::retains(&self.origin,&self.before) && native_commit::retains(&self.before,&self.after)
             &&& self.verdict(owner) matches Ok(d) ==> d.identity==A::identity(h)
             &&& self.retirement matches Some((before,after)) ==> A::retired(h,&before,&after)
-                && native_commit::retains(&self.checked(),&before) && native_commit::retains(&before,&after)
+                && native_commit::retains(&self.after_preparation(),&before) && native_commit::retains(&before,&after)
             &&& self.binding matches Some((after,binding)) ==> self.verdict(owner) is Ok
                 && A::looked_up(spelling,h,binding,&self.after,&after)
                 && native_commit::retains(&self.after,&after)
-            &&& self.preparation is Some ==> self.matches_binding()
+            &&& self.preparation matches Some(p) ==> self.matches_binding()
+                && native_commit::retains(&self.checked(),&p.after)
+                && A::listed(&self.checked(),h,p.initial) && A::listed(&p.after,h,p.listing)
             &&& match self.checks {
                 Checks::Initial(status)=>A::sampled(h,status,&self.before,&self.after)
                     && verdict(status,owner) is Err,
@@ -455,7 +465,7 @@ verus! {
         &&& after.listing_cursor() is None && retained::<A>(before.descriptors(),after.descriptors(),after.candidate())
         &&& result matches Ok(h) ==> receipt.len()>0 && last.handle==h && after.place().anchored && after.locked()==Some(h)
             && (check matches Ok(d) && last.matches_binding() && permitted(&d,owner)
-                && (prep matches Some(p) && p.result is Ok && prepared(p,d.identity,marker)))
+                && (prep matches Some(p) && p.after==after.physical() && p.result is Ok && prepared(p,d.identity,marker)))
         &&& prep matches Some(p) ==> check matches Ok(d) && prepared(p,d.identity,marker)
             && p.listing.context.owner==owner && match result {Ok(_)=>p.result is Ok,Err(e)=>p.result==Err(e)}
         &&& (result==Err(ScratchFailure::InvalidMarkerName)) == !prepare::component(marker)
@@ -561,6 +571,7 @@ pub(super) fn acquire<A: Acquire>(
                 && (seen.verdict(owner) matches Ok(d) && seen.matches_binding() && permitted(&d,owner)
                     && (seen.preparation matches Some(p) && p.result is Ok && prepared(p,d.identity,marker@))))
             && (r==Ok(false) ==> seen.displaced() && seen.checked()==final(io).physical())
+            && (seen.preparation is Some ==> seen.end()==final(io).physical())
             && (seen.preparation matches Some(p) ==> seen.verdict(owner) matches Ok(d) &&
                 p.listing.context.owner==owner && prepared(p,d.identity,marker@) &&
                 match r { Ok(_) => p.result is Ok, Err(e) => p.result == Err(e) }),
@@ -631,10 +642,16 @@ fn prepare_candidate<A: Acquire>(
     )?;
     proof_decl! { let ghost initial = entries@; }
     let result = prepare::prepare(&mut entries, marker, owner);
-    proof! {
-        *observed = Ghost(Some(Examined{preparation:Some(Preparation{initial,listing:entries@,result}),..observed@.unwrap()}));
-    }
+    proof_decl! { let ghost listing = entries@; let ghost before_close = io.physical(); }
     io.finish_entries(entries);
+    proof! {
+        let after = io.physical();
+        let seen = observed@.unwrap();
+        native_commit::retain(&seen.checked(),&before_close,&after);
+        native_commit::retain(&seen.origin,&seen.checked(),&after);
+        native_commit::retain(&old(io).physical(),&seen.checked(),&after);
+        *observed = Ghost(Some(Examined{preparation:Some(Preparation{initial,listing,result,after}),..seen}));
+    }
     result?;
     Ok(true)
 }

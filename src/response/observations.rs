@@ -2,7 +2,6 @@
 
 use super::{bounds::IncludeField, load, model::*};
 use crate::staged::OpenFile;
-use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -40,15 +39,6 @@ impl Reply {
             Self::Encode(at,i,cursor,_,_) => (at,Site::Encode(i,cursor)),
             Self::Stage(r) => (r.address,Site::Stage),
             Self::FailedStage(at) => (at,Site::Stage),
-        }
-    }
-
-    pub(super) open spec fn effect(self) -> Option<Event> {
-        match self {
-            Self::Word(_,_,word) => Some(Event::Word(word)),
-            Self::Field(at,i,c,_) => Some(Event::NextField(at,i,c)),
-            Self::Read(at,path,_) => Some(Event::Read(at,path)),
-            _ => None,
         }
     }
 }
@@ -97,14 +87,10 @@ pub(super) proof fn edited_join(left:History,right:History)
     }
 }
 
-pub(super) open spec fn owned_stage<F:OpenFile>(at:Address,depth:nat,path:Seq<u8>,words:Words,owner:Arc<F>) -> Registration {
+pub(super) open spec fn owned_stage<F:OpenFile>(at:Address,depth:nat,path:Seq<u8>,words:Words,owner:F) -> Registration {
     Registration { address: at, depth, image: Image {
         path, words, slot: owner.slot(), description: owner.description(), bytes: owner.bytes(),
     } }
-}
-
-pub(super) open spec fn effects(log: History) -> Trace {
-    log.filter(|r:Reply| r.effect() is Some).map_values(|r:Reply| r.effect()->Some_0)
 }
 
 pub(super) open spec fn registrations(log: History) -> Registrations {
@@ -121,16 +107,10 @@ pub(super) open spec fn encoded_stages(log: History, encodes: spec_fn(Words, Seq
 }
 
 pub(super) proof fn append(log:History,reply:Reply)
-    ensures effects(log.push(reply)) == match reply.effect() {
-        Some(e) => effects(log).push(e), None => effects(log),
-    }, registrations(log.push(reply)) == match reply {
+    ensures registrations(log.push(reply)) == match reply {
         Reply::Stage(r) => registrations(log).insert(r), _ => registrations(log),
     },
 {
-    log.lemma_filter_push(reply,|r:Reply| r.effect() is Some);
-    assert(effects(log.push(reply)) =~= match reply.effect() {
-        Some(e) => effects(log).push(e), None => effects(log),
-    });
     log.lemma_filter_push(reply,|r:Reply| r is Stage);
     if let Reply::Stage(r) = reply {
         let old = log.filter(|r:Reply| r is Stage).map_values(|r:Reply| r->Stage_0);

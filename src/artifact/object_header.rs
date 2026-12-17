@@ -5,6 +5,7 @@ use super::table_driver::{Declared, ElfHeaderVersion};
 use crate::{
     elf_wire_rows::wire_value,
     object_header_contract::{admitted, borrowed_header, header_bytes, little_header},
+    object_layout as layout,
 };
 use object::{LittleEndian, elf::FileHeader64, read::elf::FileHeader};
 #[cfg(verus_keep_ghost)]
@@ -25,7 +26,10 @@ pub(super) fn parse(bytes: &[u8]) -> Result<&Header, ()> {
     let Ok(_) = header.endian() else {
         return Err(());
     };
-    proof! { assert(bytes@.take(64)[5] == bytes@[5]); }
+    proof! {
+        let at = layout::EI_DATA as int;
+        assert(bytes@.take(64)[at] == bytes@[at]);
+    }
     Ok(header)
 }
 
@@ -33,21 +37,21 @@ verus! {
 pub(super) open spec fn declaration(raw: Seq<u8>, size: u64) -> Declared {
     Declared {
         file_size: size,
-        header_size: wire_value!(raw,52,u16) as u64,
-        section_offset: wire_value!(raw,40,u64),
-        direct_sections: wire_value!(raw,60,u16),
-        program_offset: wire_value!(raw,32,u64),
-        program_stride: wire_value!(raw,54,u16),
+        header_size: wire_value!(raw,layout::E_EHSIZE,u16) as u64,
+        section_offset: wire_value!(raw,layout::E_SHOFF,u64),
+        direct_sections: wire_value!(raw,layout::E_SHNUM,u16),
+        program_offset: wire_value!(raw,layout::E_PHOFF,u64),
+        program_stride: wire_value!(raw,layout::E_PHENTSIZE,u16),
     }
 }
 
 pub(super) open spec fn revision(raw: Seq<u8>) -> ElfHeaderVersion {
     ElfHeaderVersion {
-        file_type: wire_value!(raw,16,u16),
-        machine: wire_value!(raw,18,u16),
-        os_abi: raw[7],
-        abi_version: raw[8],
-        version: wire_value!(raw,20,u32),
+        file_type: wire_value!(raw,layout::E_TYPE,u16),
+        machine: wire_value!(raw,layout::E_MACHINE,u16),
+        os_abi: raw[layout::EI_OSABI as int],
+        abi_version: raw[layout::EI_ABIVERSION as int],
+        version: wire_value!(raw,layout::E_VERSION,u32),
     }
 }
 }

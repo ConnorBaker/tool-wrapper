@@ -236,7 +236,7 @@ pub(super) enum ExecStep<E> {
 pub(super) trait InPlace: Participant {
     type Error: LaunchError;
     type Tail: DirectTail<Error=Self::Error,Task=Self::Task>;
-    type Stdio: native_pipes::Prepare<Error=Self::Error,Task=Self::Task>;
+    type Stdio: native_pipes::Linux<Error=Self::Error,Task=Self::Task>;
     // The stdio cut at handoff remains available after remap and cleanup.
     spec fn stdio_start(&self) -> Self::Stdio;
     spec fn stdio_cut(&self) -> Self::Stdio;
@@ -503,15 +503,12 @@ pub(super) trait ChildState: Table + Running {
     spec fn moves(&self) -> Seq<crate::native_pipes::Move>;
 }
 
-pub(super) trait Child: ChildState + Participant + execvp::Observed {
+pub(super) trait ImageState: ChildState + Participant + execvp::Observed {
     spec fn environment_at(&self,address:usize) -> Seq<Bytes>;
+    spec fn exec_context(&self) -> execvp::Context;
+}
 
-    // The pinned CStringArray::as_ptr borrows the same vector allocation.
-    // Live slots retain their individual C strings throughout this borrow.
-    fn environment_address(&self,rows:&Env) -> (address:usize)
-        requires rows.terminated(),
-        ensures address != 0, self.environment_at(address) == rows@;
-
+pub(super) trait Child: ImageState {
     fn chdir(&mut self, path: &[u8]) -> (r: Result<(), i32>)
         requires !nul(path@),
         ensures final(self).table() == old(self).table(),
@@ -526,119 +523,11 @@ pub(super) trait Child: ChildState + Participant + execvp::Observed {
                         Effect::ChangeDirectory(path@, Err(e))),
             };
 
-    // Caller hooks can observe and alter child state. Their effects and
-    // whether they return are governed by each invocation's contract.
-    fn read_environ(&self) -> (value: usize)
-        ensures value == self.environ();
-
-    fn write_environ(&mut self, value: usize)
-        ensures final(self).directory() == old(self).directory(),
-            final(self).pid() == old(self).pid(),
-            final(self).table() == old(self).table(),
-            final(self).environ() == value,
-            final(self).exec_context().ready.1 == old(self).exec_context().ready.1,
-            final(self).environment_at(value) == old(self).environment_at(value),
-            final(self).native_calls() == old(self).native_calls(),
-            final(self).trace() == old(self).trace().push(Effect::InstallEnvironment(old(self).environ(),value));
-
-
-    spec fn exec_context(&self) -> execvp::Context;
-
-
-    // Read the live C array and the selected libc's thread-local state.
-    fn exec_source(&self) -> (source: execvp::Source)
-        ensures source.live(self.exec_context()), source.abi == family::<Self::Task>(),
-            self.exec_context().ready.0 == self.table(),
-            self.exec_context().process.0 == self.pid(),
-            self.exec_context().process.1 == self.directory(),
-            self.exec_context().envp == self.environ(),
-            self.exec_context().environment == self.environment_at(self.environ()).map_values(|row:Bytes| row@);
-
-    // libc searches using the live PATH and the prepared command, reporting the ordered attempts.
-    // A successful result represents terminal transfer from the last attempt.
-    fn exec_lookup(&mut self,source:&execvp::Source,line:&CommandLine) -> (r:Result<(),i32>)
-        requires source.live(old(self).exec_context()), source.abi == family::<Self::Task>(),
-            line.live(),
-        ensures final(self).exec_context() == old(self).exec_context(),
-            final(self).pid() == old(self).pid(),
-            final(self).table() == old(self).table(),
-            final(self).directory() == old(self).directory(),
-            final(self).environ() == old(self).environ(),
-            final(self).trace() == old(self).trace(),
-            final(self).moves() == old(self).moves(),
-            old(self).native_calls().is_prefix_of(final(self).native_calls()),
-            source.report(line.program(),line.argv(),old(self).exec_context(),
-                final(self).native_calls().skip(old(self).native_calls().len() as int),r);
-
-    // This only records the logical projection of the preceding raw calls.
-    fn record_exec(&mut self,line: &CommandLine,outcome: Ghost<Result<InstalledImage,i32>>,
-        source:Ghost<execvp::Source>, first:Ghost<nat>)
-        requires first@ <= old(self).native_calls().len(),
-        ensures final(self).native_calls() == old(self).native_calls(), final(self).directory() == old(self).directory(),
-            final(self).pid() == old(self).pid(),
-            final(self).environ() == old(self).environ(),
-            final(self).table() == old(self).table(),
-            final(self).trace() == old(self).trace().push(
-                Effect::Exec(line.program(),line.argv(),
-                    Lookup { source:source@, context:old(self).exec_context(),
-                        calls:old(self).native_calls().skip(first@ as int) },outcome@));
-
-}
-
-fn exec<C: Child>(io: &mut C,line: &CommandLine) -> (r: Result<(),i32>)
-    requires line.live(),
-    ensures final(io).directory() == old(io).directory(),
-        final(io).pid() == old(io).pid(),
-        final(io).environ() == old(io).environ(), final(io).table() == old(io).table(),
-        ({
-            let last = final(io).trace().last();
-            &&& final(io).trace() == old(io).trace().push(last)
-            &&& old(io).native_calls().is_prefix_of(final(io).native_calls())
-            &&& last matches Effect::Exec(file,words,lookup,outcome)
-            && file == line.program() && words == line.argv()
-            && lookup.context == old(io).exec_context()
-            && lookup.context.process.0 == old(io).pid()
-            && lookup.context.process.1 == old(io).directory()
-            && lookup.context.envp == old(io).environ()
-            && lookup.context.environment == old(io).environment_at(old(io).environ()).map_values(|row:Bytes| row@)
-            && lookup.context.ready.0 == old(io).table()
-            && lookup.calls == final(io).native_calls().skip(old(io).native_calls().len() as int)
-            && lookup.reports::<C::Task>(file,words,outcome)
-            && transfer(outcome,r,old(io).table())
-            && (outcome matches Ok(image) ==> image.5.0 == old(io).pid()
-                && image.4 == execvp::installed_pipe(old(io).exec_context().ready.1)
-                && environment_replaced(image,old(io).environment_at(old(io).environ())))
-        }),
-{
-    let source = io.exec_source();
-    let ghost context = io.exec_context();
-    let reply = io.exec_lookup(&source,line);
-    let ghost calls = io.native_calls().skip(old(io).native_calls().len() as int);
-    let ghost outcome = match reply {
-        Err(error) => Err(error),
-        Ok(()) => calls.last().result,
-    };
-    proof {
-        reveal(environment_replaced);
-        match reply {
-            Ok(unit) => {
-                assert(unit == ());
-                assert(reply == Ok(()));
-                execvp::transferred(source.abi,source.observed_path(),line.program(),line.argv(),
-                    context,execvp::stack_limit(source.stackblock_bytes),source.errno,calls);
-                let image = outcome->Ok_0;
-                assert(install_effects(image,(context.ready.0,image.4),image.5));
-                assert(transfer(outcome,reply,context.ready.0));
-            },
-            Err(error) => {
-                assert(outcome == Err(error));
-                assert(transfer(outcome,reply,context.ready.0));
-            },
-        }
-        assert(transfer(outcome,reply,context.ready.0));
-    }
-    io.record_exec(line,Ghost(outcome),Ghost(source),Ghost(old(io).native_calls().len()));
-    reply
+    // Observe std's post-hook environment substitution and the linked libc
+    // call. The installed image is derived from the recorded kernel attempts.
+    fn lookup(&mut self, line: &CommandLine, env: Option<&Env>) -> (r: Result<(), i32>)
+        requires line.live(), live_override(env),
+        ensures observed_lookup(old(self),final(self),(line.program(),line.argv()),borrowed(env),r);
 }
 
 // Success represents installation as the terminal kernel effect. Returning
@@ -687,31 +576,8 @@ pub(super) open spec fn live_override(env:Option<&Env>) -> bool {
     env matches Some(rows) ==> rows.terminated()
 }
 
-pub(super) open spec fn used_rows<C:Child>(io:&C, env:Option<Env>) -> Seq<Bytes> {
+pub(super) open spec fn used_rows<C:ImageState + ?Sized>(io:&C, env:Option<Env>) -> Seq<Bytes> {
     match env { Some(rows) => rows@, None => io.environment_at(io.environ()) }
-}
-
-fn install<C: Child>(io: &mut C, maybe_envp: Option<&Env>) -> (saved: Option<usize>)
-    requires live_override(maybe_envp),
-    ensures final(io).directory() == old(io).directory(),
-        final(io).pid() == old(io).pid(),
-        final(io).table() == old(io).table(),
-        final(io).environment_at(final(io).environ()) == used_rows(old(io),borrowed(maybe_envp)),
-        final(io).native_calls() == old(io).native_calls(),
-        final(io).exec_context().ready.1 == old(io).exec_context().ready.1,
-        match maybe_envp {
-            Some(_) => saved == Some(old(io).environ()) && final(io).environ() != 0
-                && final(io).trace() == old(io).trace().push(Effect::InstallEnvironment(old(io).environ(),final(io).environ())),
-            None => saved == None && final(io).environ() == old(io).environ()
-                && final(io).trace() == old(io).trace(),
-        },
-{
-        if let Some(rows) = maybe_envp {
-        let saved = io.read_environ();
-        let address = io.environment_address(rows);
-        io.write_environ(address);
-        Some(saved)
-    } else { None }
 }
 
 pub(super) closed spec fn attempt(inherited:usize, override_env:Option<usize>, call:Effect) -> Seq<Effect> {
@@ -747,28 +613,42 @@ pub(super) open spec fn installed_image<C:Child>(child:&C) -> InstalledImage
     child.trace().last()->Exec_3->Ok_0
 }
 
-// The lookup sees the actual post-hook child. A returning failure uses
-// the same operands and restores the displaced pointer.
-pub(super) open spec fn lookup_from<C:Child>(
+// The lookup observes the actual post-hook child. The raw suffix supplies
+// the libc reply and exact errno; std restores the old pointer on failure.
+pub(super) open spec fn observed_lookup<C:ImageState + ?Sized>(
     before:&C, after:&C, requested:(Seq<u8>,execvp::Words), env:Option<Env>, r:Result<(),i32>,
 ) -> bool {
     let tail = after.trace().skip(before.trace().len() as int);
     let address = override_used(tail,env);
     let call = exec_event(tail,address);
-    &&& before.trace().is_prefix_of(after.trace()) && !(after.trace().last() is Hook)
-    &&& after.directory() == before.directory() && after.pid() == before.pid() && after.table() == before.table()
-    &&& r is Err || env is None ==> after.environ() == before.environ()
+    &&& before.trace().is_prefix_of(after.trace())
+    &&& after.directory() == before.directory() && after.pid() == before.pid()
+    &&& after.table() == before.table() && after.moves() == before.moves()
+    &&& after.environ() == (if r is Err { before.environ() } else { address.unwrap_or(before.environ()) })
     &&& address matches Some(pointer) ==> pointer != 0
     &&& after.trace() == before.trace() + attempt(before.environ(),address,call)
     &&& before.native_calls().is_prefix_of(after.native_calls())
     &&& call matches Effect::Exec(file,args,lookup,outcome)
-        && (file,args) == requested && lookup.reports::<C::Task>(file,args,outcome)
+        && (file,args) == requested
+        && lookup.source.abi == family::<C::Task>() && lookup.source.live(lookup.context)
         && lookup.context.process.0 == before.pid() && lookup.context.process.1 == before.directory()
         && lookup.context.ready == (before.table(),before.exec_context().ready.1)
         && lookup.context.envp == address.unwrap_or(before.environ())
         && lookup.context.environment == used_rows(before,env).map_values(|row:Bytes| row@)
         && lookup.calls == after.native_calls().skip(before.native_calls().len() as int)
-        && transfer(outcome,r,before.table())
+        && lookup.source.report(file,args,lookup.context,lookup.calls,r)
+        && outcome == match r { Err(error) => Err(error), Ok(()) => lookup.calls.last().result }
+}
+
+pub(super) open spec fn lookup_from<C:Child>(
+    before:&C, after:&C, requested:(Seq<u8>,execvp::Words), env:Option<Env>, r:Result<(),i32>,
+) -> bool {
+    let tail = after.trace().skip(before.trace().len() as int);
+    let call = exec_event(tail,override_used(tail,env));
+    &&& observed_lookup(before,after,requested,env,r)
+    &&& (r is Err ==> after.environ() == before.environ())
+    &&& !(after.trace().last() is Hook)
+    &&& transfer(call->Exec_3,r,before.table())
     &&& command_attempt::<C::Task>(tail,requested,env,r)
 }
 
@@ -780,23 +660,31 @@ pub(super) fn child_exec<C: Child>(io: &mut C, line: &CommandLine, env: Option<&
         r is Ok ==> environment_replaced(installed_image(final(io)),used_rows(old(io),borrowed(env))),
         r is Ok ==> installed_image(final(io)).4 == execvp::installed_pipe(old(io).exec_context().ready.1),
 {
-    let saved = install(io, env);
-    let ghost address = if env is Some { Some(io.environ()) } else { None };
-    let reply = exec(io,line);
-    let ghost event = io.trace().last();
-    if let Err(_) = reply {
-        if let Some(previous) = saved {
-            io.write_environ(previous);
-        }
-    }
+    let reply = io.lookup(line,env);
     proof {
+        let request = (line.program(),line.argv());
+        assert(observed_lookup(old(io),io,request,borrowed(env),reply));
         let tail = io.trace().skip(old(io).trace().len() as int);
-        assert(io.trace() =~= old(io).trace() + attempt(old(io).environ(),address,event));
-        assert(address == override_used(tail,borrowed(env)));
-        assert(exec_event(tail,address) == event);
+        let address = override_used(tail,borrowed(env));
+        let event = exec_event(tail,address);
+        assert(event matches Effect::Exec(_,_,_,_));
+        let lookup = event->Exec_2;
+        assert(lookup.source.report(request.0,request.1,lookup.context,lookup.calls,reply));
         assert(tail =~= attempt(old(io).environ(),address,event));
+        reveal(attempt);
+        reveal(environment_replaced);
         reveal(command_attempt);
-        assert(command_attempt::<C::Task>(tail,(line.program(),line.argv()),borrowed(env),reply));
+        if let Ok(unit) = reply {
+            assert(unit == ());
+            assert(reply == Ok(()));
+            let source = lookup.source;
+            execvp::transferred(source.abi,source.observed_path(),line.program(),line.argv(),
+                lookup.context,execvp::stack_limit(source.stackblock_bytes),source.errno,lookup.calls);
+            let image = event->Exec_3->Ok_0;
+            assert(install_effects(image,(lookup.context.ready.0,image.4),image.5));
+        }
+        assert(command_attempt::<C::Task>(tail,request,borrowed(env),reply));
+        assert(lookup_from(old(io),io,request,borrowed(env),reply));
     }
     reply
 }
@@ -829,7 +717,7 @@ spec fn after_cwd<T:Execution>(t:Seq<Effect>,command:&Command,env:Option<Env>,re
     let group = command.pgroup;
     &&& t.len() > 0
     &&& match t[0] {
-        Effect::BeforeHooks(pgroup,Err(e),None) => pgroup == group && t.len() == 1 && result == Err(e),
+        Effect::BeforeHooks(pgroup,Err(e),None) => pgroup is Some && pgroup == group && t.len() == 1 && result == Err(e),
         Effect::BeforeHooks(pgroup,Ok(()),Some(Err(e))) => pgroup == group && t.len() == 1 && result == Err(e),
         Effect::BeforeHooks(pgroup,Ok(()),Some(Ok(()))) => pgroup == group &&
             if t.len() <= hooks + 1 {
@@ -989,6 +877,7 @@ fn after_preparation<C: DirectTail>(mut io:C, command:Command, env:Option<&Env>,
                 && caller_receipt(&command,r.0.trace(),r.0.hook_end())),
         r.2 matches Err(StageError::Native(_)) ==> !(r.0.trace().last() is Hook),
 {
+    hide(crate::inheritance::batch_owners);
     let ghost start = start@;
     let ghost original = command;
     let ready = Ghost(io.trace());
@@ -1078,7 +967,7 @@ fn child<C: DirectTail>(mut io:C, streams:&ChildPipes, command:Command, env:Opti
 
 pub(super) type SignalFrame = (Seq<Effect>,usize,Seq<native_pipes::Move>,i32,Seq<native_group::Assignment>);
 
-pub(super) trait DirectTail: Child + native_pipes::ForkChild + CallerHooks {
+pub(super) trait DirectTail: Child + CallerHooks {
     // std's pre-callback setup in CommandExt::exec. A failure ends the
     // prefix before a callback runs. App-owned callbacks are checked below.
     fn prepare_overlay(&mut self, streams:&ChildPipes, command:&Command, env:Ghost<Option<Env>>)
@@ -1194,6 +1083,153 @@ pub(crate) proof fn early_nul<L:InPlace>(before:&L,after:&L,command:Command,
     requires command.saw_nul, in_place(before,after,command,steps,End::Failure(failure)),
     ensures steps.len() == 0, failure is Nul, after == before,
 {}
+
+// A Tool with no stream redirections enters std's Unix exec setup without
+// allocating descriptors. Built-in restoration is its only callback.
+pub(super) open spec fn plain(command:&Command, restore:Option<crate::caller::CallerState>) -> bool {
+    &&& !rejected(*command)
+    &&& command.stdin is None && command.stdout is None && command.stderr is None
+    &&& command.cwd is None && command.pgroup is None
+    &&& command.credentials.uid is None && command.credentials.gid is None
+    &&& environment(&command.env,None)
+    &&& command.tool_caller(restore) && command.captures().len() == 0
+}
+
+pub(super) proof fn accept_inherited(command:&Command)
+    requires !command.saw_nul, environment(&command.env,None),
+    ensures !rejected(*command),
+{}
+
+pub(super) open spec fn overlay_reply<E:LaunchError>(end:End<E>) -> Option<Result<(),i32>> {
+    match end {
+        End::Replaced(_) => Some(Ok(())),
+        End::Failure(Failure::Native(error)) => match error.os_errno() { Some(e) => Some(Err(e)), None => None },
+        _ => None,
+    }
+}
+
+pub(super) proof fn plain_prefix<L:InPlace>(before:&L,after:&L,command:&Command,
+    steps:Seq<ExecStep<L::Error>>,end:End<L::Error>,restore:Option<crate::caller::CallerState>)
+    requires plain(command,restore), in_place(before,after,*command,steps,end),
+    ensures overlay_reply(end) is Some,
+        steps.len() >= 3 && steps[2] is Run && steps[2]->Run_1 is None,
+        end matches End::Failure(Failure::Native(error)) ==> error == L::Error::os(error.os_errno().unwrap()),
+        {
+            let effects = steps[2]->Run_3@;
+            let reply = overlay_reply(end).unwrap();
+            let count = if restore is Some { 1int } else { 0int };
+            &&& effects.len() >= 3
+            &&& effects.len() > 3 && effects[3] is Hook ==> {
+                let observed = effects[3];
+                &&& observed->Hook_3.0 == (before.tail().table(),libc::SIG_DFL)
+                &&& native_parent::matching_capture(command.fork_fields().1,observed)
+                &&& native_parent::callback_effect(command.fork_fields().1[0],observed->Hook_3.0,
+                    observed->Hook_3.1,observed->Hook_4)
+            }
+            &&& effects[2] matches Effect::BeforeHooks(None,Ok(()),Some(reset)) && {
+                &&& if reset is Err { effects.len() == 3 && reply == reset }
+                    else if effects.len() == 3 + count && count > 0 {
+                        effects[3] matches Effect::Hook(0,_,_,images,hook) && hook is Err && reply == hook
+                    } else {
+                        effects.len() == 4 + count && (count == 0 ||
+                            (effects[3] matches Effect::Hook(0,_,_,_,Ok(()))))
+                        && (effects.last() matches Effect::Exec(file,words,lookup,reported) &&
+                            (file,words) == (command.line.program(),command.line.argv())
+                            && lookup.reports::<L::Task>(file,words,reported)
+                            && reply == (match reported { Ok(_) => Ok(()), Err(e) => Err(e) })
+                            && (end matches End::Replaced(image) ==> reported == Ok(image@)))
+                    }
+            }
+        },
+{
+    reveal(plain);
+    let preparation = steps[0]->Prepare_0;
+    native_pipes::inherit_stdio(command,&before.stdio_start(),&after.stdio_cut(),preparation);
+    let (parent,child) = preparation->Ok_0;
+    let effects = steps[2]->Run_3@;
+    let env = steps[2]->Run_1;
+    inherited_only(&command.env,env);
+    let reply = if let End::Replaced(_) = end {
+        Ok(())
+    } else {
+        let errno = choose|errno:i32| #[trigger] tail_failure::<L::Tail>(after.tail().hook_end(),
+            command,effects,end,errno) && after_remapping::<L::Task>(effects,&child,command,env,Err(errno));
+        if failed_caller(command,effects) {
+            let i = effects.last()->Hook_0 as int;
+            let hooks = command.fork_fields().1;
+            assert(hooks.len() == if restore is Some { 1nat } else { 0nat });
+            if restore is Some && i < hooks.len() { assert(hooks[i] is Restore); }
+            assert(false);
+        }
+        Err(errno)
+    };
+    assert(overlay_reply(end) == Some(reply));
+    assert(after_remapping::<L::Task>(effects,&child,command,env,reply));
+    let calls = after.tail().native_calls();
+    let terminal = choose|table:DescriptorTable| #[trigger] routed::<L::Tail>(
+        steps[0]->Prepare_1@,table,&child,command,env,effects,calls)
+        && after.tail().table() == parent_return(child_return(table,&child,end),&parent,end);
+    let sources = child.sources();
+    let (incoming,remapped) = choose|incoming:L::Tail,remapped:L::Tail|
+        native_pipes::routes(sources,native_pipes::recorded(&incoming),native_pipes::recorded(&remapped),effects[0]->StreamRemap_2)
+        && incoming.table() == steps[0]->Prepare_1@
+        && effects[0]->StreamRemap_1 == remapped.moves().skip(incoming.moves().len() as int)
+        && after_setup(remapped.table(),terminal,command,env,effects.skip(1),calls);
+    native_pipes::inherited_route(&incoming,&remapped,effects[0]->StreamRemap_2);
+    if effects.len() > 3 && effects[3] is Hook {
+        let k = command.hooks@.len() as int;
+        let visited = effects.skip(1).skip(2).take(if effects.len() - 3 < k { effects.len() - 3 } else { k });
+        assert(visited.len() == 1 && visited[0] == effects[3]);
+        reveal(native_parent::restore_history);
+        assert(native_parent::matching_capture(command.fork_fields().1,effects[3]));
+        assert(effects[3]->Hook_3.0 == (before.tail().table(),libc::SIG_DFL));
+        assert(native_parent::callback_effect(command.fork_fields().1[0],effects[3]->Hook_3.0,
+            effects[3]->Hook_3.1,effects[3]->Hook_4));
+    }
+    assert(effects[0]->StreamRemap_2 == Ok(()));
+    let setup = effects.skip(1);
+    assert(staged::<L::Task>(setup,command,env,reply));
+    let cred = setup[0];
+    match cred {
+        Effect::Credentials(log,result) => match result {
+            Ok(_) => command_setup::inherit_credentials(command.credentials,log,Ok(())),
+            Err(error) => {
+                command_setup::inherit_credentials(command.credentials,log,Err(error));
+                assert(false);
+            },
+        },
+        _ => assert(false),
+    }
+    let tail = effects.skip(2);
+    assert(setup.skip(1) =~= tail);
+    assert(after_cwd::<L::Task>(tail,command,env,reply));
+    assert(tail[0] == effects[2]);
+    let k = command.hooks@.len() as int;
+    assert(k == if restore is Some { 1int } else { 0int });
+    assert(tail[0] matches Effect::BeforeHooks(None,Ok(()),Some(_)));
+    assert(effects.len() == tail.len() + 2);
+    if let Err(errno) = tail[0]->BeforeHooks_2.unwrap() {
+        assert(tail.len() == 1 && reply == Err(errno));
+    } else {
+        if tail.len() <= k + 1 {
+            assert(tail.skip(1) =~= effects.skip(3));
+            assert(hook_run(tail.skip(1),k as usize,reply));
+            assert(tail.skip(1).last() == effects[3]);
+            assert(k == 1 && tail.len() == 2 && reply is Err);
+            assert(effects[3] matches Effect::Hook(0,_,_,_,hook) && hook == reply);
+        } else {
+            assert(tail.subrange(1,1+k) =~= effects.subrange(3,3+k));
+            assert(hook_run(tail.subrange(1,1+k),k as usize,Ok(())));
+            if k == 1 { assert(tail.subrange(1,1+k)[0] == effects[3]); }
+            assert(tail.skip(1+k) =~= effects.skip(3+k));
+            assert(command_attempt::<L::Task>(tail.skip(1+k),(command.line.program(),command.line.argv()),env,reply));
+            reveal(command_attempt);
+            assert(effects.last() == tail.skip(1+k)[0]);
+            assert(effects.len() == 4 + k);
+            if let End::Replaced(image) = end { assert(effects.last()->Exec_3 == Ok(image@)); }
+        }
+    }
+}
 
 pub(crate) open spec fn image_arguments<T:Execution>(program:Seq<u8>,argv:execvp::Words,
     image:InstalledImage,lookup:Lookup) -> bool {

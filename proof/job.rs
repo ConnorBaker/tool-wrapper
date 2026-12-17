@@ -104,9 +104,9 @@ pub(super) proof fn decision<E:WaitError>(a:Admission,p:Log,q:Log,job:JobControl
         wait::complete(p,q,(a.handle,a.pid),wait::FLAGS),
         supervision::observed_wait::<E>(a,q,wait::FLAGS,Ok(c)), !(c is Exited),
         owned_poll(q,q.len()-1,a),
-        routing::records_stop(a,q,job.observed(c).0.stopped_by),
-    ensures reflects(a,q,job.observed(c).0.matched().0.requested),
-        forall|s:i32| #[trigger] due(a,q,s) == (job.observed(c).0.matched().1==Some(s)),
+        routing::records_stop(a,q,job.stopped_after(c)),
+    ensures reflects(a,q,job.polled(c).0.requested),
+        forall|s:i32| #[trigger] due(a,q,s) == (job.polled(c).1 == core::ops::ControlFlow::Continue(Some(s))),
 {
     wait::poll_events(p,q,(a.handle,a.pid));
     let prior=q.drop_last();
@@ -115,8 +115,7 @@ pub(super) proof fn decision<E:WaitError>(a:Admission,p:Log,q:Log,job:JobControl
         assert(prior[i]==q[i]);
     }
     extend(a,p,prior,job.requested,job.requested,p.len() as int);
-    let after=job.observed(c).0;
-    let matched=after.matched();
+    let matched=job.polled(c);
     let i=q.len()-1;
     assert(q[i]==q.last() && q.take(i+1) =~= q);
     extend(a,prior,q,job.requested,matched.0.requested,

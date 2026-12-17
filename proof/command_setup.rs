@@ -72,6 +72,14 @@ pub(super) closed spec fn completed(c: Credentials, observations: Seq<Receipt>, 
     }
 }
 
+pub(super) proof fn inherit_credentials(c:Credentials, log:Seq<Receipt>, result:Result<(),i32>)
+    requires c.uid is None, c.gid is None, completed(c,log,result),
+    ensures log.len() == 0, result == Ok(()),
+{
+    assert(result is Ok);
+    assert(result->Ok_0 == ());
+}
+
 pub(super) trait Linux {
     spec fn credentials(&self) -> State;
     spec fn credential_log(&self) -> Seq<Receipt>;

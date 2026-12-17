@@ -27,9 +27,6 @@ mod native_mkdir;
 mod native_path_status;
 
 #[verus_verify]
-mod native_arc;
-
-#[verus_verify]
 mod native_directory;
 #[verus_verify]
 mod native_dirstream;
@@ -79,6 +76,8 @@ mod native_direct_output;
 
 #[verus_verify]
 mod native_publication_io;
+#[path = "../src/files/open.rs"]
+mod installed_open;
 
 #[path = "../src/process/forwarding.rs"]
 mod forwarding;
@@ -175,6 +174,8 @@ mod elf_wire_tables;
 mod object_contracts;
 #[verus::trusted]
 mod object_header_contract;
+#[path = "../src/artifact/object_layout.rs"]
+mod object_layout;
 #[verus_verify]
 #[path = "../src/artifact/object_header.rs"]
 mod object_header;
@@ -211,9 +212,8 @@ mod child_hook;
 mod std_command;
 mod std_os_str;
 mod std_path;
+mod std_terminal;
 mod std_wait;
-#[verus_verify]
-mod store_scan;
 #[verus_verify]
 mod transfers;
 
@@ -230,12 +230,14 @@ verified_modules! {
     acquire => "../src/scratch/acquire.rs",
     artifact_admission => "../src/artifact/admission.rs",
     artifact_storage => "../src/artifact/storage.rs",
+    artifact_positioned_file => "../src/artifact/positioned_file.rs",
     blank => "../src/nix_store/blank.rs",
     arguments => "../src/process/arguments.rs",
     bounds => "../src/response/bounds.rs",
     byte_edits => "../src/byte_edits.rs",
     bytes => "../src/bytes.rs",
     caller => "../src/process/caller.rs",
+    caller_hook => "../src/process/caller_hook.rs",
     child => "../src/process/child.rs",
     cleanup => "../src/scratch/cleanup.rs",
     command_words => "../src/process/command_words.rs",
@@ -356,8 +358,9 @@ verus! {
         report: launch::Report<E>, run: Option<(Cmd,S,producer::RunResult<E>)>, log: Seq<direct::Event<P,H,C,E>>,
         path:P, command:Cmd, scratch:S, editor:C, result:Result<direct::DirectEditOutcome<producer::RunResult<E>>,direct::DirectEditCause<E>>,
     )
-        requires direct::produced(log,path,command,scratch,editor,run,result),
-            run matches Some((_,_,r)) ==> r == report && launch::reported(stage,watched,L::pipe_diagnostic(),report),
+        requires direct::produced(log,path,editor,if run is Some { Some(report) } else { None },result),
+            run matches Some(observed) ==> observed == (command,scratch,report)
+                && launch::reported(stage,watched,L::pipe_diagnostic(),report),
         ensures log.len() > 1 ==> {
             let selected = match (log[0], log[1]) {
                 (direct::Event::Lookup(_,before), direct::Event::Lookup(_,Ok(Some(after))))

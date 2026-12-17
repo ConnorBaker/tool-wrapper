@@ -15,7 +15,6 @@ mod decimal;
 mod diagnostic;
 pub use byte_edits::ByteEdits;
 mod file_bytes;
-#[cfg(feature = "wrapper")]
 mod file_identity;
 #[cfg(feature = "wrapper")]
 pub mod files;

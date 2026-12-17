@@ -71,6 +71,11 @@ matched bytes. No match gives `None`.
 base32 window. Scan the sampled length of the selected file description from
 offset zero. A length shorter than 32 needs no read. Otherwise, scan complete
 blocks until the first match or read error, counting matches across blocks.
+Block order fixes the offset and requested length from the sampled size.
+A successful block contains the corresponding range of the admitted image.
+Its successor is eligible only while the preceding image prefix has no
+candidate. On failure the returned error belongs to that block and retains
+its raw transfer prefix on the same description.
 Strip the supplied store directory as a Unix component prefix. The first
 remaining component must contain a candidate, hyphen and nonempty name. No
 later `..` is allowed.
@@ -215,10 +220,11 @@ the blocking lock. The next lookup of the anchored entry must match the
 post-lock identity. Each candidate records the checks reached on its open
 description, any preparation through that descriptor, and its retirement
 if acquisition continues or fails. A refused mode or owner ends the checks
-at that observation. Accept an unmarked directory only if empty. An existing
-marker must be a regular empty file with the same owner and one link. A valid
-marker allows clearing old entries. Progress requires eventual lock acquisition
-and a stable binding. Failure may leave partial cleanup or a new marker.
+at that observation. Accept an unmarked directory only if empty. Inspect the
+marker entry itself. It must be a regular empty file with the same owner and
+one link. A valid marker allows clearing old entries. Progress requires
+eventual lock acquisition and a stable binding. Failure may leave partial
+cleanup or a new marker.
 
 Release may remove the tree only after acquiring an independent lock and
 matching the reopened directory to the anchored entry. A descendant can keep
@@ -255,11 +261,13 @@ flowchart TD
   between separators.
 - **Replacement.** Each editor gets an empty staging collection and may move
   in owners it already holds. Earlier accepted and internal stage owners stay
-  private to the walker. A selected replacement counts even with identical
-  bytes. Transfer every offered owner in order before checking the prefixed
-  word. Retire declined owners before resuming traversal. Reject NUL before
-  calling the validator. Keep selected owners live through the editor's
-  destructor on a returning error.
+  private to the walker and remain occupied throughout the callback. Reopening
+  a staged path yields a separate owner and may allow changes to the contents.
+  A selected replacement counts even with identical bytes. Transfer every
+  offered owner in order before checking the prefixed word. Retire declined
+  owners before resuming traversal. Reject NUL before calling the validator.
+  Keep selected owners live through the editor's destructor on a returning
+  error.
 - **Replay.** Preserve group positions and file boundaries. Stage a file
   only from the completed, changed replay of that occurrence. Rebase
   unchanged relative references on relocation.
@@ -268,17 +276,19 @@ flowchart TD
   recovers those words. Child replay needs compatible syntax and stable files.
 - **Stop or error.** A visit reports a callback break. An editor chooses
   `Keep`, `Replace` or `Stop`. Stopped or unchanged rewrites return
-  `Ok(None)`. Break or error
-  discards pending edits and releases their owners. Earlier callback effects
-  survive. A failed write can leave a prefix. The first failure keeps its
-  phase, available path and cause or refusal position. Format the cause
-  only after writing the quoted path, when present.
+  `Ok(None)`. Break or error discards pending edits and releases their owners
+  once in retention order. Earlier callback effects survive. A failed write
+  can leave a prefix. The first failure keeps its phase, available path and
+  cause or refusal position. Format the cause only after writing the quoted
+  path, when present.
 
 The reply ledger records the depth-first prefix, including completed siblings
 and the group or field where traversal stopped. A field's raw scan cursor
 identifies its encode reply. Its span start identifies the child it actually
-entered. Verus checks those intervals and renders arguments directly from
-the ledger and original operands.
+entered. A completed group updates the final slot of its interval and
+preserves the other words. The erased proof carries that result forward
+when closing the group. The ordered replies also give the callback trace
+without a second sequence of visits.
 
 ## Commands
 
@@ -297,7 +307,9 @@ path is `.<name>-wrapped` beside the shim.
 
 Startup failure skips the adapter. Otherwise call it once. A returning
 success supplies the low eight bits of its integer. A startup or adapter
-error gets a diagnostic attempt and byte 1.
+error gets a diagnostic attempt and byte 1 if the attempt returns. A
+caller-supplied formatter can act during the attempt.
+[Diagnostic effects](io-model.md#reporting-and-completion)
 
 Tool keeps the vendor path, installed path and argument zero distinct.
 Prepared arguments replace the words and add their owners. A
@@ -371,7 +383,9 @@ channel alone cannot establish that the vendor ran.
   shared job, skip kernel interrupts, quit and stop broadcasts and poll
   again before forwarding continue. A user-sent continue in that job needs
   a current child stop. A matching stop request and observed child stop
-  require a suspension attempt before the next signal receipt.
+  require a suspension attempt before the next signal receipt. A live
+  wait with a current stop consumes the request even if the signals differ.
+  A continued wait clears the stop and the pending request.
 - Implicit stdout and stderr pipes are fatal. A fatal supervision error
   stays primary even if cleanup reaps the child. Report cleanup and any
   unrestored stop disposition separately.

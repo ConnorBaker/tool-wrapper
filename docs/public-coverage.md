@@ -16,7 +16,7 @@ connects public behavior to production paths, evidence and open obligations.
 | `normalize_archive_metadata` | [Scan before writes](../proof/archive_metadata.rs) and [idempotence](../proof/archive_normal_form.rs) |
 | `ByteEdits::{new,replace,finish}` | [Ordered splices and untouched gaps](../src/byte_edits.rs) |
 | `StoreHash::{from_bytes,from_store_path,blank_in}` | [Hash alphabet, path components and exact substitution](../src/nix_store.rs) |
-| `blank_store_hashes`, `contains_store_hash_candidate` | [Blanking](../src/nix_store/blank.rs) and [fixed-width scan](../proof/store_scan.rs) |
+| `blank_store_hashes`, `contains_store_hash_candidate` | [Blanking](../src/nix_store/blank.rs) and [public fixed-width scan](../src/nix_store.rs) and its [block law](../src/nix_store/positioned.rs) |
 | `PathPrefixMap::{default,from_environment,parse,is_empty,remap}` | [Environment snapshot](../proof/public_values_environment.rs) and [last matching rule](../proof/public_values.rs) |
 | `quoting::{Escape,split_words,push_double_quoted,double_quoted_lines}` | [Escape callbacks and byte encoding](../src/quoting.rs) |
 

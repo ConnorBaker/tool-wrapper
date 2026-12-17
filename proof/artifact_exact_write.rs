@@ -69,9 +69,12 @@ pub(crate) closed spec fn completed<K: Kernel>(before: &K, after: &K, start: u64
     &&& write_receipt((before.bytes(),after.bytes()),start,bytes,(before.calls().len(),after.calls()),before.buffered(),r)
 }
 
-fn all<K: Kernel>(writer: &mut K, bytes: &[u8], start: u64) -> (r: Result<(), Error>)
+pub(crate) fn all<K: Kernel>(writer: &mut K, bytes: &[u8], start: u64) -> (r: Result<(), Error>)
     requires start + bytes.len() <= u64::MAX, start + bytes.len() <= old(writer).bytes().len(),
     ensures completed(old(writer), final(writer), start, bytes@, r),
+        observed(old(writer),final(writer)),
+        same_descriptor(old(writer),final(writer)), old(writer).buffered() == final(writer).buffered(),
+        old(writer).write_frame() == final(writer).write_frame(),
         positioned_write(old(writer).bytes(), start, bytes@, final(writer).bytes(), old(writer).buffered(), r),
 {
     let ghost before = *writer;
@@ -93,9 +96,10 @@ fn all<K: Kernel>(writer: &mut K, bytes: &[u8], start: u64) -> (r: Result<(), Er
     r
 }
 
-fn fill<K: Kernel>(writer: &mut K, bytes: &[u8]) -> (r: Result<(), Error>)
+pub(crate) fn fill<K: Kernel>(writer: &mut K, bytes: &[u8]) -> (r: Result<(), Error>)
     requires old(writer).bytes().len() == 0, old(writer).buffered(),
     ensures completed(old(writer), final(writer), 0, bytes@, r),
+        same_descriptor(old(writer),final(writer)), r matches Err(e) ==> !(e is Other),
         r is Ok ==> final(writer).bytes() == bytes@,
         r is Err ==> final(writer).bytes() == bytes@.take(final(writer).bytes().len() as int),
 {

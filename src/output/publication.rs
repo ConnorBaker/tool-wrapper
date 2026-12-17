@@ -218,42 +218,45 @@ proof_trait! {
     }
 }
 
-// Bind each operation's observations to its parameters. This description
-// supplies both the live driver and the relation on complete return traces.
-macro_rules! publication_flow {
-    ($mode:ident $source:ident; $staged:ident, $directory:ident, $name:ident, $policy:ident, $editor:ident) => {
-        effect_flow! {
-            $mode $source;
-            own file = open(@$staged) => |r| io(OpenStagedFile, r);
-            request entry = stat(&file) => |r| io(InspectStagedFile, r);
-            check () = if entry.regular && entry.links == 1 { Ok(()) } else { Err(NotPublished(InvalidStaged)) };
-            let size = entry.version.size;
-            request callback = edit(&file, =size, =$editor) => |r| io(PrepareArtifact, r);
-            check () = io(EditArtifact, callback);
-            request () = sync(&file) => |r| io(SyncStagedFile, r);
-            request () = lookup(@$staged) => |seen| check_staged(entry, seen);
-            own parent = parent(@$directory) => |r| io(OpenDestinationDirectory, r);
-            request () = destination(&parent, @$name) => |seen| authorize_destination($policy, seen);
-            let exclusive = matches!($policy, RenameMode::Create);
-            request () = rename(@$staged, &parent, @$name, =exclusive) => |r| match r {
-                Ok(()) => Ok(()),
-                Err(e) => Err(PublicationUnknown(e)),
-            };
-            take reply = sync(&parent);
-            done match reply {
-                Ok(()) => Ok(()),
-                Err(e) => Err(PublishedDurabilityUnknown(e)),
-            }
-        }
-    };
-}
-
 verus! {
-    pub(super) open spec fn finished<P,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:Destination, mode:RenameMode, editor:C,
+    pub(super) open spec fn reject<T,E>(reply:Result<T,PublicationError<E>>) -> Option<Result<(),PublicationError<E>>> {
+        match reply { Ok(_) => None, Err(error) => Some(Err(error)) }
+    }
+
+    // A publication ends at its first rejecting observation or at the
+    // directory sync after acknowledged rename.
+    pub(super) open spec fn terminal<P,H,C,E>(event:Event<P,H,C,E>,entry:Entry,i:int,mode:RenameMode)
+        -> Option<Result<(),PublicationError<E>>>
+    {
+        match event {
+            Event::Open(_,r) => reject(io_result(OpenStagedFile,r)),
+            Event::Stat(_,Ok(entry)) if !entry.regular || entry.links != 1 => Some(Err(NotPublished(InvalidStaged))),
+            Event::Stat(_,r) => reject(io_result(InspectStagedFile,r)),
+            Event::Edit(_,_,_,Err(e)) => Some(Err(NotPublished(Io(PrepareArtifact,e)))),
+            Event::Edit(_,_,_,Ok(r)) => reject(io_result(EditArtifact,r)),
+            Event::Sync(_,r) if i == 8 => Some(match r {
+                Ok(()) => Ok(()), Err(e) => Err(PublishedDurabilityUnknown(e)),
+            }),
+            Event::Sync(_,r) => reject(io_result(SyncStagedFile,r)),
+            Event::Lookup(_,seen) => reject(staged_ok(entry,seen)),
+            Event::Parent(_,r) => reject(io_result(OpenDestinationDirectory,r)),
+            Event::Destination(_,_,seen) => reject(authorized(mode,seen)),
+            Event::Rename(_,_,_,_,r) => match r { Ok(()) => None, Err(e) => Some(Err(PublicationUnknown(e))) },
+        }
+    }
+
+    pub(super) open spec fn finished<P,H,C,E>(log:Seq<Event<P,H,C,E>>,staged:P,dest:Destination,mode:RenameMode,editor:C,
         result:Result<(),PublicationError<E>>) -> bool {
-        let trace = crate::trace::start(log, result);
-        let (directory,name) = dest;
-        publication_flow!(trace trace; staged, directory, name, mode, editor)
+        &&& log.len() > 0
+        &&& owner_operands(log) && commit_operands(log,staged,dest,mode)
+        &&& log[0]->Open_0 == staged
+        &&& log.len() > 2 ==> (log[1] matches Event::Stat(_,Ok(entry))
+            && log[2] matches Event::Edit(_,size,callback,_) && size == entry.version.size && callback == editor)
+        &&& log.len() > 4 ==> log[4]->Lookup_0 == staged
+        &&& forall|i:int| 0 <= i < log.len() ==> {
+            terminal(#[trigger] log[i],log[1]->Stat_1->Ok_0,i,mode)
+                == if i + 1 == log.len() { Some(result) } else { None }
+        }
     }
 }
 
@@ -305,6 +308,12 @@ verus! {
         }
     }
 
+    pub(super) proof fn owner_operand_prefix<P,H,C,E>(log:Seq<Event<P,H,C,E>>, prefix:Seq<Event<P,H,C,E>>)
+        requires owner_operands(log), prefix.len() <= log.len(),
+            forall|i:int| 0 <= i < prefix.len() ==> #[trigger] prefix[i] == log[i],
+        ensures owner_operands(prefix),
+    {}
+
     // The namespace boundary takes the original source and a directory plus one
     // relative name. A rename's success licenses sync of that directory alone.
     pub(super) open spec fn commit_operands<P,H,C,E>(log: Seq<Event<P,H,C,E>>,
@@ -327,30 +336,6 @@ verus! {
             }
         })
     }
-
-    /// A failed operation stops publication and retains the operation and its error.
-    /// Installation uncertainty begins at rename, durability uncertainty after it.
-    pub(super) proof fn failure_attribution<P,H,C,E>(
-        log:Seq<Event<P,H,C,E>>, staged:P, dest:Destination, mode:RenameMode, editor:C, result:Result<(),PublicationError<E>>,
-    )
-        requires finished(log,staged,dest,mode,editor,result),
-        ensures forall|i:int| 0 <= i < log.len() ==> {
-            let cause = match #[trigger] log[i] {
-                Event::Open(_,Err(e)) => Some(NotPublished(Io(OpenStagedFile,e))),
-                Event::Stat(_,Err(e)) => Some(NotPublished(Io(InspectStagedFile,e))),
-                Event::Edit(_,_,_,Err(e)) => Some(NotPublished(Io(PrepareArtifact,e))),
-                Event::Edit(_,_,_,Ok(Err(e))) => Some(NotPublished(Io(EditArtifact,e))),
-                Event::Sync(_,Err(e)) => Some(if i > 0 && log[i - 1] is Rename { PublishedDurabilityUnknown(e) }
-                    else { NotPublished(Io(SyncStagedFile,e)) }),
-                Event::Lookup(_,Lookup::Failed(e) | Lookup::Missing(e)) => Some(NotPublished(Io(RecheckStagedFile,e))),
-                Event::Parent(_,Err(e)) => Some(NotPublished(Io(OpenDestinationDirectory,e))),
-                Event::Destination(_,_,Lookup::Failed(e)) => Some(NotPublished(Io(RecheckDestination,e))),
-                Event::Rename(_,_,_,_,Err(e)) => Some(PublicationUnknown(e)),
-                _ => None,
-            };
-            cause matches Some(error) ==> i + 1 == log.len() && result == Err(error)
-        },
-    {}
 
     /// Interpret the acknowledged commit effects independently of the returned report.
     pub(super) proof fn publication_knowledge<P,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:Destination,
@@ -467,7 +452,7 @@ pub(super) fn io<T, E>(
         commit_operands(final(fs).events(),*stage.path_value(),stage.destination(),mode),
         owner_operands(final(fs).events()),
         final(fs).retired(), final(fs).scope() == old(fs).scope(),
-        final(fs).releases() == released(final(fs).events()),
+        final(fs).releases() == released(final(fs).events()).map_values(|owner:H| I::owner_key(&owner)),
 ))]
 pub(super) fn publish<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
     fs: &mut I,
@@ -477,7 +462,52 @@ pub(super) fn publish<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
 ) -> Result<(), PublicationError<E>> {
     let staged = stage.path();
     let (directory, name) = stage.parts();
-    let report = publication_flow!(scoped fs; staged, directory, name, mode, editor);
+    let report = 'open: {
+        let file = match io(OpenStagedFile, fs.open(staged)) {
+            Ok(file) => file,
+            Err(error) => break 'open Err(error),
+        };
+        let report = 'staged: {
+            let entry = match io(InspectStagedFile, fs.stat(&file)) {
+                Ok(entry) if entry.regular && entry.links == 1 => entry,
+                Ok(_) => break 'staged Err(NotPublished(InvalidStaged)),
+                Err(error) => break 'staged Err(error),
+            };
+            match fs.edit(&file, entry.version.size, editor) {
+                Err(error) => break 'staged Err(NotPublished(Io(PrepareArtifact, error))),
+                Ok(Err(error)) => break 'staged Err(NotPublished(Io(EditArtifact, error))),
+                Ok(Ok(())) => (),
+            }
+            if let Err(error) = io(SyncStagedFile, fs.sync(&file)) {
+                break 'staged Err(error);
+            }
+            if let Err(error) = check_staged(entry, fs.lookup(staged)) {
+                break 'staged Err(error);
+            }
+            let parent = match io(OpenDestinationDirectory, fs.parent(directory)) {
+                Ok(parent) => parent,
+                Err(error) => break 'staged Err(error),
+            };
+            let report = 'commit: {
+                if let Err(error) = authorize_destination(mode, fs.destination(&parent, name)) {
+                    break 'commit Err(error);
+                }
+                if let Err(error) =
+                    fs.rename(staged, &parent, name, matches!(mode, RenameMode::Create))
+                {
+                    break 'commit Err(PublicationUnknown(error));
+                }
+                match fs.sync(&parent) {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(PublishedDurabilityUnknown(error)),
+                }
+            };
+            fs.retire(parent);
+            report
+        };
+        fs.retire(file);
+        report
+    };
     #[cfg(verus_keep_ghost)]
     fs.seal();
     report

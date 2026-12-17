@@ -97,20 +97,27 @@ verus! {
         match r { Ok(c) => Ok(c), Err((report,_)) => Err(report) }
     }
 
-    pub(crate) open spec fn gated<C,E>(report:RunResult<E>, callback:C,
-        state:completion::CompletionState<C,E>, step:Result<C,RunResult<E>>) -> bool {
-        match report.result() {
-            Err(_) => state == completion::CompletionState::ReleasedOnError(callback) && step == Err(report),
-            Ok(Outcome::Exited(WaitStatus(0))) => state is ScratchReleased && step == Ok(callback),
-            _ => state == completion::CompletionState::Discarded(callback) && step == Err(report),
+    pub(crate) open spec fn gate_state<C,E>(outcome:Result<Outcome<E>,E>, callback:C) -> completion::CompletionState<C,E> {
+        use completion::CompletionState as State;
+        match outcome {
+            Err(_) => State::ReleasedOnError(callback),
+            Ok(Outcome::Exited(WaitStatus(0))) => State::ScratchReleased,
+            _ => State::Discarded(callback),
         }
+    }
+
+    pub(crate) open spec fn gate_receipt<C,E>(report:RunResult<E>,callback:C)
+        -> (completion::CompletionState<C,E>,Result<C,RunResult<E>>)
+    {
+        let state = gate_state(report.result(),callback);
+        (state, if state is ScratchReleased { Ok(callback) } else { Err(report) })
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).run() is None, old(effects).state() is Pending,
     ensures final(io).run() matches Some((cmd,lease,report)) && cmd == command && lease == scratch &&
-        gated(report,callback,final(effects).state(),primary(r)),
+        gate_receipt(report,callback) == (final(effects).state(),primary(r)),
         r matches Err((_,discarded)) ==> G::discarded(callback,discarded),
         final(effects).origin() == old(effects).origin(),
 ))]
@@ -129,7 +136,7 @@ pub(crate) fn gate<R: Runner, G: Resources<C, Scratch = R::Scratch, Error = R::E
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(effects).state() is Pending,
-    ensures gated(report,callback,final(effects).state(),primary(r)),
+    ensures gate_receipt(report,callback) == (final(effects).state(),primary(r)),
         r matches Err((_,discarded)) ==> G::discarded(callback,discarded),
         final(effects).origin() == old(effects).origin(),
 ))]
@@ -179,13 +186,11 @@ verus! {
         result:Result<ExitDirective,E>,
     )->bool {
         use completion::CompletionState as State;
-        match primary {
-            Err(error) => state==State::ReleasedOnError(callback) && result==Err(error),
-            Ok(Outcome::LaunchFailed(_)) => state==State::Discarded(callback)
-                && result==Ok(ExitDirective::Code(super::entry::LAUNCH_FAILED)),
-            Ok(Outcome::Exited(WaitStatus(0))) => state matches State::Completed(invoked,reply) && invoked==callback
-                && result==match reply { Ok(())=>Ok(ExitDirective::Code(0)),Err(error)=>Err(error) },
-            Ok(Outcome::Exited(status)) => state==State::Discarded(callback) && result==Ok(ExitDirective::Wait(status)),
+        if gate_state(primary,callback) is ScratchReleased {
+            state matches State::Completed(invoked,reply) && invoked==callback
+                && result==match reply { Ok(())=>Ok(ExitDirective::Code(0)),Err(error)=>Err(error) }
+        } else {
+            state==gate_state(primary,callback) && result==completion::directive_result(primary)
         }
     }
 }

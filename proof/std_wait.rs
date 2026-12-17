@@ -37,8 +37,8 @@ pub uninterp spec fn bits(options: WaitOptions) -> u32;
 pub uninterp spec fn word(status: WaitStatus) -> i32;
 #[verus::trusted]
 pub uninterp spec fn errno(error: Errno) -> i32;
-#[verus::trusted]
-pub uninterp spec fn io_errno(error: &io::Error) -> Option<i32>;
+#[verus::trusted(spec)]
+pub open spec fn io_errno(error: &io::Error) -> Option<i32> { crate::std_command::errno(error) }
 
 #[verus::trusted]
 pub uninterp spec fn returned_wait(pid: Option<i32>, flags: u32, r: Reply) -> bool;

@@ -5,7 +5,7 @@ use crate::std_os_str::os_bytes;
 #[cfg(verus_keep_ghost)]
 use crate::std_path::{components, remaining};
 #[cfg(verus_keep_ghost)]
-use crate::{blank, lexical, scan};
+use crate::{blank, lexical, positioned, scan};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -24,9 +24,17 @@ pub use blank::blank_store_hashes;
 
 #[cfg(not(verus_keep_ghost))]
 use crate::artifact::Artifact;
+#[cfg(verus_keep_ghost)]
+use crate::{
+    artifact_positioned_file::{Reads, stable_image},
+    artifact_storage::Storage as ArtifactStorage,
+    installed_open::slot,
+    transfers::advancing,
+};
+#[cfg(verus_keep_ghost)]
+type Artifact<'a> = ArtifactStorage<&'a mut [u8], &'a std::fs::File>;
 use scan::HASH_LEN;
 use std::ffi::OsStr;
-#[cfg(not(verus_keep_ghost))]
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 #[cfg(test)]
@@ -172,9 +180,52 @@ impl StoreHash {
 ///
 /// # Errors
 /// Returns a positioned read error if an inspected part of the file cannot be read.
-#[cfg(not(verus_keep_ghost))]
-pub fn contains_store_hash_candidate(output: &Artifact<'_>) -> io::Result<bool> {
-    output.with_reader(|mut reader| positioned::scan_storage(&mut reader))
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires scan_ready(output,image@),
+    ensures scan_report(output,image@,old(log)@,final(log)@,r),
+))]
+pub fn contains_store_hash_candidate(
+    output: &Artifact<'_>,
+    #[cfg(verus_keep_ghost)] image: Ghost<Seq<u8>>,
+    #[cfg(verus_keep_ghost)] log: &mut Ghost<Reads>,
+) -> io::Result<bool> {
+    match output {
+        Artifact::Bytes(bytes) => {
+            let mut run = 0;
+            Ok(scan::scan_candidates(bytes, &mut run))
+        }
+        Artifact::File(open) => positioned::scan_file(
+            open.file,
+            open.size,
+            #[cfg(verus_keep_ghost)]
+            image,
+            #[cfg(verus_keep_ghost)]
+            log,
+        ),
+    }
+}
+
+verus! {
+    pub closed spec fn scan_ready(output:&Artifact, image:Seq<u8>) -> bool {
+        match output {
+            Artifact::Bytes(_) => true,
+            Artifact::File(open) => stable_image(open.file,image) && open.size <= image.len(),
+        }
+    }
+
+    pub closed spec fn scan_report(
+        output:&Artifact,image:Seq<u8>,before:Reads,after:Reads,r:io::Result<bool>,
+    ) -> bool {
+        match output {
+            Artifact::Bytes(bytes) => after == before && r == Ok(scan::has_candidate(bytes@)),
+            Artifact::File(open) => {
+                &&& positioned::scanned(slot(open.file),image,open.size,before,after,r)
+                &&& r is Ok ==> r == Ok(scan::has_candidate(image.take(open.size as int)))
+                &&& open.size < HASH_LEN ==> after == before
+                &&& advancing(before.0.len(),after.0) ==> r is Ok
+            },
+        }
+    }
 }
 
 #[cfg(test)]

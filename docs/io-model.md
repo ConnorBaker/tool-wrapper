@@ -141,11 +141,14 @@ opening process and keeps no owner alive.
 
 `memfd_create(MFD_CLOEXEC)` and `F_DUPFD_CLOEXEC` with minimum slot 3
 transfer the reported slot or preserve the original errno in `io::Error`.
+The installed memfd open records one attempt, including a returned EINTR.
+Its standard-library owner conversion keeps the slot and description.
 Stage duplicates a new standard slot above stderr and releases the low slot.
 `reserve` always retains the duplicate and returns the empty original writer.
 Stage writes at offset zero using the positioned-write contract, including the
-zero-write error, and preserves the shared cursor. Release consumes the
-candidate. Storage preserves every binding present at entry, including editor
+zero-write error, and preserves the shared cursor. The write law assumes
+exclusive access to the new file's bytes until registration or retirement.
+Release consumes the candidate. Storage preserves every binding present at entry, including editor
 changes for `stage_rewrite`, on either outcome. Argument predicates run in
 order and encoding needs every acceptance.
 [Retention law](design.md#retaining-an-input) · [Staging driver](../src/files/staged.rs) · [Storage proof](../proof/response_stage.rs) · [Native bindings, failures and flags](../verification/tests/descriptor_effects.py)
@@ -160,20 +163,33 @@ command drop, and raw `CommandExt::exec` leaves the command with its caller
 on failure.
 [Inheritance law](design.md#deriving-command-descriptor-inheritance) · [Hook](../src/files/hook.rs)
 
-### Strong owner occurrences
+### Retiring a batch
 
-Count each captured `Arc<File>`, including repeats. Successful clone adds a
-strong owner of the same file. Release consumes one and runs the destructor
-at prior count one, closing the slot under the
-[Linux contract](#file-descriptors-and-ownership). A scratch lease uses a separate
-command-owned slot. The response walker transfers offered owners on replacement
-before validation and releases the rest.
-[Strong counts](../proof/native_arc.rs) · [Command destruction](../proof/command_drop.rs)
+An open input has one File owner. A command retains the ordered batches
+adopted by its tool when the command was built. Each successful Arc clone
+retains the same immutable batch allocation. The decrement with no other
+outstanding strong reference drops the initialized Files in their vector
+order. Every other decrement causes no File close. An outstanding reference
+leaked by the caller still counts. A scratch lease uses a separate
+command-owned slot. [Command destruction](../proof/command_drop.rs)
 
-Pinned std drops initialized callbacks in order, then owned stdin, stdout and
-stderr in order. Response input vectors drop initialized elements in order.
-These contracts require sound ownership and exclusive control of close and
-reassignment for wrapper-owned slots.
+The proof assumes the pinned [Arc decrement](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/sync.rs#L2738-L2744)
+and [Vec destruction](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/vec/mod.rs#L4193-L4206).
+A distinct strong reference held across a decrement preserves the batch.
+This includes any later entry for the same batch in the retiring vector.
+Two live private batches that share a File slot in one descriptor table
+share the allocation because that live slot has one closing File owner.
+This inference requires the common live interval and the capture's
+provenance. `Tool::exec` can accept a command built by a different Tool.
+The table at return also depends on whether another thread concurrently
+retires the batch. The modeled ordered close suffix assumes other threads
+do not interleave unobserved descriptor effects with that suffix.
+
+The response walker transfers offered owners on replacement before validation
+and releases the rest. Its affine release consumes the File owners in order.
+Pinned std drops initialized command callbacks in order, then owned stdin,
+stdout and stderr. These contracts require sound ownership and exclusive
+control of close and reassignment for wrapper-owned slots.
 
 ## Artifact source offsets
 
@@ -187,7 +203,7 @@ A failed owned read returns no buffer. The pinned borrowed read keeps its
 acknowledged prefix on failure. Rust's public API leaves the failed
 destination unspecified. A buffered write can change a prefix, and direct
 I/O can damage the final attempted interval.
-[Read](../proof/elf_exact_read.rs) · [Write](../proof/artifact_exact_write.rs) · [Raw replies](../proof/transfers.rs) · [Rust FileExt](https://doc.rust-lang.org/std/os/unix/fs/trait.FileExt.html) · [Linux positioned I/O](https://man7.org/linux/man-pages/man2/pread.2.html) · [Linux write effects](https://man7.org/linux/man-pages/man2/write.2.html)
+[Native read boundary](../src/artifact/positioned_file.rs) · [Read](../proof/elf_exact_read.rs) · [Write](../proof/artifact_exact_write.rs) · [Raw replies](../proof/transfers.rs) · [Rust FileExt](https://doc.rust-lang.org/std/os/unix/fs/trait.FileExt.html) · [Linux positioned I/O](https://man7.org/linux/man-pages/man2/pread.2.html) · [Linux write effects](https://man7.org/linux/man-pages/man2/write.2.html)
 
 Progress for this call requires fitting request sizes, successful allocation
 and flag checks with append clear, and returning syscalls that advance after
@@ -195,6 +211,14 @@ finite interruptions. A resize must fit a signed offset and succeed after
 finite interruptions. Eventual return from the pinned `FileExt` operation
 under these conditions is a dependency assumption.
 [Failed-read prefix](../src/artifact.rs) · [Native ELF offsets and interruptions](../verification/tests/producer_effects.py) · [Staging retries and a short write before EFBIG](../verification/tests/response.py)
+
+Each requested scan block extends the same pread trace on the borrowed
+description selected with the sampled length. The erased proof keeps only
+the positions dividing the trace into block requests. Successful block
+bytes come from the admitted image. The first failed block retains its
+partial destination and exact returned error. This uses the pinned std
+contract that a terminal failed syscall preserves its errno and zero progress
+before the block is full returns unexpected EOF.
 
 Header admission reads the required 64 bytes at zero through the positioned cache.
 Pinned `object` validates magic, class, encoding and identification version
@@ -295,7 +319,10 @@ failed reopen and pathname replacement. [Release](../src/scratch/cleanup.rs)
 File drop attempts one close of the owned slot and discards its status.
 Linux retires the slot even on interrupted close. Explicit close observes
 libc's result. GNU reports the interrupt and musl treats it as released.
-[File drop contract](../proof/native_dirstream_close.rs)
+Direct output and response reading carry the installed `File` from open
+to retirement. The checked open and close calls extend one descriptor timeline.
+[Installed file operations](../src/files/open.rs)
+· [File drop contract](../proof/native_dirstream_close.rs)
 · [Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
 
 Each status observation records its subject and the corresponding metadata
@@ -393,12 +420,26 @@ rechecks the staged name against its opened identity before opening the
 destination parent. The final lookup, rename and directory sync use that
 parent descriptor. Rustix preserves ordered pathname bytes, live descriptor
 operands and errno. Open owns a fresh slot and retries only `EINTR` with the
-same arguments. Status leaves the descriptor table intact and rename supplies
-one reply. The standard library's Linux `File::sync_all` calls libc `fsync` on
-the borrowed file's descriptor and retries the same request on `EINTR`.
-Neither the sync result nor an interruption changes the descriptor table.
+same arguments. `File::from(OwnedFd)` preserves that slot and its open
+description. The standard library's Linux `File::sync_all` calls libc
+`fsync` on the borrowed file's descriptor and retries the same request on
+`EINTR`. Neither the result nor an interruption changes the descriptor
+table. The actor lends the same erased history and slot timeline to open,
+status, sync and retirement. Rustix `fstat` samples the open description
+at the borrowed `File`'s live slot. `statat` samples a pathname binding
+relative to the held directory or the working directory, with the caller's
+follow mode. An embedded NUL returns `EINVAL` before a syscall. Both status
+calls preserve every live slot and report their original errno. The raw
+Rustix status has private ABI padding. Its public fields supply the one
+runtime `Entry`. The proof uses an erased view of the needed status fields.
+The [Kani status fixtures](../proof/native_direct.rs) check the `Entry`
+projection. Staged identity compares descriptor and pathname samples.
+Artifact admission's second status sample retains its own error position.
+Rename's outcome and possible visibility use the filesystem contract.
 [Publisher](../src/output/publication.rs)
-· [Linux adapter](../proof/native_commit.rs)
+· [Installed file operations](../src/files/open.rs)
+· [Installed status](../src/file_identity.rs)
+· [Native actor](../proof/native_publication_io.rs)
 · [Rust `File::sync_all`](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/fs.rs#L1742)
 
 On return, retire the acquired parent before the staged file. The native
@@ -447,17 +488,25 @@ writes can survive and abort can leave the stage. [Unwind fixture](../verificati
 The [static shim contract](../proof/musl_startup.rs) assumes a nonprivileged
 image, equal real and effective UIDs and GIDs, and `AT_SECURE=0`. The
 loader and runtime supply relocations, TLS, a valid entry stack and live
-argument and environment storage. They preserve the argument bytes, ordered
-environment including duplicates, working directory and signal mask.
+argument and environment storage. They preserve the argument bytes, the
+initial active environment pointer and its ordered rows including
+duplicates, working directory and signal mask. The packaged Rust build
+uses the default broken-pipe option. Its in-place command path therefore
+attempts to set `SIGPIPE` to default before the registered restoration
+callback.
 
 The runtime calls the capture hook once before filling standard slots or
 ignoring `SIGPIPE`. It then may fill missing slots without close-on-exec,
 ignores `SIGPIPE`, and passes the same argument count and vector address to
 the entry point. Successful initialization, including CPU feature setup,
-preserves the capture and other inherited state. Capture and restoration use
-one initially zero invocation byte. The command builder reads it after a
-successful executable lookup. [Capture contract](../proof/native_invocation.rs)
-[Shared state](../src/process/caller.rs) [Linked image check](../verification/tests/linked-startup.rs)
+preserves the capture and other inherited state. Each save replaces one
+initially zero byte with a relaxed atomic store. The packaged command's
+relaxed load reads its startup store on the same thread after successful
+executable lookup, assuming no intervening save. Other library calls sample
+one byte permitted by atomic coherence. A later save, including from argument
+conversion, leaves that command's sample intact.
+[Capture contract](../proof/native_invocation.rs) · [Installed store and load](../src/process/invocation.rs)
+· [Linked image check](../verification/tests/linked-startup.rs)
 
 The capture retries interrupted probes of slots 0, 1 and 2 and the signal
 disposition. Other descriptor errors count as closed slots. A failed signal
@@ -540,14 +589,23 @@ exiting under the temporary waitable disposition can need reaping after
 automatic reaping resumes. Failed default `SIGCHLD` setup attempts mask
 rollback. [Setup driver](../src/process/signals.rs)
 
-- **Group.** Use a read-only `/dev/tty` open with `O_NOCTTY`, libc's
-  current-group result including zero, and Rustix's foreground-group query.
-  Drop the terminal owner after the query or on a nonpositive group.
+- **Group.** Request read-only `/dev/tty` with `O_NOCTTY` through the
+  [checked OpenOptions calls](../src/process/group.rs). The [dependency contract](../proof/std_terminal.rs)
+  preserves the actual returned owner. Std retries finitely many `EINTR`
+  replies, requests atomic close-on-exec, and on musl issues a redundant
+  flag write whose result does not change the open outcome. The same
+  descriptor history records libc's current-group result, the owning Rustix
+  query, and the close before any fallback probe. The close also occurs
+  when the current group is nonpositive.
   A controlling terminal and positive local group permit sharing if that
-  group is foreground or a stream reports a positive group. Probe slots
-  2, 0, 1 after closing the terminal. Otherwise the child leads a new
-  group. The [checked setter](../src/process/group.rs) records the selected
-  group and preserves the command words. Rust applies `setpgid(0, group)`
+  group is foreground or a stream reports a positive group. After closing
+  the terminal, use libc's raw foreground-group probe on slots 2, 0, 1.
+  A vacant slot reports `EBADF` without constructing a borrowed descriptor.
+  The raw query can update libc's thread-local errno. Selection uses only
+  its return value.
+  When fallback finds no positive group, the child leads its own group.
+  The [checked setter](../src/process/group.rs) records the selected group
+  and preserves the command words. Rust applies `setpgid(0, group)`
   before the supervisor hook. Failure leaves the child's group unchanged and stops
   launch. Later hooks or the vendor can change membership. [Group contract](../proof/native_group.rs)
 - **Standard slots.** Probe in order with `F_GETFD`. On `EBADF`, open
@@ -557,14 +615,18 @@ rollback. [Setup driver](../src/process/signals.rs)
   in reverse order on every ordinary return, including reservation failure.
   Libc preserves errno, Rustix transfers the fresh owner, and `OwnedFd`
   drop retires the slot after a late close error. Checked Rust builds may
-  probe it first. The shared guard records the failing slot or the actor
-  immediately before and after spawn. The return and those observations
+  probe it first. The model records each actual flag or errno reply and
+  the opened owner's slot and description on the descriptor timeline. The shared guard records the
+  failing slot or the actor immediately before and after spawn. The return and those observations
   determine the child, fork witness, and descriptor changes.
   [Shared guard](../src/process/stdio.rs) [Guard contract](../proof/native_stdio_guard.rs)
 - **Child setup.** The installed `pre_exec` call appends the supplied callable
   and preserves the earlier registrations, command words and requested group.
-  Successful `Command::spawn` carries the requested group and callback order
-  on the returned `Child`, including when a child exits before dispatch.
+  Successful `Command::spawn` binds the requested group and ordered
+  registrations to the returned `Child`. The ordinary Linux contract also
+  binds the same birth and private channel to that owner, including when the
+  child exits before dispatch. The birth distinguishes processes that reuse
+  a PID. Taking the stdin writer preserves that identity.
   Rust validates words, prepares stream
   owners in standard descriptor order and keeps their identities and
   cleanup in the parent fork receipt. Its private channel projects the
@@ -575,9 +637,9 @@ rollback. [Setup driver](../src/process/signals.rs)
   stderr endpoints for supervision. The [stdio handoff](../src/process/stdio.rs)
   checks which fields are used and takes the stdin owner. The contract
   associates those fields with the fork receipt and the drop with actual
-  descriptor retirement. Child preparation and hooks use that fork's
-  child snapshot, which also determines the reported child or
-  error packet. The returning prefix remaps streams with ordered `dup2`
+  descriptor retirement. The paired child and parent observations agree on
+  the birth and both channel endpoints. The child's returning prefix remaps
+  streams with ordered `dup2`
   calls, then applies credentials, cwd and group. Each `dup2` retries
   `EINTR` for the same pair. Any other failure stops the prefix. Success
   installs the requested standard streams, including closed inherited slots, and
@@ -585,6 +647,13 @@ rollback. [Setup driver](../src/process/signals.rs)
   the next registration, including repeated registrations. The first
   failed hook ends the observed prefix before any later registration.
   [Pinned std registration](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/process/unix/common.rs) · [Pinned dispatch](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/process/unix/unix.rs) · [Preparation receipt](../proof/child_setup.rs) · [Ordered hooks](../proof/supervised_command.rs)
+- **Supervisor dispatch.** The checked registration binds the supervisor's
+  captured setup and checked body to the same stored callable. When std
+  reaches that callable, its signal adapter must view the fork child's state
+  after earlier callbacks return. The copied mask and disposition are
+  restoration targets. Registration and spawn evidence identify the callable
+  and leave the live dispatch observation as a separate premise.
+  [Installed closure](../src/process/linux/child_hook.rs) · [Registration contract](../proof/std_command.rs)
 - **Parent death.** The [installed child hook](../src/process/linux/child_hook.rs)
   requests `SIGKILL` on death of the creating thread and preserves the
   original registration errno. `getppid` samples the namespace-visible parent
@@ -609,8 +678,16 @@ wait test. EOF permits supervision even when the child exited before exec.
 If the hook's exit determines termination, any reported status preserves
 `127 << 8` and the success callback stays withheld. A retained writer may
 delay EOF. A hard receive or wait failure can panic. A successful parent read
-establishes delivery. [Channel contract](../proof/launch_channel.rs)
+establishes delivery. When a child observation accompanies the parent
+channel, the report proof derives packet-and-wait and hook-exit consequences
+from the two histories. Independent child death can leave only parent EOF.
+[Spawn boundary](../proof/std_child.rs) · [Channel law](../proof/launch_channel.rs)
 [Wait encodings](https://man7.org/linux/man-pages/man2/waitpid.2.html)
+
+The fork event's position in the parent's history supplies its generation.
+Taking the returned `Child`'s stdin writer preserves that identity and both
+channel endpoints. Later forks can reuse the numeric PID or slot numbers.
+[Parent handoff](../src/process/stdio.rs)
 
 The channel contract assumes the caller's `Command` has pidfd creation disabled.
 A nightly Rust caller can enable it on the same `Command` type accepted by
@@ -620,6 +697,11 @@ own the received descriptor until `Child` drops. The wrapper accepts either
 setting, retains the std `Child` during supervision, and waits using its
 numeric PID.
 [Pinned Unix spawn](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/process/unix/unix.rs)
+
+The setup law assumes no explicit supplementary groups, chroot or new
+session requested through nightly `CommandExt`. The installed wrapper passes
+the caller's `Command` to std, which can perform those additional effects.
+[Pinned Unix child preparation](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/unix.rs#L296-L360)
 
 Native checks cover closed slots, placeholder failures, descriptor disposal,
 output pipes, allocation and fork failures, interrupted receipt and wait,
@@ -749,27 +831,37 @@ hook effects use the separate [process model](../proof/supervised_command.rs).
   owned-input hook. [Prepared arguments](../src/process/tool.rs) retain
   old and new owners in order. On failure retain the Rust error and copy
   `Command::get_program` as bytes before dropping the command, callbacks and
-  stdio under the [ownership contract](#strong-owner-occurrences). Reporting
+  stdio under the [ownership contract](#retiring-a-batch). Reporting
   requires a successful [`SIGPIPE` guard](../proof/diagnostic_exit.rs).
   Hook panics follow Rust's panic mode. [Native invocation cases](../src/process/invocation.rs),
   [failed exec and flag restoration](../verification/tests/descriptor_effects.py)
 
 ### Program lookup and image replacement
 
-The pinned libc's [`execvp` contract](../proof/execvp.rs) runs after hooks.
-An environment override installs captured rows and restores the displaced
-pointer on failure. Otherwise lookup uses the live environment. An empty
+After the last hook returns, the pinned Rust standard library supplies the
+ordered environment-pointer changes and the linked libc's lookup on the
+same thread, cwd, descriptor table and SIGPIPE disposition. An environment
+override installs the captured rows and restores the displaced pointer on
+failure. Otherwise lookup uses the live environment. The
+[`execvp` law](../proof/execvp.rs) derives the accepted exec request and
+inherited process state from the observed kernel attempts. An empty
 name yields `ENOENT`. A slash selects a literal path. Other names use the
 first `PATH=` row or libc's default, with empty fields selecting cwd.
 Retries and oversized fields depend on libc. GNU can try `/bin/sh` on
 `ENOEXEC` with the rejected path and original argument tail. Musl returns
 `ENOEXEC`. Both continue after a denied candidate and return `EACCES` if
 search exhausts after a denial. [GNU and musl lookup fixture](../verification/tests/exec-lookup.py)
+· [Pinned post-hook `execvp` and environment reset](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/unix.rs#L390-L414)
 
-[Successful transfer](../proof/exec_runtime.rs) ends the trace with path,
-argv and environment. Linux supplies path resolution, permissions,
-interpreter selection, exec-time descriptor closure and signal effects.
-The vendor then determines its own behavior.
+[Successful transfer](../proof/exec_runtime.rs) ends the wrapper trace.
+The request records the pathname, argument words, and environment passed
+to `execve`. Linux resolves the pathname, checks permissions, and selects
+the interpreter. A `#!` interpreter receives a different argument vector.
+The state at replacement records surviving descriptors and signal effects.
+The contract covers returning exec errors and successful replacement.
+Linux can also terminate a task when an exec error occurs after the original
+image is gone. That terminal failure is outside this contract.
+[Linux execve](https://man7.org/linux/man-pages/man2/execve.2.html)
 
 ### Reporting and completion
 
@@ -812,6 +904,17 @@ generation or consumption of that signal during formatting.
 [Linux pipe writes](https://github.com/torvalds/linux/blob/v7.0/fs/pipe.c) ·
 [Blocked signal generation](https://github.com/torvalds/linux/blob/v7.0/kernel/signal.c)
 
+The byte and actor-frame laws assume that formatting the error only emits
+its spelling. An OS error returned in a child launch packet has that
+property. Startup adapter errors, direct exec hook errors and constructed
+`RunReport` values can carry a custom `io::Error` whose `Display` is
+caller code. It runs under the reentrant stderr lock and may write
+independently, change the descriptor or signal state, panic or fail to
+return. The wrapper's law in those cases covers the requested diagnostic
+and the status chosen if the diagnostic returns.
+[Rust error formatting](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/core/src/io/error.rs#L519-L530) ·
+[Rust stderr](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/io/stdio.rs#L991-L1084)
+
 The [quoted Path formatter](../proof/quoted_path.rs) assumes Rust's Debug
 spelling of the original Unix path bytes, with hexadecimal escapes for
 malformed UTF-8 and an accepted prefix on formatter error. [Formatter fixture](../src/files.rs)
@@ -826,8 +929,8 @@ must honor the script's expansions, patterns and status tests.
 
 | Utility operation | Contract |
 | --- | --- |
-| Allocate | `mktemp` creates a private entry with the generated name. Partial output or a failed reply can leave it behind. Only a complete name passes the guard. |
-| Copy and sync file | Copy targets the private file and may report success with wrong bytes. Successful sync persists the verified bytes and mode. |
+| Allocate | `mktemp` creates a private entry with the generated name. Partial output or a failed reply can leave it behind. Only a complete name passes the guard. The receipt grants the private name. |
+| Copy and sync file | `install` may replace the inode at the private name. Reported success establishes executable mode, and the separate comparison establishes the bytes. Compare, sync and claim refer to that same post-copy inode. A failed copy and failed cleanup can leave a partial private file. Successful sync persists the verified bytes and mode. |
 | Compare bytes | Given stable regular operands, `cmp -s -- "$wrapper" "$staged"` leaves bindings and bytes intact. Exit 0 establishes complete equality, 1 establishes difference, and 2 reports trouble. A nonzero or lost reply blocks progress. Pass a literal source `-` as `./-`. [GNU Diffutils manual](https://www.gnu.org/s/diffutils/manual/diffutils.pdf#page=65) |
 | Claim and unlink | A successful hard link gives the hidden name to the staged inode without replacement. Unlink affects only the named entry. Cleanup can fail or lose its reply. |
 | Sync directory and exchange | Successful sync persists the reached bindings. Exchange atomically swaps the entries. A failed or lost reply can follow a completed exchange. |

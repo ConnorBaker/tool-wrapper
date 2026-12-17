@@ -9,6 +9,7 @@ use vstd::prelude::*;
 
 verus! {
 
+#[verus::trusted]
 pub(crate) type Call = transfers::Raw<usize>;
 
 pub(super) open spec fn read_cursor(start: int, end: int, prior: nat, trace: Seq<Call>, result: Result<(), Error>) -> Option<int> {
@@ -56,6 +57,7 @@ pub(crate) open spec fn observed<R:Reader>(before:&R, after:&R) -> bool {
         before.fd() as int,|count:usize| count as nat)
 }
 
+#[verus::trusted(spec)]
 pub(crate) open spec fn read_receipt(start:int, prior:nat, trace:Seq<Call>, image:Seq<u8>,
     out:Seq<u8>, r:Result<(),Error>) -> bool {
     let end=start+out.len();

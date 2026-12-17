@@ -35,5 +35,6 @@ verus! {
         &&& pipe_attempt(before,after,libc::SIG_IGN,true)
         &&& after.image().1 == libc::SIG_IGN
         &&& after.startup().arguments == Some((argc,argv))
+        &&& !after.startup().broken_pipe_used
     }
 }

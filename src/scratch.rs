@@ -139,29 +139,12 @@ struct DirectoryEntries {
     directory: PathBuf,
 }
 
-fn marker_file(info: fs::Metadata) -> prepare::MarkerFile {
-    prepare::MarkerFile {
-        regular: info.is_file(),
-        uid: info.uid(),
-        links: info.nlink(),
-        size: info.len(),
-    }
-}
-
 impl prepare::Entries for DirectoryEntries {
     type Key = fs::DirEntry;
     type Error = io::Error;
 
     fn inspect(&mut self, marker: &[u8]) -> io::Result<Option<prepare::MarkerFile>> {
-        match self
-            .directory
-            .join(OsStr::from_bytes(marker))
-            .symlink_metadata()
-        {
-            Ok(info) => Ok(Some(marker_file(info))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        cursor::inspect_marker(&self.directory, marker)
     }
 
     fn next(&mut self) -> prepare::NextEntry<fs::DirEntry, io::Error> {
@@ -189,7 +172,7 @@ impl prepare::Entries for DirectoryEntries {
             .open(self.directory.join(OsStr::from_bytes(marker)))?;
         let metadata = file.metadata();
         drop(file);
-        Ok(marker_file(metadata?))
+        Ok(cursor::marker_file(metadata?))
     }
 }
 
@@ -410,6 +393,24 @@ mod tests {
         let created = temp.path().join("marker").metadata()?;
         assert_ne!(created.uid(), requested_owner);
         assert_eq!(created.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn marker_must_be_the_regular_entry_itself() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let work = temp.path().join("work");
+        let target = temp.path().join("empty");
+        let marker = work.join(OsStr::from_bytes(acquire::default_marker()));
+        fs::DirBuilder::new().mode(0o700).create(&work)?;
+        fs::write(&target, [])?;
+        fs::write(work.join("keep"), b"untouched")?;
+        std::os::unix::fs::symlink(&target, &marker)?;
+
+        let error = ScratchDirectory::acquire(work.clone()).err().unwrap();
+        assert!(matches!(error.reason, ScratchFailure::InvalidMarker));
+        assert_eq!(fs::read_link(marker)?, target);
+        assert_eq!(fs::read(work.join("keep"))?, b"untouched");
         Ok(())
     }
 

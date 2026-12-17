@@ -55,7 +55,7 @@ pub(super) fn pack(state: CallerState) -> u8 {
 }
 
 verus! {
-    pub(super) open spec fn restore_needed(state: CallerState) -> bool {
+    pub open spec fn restore_needed(state: CallerState) -> bool {
         state.sigpipe_ignored || exists|fd: int| 0 <= fd < 3 && #[trigger] state.closed_stdio@[fd]
     }
 }
@@ -98,9 +98,30 @@ pub(super) mod abi {
     pub const EINTR: i32 = 4;
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(word => ensures word == value as u32 as usize,))]
-pub(super) fn fcntl_word(value: i32) -> usize {
-    value as u32 as usize
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+pub(super) fn descriptor_flags(fd: i32) -> i32 {
+    descriptor_control(fd, libc::F_GETFD, 0)
+}
+
+// The checked restore call uses the fixed F_SETFD request. The startup
+// query and native slot probe share this same ABI leaf for F_GETFD.
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires 0 <= fd < 3, command == 2, value == 1,
+    ensures result == 0 || result == -1,
+))]
+pub(super) fn descriptor_control(fd: i32, command: i32, value: i32) -> i32 {
+    // The pinned libcs read one variadic word even for F_GETFD.
+    let word = value as u32 as usize;
+    #[cfg(target_env = "gnu")]
+    let argument = word as *mut libc::c_void;
+    #[cfg(not(target_env = "gnu"))]
+    let argument = word as libc::c_ulong;
+    // SAFETY: F_GETFD and F_SETFD accept raw slots, including closed ones.
+    // Their third word is never dereferenced.
+    unsafe { libc::fcntl(fd, command, argument) }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(absent => ensures absent == (errno == Some(abi::EBADF)),))]
@@ -157,37 +178,31 @@ proof_trait! {
             type Observation;
             spec fn observed(&self) -> Self::Observation;
             spec fn reads(&self) -> Seq<(Probe,Reading)>;
-            spec fn stored(&self) -> Option<u8>;
             // Finite consecutive interruptions on each query.
             spec fn interruptions(&self) -> nat;
         }
         fn query(&mut self, probe:Probe) -> (r: Reading) {
-            requires old(self).stored() is None, probe matches Probe::Flags(fd) ==> 0 <= fd < 3,
+            requires probe matches Probe::Flags(fd) ==> 0 <= fd < 3,
             ensures final(self).observed() == old(self).observed(),
-                final(self).reads() == old(self).reads().push((probe,r)), final(self).stored() is None,
+                final(self).reads() == old(self).reads().push((probe,r)),
                 r.result < 0 && r.errno == INTERRUPTED ==> final(self).interruptions() < old(self).interruptions(),
-        }
-        fn save(&mut self, bits:u8) -> (_r: ()) {
-            requires old(self).stored() is None,
-            ensures final(self).observed() == old(self).observed(),
-                final(self).reads() == old(self).reads(), final(self).stored() == Some(bits),
         }
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(
-    requires old(io).reads().len() == 0, old(io).stored() is None,
+#[cfg_attr(verus_keep_ghost, verus_spec(bits =>
+    requires old(io).reads().len() == 0,
     ensures final(io).observed() == old(io).observed(),
-        final(io).stored() matches Some(bits) && captured(final(io).reads(),ignored,bits),
+        captured(final(io).reads(),ignored,bits),
 ))]
-pub(super) fn capture<C: Capture>(io: &mut C, ignored: usize) {
+pub(super) fn capture<C: Capture>(io: &mut C, ignored: usize) -> u8 {
     let mut state = CallerState {
         closed_stdio: [false; 3],
         sigpipe_ignored: false,
     };
     let mut slot = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant slot <= 4, io.observed() == old(io).observed(), io.stored() is None, scheduled(io.reads()), answers(io.reads()).len() == slot,
+        invariant slot <= 4, io.observed() == old(io).observed(), scheduled(io.reads()), answers(io.reads()).len() == slot,
             forall|i:int| 0 <= i < slot && i < 3 ==>
                 state.closed_stdio@[i] == (#[trigger] answers(io.reads())[i].1.result < 0),
             slot == 4 ==> state.sigpipe_ignored == (answers(io.reads())[3].1.result == 0 &&
@@ -215,7 +230,7 @@ pub(super) fn capture<C: Capture>(io: &mut C, ignored: usize) {
         }
         slot += 1;
     }
-    io.save(pack(state));
+    pack(state)
 }
 
 proof_trait! {
@@ -294,18 +309,13 @@ pub(super) fn restore<R: RestoreIo>(io: &mut R, state: CallerState) -> Result<()
 
 #[cfg(test)]
 #[test]
-fn startup_capture_retries_interrupted_queries_and_saves_once() {
-    struct Script(std::vec::IntoIter<(Probe, Reading)>, Option<u8>);
+fn startup_capture_retries_interrupted_queries_and_returns_the_packed_state() {
+    struct Script(std::vec::IntoIter<(Probe, Reading)>);
     impl Capture for Script {
         fn query(&mut self, probe: Probe) -> Reading {
-            assert!(self.1.is_none());
             let (expected, observed) = self.0.next().unwrap();
             assert_eq!(probe, expected);
             observed
-        }
-        fn save(&mut self, bits: u8) {
-            assert!(self.0.as_slice().is_empty());
-            assert!(self.1.replace(bits).is_none());
         }
     }
 
@@ -330,9 +340,8 @@ fn startup_capture_retries_interrupted_queries_and_saves_once() {
                 (Probe::Pipe, pipe),
             ]
             .into_iter(),
-            None,
         );
-        capture(&mut script, libc::SIG_IGN);
-        assert_eq!(script.1, Some(0b110 | bit));
+        assert_eq!(capture(&mut script, libc::SIG_IGN), 0b110 | bit);
+        assert!(script.0.as_slice().is_empty());
     }
 }

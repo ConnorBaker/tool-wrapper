@@ -140,7 +140,7 @@ pub(super) fn visit<F, I: Traversal<F>>(
         assert(obs::source(entered,io.progress().root_words,at) == Some(original_args));
         assert(obs::origin(entered,at) == Some(data.source));
     }
-    let result = replay::walk(io,&mut child,child_depth);
+    let result = replay::walk(io, &mut child, child_depth);
     proof_decl! {
         let ghost append = io.progress().history;
         let ghost body = append.skip(entered.len() as int);
@@ -149,7 +149,8 @@ pub(super) fn visit<F, I: Traversal<F>>(
     }
     proof! {
         let groups = obs::group_suffix(at,0);
-        assert(at =~= parent_address.push((group as int,field.span.start as int)));
+        assert(at =~= here.at.push((group as int,field.span.start as int)));
+        assert(child_here.depth == (here.depth - 1) as nat);
         obs::combine(prior_state.history,entered,append,region,groups);
         if body.len() > 0 { assert(groups(append.last().key())); }
         else { assert(append == entered); }
@@ -157,10 +158,11 @@ pub(super) fn visit<F, I: Traversal<F>>(
         order::step_suffix(prior_state.history,entered,append,prior_state.history.len() as int);
         assert(entered =~= prior_state.history.push(entered.last()));
         assert(suffix =~= seq![entered.last()]+body);
-        assert(suffix[0] == entered.last());
+        assert(suffix[0] == Reply::Read(at,path@,Some(data)));
+        assert(super::load::opened(data,here.relative,path@));
         assert(append =~= entered+body);
-        assert(order::walk_prefix(entered,body,child_here,original_args.len(),
-            if result is Ok { order::End::At(original_args.len() as int) } else { order::End::Cut }));
+        assert(order::walk_prefix(entered,body,child_here,original_args,
+            if result is Ok { order::FrameEnd::At(original_args.len() as int,I::argv(&child)) } else { order::FrameEnd::Cut }));
         if I::gnu() {
             assert(at =~= parent_address.push((group as int,0)));
             assert(path@ == spelling && operand.skip(1) =~= spelling);
@@ -188,6 +190,9 @@ pub(super) fn visit<F, I: Traversal<F>>(
             } else { None };
             assert(suffix.subrange(1,suffix.len() as int) =~= body);
             assert(!obs::edited(body) || result is Err);
+            if result is Ok {
+                order::forget_words(entered,body,child_here,data.prepared,data.prepared.len() as int,I::argv(&child));
+            }
             assert(order::child_visit(prior_state.history,suffix,here,group as int,field.span.start as int,spelling,choice)) by {
                 reveal(order::child_visit);
             }
@@ -204,12 +209,11 @@ pub(super) fn visit<F, I: Traversal<F>>(
                 assert(result == Ok(true));
                 assert(before.history == append);
                 assert(before.history.take(entered.len() as int) =~= entered);
-                assert(render::frame_words(before.history,at,data.prepared) == rewritten);
                 assert(!render::missed(before.history,at,entered.len() as int));
                 assert(before.history[entered.len()-1] == entered.last());
                 assert(obs::origin(entered,at) == Some(data.source));
-                assert(order::ledger_closed(before.history,entered.len() as int,at,original_args.len(),
-                    child_depth as nat,!I::file_relative(),replaying)) by { reveal(order::ledger_closed); }
+                assert(order::ledger_closed(before.history,entered.len() as int,at,original_args,
+                    child_depth as nat,!I::file_relative(),replaying,rewritten)) by { reveal(order::ledger_closed); }
                 assert(replay::staged_arguments(before.history,entered.len() as int,
                     I::address(&child),I::source_path(&child)->Some_0,I::argv(&child),child_depth as nat,!I::file_relative(),replaying)) by {
                     reveal(replay::staged_arguments);
@@ -249,8 +253,8 @@ pub(super) fn visit<F, I: Traversal<F>>(
                 obs::combine(prior_state.history,before.history,io.progress().history,region,region);
                 if staged is Ok {
                     let registered = reply->Stage_0;
+                    assert(registered.image.words==rewritten);
                     if replay::gnu_rewrite::<F,I>() && replaying {
-                        assert(registered.image.words==rewritten);
                         assert(crate::quoting::gnu_represents(registered.image.bytes,registered.image.words));
                         gnu_visit::descend(entered.last(),body,Some(reply),parent_address,group as int,Some(depth as nat),true,true);
                         assert(gnu_visit::rewrite_group(suffix,parent_address,group as int,
@@ -264,7 +268,9 @@ pub(super) fn visit<F, I: Traversal<F>>(
                 let choice = match &staged { Ok(path) => Some(PathEdit::Stage(path@)), Err(_) => None };
                 assert(suffix[0] == entered.last() && suffix.last() == reply);
                 assert(suffix.subrange(1,suffix.len() as int-1) =~= body);
+                assert(prior_state.history.push(suffix[0]) =~= entered);
                 assert(prior_state.history.push(suffix[0])+body =~= before.history);
+                order::forget_words(entered,body,child_here,data.prepared,data.prepared.len() as int,rewritten);
                 assert(order::child_visit(prior_state.history,suffix,here,group as int,field.span.start as int,spelling,choice)) by {
                     reveal(order::child_visit);
                 }

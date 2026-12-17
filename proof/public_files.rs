@@ -1,6 +1,5 @@
 //! Dispatch the public file helpers through the shared native file laws.
 
-use crate::artifact_exact_write::pwrite::Scoped;
 use crate::inputs::RewriteError;
 use crate::read_budget::{ReadSource, RegularFiles};
 use crate::response_input::{
@@ -25,7 +24,6 @@ use crate::{
     staged::{self, Duplicate, OpenFile, Owners, Storage, StoreError},
 };
 
-use std::sync::Arc;
 use vstd::prelude::*;
 
 use crate::native_fcntl::Target as Libc;
@@ -33,8 +31,8 @@ use crate::native_fcntl::Target as Libc;
 verus! {
 
 type Stage<K> = LinuxDescriptors<K>;
-type Files<K> = Owners<Arc<Scoped<<K as Kernel>::File>>>;
-type Reserved<K> = inputs::ReservedInput<Scoped<<K as Kernel>::File>, Os<K>>;
+type Files<K> = Owners<<K as Kernel>::File>;
+type Reserved<K> = inputs::ReservedInput<<K as Kernel>::File, Os<K>>;
 
 fn open_regular<N:Namespace>(io:&mut RegularInput<N>, path:&[u8]) -> (r:read_budget::OpenResult<RegularInput<N>>)
     requires old(io).events().len() == 0,
@@ -55,15 +53,14 @@ fn open_regular<N:Namespace>(io:&mut RegularInput<N>, path:&[u8]) -> (r:read_bud
     result
 }
 
-fn anonymous_file<K:Kernel>(storage:&mut Stage<K>, name:&[u8]) -> (r:Result<Scoped<K::File>,Os<K>>)
+fn anonymous_file<K:Kernel>(storage:&mut Stage<K>, name:&[u8]) -> (r:Result<K::File,Os<K>>)
     ensures staged::created(old(storage),final(storage),name,r),
 {
     Storage::create(storage,name)
 }
 
 fn reserve<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8]) -> (r:Reserved<K>)
-    ensures old(storage).releases().is_prefix_of(final(storage).releases()),
-        inputs::reserved(old(storage),final(storage),name,old(files).0@,final(files).0@,r),
+    ensures inputs::reserved(old(storage),final(storage),name,old(files).0@,final(files).0@,r),
         match r {
             Err(_) => restored_slots(&old(storage).0,&final(storage).0),
             Ok((_,writer)) => appended(&old(storage).0,&final(storage).0,final(files).0@.last().slot(),Some(writer.slot())),
@@ -75,7 +72,7 @@ fn reserve<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8]) -> 
             Err(e) => response_stage::failed(old(storage),storage,name,None,*e),
             Ok((_,writer)) => {
                 let made=choose|made:Stage<K>| #[trigger] staged::created(old(storage),&made,name,Ok(*writer))
-                    && staged::copied(&made,storage,writer,Ok(*files.0@.last()));
+                    && staged::copied(&made,storage,writer,Ok(files.0@.last()));
                 native_commit::retain(&old(storage).0,&made.0,&storage.0);
             },
         }
@@ -137,7 +134,7 @@ spec fn rewritten<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
                         Ok(None) => r==Ok(None) && out==files && end==ready,
                         Ok(Some(image)) => match r {
                             Ok(Some(p)) => staged::stored(files.0@,out.0@,image@,Result::<_,StoreError<Os<K>>>::Ok(p))
-                                && staged::store_success(&ready,&end,name,image@,*out.0@.last())
+                                && staged::store_success(&ready,&end,name,image@,out.0@.last())
                                 && appended(&ready.0,&end.0,out.0@.last().slot(),None),
                             Err(RewriteError::Store(e)) => out.0@==files.0@ && staged::store_error(&ready,&end,name,Some(image@),e)
                                 && restored_slots(&ready.0,&end.0),
@@ -223,9 +220,8 @@ fn stage_rewrite<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
 
 pub(crate) fn stage<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8], contents:&[u8]) -> (r:Result<Vec<u8>,StoreError<Os<K>>>)
     ensures staged::stored(old(files).0@,final(files).0@,contents@,r),
-        old(storage).releases().is_prefix_of(final(storage).releases()),
         r matches Err(e) ==> staged::store_error(old(storage),final(storage),name,Some(contents@),e),
-        r is Ok ==> staged::store_success(old(storage),final(storage),name,contents@,*final(files).0@.last()),
+        r is Ok ==> staged::store_success(old(storage),final(storage),name,contents@,final(files).0@.last()),
         match r {
             Err(_) => restored_slots(&old(storage).0,&final(storage).0),
             Ok(_) => appended(&old(storage).0,&final(storage).0,final(files).0@.last().slot(),None),
@@ -274,17 +270,11 @@ fn ascii_string<U:Utf8>(vec:Vec<u8>) -> (r:Result<Vec<u8>,()>)
     { U::validate(&vec)?; Ok(vec) }
 }
 
-// File::as_raw_fd returns the same live, nonnegative descriptor.
-pub(crate) fn raw_slot(raw:i32) -> (r:u32)
-    requires raw >= 0,
-    ensures r == raw,
-{ raw as u32 }
-
 pub(super) fn descriptor_path<U:Utf8>(raw:i32) -> (path:Vec<u8>)
     requires raw >= 0,
     ensures staged::names_slot(path@,raw as u32),
 {
-    let result = ascii_string::<U>(ascii_slot_path(raw_slot(raw)));
+    let result = ascii_string::<U>(ascii_slot_path(staged::raw_slot(raw)));
     let Ok(path) = result else { unreachable!() };
     path
 }
@@ -330,6 +320,7 @@ impl<I:PathIo> Directories for NativeFollow<I> {
     closed spec fn origin(&self) -> Self::Origin { (self.abi,self.base@) }
 
     closed spec fn connected(&self) -> bool {
+        &&& self.abi == crate::installed_open::abi()
         &&& self.io.history() == self.base@.history() + calls(self.receipts@)
         &&& native_commit::unchanged_slots(&self.base@,&self.io)
         &&& forall|i:int| 0 <= i < self.receipts@.len() ==>
@@ -352,6 +343,7 @@ impl<I:PathIo> NativeFollow<I> {
     }
 
     fn new(io:I,abi:Abi) -> (view:Self)
+        requires abi == crate::installed_open::abi(),
         ensures view.connected(), view==Self::start(io,abi),
     {
         NativeFollow { io, abi, base:Ghost(io), receipts:Ghost(Seq::empty()) }
@@ -364,7 +356,7 @@ impl<I:PathIo> NativeFollow<I> {
     {
         let ghost before = self.io.history();
         let ghost receipts = self.receipts@;
-        let reply = entry_follow(&mut self.io,self.abi,path);
+        let reply = entry_follow(&mut self.io,path);
         proof {
             let suffix = self.io.history().skip(before.len() as int);
             self.receipts = Ghost(receipts.push((path@,(reply,suffix))));
@@ -548,6 +540,7 @@ fn mapped_native<K:CwdKernel,I:PathIo>(
 fn configured_alias<K:CwdKernel,I:PathIo>(
     environment:&mut impl Environment, cwd:&mut Cwd<K>, io:I,
 ) -> (r:(Result<Option<Vec<u8>>,public_values::Error>,NativeFollow<I>))
+    requires K::libc().abi() == crate::installed_open::abi(),
     ensures final(environment).reads() == old(environment).reads().push(
                 (b"BUILD_PATH_PREFIX_MAP"@,final(environment).reads().last().1)),
         r.1.origin()==(K::libc().abi(),io),

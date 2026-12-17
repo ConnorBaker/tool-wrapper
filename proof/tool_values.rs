@@ -4,7 +4,7 @@ use crate::command_words;
 use crate::native_pipes::Lease;
 use crate::staged::{OpenFile, Owners};
 use crate::command_runtime::materialization::{self, Physical};
-use crate::tool::PreparedArgs;
+use crate::inheritance::batch_owners;
 use std::sync::Arc;
 use vstd::{
     atomic::{PAtomicU8, PermissionU8},
@@ -14,20 +14,11 @@ use vstd::{
 
 use std::os::unix::ffi::OsStrExt;
 verus! {
-impl Tool<Owners<Arc<Lease>>> {
-    pub(crate) open spec fn prepared<F:OpenFile>(&self,prior:&Self,args:Vec<Vec<u8>>,owners:Owners<Arc<F>>) -> bool {
+impl Tool<Owners<Arc<Vec<Lease>>>> {
+    pub(crate) open spec fn prepared<F:OpenFile>(&self,prior:&Self,args:Vec<Vec<u8>>,owners:Owners<F>) -> bool {
         &&& *self == (Tool {args,inputs:self.inputs,..*prior})
         &&& self.keeps_names(prior)
-        &&& self.inputs.0@ == prior.inputs.0@ + owners.0@.map_values(|f:Arc<F>| Lease::view_of(f))
-    }
-
-    pub(crate) fn prepare<F:OpenFile>(self,args:Vec<Vec<u8>>,owners:&Owners<Arc<F>>) -> (r:Self)
-        ensures r.prepared(&self,args,*owners),
-    {
-        let files = Lease::inputs(owners.0.as_slice());
-        let r = self.with_prepared_args(Some(PreparedArgs::new(args,Owners(files))));
-        proof { r.prepared_parts(self,args,Owners(files)); }
-        r
+        &&& batch_owners(self.inputs.0@) == batch_owners(prior.inputs.0@) + owners.0@.map_values(|f:F| Lease::view_of(f))
     }
 }
 
@@ -66,7 +57,7 @@ fn observe<'a,S: Incoming<'a>>(args: S, word: &PAtomicU8, permission: &mut Track
     iter
 }
 
-impl<F: OpenFile> Tool<Owners<Arc<F>>> {
+impl<F: OpenFile> Tool<Owners<Arc<Vec<F>>>> {
     fn command_from<'a, S: Incoming<'a>>(&self, word: &PAtomicU8,
         permission: &mut Tracked<PermissionU8>, args: S, received: &mut Ghost<Option<S::Iter>>) -> (image: Physical<F>)
         requires args.usable(), word.id() == old(permission)@.id(),

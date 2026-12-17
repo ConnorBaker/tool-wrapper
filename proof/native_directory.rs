@@ -6,6 +6,7 @@ use vstd::prelude::*;
 
 verus! {
 
+#[verus::trusted]
 pub(super) struct Slot {
     pub descriptor: Descriptor,
     pub directory: Option<nat>,
@@ -13,6 +14,7 @@ pub(super) struct Slot {
     pub stable_marker: Option<crate::prepare::MarkerFile>,
 }
 
+#[verus::trusted]
 pub(super) type Slots = Map<u32, Slot>;
 pub(super) type Allocations = Map<usize, i32>;
 

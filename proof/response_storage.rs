@@ -6,9 +6,8 @@ use std::ffi::CStr;
 use std::fs::File;
 use std::io;
 use std::ops::Drop;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering::Relaxed};
 
 const CREATED: u8 = 1;
@@ -63,8 +62,13 @@ fn duplicate<F: AsFd>(file: F, minimum: i32) -> Result<OwnedFd, Errno> {
 }
 
 fn close(file: &mut OwnedFd) {
-    assert!(file.as_raw_fd() == SOURCE);
-    assert!(CLOSES.fetch_add(1, Relaxed) == 0);
+    let slot = match CLOSES.fetch_add(1, Relaxed) {
+        0 => SOURCE,
+        1 => PRIOR,
+        2 => NEW,
+        _ => unreachable!(),
+    };
+    assert_eq!(file.as_raw_fd(), slot);
 }
 
 // Equal words are still distinct occurrences. Observe the actual Rust
@@ -109,9 +113,8 @@ fn staged<const FAILS: bool>() -> bool {
     kani::assume(name != 0 && word != 0);
     let raw_label = [name, 0];
     let label = CStr::from_bytes_with_nul(&raw_label).unwrap();
-    let prior = Arc::new(File::from(witness(PRIOR)));
     let mut inputs = InputFiles::default();
-    inputs.0.push(Arc::clone(&prior));
+    inputs.0.push(File::from(witness(PRIOR)));
     LABEL.store(name, Relaxed);
     BYTE.store(encoded, Relaxed);
     let errno: i32 = if FAILS { kani::any() } else { 0 };
@@ -128,7 +131,7 @@ fn staged<const FAILS: bool>() -> bool {
             vec![encoded, !encoded]
         },
     );
-    assert!(Arc::ptr_eq(&inputs.0[0], &prior));
+    assert_eq!(inputs.0[0].as_raw_fd(), PRIOR);
     assert!(CLOSES.load(Relaxed) == 1);
     let covered = if FAILS {
         assert!(
@@ -140,12 +143,11 @@ fn staged<const FAILS: bool>() -> bool {
         let path = result.unwrap();
         assert!(path.len() == 15 && &path[..8] == b"/proc/se" && &path[8..] == b"lf/fd/5");
         assert!(inputs.0.len() == 2 && STEP.load(Relaxed) == DUPLICATED);
-        let owner = Arc::into_inner(inputs.0.pop().unwrap()).unwrap();
-        assert!(owner.into_raw_fd() == NEW);
+        assert_eq!(inputs.0[1].as_raw_fd(), NEW);
         name == 255
     };
     drop(inputs);
-    assert!(Arc::into_inner(prior).unwrap().into_raw_fd() == PRIOR);
+    assert_eq!(CLOSES.load(Relaxed), if FAILS { 2 } else { 3 });
     covered
 }
 

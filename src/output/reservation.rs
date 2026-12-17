@@ -31,7 +31,7 @@ impl<P: PublicationPath, D> Reserved<P, D> {
         ensures publication::finished(final(fs).events(),*self.staged.path_value(),self.staged.destination(),self.mode,editor,r),
             publication::commit_operands(final(fs).events(),*self.staged.path_value(),self.staged.destination(),self.mode),
             publication::owner_operands(final(fs).events()),
-            final(fs).releases() == publication::released(final(fs).events()),
+            final(fs).releases() == publication::released(final(fs).events()).map_values(|owner:H| I::owner_key(&owner)),
             final(fs).retired(), final(fs).scope() == old(fs).scope(),
     ))]
     pub(super) fn publish<H, C, E, I: publication::Publication<P, H, C, E>>(
@@ -271,14 +271,13 @@ verus! {
         log:Seq<publication::Event<P,H,C,E>>,
         outcome:Result<PublishOutcome<producer::RunResult<W>>,PublicationError<E>>,
     ) -> bool {
-        if report.result() == Ok(Outcome::Exited(WaitStatus(0))) {
-            match outcome {
-                Ok(PublishOutcome::PublishedDurably) => publication::finished(log,*reserved.staged.path_value(),reserved.staged.destination(),reserved.mode,editor,Ok(())),
-                Err(e) => publication::finished(log,*reserved.staged.path_value(),reserved.staged.destination(),reserved.mode,editor,Err(e)),
-                _ => false,
-            }
-        } else {
-            log.len() == 0 && outcome == Ok(PublishOutcome::ProducerReturned(report))
+        match producer::gate_receipt(report,(reserved,editor)).1 {
+            Ok((target,admitted)) => {
+                &&& !(outcome matches Ok(PublishOutcome::ProducerReturned(_)))
+                &&& publication::finished(log,*target.staged.path_value(),target.staged.destination(),
+                    target.mode,admitted,match outcome { Err(e) => Err(e), _ => Ok(()) })
+            },
+            Err(denied) => log.len() == 0 && outcome == Ok(PublishOutcome::ProducerReturned(denied)),
         }
     }
 
@@ -297,11 +296,7 @@ verus! {
                     Some((c,lease,outcome)) => {
                         &&& c == command && lease == scratch
                         &&& after_supervision(reserved,editor,outcome,log,result)
-                        &&& match outcome.result() {
-                            Ok(Outcome::Exited(WaitStatus(0))) => state is ScratchReleased,
-                            Err(_) => state == completion::CompletionState::ReleasedOnError((reserved,editor)),
-                            _ => state == completion::CompletionState::Discarded((reserved,editor)),
-                        }
+                        &&& state == producer::gate_receipt(outcome,(reserved,editor)).0
                     },
                     None => false,
                 },
@@ -348,7 +343,7 @@ verus! {
         reports_cleanup::<A::Path,A::Directory,Editor,A::Error,G>(target,r.cleanup),
         publication::owner_operands(final(fs).events()),
         final(fs).events().len() > 0 ==> final(fs).retired(),
-        final(fs).events().len() > 0 ==> final(fs).releases() == publication::released(final(fs).events()),
+        final(fs).events().len() > 0 ==> final(fs).releases() == publication::released(final(fs).events()).map_values(|owner:H| P::owner_key(&owner)),
         final(fs).events().len() > 0 ==> (final(runner).run() matches Some((_,_,report)) && report.result() == Ok(Outcome::Exited(WaitStatus(0)))),
 ))]
 pub(super) fn produce<A, P, R, G, B, Editor, H>(

@@ -1,12 +1,18 @@
-//! Read consecutive blocks until the first complete candidate, read error, or logical end.
+//! Scan full positioned blocks through the first candidate, error, or logical end.
 
 use super::scan::{HASH_LEN, scan_candidates};
 #[cfg(verus_keep_ghost)]
 use super::scan::{candidate_at, has_candidate, scan, scan_from_zero, scan_join};
 #[cfg(not(verus_keep_ghost))]
-use crate::artifact::storage::{ReadAt, Storage};
+use crate::artifact::positioned_file::read_at;
 #[cfg(verus_keep_ghost)]
-use crate::artifact_storage::{ReadAt, Storage};
+use crate::{
+    artifact_positioned_file::{Reads, outcome, read_at, stable_image},
+    elf_exact_read::{progress, read_receipt},
+    installed_open::slot,
+    transfers::{advancing, recorded},
+};
+use std::{fs::File, io};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -14,178 +20,212 @@ use vstd::prelude::*;
 pub(super) const BLOCK_SIZE: u64 = 64 * 1024;
 
 verus! {
-    pub(super) struct Read<F: ReadAt> {
-        pub after: F,
-        pub offset: u64,
-        pub block: Seq<u8>,
-        pub reply: Result<(), F::Error>,
+    type Cut = (nat,nat);
+    type Failure = Option<(Seq<u8>,io::Error)>;
+
+    spec fn boundary(i:int,size:u64) -> int {
+        if i * BLOCK_SIZE <= size { i * BLOCK_SIZE } else { size as int }
     }
 
-    pub(super) open spec fn cut<F: ReadAt>(start: &F, reads: Seq<Read<F>>, i: int) -> F {
-        if i == 0 { *start } else { reads[i-1].after }
+    spec fn prefix(trace:Reads, cut:Cut) -> Reads {
+        (trace.0.take(cut.0 as int),cut.1)
     }
 
-    pub(super) open spec fn records<F: ReadAt>(start: &F, end: &F, reads: Seq<Read<F>>) -> bool {
-        &&& *end == cut(start,reads,reads.len() as int)
-        &&& start.frames(end)
-        &&& forall|i:int| 0 <= i < reads.len() ==> {
-            let read = #[trigger] reads[i];
-            let before = cut(start,reads,i);
-            start.frames(&before) && before.exact_read(&read.after,read.offset,read.block,read.reply)
+    spec fn block(
+        fd:i32,image:Seq<u8>,size:u64,trace:Reads,i:int,start:Cut,end:Cut,failed:Failure,
+    ) -> bool {
+        let from = boundary(i,size);
+        let to = boundary(i+1,size);
+        let before = prefix(trace,start);
+        let after = prefix(trace,end);
+        &&& size >= HASH_LEN && from < size
+        &&& !has_candidate(image.take(from))
+        &&& start.0 <= end.0 <= trace.0.len()
+        &&& recorded(before,after,fd as int,|n:usize| n as nat)
+        &&& match failed {
+            None => read_receipt(from,start.0,after.0,image,image.subrange(from,to),Ok(())),
+            Some((bytes,e)) => bytes.len() == to-from &&
+                read_receipt(from,start.0,after.0,image,bytes,outcome(Err(e))),
         }
     }
 
-    proof fn append<F: ReadAt>(start:&F, before:&F, reads:Seq<Read<F>>, read:Read<F>)
-        requires records(start,before,reads), before.frames(&read.after), before.exact_read(&read.after,read.offset,read.block,read.reply),
-        ensures records(start,&read.after,reads.push(read)),
+    #[verifier::opaque]
+    spec fn records(fd:i32,image:Seq<u8>,size:u64,origin:Reads,trace:Reads,cuts:Seq<Cut>,failed:Failure) -> bool {
+        &&& origin.0.is_prefix_of(trace.0)
+        &&& (trace.0.len(),trace.1) == if cuts.len() == 0 { (origin.0.len(),origin.1) } else { cuts.last() }
+        &&& forall|i:int| 0 <= i < cuts.len() ==> block(fd,image,size,trace,i,
+            if i == 0 { (origin.0.len(),origin.1) } else { cuts[i-1] },#[trigger] cuts[i],
+            if i+1 == cuts.len() { failed } else { None })
+    }
+
+    proof fn append(
+        fd:i32,image:Seq<u8>,size:u64,origin:Reads,trace:Reads,end:Reads,cuts:Seq<Cut>,failed:Failure,
+    )
+        requires records(fd,image,size,origin,trace,cuts,None), trace.0.is_prefix_of(end.0),
+            block(fd,image,size,end,cuts.len() as int,(trace.0.len(),trace.1),(end.0.len(),end.1),failed),
+        ensures records(fd,image,size,origin,end,cuts.push((end.0.len(),end.1)),failed),
     {
-        start.keep(before,&read.after);
-        let next=reads.push(read);
-        assert forall|i:int| 0 <= i < next.len() implies {
-            let q=#[trigger] next[i];
-            let p=cut(start,next,i);
-            start.frames(&p) && p.exact_read(&q.after,q.offset,q.block,q.reply)
-        } by {
-            assert(cut(start,next,i) == cut(start,reads,i));
-        }
-    }
-
-    pub(super) open spec fn observed<F: ReadAt>(reads: Seq<Read<F>>) -> Seq<u8> {
-        reads.fold_left(Seq::empty(), |bytes: Seq<u8>, call: Read<F>|
-            if call.reply is Ok { bytes + call.block } else { bytes })
-    }
-
-    pub(super) open spec fn scheduled<F: ReadAt>(reads: Seq<Read<F>>, size: u64) -> bool
-        decreases reads.len(),
-    {
-        if reads.len() == 0 { true }
-        else {
-            let prev = reads.drop_last();
-            let before = observed(prev);
-            let call = reads.last();
-            &&& scheduled(prev,size)
-            &&& size >= HASH_LEN
-            &&& prev.len() == 0 || prev.last().reply is Ok
-            &&& !has_candidate(before)
-            &&& call.offset == before.len() < size
-            &&& call.block.len() == if size - before.len() < BLOCK_SIZE { size - before.len() } else { BLOCK_SIZE as int }
-        }
-    }
-
-    pub(super) open spec fn finished<F: ReadAt>(reads: Seq<Read<F>>, size: u64, result: Result<bool,F::Error>) -> bool {
-        &&& scheduled(reads,size)
-        &&& if size < HASH_LEN {
-            reads.len() == 0 && result == Ok(false)
-        } else {
-            &&& reads.len() > 0
-            &&& match reads.last().reply {
-                Err(error) => result == Err(error),
-                Ok(()) => {
-                    let bytes = observed(reads);
-                    &&& bytes.len() <= size
-                    &&& !has_candidate(bytes) ==> bytes.len() == size
-                    &&& result == Ok(has_candidate(bytes))
-                }
+        reveal(records);
+        broadcast use vstd::seq::lemma_seq_subrange_composition;
+        let next = cuts.push((end.0.len(),end.1));
+        assert forall|i:int| 0 <= i < next.len() implies block(fd,image,size,end,i,
+            if i == 0 { (origin.0.len(),origin.1) } else { next[i-1] },#[trigger] next[i],
+            if i+1 == next.len() { failed } else { None })
+        by {
+            if i < cuts.len() {
+                let start = if i == 0 { (origin.0.len(),origin.1) } else { cuts[i-1] };
+                assert(block(fd,image,size,trace,i,start,cuts[i],None));
+                assert(prefix(trace,start) =~= prefix(end,start));
+                assert(prefix(trace,cuts[i]) =~= prefix(end,cuts[i]));
             }
         }
     }
 
-    pub(super) open spec fn scanned<F: ReadAt>(start:&F,end:&F,size:u64,r:Result<bool,F::Error>) -> bool {
-        exists|reads:Seq<Read<F>>| #[trigger] records(start,end,reads) && finished(reads,size,r)
+    proof fn begin(fd:i32,image:Seq<u8>,size:u64,trace:Reads)
+        ensures records(fd,image,size,trace,trace,Seq::empty(),None),
+    { reveal(records); }
+
+    spec fn failure(bytes:Seq<u8>,reply:io::Result<()>) -> Failure {
+        match reply { Err(e) => Some((bytes,e)), Ok(()) => None }
+    }
+
+    proof fn observe(
+        fd:i32,image:Seq<u8>,size:u64,origin:Reads,prior:Reads,end:Reads,cuts:Seq<Cut>,
+        offset:u64,bytes:Seq<u8>,reply:io::Result<()>,
+    )
+        requires records(fd,image,size,origin,prior,cuts,None),
+            size >= HASH_LEN, offset < size, !has_candidate(image.take(offset as int)),
+            offset == boundary(cuts.len() as int,size),
+            offset+bytes.len() == boundary(cuts.len() as int+1,size),
+            recorded(prior,end,fd as int,|n:usize| n as nat),
+            read_receipt(offset as int,prior.0.len(),end.0,image,bytes,outcome(reply)),
+        ensures records(fd,image,size,origin,end,cuts.push((end.0.len(),end.1)),failure(bytes,reply)),
+            reply matches Err(e) ==> scanned(fd,image,size,origin,end,Err(e)) && !advancing(origin.0.len(),end.0),
+            reply is Ok ==> bytes == image.subrange(offset as int,offset+bytes.len()),
+    {
+        let failed = failure(bytes,reply);
+        assert(prefix(end,(prior.0.len(),prior.1)) =~= prior);
+        assert(prefix(end,(end.0.len(),end.1)) =~= end);
+        append(fd,image,size,origin,prior,end,cuts,failed);
+        if let Err(e) = reply {
+            if advancing(origin.0.len(),end.0) {
+                reveal(records);
+                progress(prior.0.len(),end.0,offset as int,offset+bytes.len(),outcome(Err(e)));
+            }
+            finish(fd,image,size,origin,end,cuts.push((end.0.len(),end.1)),failed,Err(e));
+        }
+    }
+
+    proof fn finish(
+        fd:i32,image:Seq<u8>,size:u64,origin:Reads,trace:Reads,cuts:Seq<Cut>,failed:Failure,result:io::Result<bool>,
+    )
+        requires records(fd,image,size,origin,trace,cuts,failed), size >= HASH_LEN, cuts.len() > 0,
+            match failed {
+                Some((_,e)) => result == Err(e),
+                None => {
+                    let end = boundary(cuts.len() as int,size);
+                    let matched = has_candidate(image.take(end));
+                    &&& !matched ==> end == size
+                    &&& result == Ok(matched)
+                },
+            },
+        ensures scanned(fd,image,size,origin,trace,result),
+    {}
+    pub(crate) closed spec fn scanned(
+        fd:i32,image:Seq<u8>,size:u64,origin:Reads,trace:Reads,result:io::Result<bool>,
+    ) -> bool {
+        if size < HASH_LEN { trace == origin && result == Ok(false) }
+        else {
+            exists|cuts:Seq<Cut>, failed:Failure|
+                #[trigger] records(fd,image,size,origin,trace,cuts,failed) && cuts.len() > 0 &&
+                match failed {
+                    Some((_,e)) => result == Err(e),
+                    None => {
+                        let end = boundary(cuts.len() as int,size);
+                        let matched = has_candidate(image.take(end));
+                        &&& !matched ==> end == size
+                        &&& result == Ok(matched)
+                    },
+                }
+        }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(file).frames(old(file)), size <= old(file).image().len(),
-    ensures scanned(old(file),final(file),size,r), final(file).image() == old(file).image(),
-        r is Ok ==> r == Ok(has_candidate(old(file).image().take(size as int))),
-        size < HASH_LEN ==> *final(file) == *old(file),
+    requires stable_image(file,image@), size <= image@.len(),
+    ensures scanned(slot(file),image@,size,old(log)@,final(log)@,r),
+        r is Ok ==> r == Ok(has_candidate(image@.take(size as int))),
+        size < HASH_LEN ==> final(log)@ == old(log)@,
+        advancing(old(log)@.0.len(),final(log)@.0) ==> r is Ok,
 ))]
-fn scan_file<F: ReadAt>(file: &mut F, size: u64) -> Result<bool, F::Error> {
+pub(super) fn scan_file(
+    file: &File,
+    size: u64,
+    #[cfg(verus_keep_ghost)] image: Ghost<Seq<u8>>,
+    #[cfg(verus_keep_ghost)] log: &mut Ghost<Reads>,
+) -> io::Result<bool> {
     if size < HASH_LEN as u64 {
-        proof! {
-            assert forall|i:int| !#[trigger] candidate_at(old(file).image().take(size as int),i) by {};
-            assert(records(old(file),file,Seq::empty()));
-        }
+        proof! { assert forall|i:int| !#[trigger] candidate_at(image@.take(size as int),i) by {}; }
         return Ok(false);
     }
     let capacity = size.min(BLOCK_SIZE) as usize;
     let mut buffer = vec![0; capacity];
     let mut run = 0;
     let mut offset = 0u64;
-    proof_decl! { let ghost mut reads = Seq::<Read<F>>::empty(); }
+    proof_decl! { let ghost mut cuts = Seq::<Cut>::empty(); }
     proof! {
-        scan_from_zero(observed(reads));
-        assert(observed(reads) =~= file.image().take(0));
+        assert(image@.take(0) =~= Seq::empty());
+        scan_from_zero(image@.take(0));
+        begin(slot(file),image@,size,log@);
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant size >= HASH_LEN, offset <= size <= file.image().len(),
-            records(old(file),file,reads), file.image() == old(file).image(),
-            buffer.len() == capacity,
-            capacity == if size < BLOCK_SIZE { size as int } else { BLOCK_SIZE as int },
-            scheduled(reads,size), reads.len() == 0 || reads.last().reply is Ok,
-            observed(reads) == file.image().take(offset as int), observed(reads).len() == offset,
-            run < HASH_LEN, !has_candidate(observed(reads)),
-            run == scan(0,observed(reads)),
-            offset > 0 ==> reads.len() > 0,
+        invariant size >= HASH_LEN, offset <= size <= image@.len(), stable_image(file,image@),
+            records(slot(file),image@,size,old(log)@,log@,cuts,None),
+            buffer.len() == capacity, capacity == if size < BLOCK_SIZE { size as int } else { BLOCK_SIZE as int },
+            offset == boundary(cuts.len() as int,size),
+            run < HASH_LEN, !has_candidate(image@.take(offset as int)),
+            run == scan(0,image@.take(offset as int)),
+            offset > 0 ==> cuts.len() > 0,
         decreases size - offset,
     ))]
     while offset < size {
         let length = (size - offset).min(BLOCK_SIZE) as usize;
-        let block = &mut buffer.as_mut_slice()[..length];
-        proof_decl! { let ghost prior = reads; let ghost before = *file; }
-        let read = file.read_into(offset, block);
+        let buffer = &mut buffer.as_mut_slice()[..length];
+        proof_decl! { let ghost prior = log@; }
+        let read = read_at(
+            file,
+            offset,
+            buffer,
+            #[cfg(verus_keep_ghost)]
+            image,
+            #[cfg(verus_keep_ghost)]
+            log,
+        );
         proof! {
-            let event = Read{after:*file,offset,block:block@,reply:read};
-            append(old(file),&before,prior,event);
-            reads = prior.push(event);
-            assert(reads.drop_last() =~= prior);
+            assert(offset+length == boundary(cuts.len() as int+1,size));
+            observe(slot(file),image@,size,old(log)@,prior,log@,cuts,offset,buffer@,read);
+            cuts = cuts.push((log@.0.len(),log@.1));
         }
         read?;
-        let found = scan_candidates(block, &mut run);
+        let found = scan_candidates(buffer, &mut run);
         proof! {
-            scan_join(0,observed(prior),block@);
-            scan_from_zero(observed(reads));
-            assert(observed(reads) =~= file.image().take(offset + length));
+            let prefix = image@.take(offset as int);
+            let through_block = image@.take(offset+length);
+            assert(prefix + buffer@ =~= through_block);
+            scan_join(0,prefix,buffer@);
+            scan_from_zero(through_block);
         }
         if found {
             proof! {
-                let at = choose|i:int| #[trigger] candidate_at(observed(reads),i);
+                let at = choose|i:int| #[trigger] candidate_at(image@.take(offset+length),i);
                 broadcast use vstd::seq::lemma_seq_subrange_composition;
-                assert(candidate_at(file.image().take(size as int),at));
+                assert(candidate_at(image@.take(size as int),at));
+                finish(slot(file),image@,size,old(log)@,log@,cuts,None,Ok(true));
             }
             return Ok(true);
         }
         offset += length as u64;
     }
+    proof! { finish(slot(file),image@,size,old(log)@,log@,cuts,None,Ok(false)); }
     Ok(false)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires match &*old(source) {
-        Storage::Bytes(_) => true,
-        Storage::File(open) => open.file.frames(open.file) && open.size <= open.file.image().len(),
-    },
-    ensures match (&*old(source), &*final(source)) {
-        (Storage::Bytes(before),Storage::Bytes(after)) => before == after && r == Ok(has_candidate(before@)),
-        (Storage::File(before),Storage::File(after)) => before.size == after.size && *final(before.file) == *final(after.file) &&
-            scanned(before.file,after.file,before.size,r) &&
-            after.file.image() == before.file.image() &&
-            (r is Ok ==> r == Ok(has_candidate(before.file.image().take(before.size as int)))) &&
-            (before.size < HASH_LEN ==> *after.file == *before.file),
-        _ => false,
-    },
-))]
-// The descriptor and sampled length are selected together from the same storage value.
-pub(super) fn scan_storage<F: ReadAt>(
-    source: &mut Storage<&[u8], &mut F>,
-) -> Result<bool, F::Error> {
-    match source {
-        Storage::Bytes(bytes) => {
-            let mut run = 0;
-            proof! { scan_from_zero(bytes@); }
-            Ok(scan_candidates(bytes, &mut run))
-        }
-        Storage::File(open) => scan_file(open.file, open.size),
-    }
 }

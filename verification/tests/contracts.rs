@@ -112,6 +112,7 @@ fn main() -> ExitCode {
             }
             b"read-supervised-environment" => read_supervised_environment(&path),
             b"supervised-environment" => supervised_environment(&path, &args.next().unwrap()),
+            b"in-place-environment" => Ok(in_place_environment(&tool, &path)),
             b"path-coordinates" => {
                 check_path_coordinates()?;
                 Ok(0)
@@ -934,6 +935,33 @@ fn closed_stderr(tool: Tool) -> io::Result<i32> {
     assert_eq!(flags(2), -1);
     assert_eq!(flags(fd), libc::FD_CLOEXEC);
     Ok(0)
+}
+
+fn in_place_environment(tool: &Tool, path: &OsStr) -> i32 {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    unsafe extern "C" {
+        static environ: *const *const std::ffi::c_char;
+    }
+    static SAW_INHERITED: AtomicBool = AtomicBool::new(false);
+
+    let mut command = Command::new("probe-env");
+    command.env_clear().env("PATH", path);
+    // SAFETY: This isolated fixture is single-threaded. The hook just reads
+    // the live pointer and records its identity without allocating or locking.
+    let inherited = unsafe {
+        let inherited = environ as usize;
+        command.pre_exec(move || {
+            SAW_INHERITED.store(environ as usize == inherited, Relaxed);
+            Ok(())
+        });
+        inherited
+    };
+    assert_eq!(tool.exec(command), 127);
+    assert!(SAW_INHERITED.load(Relaxed));
+    // SAFETY: The same fixture thread reads the pointer after exec returned.
+    assert_eq!(unsafe { environ as usize }, inherited);
+    0
 }
 
 fn read_supervised_environment(expected_directory: &OsStr) -> io::Result<i32> {

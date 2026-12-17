@@ -9,6 +9,7 @@ mod object_header;
 mod object_layout;
 mod object_row;
 mod owned_read;
+pub(crate) mod positioned_file;
 mod range;
 mod rewrite;
 mod sections;
@@ -21,7 +22,7 @@ mod table_driver;
 pub mod elf_allocation_proof;
 
 use crate::archive::header;
-use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
+use rustix::fs::{OFlags, fcntl_getfl};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -167,7 +168,7 @@ impl storage::ReadAt for &File {
     type Error = io::Error;
 
     fn read_into(&mut self, offset: u64, into: &mut [u8]) -> io::Result<()> {
-        self.read_exact_at(into, offset)
+        positioned_file::read_at(self, offset, into)
     }
 }
 
@@ -191,14 +192,9 @@ struct FileInspection;
 
 impl admission::Inspection<File, io::Error> for FileInspection {
     fn metadata(&mut self, file: &File) -> io::Result<(bool, u64)> {
-        let metadata = fstat(file)?;
-        Ok((
-            matches!(
-                FileType::from_raw_mode(metadata.st_mode),
-                FileType::RegularFile
-            ),
-            metadata.st_size as u64,
-        ))
+        let entry =
+            crate::file_identity::status(crate::file_identity::StatusSource::Descriptor(file))?;
+        Ok((entry.regular, entry.version.len()))
     }
 
     fn appends(&mut self, file: &File) -> io::Result<bool> {
@@ -335,23 +331,19 @@ pub fn edit_elf_sections_with_versions(
     accept_additional_version: fn(ElfHeaderVersion) -> bool,
     update: impl FnMut(&mut [u8]) -> bool,
 ) -> io::Result<bool> {
+    output.check_edit_mode()?;
     let mut editor = SectionEditor { output, update };
-    sections::edit_admitted!(&mut editor, |io| {
+    let plan = {
         let cache = object_elf::Cache::new();
-        let tables = object_elf::tables(io.output, &cache, accept_additional_version);
-        elf::prepare(&*io, name, tables)
-    })
+        let tables = object_elf::tables(editor.output, &cache, accept_additional_version);
+        elf::prepare(&editor, name, tables)?
+    };
+    sections::edit(&mut editor, plan)
 }
 
 struct SectionEditor<'a, 'b, F> {
     output: &'a mut Artifact<'b>,
     update: F,
-}
-
-impl<F> SectionEditor<'_, '_, F> {
-    fn check_edit_mode(&mut self) -> io::Result<()> {
-        self.output.check_edit_mode()
-    }
 }
 
 impl<F: FnMut(&mut [u8]) -> bool> sections::Edits for SectionEditor<'_, '_, F> {

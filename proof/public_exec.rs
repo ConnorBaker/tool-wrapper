@@ -9,7 +9,7 @@ use crate::diagnostic_exit::{self, WriteResult};
 use crate::entry::{self, ExecEvent, ExecFailure, Executable};
 use crate::exec_runtime::copy_word;
 use crate::execvp::Observed;
-use crate::inheritance::{self, DescriptorFlags, DescriptorTable, Hook, HookTarget, Table};
+use crate::inheritance::{self, DescriptorTable, HookTarget, Table};
 use crate::native_commit;
 use crate::native_diagnostic::{self as diag, FormatError, Linux, WriteLine};
 use crate::native_directory::descriptors;
@@ -80,7 +80,7 @@ pub(super) open spec fn project<E>(failure: Failure<E>, invalid:E) -> E {
     match failure { Failure::Nul => invalid, Failure::Native(error) => error }
 }
 
-pub(super) closed spec fn same_process<K:Linux + InPlace>(k:&K) -> bool {
+pub(super) open spec fn same_process<K:Linux + InPlace>(k:&K) -> bool {
     &&& k.tail().pid() > 0 && k.caller() == k.tail().pid() && k.caller() == k.frame().0.0
     &&& k.image().0 == k.tail().table() && k.native_calls() == k.tail().native_calls()
     &&& K::fcntl_target() == k.target() && K::Tail::fcntl_target() == k.target()
@@ -192,6 +192,21 @@ pub(super) struct Overlay<'a, K: Kernel> {
 }
 
 impl<'a, K: Kernel> Overlay<'a, K> {
+    pub(super) closed spec fn before_diagnostic(&self) -> K {
+        if self.trace@.len() == 0 { self.kernel } else { self.dropped@ }
+    }
+
+    pub(super) closed spec fn after_exec(&self) -> K {
+        if self.trace@.len() == 0 { self.kernel } else { self.failed@ }
+    }
+
+    pub(super) closed spec fn final_actor(&self) -> K { self.kernel }
+    pub(super) closed spec fn diagnostic(&self) -> Option<WriteResult> { self.receipt@ }
+
+    pub(super) fn finish(self) -> (r:K)
+       ensures r == self.final_actor(),
+    { self.kernel }
+
     pub(crate) closed spec fn attempt_steps(&self) -> Seq<native::ExecStep<K::Error>> {
         let attempt = if self.trace@.len() == 0 { self.kernel } else { self.failed@ };
         attempt.history().skip(self.started@.history().len() as int)
@@ -239,6 +254,41 @@ impl<'a, K: Kernel> Overlay<'a, K> {
             dropped: Ghost(initial), receipt: Ghost(None) }
     }
 }
+
+pub(super) closed spec fn observed_end<K:Kernel>(io:&Overlay<K>,command:NativeCommand,
+    result:Result<i32,End<K::Error>>) -> End<K::Error>
+{
+    match result {
+        Ok(_) => End::Failure(choose|failure:Failure<K::Error>|
+            io.events()[0]->Failed_0 == #[trigger] project(failure,K::Error::embedded_nul())
+            && native::in_place(&io.initial(),&io.after_exec(),command,io.attempt_steps(),End::Failure(failure))),
+        Err(end) => end,
+    }
+}
+
+pub(super) proof fn observed_overlay<K:Kernel>(io:&Overlay<K>, command:NativeCommand,
+    result:Result<i32,End<K::Error>>)
+    requires outcome(io,command,result),
+    ensures {
+        let before = io.initial();
+        let after = io.after_exec();
+        let end = observed_end(io,command,result);
+        &&& native::in_place(&before,&after,command,io.attempt_steps(),end)
+        &&& result is Ok ==> result == Ok(127) && io.phases() && entry::overlay_failure(io.events(),command,io.diagnostic_name())
+            && end is Failure && project(end->Failure_0,K::Error::embedded_nul()) == io.events()[0]->Failed_0
+            && command_released(&after,&io.before_diagnostic(),io.events()[0]->Failed_2)
+            && crate::native_invocation::guard_attempt(&io.before_diagnostic(),&io.final_actor(),io.diagnostic() is Some)
+            && match io.diagnostic() {
+                Some(receipt) => diag::stderr_after(&io.before_diagnostic(),&io.final_actor())
+                    && diag::printed(&io.before_diagnostic(),&io.final_actor(),
+                        text::<K,_>(io.diagnostic_name(),command.program(),io.events()[0]->Failed_0),receipt),
+                None => io.final_actor().image() == io.before_diagnostic().image()
+                    && io.final_actor().frame() == io.before_diagnostic().frame()
+                    && io.final_actor().installed() == io.before_diagnostic().installed(),
+            }
+        &&& result matches Err(stop) ==> end == stop && !(end is Failure) && io.diagnostic() is None && io.final_actor() == after
+    },
+{}
 
 // Only the Ok arm returns an i32 to Rust.
 pub(super) closed spec fn outcome<K:Kernel>(io:&Overlay<K>, command:NativeCommand, result:Result<i32,End<K::Error>>) -> bool {
@@ -321,7 +371,7 @@ impl<F> Tool<F> {
 
 }
 
-pub(super) type CommandTool = Tool<Owners<Arc<Lease>>>;
+pub(super) type CommandTool = Tool<Owners<Arc<Vec<Lease>>>>;
 impl CommandTool {
     pub(crate) fn forward<'a, K: Kernel>(&'a self, kernel: K, word: &PAtomicU8,
         permission: Tracked<&PermissionU8>, identity:Ghost<int>)
@@ -332,12 +382,23 @@ impl CommandTool {
             r.2@.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
     {
         let ghost capture = permission@.value();
-        let image = materialization::assemble_slice(
-            self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),native_invocation::load(word,permission),
-            &self.inputs,&self.args,
-        );
-        self.exec(kernel,self.finish_command(identity,Ghost(capture),&self.args,image))
+        self.forward_from(kernel,native_invocation::load(word,permission),Ghost(capture),identity)
     }
+
+    pub(super) fn forward_from<'a,K:Kernel>(&'a self,kernel:K,state:caller::CallerState,
+        capture:Ghost<u8>,identity:Ghost<int>)
+        -> (r:(Overlay<'a,K>,Result<i32,End<K::Error>>,Ghost<NativeCommand>))
+        requires usable(&kernel), caller::decodes(capture@,state),
+        ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name_bytes(),
+            tool_image(self,word_bytes(self.args@),capture@,identity@,&r.2@),
+            r.2@.line.restores(state), r.2@.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
+    {
+        let image = materialization::assemble_slice(
+            self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,&self.inputs,&self.args,
+        );
+        self.exec(kernel,self.finish_command(identity,capture,&self.args,image))
+    }
+
 }
 
 // An argument NUL fails before stdio preparation or hook execution. Retain
@@ -358,15 +419,15 @@ proof fn rejected_forward<K:Kernel>(io:&Overlay<K>,cmd:NativeCommand)
 // Compose with_prepared_args and forward at the actual exec receipt. No
 // caller may substitute another argv or descriptor list using the same path.
 pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
-    prior:&Tool<Owners<Arc<Lease>>>,args:Vec<Vec<u8>>,owners:Owners<Arc<F>>,tool:&Tool<Owners<Arc<Lease>>>,
+    prior:&Tool<Owners<Arc<Vec<Lease>>>>,args:Vec<Vec<u8>>,owners:Owners<F>,tool:&Tool<Owners<Arc<Vec<Lease>>>>,
     capture:u8,identity:int,cmd:NativeCommand,io:&Overlay<K>,result:Result<i32,End<K::Error>>,
 )
     requires tool.prepared(prior,args,owners), tool_image(tool,word_bytes(tool.args@),capture,identity,&cmd),
         io.diagnostic_name() == tool.name_bytes(), outcome(io,cmd,result),
     ensures ({
-        let all = prior.inputs.0@ + owners.0@.map_values(|f:Arc<F>| Lease::view_of(f));
+        let all = inheritance::batch_owners(prior.inputs.0@) + owners.0@.map_values(|f:F| Lease::view_of(f));
         let invalid = materialization::rejected(prior.vendor_bytes(),prior.argv0_bytes(),word_bytes(args@));
-        &&& cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) }
+        &&& cmd.lease_hook(0) == if tool.inputs.0.len() == 0 { None } else { Some(all) }
         &&& match result {
             Ok(code) => {
                 &&& code == 127 && entry::overlay_failure(io.events(),cmd,prior.name_bytes())
@@ -394,13 +455,13 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
     let state = choose|state:caller::CallerState| #[trigger] caller::decodes(capture,state)
         && cmd.tool_caller(if caller::restore_needed(state) {Some(state)} else {None});
     let restore = if caller::restore_needed(state) {Some(state)} else {None};
-    let all = tool.inputs.0@;
+    let all = inheritance::batch_owners(tool.inputs.0@);
     let first = if restore is Some {1int} else {0int};
     if all.len() > 0 {
         assert(cmd.captures()[0] == all);
         assert(cmd.fork_fields().1[first] == native_pipes::Capture::Lease(all));
     }
-    assert(cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) });
+    assert(cmd.lease_hook(0) == if tool.inputs.0.len() == 0 { None } else { Some(all) });
     match result {
         Ok(_) => { if cmd.saw_nul { rejected_forward(io,cmd); } },
         Err(end) => {
@@ -411,7 +472,7 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
             let image = end->Replaced_0@;
             assert forall|i:int| 0 <= i < owners.0@.len() implies
                 crate::exec_runtime::installed_fd(image.3,(#[trigger] owners.0@[i]).slot()) == Some(owners.0@[i].description()) by {
-                let j = prior.inputs.0@.len() + i;
+                let j = inheritance::batch_owners(prior.inputs.0@).len() + i;
                 assert(all[j] == Lease::view_of(owners.0@[i]));
                 Lease::preserves_owner(owners.0@[i]);
             }
@@ -419,24 +480,10 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
     }
 }
 
-pub(super) fn inherit<C: HookTarget>(command: &mut C, inputs: &Owners<Arc<C::File>>)
+pub(super) fn inherit<C: HookTarget>(command: &mut C, inputs: &Owners<Arc<Vec<C::File>>>)
     ensures final(command).captures() == if inputs.0.len() == 0 { old(command).captures() }
-        else { old(command).captures().push(inputs.0@) },
+        else { old(command).captures().push(inheritance::batch_owners(inputs.0@)) },
 { inheritance::attach(command,&inputs.0); }
-
-// Rust destruction invokes this installed closure's Drop. The verified flag
-// pass describes this destructor alone, even in the presence of other hooks.
-pub(super) fn installed_drop<D: DescriptorFlags>(hook: &mut Hook<D::File>, flags: &mut D) -> (r: Result<(),D::Error>)
-    requires old(flags).calls().len() == 0,
-    ensures final(hook).owners() == old(hook).owners(), !final(hook).armed(),
-        final(hook).owned() == old(hook).owned(),
-        final(flags).frame() == old(flags).frame(),
-        crate::native_commit::retains(&old(flags).actor(),&final(flags).actor()),
-        if old(hook).armed() {
-            final(flags).calls().len() == old(hook).owners().len()
-                && inheritance::flag_pass(old(hook).owners(),old(flags).table(),final(flags).table(),final(flags).calls(),true,r)
-        } else { *final(flags) == *old(flags) && r is Ok },
-{ hook.restore(flags) }
 
 } // verus!
 

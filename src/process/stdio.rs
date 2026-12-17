@@ -4,18 +4,16 @@
 use super::inheritance::{Descriptor, DescriptorTable, retains, transitive_retention};
 use super::signals::UnrestoredStop;
 #[cfg(verus_keep_ghost)]
-use super::{native_pipes::ChildReceipt, std_child};
-#[cfg(not(verus_keep_ghost))]
+use super::{installed_open, native_pipes::ChildReceipt, std_child, std_wait::io_errno};
 use rustix::fs::{Mode, OFlags, open};
 use rustix::process::Pid;
-#[cfg(not(verus_keep_ghost))]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::{
     io,
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
 };
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, set::Set};
 
 verus! {
     // The reply already carries the outcome. Record only where it came from.
@@ -282,6 +280,7 @@ pub(super) fn spawn(command: &mut Command) -> io::Result<Child> {
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r matches Ok(child) ==> std_child::pid(&child) > 0 && std_child::spawned_from(&child,old(command)),
+        std_child::observed_spawn(old(command),final(command),r),
         crate::std_command::callbacks(final(command)) == crate::std_command::callbacks(old(command)),
         crate::std_command::process_group(final(command)) == crate::std_command::process_group(old(command)),
 ))]
@@ -296,6 +295,7 @@ fn spawn_at_boundary(command: &mut Command) -> io::Result<Child> {
             std_child::input_slot(*final(field)),
             std_child::pipes(old(child)).1, std_child::pipes(old(child)).2),
         std_child::pid(final(child)) == std_child::pid(old(child)),
+        std_child::fork_point(final(child)) == std_child::fork_point(old(child)),
         std_child::launch_configuration(final(child)) == std_child::launch_configuration(old(child)),
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
@@ -364,6 +364,54 @@ pub(super) fn child_pid(child: &Child) -> Pid {
     Pid::from_child(child)
 }
 
+// Raw standard slots may be vacant and cannot be passed as borrowed owners.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires slot < 3,
+    ensures match r {
+        Ok(status) => known@ matches Some(cloexec) && status == if cloexec { 1u32 } else { 0u32 },
+        Err(error) => io_errno(&error) matches Some(code)
+            && 0 < code <= 4095 && (code == 9 ==> known@ is None),
+    },
+))]
+pub(super) fn probe_slot(
+    slot: u32,
+    #[cfg(verus_keep_ghost)] known: Ghost<Option<bool>>,
+) -> io::Result<u32> {
+    let status = super::caller::descriptor_flags(slot as i32);
+    if status >= 0 {
+        Ok(status as u32)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires vacant@ < 3, !live@.contains(vacant@),
+        forall|slot:u32| slot < vacant@ ==> live@.contains(slot),
+    ensures match r {
+        Ok(owner) => installed_open::slot(&owner) == vacant@,
+        Err(error) => io_errno(&error) matches Some(code) && 0 < code <= 4095,
+    },
+))]
+pub(super) fn open_placeholder(
+    #[cfg(verus_keep_ghost)] live: Ghost<Set<u32>>,
+    #[cfg(verus_keep_ghost)] vacant: Ghost<u32>,
+) -> io::Result<OwnedFd> {
+    Ok(open(c"/", OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?)
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) fn retire_placeholder(owner: OwnedFd) {
+    drop(owner);
+}
+
 #[cfg(not(verus_keep_ghost))]
 const CONFLICT: &str = "standard descriptor table changed during launch";
 
@@ -382,7 +430,7 @@ impl Slots for Native {
     }
 
     fn release(&mut self, owner: OwnedFd) {
-        drop(owner);
+        retire_placeholder(owner);
     }
 
     fn launch(&mut self, command: &mut Command) -> io::Result<Child> {
@@ -396,15 +444,11 @@ impl Reservation for Native {
     type Error = io::Error;
 
     fn probe(&mut self, slot: u32) -> io::Result<()> {
-        if super::invocation::descriptor_flags(slot as i32) >= 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        probe_slot(slot).map(drop)
     }
 
     fn open_root(&mut self) -> io::Result<OwnedFd> {
-        Ok(open(c"/", OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?)
+        open_placeholder()
     }
 
     fn number(owner: &OwnedFd) -> i32 {
@@ -416,7 +460,7 @@ impl Reservation for Native {
     }
 
     fn conflict(&mut self, owner: OwnedFd) -> io::Error {
-        drop(owner);
+        retire_placeholder(owner);
         io::Error::other(CONFLICT)
     }
 }

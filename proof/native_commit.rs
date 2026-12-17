@@ -68,7 +68,8 @@ verus! {
 #[derive(Clone, Copy)]
 pub(super) enum Abi { Arm, X86 }
 
-pub(super) struct File { pub(super) descriptor: i32 }
+pub(super) struct DescriptorKey { pub(super) descriptor: i32 }
+pub(super) type File = DescriptorKey;
 
 pub(super) enum Call {
     Open(u32, Option<i32>, Seq<u8>, u32, u32),
@@ -83,8 +84,6 @@ pub(super) enum Call {
     StatAt(u32, i32, Seq<u8>, u32),
     Unlink(u32, i32, Seq<u8>, u32),
     UnlinkPath(u32, Seq<u8>),
-    // Rust Arc::drop's fetch_sub(1, Release) and the returned strong count.
-    ArcReleased(u32, int, usize),
     Close(u32, i32),
     ForegroundGroup(u32,i32,i32),
     Pipe(u32),
@@ -106,6 +105,10 @@ pub(super) enum Call {
 }
 
 pub(super) enum Reply { Opened(i32), PipeEnds(i32,i32), SocketPair(i32,i32), ProcessGroup(i32), Done, Error(i32), Metadata(Stat), Flags(u32) }
+
+pub(super) open spec fn memfd_call(abi:Abi,name:Seq<u8>) -> Call {
+    Call::Memfd(match abi { Abi::Arm => 279, Abi::X86 => 319 },name,1)
+}
 
 pub(super) open spec fn fd_reply(r: Result<i32,i32>) -> Reply {
     match r { Ok(fd) => Reply::Opened(fd), Err(e) => Reply::Error(e) }
@@ -147,11 +150,6 @@ pub(super) fn musl_return(raw: i64) -> (r: (i32,i32))
 }
 
 pub(super) trait Observations {
-    // A description identifies one open lifetime. Reopening the same inode
-    // can create a new description. Reusing an integer descriptor can
-    // select a different inode.
-    spec fn inode(description:int) -> crate::file_identity::FileIdentity;
-
     spec fn history(&self) -> Seq<(Call,Reply)>;
     // The Linux table at a prefix of this same observation history.
     spec fn slots_at(&self, cut:int) -> Slots;
@@ -283,21 +281,11 @@ pub(super) proof fn frame_slots<I:Observations>(before:&I, during:&I, after:&I)
 }
 
 pub(super) trait Linux: Observations + Sized {
-    // Rustix open through retry_on_intr. Each interruption repeats exactly
-    // this request. A returned descriptor owns the newly allocated slot.
-    fn open_retrying(&mut self,request:OpenRequest<'_>) -> (r:Result<i32,i32>)
-        requires !request.path@.contains(0u8),
-        ensures finished(request.call(),old(self).history(),final(self).history(),fd_reply(r)),
-            opening(old(self),final(self),request.call(),fd_reply(r));
     fn rename(&mut self, opcode: u32, start: i32, path: &[u8], parent: i32, name: &[u8], flags: Option<u32>)
         -> (r: i64)
         ensures -4095 <= r <= 0,
             final(self).history() == old(self).history().push(
                 (Call::Rename(opcode,start,path@,parent,name@,flags),unit_word(r))),
-            unchanged_slots(old(self),final(self));
-    // File::sync_all repeats fsync after EINTR on the same descriptor.
-    fn sync_all(&mut self,target:Target,fd:i32) -> (r:Result<(),i32>)
-        ensures finished(sync_call(target.abi(),fd),old(self).history(),final(self).history(),unit_reply(r)),
             unchanged_slots(old(self),final(self));
 
 }
@@ -361,17 +349,6 @@ pub(super) open spec fn sync_call(abi: Abi, fd:i32) -> Call {
     Call::Sync(match abi { Abi::Arm => 82, Abi::X86 => 74 },fd)
 }
 
-fn open_flags(abi:Abi) -> (r:(u32,u32,u32,u32,u32))
-    ensures r.0 == 0, r.1 == 0o4000, r.2 == 0o2000000,
-        r.3 == (if abi is Arm { 0o40000u32 } else { 0o200000u32 }),
-        r.4 == (if abi is Arm { 0o400000u32 } else { 0o100000u32 }),
-{
-    match abi {
-        Abi::Arm => (arm::O_RDONLY,arm::O_NONBLOCK,arm::O_CLOEXEC,arm::O_DIRECTORY,arm::O_LARGEFILE),
-        Abi::X86 => (x86::O_RDONLY,x86::O_NONBLOCK,x86::O_CLOEXEC,x86::O_DIRECTORY,x86::O_LARGEFILE),
-    }
-}
-
 pub(super) struct OpenRequest<'a> {
     pub(super) opcode: u32,
     pub(super) start: Option<i32>,
@@ -389,51 +366,11 @@ impl OpenRequest<'_> {
 pub(super) fn open_request(abi:Abi, path:&[u8], flags:u32, mode:u32) -> (r:OpenRequest<'_>)
     ensures r.call() == open_call(abi,path@,flags,mode),
 {
-    let (_,_,_,_,large) = open_flags(abi);
+    let large = match abi { Abi::Arm => arm::O_LARGEFILE, Abi::X86 => x86::O_LARGEFILE };
     match abi {
         Abi::Arm => OpenRequest { opcode:arm::__NR_OPENAT, start:Some(arm::AT_FDCWD), path, flags:flags | large, mode },
         Abi::X86 => OpenRequest { opcode:x86::__NR_OPEN, start:None, path, flags:flags | large, mode },
     }
-}
-
-pub(super) fn from_owned_fd(descriptor:i32) -> (r:File)
-    ensures r.descriptor == descriptor,
-{
-    File { descriptor }
-}
-
-pub(super) fn open_nonblocking<I:Linux>(io:&mut I, abi:Abi, path:&[u8], flags:u32) -> (r:Result<File,i32>)
-    requires !path@.contains(0u8),
-    ensures finished(open_call(abi,path@,flags | 0o2004000u32,0),old(io).history(),final(io).history(),match r {
-        Ok(file) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
-    }),
-        opening(old(io),final(io),open_call(abi,path@,flags | 0o2004000u32,0),match r {
-            Ok(file) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
-        }),
-{
-    let (_,nonblock,cloexec,_,_) = open_flags(abi);
-    assert(((flags | 0o4000u32) | 0o2000000u32) == (flags | 0o2004000u32)) by (bit_vector);
-    let request = open_request(abi,path,flags | nonblock | cloexec,0);
-    match io.open_retrying(request) {
-        Ok(descriptor) => Ok(from_owned_fd(descriptor)),
-        Err(errno) => Err(errno),
-    }
-}
-
-pub(super) fn parent<I:Linux>(io:&mut I, abi:Abi, directory_path:&[u8]) -> (r:Result<File,i32>)
-    requires !directory_path@.contains(0u8),
-    ensures finished(directory(abi,directory_path@),old(io).history(),final(io).history(),match r {
-        Ok(file) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
-    }),
-        opening(old(io),final(io),directory(abi,directory_path@),match r {
-            Ok(file) => Reply::Opened(file.descriptor), Err(e) => Reply::Error(e),
-        }),
-{
-    let (rdonly,_,_,directory,_) = open_flags(abi);
-    assert((0u32 | directory) == directory) by (bit_vector);
-    assert((0o40000u32 | 0o2004000u32 | 0o400000u32) == 0o2444000u32) by (bit_vector);
-    assert((0o200000u32 | 0o2004000u32 | 0o100000u32) == 0o2304000u32) by (bit_vector);
-    open_nonblocking(io,abi,directory_path,rdonly | directory)
 }
 
 pub(super) fn architecture(target:Target) -> (r:Abi)

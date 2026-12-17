@@ -1,9 +1,8 @@
 //! Compose the shared response drivers with the Unix adapter contracts.
 
-use crate::artifact_exact_write::pwrite::Scoped;
 use crate::bounds;
 use crate::bounds::IncludeField;
-use crate::command_drop::{self, ArcDrop, release_arcs};
+use crate::command_drop;
 use crate::file_identity::FileIdentity;
 use crate::inheritance::{self, HookTarget, Table};
 use crate::issue::{Contextual, GrammarError, contextual};
@@ -35,7 +34,7 @@ use crate::response_diagnostic::{Category, Diagnostic, IoDiagnostic, Literal, li
 use crate::response_input::response_open::{Namespace, Os, RegularInput};
 use crate::response_stage::{Kernel, LinuxDescriptors, descriptor_table};
 use crate::staged::StageError;
-use crate::staged::{self, Duplicate, OpenFile, Owners};
+use crate::staged::{self, Duplicate, OpenFile, Owners, owner_slots};
 use crate::supervised_command::{self as child_exec, Child};
 use crate::supervision::Admission;
 use crate::trace::{event, start};
@@ -200,24 +199,6 @@ mod callback {
         }
     }
 
-    pub(super) open spec fn offered<T,E>(
-        prior:Seq<T>,kept:Seq<T>,unused:Seq<T>,decision:EditResult<E>,
-    ) -> Seq<T> {
-        if decision matches Ok(replay::Edit::Replace(_)) { kept.skip(prior.len() as int) } else { unused }
-    }
-
-    #[verifier::prophetic]
-    pub(super) open spec fn handed_off<T,E,S:Vocabulary,F:Editor<T,E,S>>(
-        before:F,after:F,word:S::Word<'_>,prior:Seq<T>,kept:Seq<T>,unused:Seq<T>,
-        decision:EditResult<E>,
-    ) -> bool {
-        let offered = offered(prior,kept,unused,decision);
-        &&& before.called(&after,word,offered,decision)
-        &&& replay::commit(prior,offered,kept,unused,decision)
-        &&& !F::route().rewrites() ==> kept==prior && unused.len()==0 &&
-            (decision==Ok(replay::Edit::Keep) || decision==Ok(replay::Edit::Stop))
-    }
-
     // The actual editor stays callable on ordinary typed inputs. Only a
     // Continue requires another callable state. Error and break end the walk.
     pub(super) open spec fn ordinary<S:Vocabulary>(word:S::Word<'_>) -> bool {
@@ -331,7 +312,7 @@ fn reject<E>(reason: replay::Rejection<'_, Option<&[u8]>>) -> (r:Contextual<E>)
     replay::rejection(reason,frame)
 }
 
-type Prepared<F> = (Vec<Vec<u8>>,Owners<Arc<F>>);
+type Prepared<F> = (Vec<Vec<u8>>,Owners<F>);
 type Outcome<F,E> = Result<ControlFlow<(),Option<Prepared<F>>>,E>;
 type Receipt<I,End> = (I,End);
 
@@ -727,7 +708,7 @@ spec fn accepted_words<S:Codec>(syntax:&S,words:Seq<Vec<u8>>,end:int) -> bool {
 // A storage attempt uses one permitted encoding of all the accepted words.
 spec fn stored_file<K:Environment+Kernel,S:Codec>(
     syntax:&S,start:&K,log:History,before:&LinuxDescriptors<K>,after:&LinuxDescriptors<K>,
-    prior:Seq<Arc<StageFile<K>>>, retained:Seq<Arc<StageFile<K>>>,
+    prior:Seq<StageFile<K>>, retained:Seq<StageFile<K>>,
     path:Seq<u8>, words:Seq<Vec<u8>>, r:Result<Vec<u8>,FileError<StageError<Os<K>>>>,
 ) -> bool {
     let argv = word_bytes(words);
@@ -738,7 +719,7 @@ spec fn stored_file<K:Environment+Kernel,S:Codec>(
             let bytes = retained.last().bytes();
             &&& accepted_words(syntax,words,words.len() as int) && encoded(bytes)
             &&& staged::stored(prior,retained,bytes,Ok::<_,staged::StoreError<Os<K>>>(name))
-            &&& exists|label:&[u8]| staged::store_success(before,after,label,bytes,*retained.last()) && label@ == S::label()
+            &&& exists|label:&[u8]| staged::store_success(before,after,label,bytes,retained.last()) && label@ == S::label()
         },
         Err(error) => error.path@ == path && retained == prior && match error.source {
             StageError::Word(i) => *after == *before && i < words.len() && accepted_words(syntax,words,i as int)
@@ -750,7 +731,7 @@ spec fn stored_file<K:Environment+Kernel,S:Codec>(
 }
 
 fn stage_file<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
-    syntax:&S,storage:&mut LinuxDescriptors<K>,files:&mut Owners<Arc<StageFile<K>>>,child:Option<Vec<u8>>,words:&[Vec<u8>],
+    syntax:&S,storage:&mut LinuxDescriptors<K>,files:&mut Owners<StageFile<K>>,child:Option<Vec<u8>>,words:&[Vec<u8>],
     inputs:&mut D,prior:Ghost<History>,ready:&mut Ghost<LinuxDescriptors<K>>,
 ) -> (r:Result<Vec<u8>,FileError<StageError<Os<K>>>>)
     requires child is Some,
@@ -764,7 +745,7 @@ fn stage_file<K:Environment+Kernel,D:Inputs<K>,S:Codec>(
         ensures syntax.produces(word_bytes(words@),bytes@), (S::encoding())(word_bytes(words@),bytes@),
         { syntax.encode(words) };
     let path = child.unwrap();
-    let observe = |storage:&mut LinuxDescriptors<K>, live:&Owners<Arc<StageFile<K>>>, image:&Result<Vec<u8>,usize>,
+    let observe = |storage:&mut LinuxDescriptors<K>, live:&Owners<StageFile<K>>, image:&Result<Vec<u8>,usize>,
         checked:Ghost<nat>, inputs:&mut D| -> (r:())
         ensures image_returned(&old(storage).0,&final(storage).0,live.0@,prior@,S::gnu(),checked@,
             match *image { Ok(b) => Some(b@), Err(_) => None }),
@@ -802,47 +783,36 @@ struct Frame<'a> {
 // The actual owned files supply their bindings. A private response stage
 // can be reopened on a separate slot but cannot be offered as its owner.
 spec fn editor_returned<K:Kernel>(prior:&LinuxDescriptors<K>,after:&LinuxDescriptors<K>,
-    log:History,live:Seq<Arc<StageFile<K>>>,offered:Seq<Arc<StageFile<K>>>,
+    log:History,live:Seq<StageFile<K>>,offered:Seq<StageFile<K>>,
 ) -> bool {
     &&& native_commit::retains(&prior.0,&after.0)
     &&& after.0.history() == prior.0.history().push((Call::EditorReturned(log.len()+1),native_commit::Reply::Done))
     &&& held(log,&prior.0) ==> held(log,&after.0)
     &&& occupied(live,&prior.0) ==> occupied(live,&after.0)
-    &&& forall|i:int| 0<=i<offered.len() ==> {
-        let owner = #[trigger] offered[i];
-        &&& after.table().contains_key(owner.slot())
-        &&& after.table()[owner.slot()].description == owner.description()
-    }
-    &&& forall|reg:Registration| #[trigger] observations::registrations(log).contains(reg) ==>
-        !inheritance::captured(offered,reg.image.slot)
+    &&& occupied(offered,&after.0)
+    &&& owner_slots(offered).no_duplicates()
+    &&& owner_slots(live).to_set().disjoint(owner_slots(offered).to_set())
 }
 
-spec fn released<K:Kernel,F:OpenFile>(files:Seq<Arc<F>>,end:WalkEnd<K>) -> bool {
-    &&& command_drop::retired(files,end.2,descriptor_table(&end.0),descriptor_table(&end.1))
-    &&& command_drop::decrements(&end.0,&end.1,files,end.2)
-    &&& command_drop::includes_pending(files,end.2)
-}
-
-proof fn keep_registered<F:OpenFile>(regs:model::Registrations,live:Seq<Arc<F>>,
+proof fn keep_registered<F:OpenFile>(regs:model::Registrations,live:Seq<F>,retired:Seq<F>,
     before:inheritance::DescriptorTable,after:inheritance::DescriptorTable)
     requires model::backed(regs,live), replay::registered(regs,before),
-        command_drop::kept(live,before,after),
+        after =~= before.remove_keys(owner_slots(retired).to_set()),
+        owner_slots(live).to_set().disjoint(owner_slots(retired).to_set()),
     ensures replay::registered(regs,after),
 {
-    assert forall|reg:Registration| #[trigger] regs.contains(reg) implies {
-        let fd = reg.image.slot;
-        &&& after.contains_key(fd)
-        &&& after[fd]==before[fd]
-    } by {
-        let i = choose|i:int| 0 <= i < live.len() && #[trigger] model::backs(live[i],reg.image);
-        assert(live[i].slot()==reg.image.slot);
+    assert forall|reg:Registration| #[trigger] regs.contains(reg) implies
+        !owner_slots(retired).contains(reg.image.slot) by {
+        let i = choose|i:int| 0<=i<live.len() && #[trigger] model::backs(live[i],reg.image);
+        assert(owner_slots(live)[i]==reg.image.slot);
+        assert(owner_slots(live).to_set().contains(reg.image.slot));
     }
 }
 
 // A returning extension may change unrelated slots and the flags of
 // caller-owned files. Ownership protects occupancy. Private registrations
 // additionally preserve the actual binding and close-on-exec flag.
-spec fn checkpoint<K:Kernel>(before:&K,after:&K,log:History,live:Seq<Arc<StageFile<K>>>,call:Call) -> bool {
+spec fn checkpoint<K:Kernel>(before:&K,after:&K,log:History,live:Seq<StageFile<K>>,call:Call) -> bool {
     &&& native_commit::retains(before,after)
     &&& after.history() == before.history().push((call,native_commit::Reply::Done))
     &&& held(log,before) ==> held(log,after)
@@ -851,7 +821,7 @@ spec fn checkpoint<K:Kernel>(before:&K,after:&K,log:History,live:Seq<Arc<StageFi
 
 // Partial move of Walker.files leaves syntax and edit to drop in field
 // order. Each returning destructor sees the private bindings intact.
-spec fn scope_end<K:Kernel>(before:&K,after:&K,log:History,live:Seq<Arc<StageFile<K>>>) -> bool {
+spec fn scope_end<K:Kernel>(before:&K,after:&K,log:History,live:Seq<StageFile<K>>) -> bool {
     let mid = after.slots_at(before.history().len() as int + 1);
     &&& native_commit::retains(before,after)
     &&& after.history() == before.history()
@@ -873,12 +843,12 @@ impl<K:Environment,S:Classify+Decoder<K>+Fields+Codec> Syntax<K> for S {}
 // A user classifier can run a tool. Observe the table again on return.
 // The grammar's own effects are opaque, and Rust ownership still protects
 // the retained vector. The built-in grammar needs no such observation.
-spec fn grammar_returned<K:Kernel>(before:&K,after:&K,live:Seq<Arc<StageFile<K>>>,log:History,reply:Reply,pure:bool) -> bool {
+spec fn grammar_returned<K:Kernel>(before:&K,after:&K,live:Seq<StageFile<K>>,log:History,reply:Reply,pure:bool) -> bool {
     if pure { *before==*after }
     else { checkpoint(before,after,log,live,Call::GrammarReturned(log.len()+1,reply)) }
 }
 
-spec fn image_returned<K:Kernel>(before:&K,ready:&K,live:Seq<Arc<StageFile<K>>>,log:History,
+spec fn image_returned<K:Kernel>(before:&K,ready:&K,live:Seq<StageFile<K>>,log:History,
     gnu:bool,n:nat,image:Option<Seq<u8>>) -> bool {
     if gnu { *before==*ready }
     else { checkpoint(before,ready,log,live,Call::ImageReturned(log.len()+1,n,image)) }
@@ -886,68 +856,63 @@ spec fn image_returned<K:Kernel>(before:&K,ready:&K,live:Seq<Arc<StageFile<K>>>,
 
 // The callback has transferred the proposal before validation. A NUL
 // short-circuits the grammar and so cannot consume an external reply.
-spec fn validation<K:Kernel>(before:&K,after:&K,live:Seq<Arc<StageFile<K>>>,log:History,
+spec fn validation<K:Kernel>(before:&K,after:&K,live:Seq<StageFile<K>>,log:History,
     gnu:bool,word:Seq<u8>,accepted:bool) -> bool {
     if gnu || word.contains(0) { *before==*after }
     else { checkpoint(before,after,log,live,Call::ValidationReturned(log.len(),word,accepted)) }
 }
 
-trait Inputs<K:Environment+Kernel> {
+trait Inputs<K:Environment+Kernel>: Sized {
     // The directory adapter sees this process's occupied descriptors.
     // Its prior samples and the input scratch table are unrestricted.
     fn observe(&mut self,actor:Ghost<K>) -> (r:(&mut RegularInput<K>,Cwd<K::Directory>))
         ensures directory_frame::<K>(&r.1,&actor@);
 
     fn after_syntax<S:Vocabulary>(&mut self,storage:&mut LinuxDescriptors<K>,syntax:S,
-        live:&Owners<Arc<StageFile<K>>>,log:Ghost<History>)
+        live:&Owners<StageFile<K>>,log:Ghost<History>)
         ensures checkpoint(&old(storage).0,&final(storage).0,log@,live.0@,Call::GrammarDropped(log@.len())),
             S::gnu() ==> final(storage).table()==old(storage).table();
 
     fn after_editor_drop<T,E,S:Vocabulary,F:callback::Editor<T,E,S>>(
-        &mut self,storage:&mut LinuxDescriptors<K>,live:&Owners<Arc<StageFile<K>>>,editor:F,log:Ghost<History>)
+        &mut self,storage:&mut LinuxDescriptors<K>,live:&Owners<StageFile<K>>,editor:F,log:Ghost<History>)
         ensures checkpoint(&old(storage).0,&final(storage).0,log@,live.0@,Call::EditorDropped(log@.len()));
 
     fn after_grammar<S:Vocabulary>(&mut self,storage:&mut LinuxDescriptors<K>,syntax:&S,
-        live:&Owners<Arc<StageFile<K>>>,log:Ghost<History>,called:Ghost<bool>)
+        live:&Owners<StageFile<K>>,log:Ghost<History>,called:Ghost<bool>)
         requires log@.len()>0, log@.last() is Read ||
             (called@ && (log@.last() is Group || log@.last() is Field || log@.last() is Encode)),
         ensures grammar_returned(&old(storage).0,&final(storage).0,live.0@,log@.drop_last(),log@.last(),S::gnu() || !called@);
 
     fn after_image<S:Codec>(&mut self,storage:&mut LinuxDescriptors<K>,syntax:&S,
-        live:&Owners<Arc<StageFile<K>>>,prior:Ghost<History>,n:Ghost<nat>,image:&Result<Vec<u8>,usize>)
+        live:&Owners<StageFile<K>>,prior:Ghost<History>,n:Ghost<nat>,image:&Result<Vec<u8>,usize>)
         ensures image_returned(&old(storage).0,&final(storage).0,live.0@,prior@,S::gnu(),n@,match *image { Ok(b) => Some(b@), Err(_) => None });
 
     fn after_validation<S:Fields>(&mut self,storage:&mut LinuxDescriptors<K>,syntax:&S,
-        live:&Owners<Arc<StageFile<K>>>,log:Ghost<History>,word:&[u8],result:&Result<(),Contextual<S::Issue>>)
-        ensures validation(&old(storage).0,&final(storage).0,live.0@,log@,S::gnu(),word@,*result is Ok);
+        live:&Owners<StageFile<K>>,log:Ghost<History>,check:Ghost<Option<(Seq<u8>,Result<(),Contextual<S::Issue>>)>>)
+        ensures match check@ {
+            Some((word,result)) => validation(&old(storage).0,&final(storage).0,live.0@,log@,S::gnu(),word,result is Ok),
+            None => *final(storage) == *old(storage) && *final(self) == *old(self),
+        };
 
     // Named Rust and Linux boundary. The fresh proposal, typed word and
     // editor's own state give no access to an internal stage's File owner.
     fn after_editor(&mut self,storage:&mut LinuxDescriptors<K>,log:Ghost<History>,
-        live:Ghost<Seq<Arc<StageFile<K>>>>,offered:Ghost<Seq<Arc<StageFile<K>>>>)
+        live:Ghost<Seq<StageFile<K>>>,offered:Ghost<Seq<StageFile<K>>>)
         ensures editor_returned(old(storage),final(storage),log@,live@,offered@);
 }
 
-fn observe_offer<K:Environment+Kernel,D:Inputs<K>>(inputs:&mut D,storage:&mut LinuxDescriptors<K>,
-    log:Ghost<History>,live:&Owners<Arc<StageFile<K>>>,offered:&Owners<Arc<StageFile<K>>>,
-)
-    ensures editor_returned(old(storage),final(storage),log@,live.0@,offered.0@),
-{
-    inputs.after_editor(storage,log,Ghost(live.0@),Ghost(offered.0@));
-}
-
-type StageFile<K> = Scoped<<K as Kernel>::File>;
+type StageFile<K> = <K as Kernel>::File;
 type EditResult<E> = Result<replay::Edit,E>;
 
 #[verifier::reject_recursive_types(E)]
 struct Walker<D:Inputs<K>,K:Environment+Kernel,
-    F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>> {
+    F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>> {
     syntax:S,
     inputs: D,
     storage: LinuxDescriptors<K>,
     start: Ghost<(K,usize,F)>,
     receipts: Receipts<K,F,E,S>,
-    files: Owners<Arc<StageFile<K>>>,
+    files: Owners<StageFile<K>>,
     editor: F,
     remaining: usize,
     rejection: Ghost<Option<Contextual<S::Issue>>>,
@@ -961,7 +926,7 @@ struct Start<K,F,S> { io:K,left:usize,editor:F,syntax:S,root:Words }
 struct Point<K:Kernel,F> {
     editor: F,
     io: K,
-    owners: Seq<Arc<StageFile<K>>>,
+    owners: Seq<StageFile<K>>,
     left: usize,
 }
 
@@ -971,18 +936,18 @@ enum Action<K:Environment+Kernel,E,S:Vocabulary> {
     Scan(Address,int,int,Result<Option<IncludeField>,Contextual<S::Issue>>),
     Encode(Address,int,int,Seq<u8>,Option<Seq<u8>>),
     Read(RegularInput<K>,ReadLog<K>,Loaded<Os<K>>,Address,Seq<u8>),
-    Edit(Seq<Arc<StageFile<K>>>,K,Seq<usize>,EditResult<E>,Option<(K,Result<(),Contextual<S::Issue>>)>,(Address,int,S::Word<'static>)),
+    Edit(Seq<StageFile<K>>,K,EditResult<E>,Option<Result<(),Contextual<S::Issue>>>,(Address,int,S::Word<'static>)),
     Stage(K,(int,u8,bool),Seq<Vec<u8>>,Result<Vec<u8>,FileError<StageError<Os<K>>>>,Address),
 }
 
 impl<K:Environment+Kernel,E,S:Vocabulary> Action<K,E,S> {
-    spec fn reply(self,owners:Seq<Arc<StageFile<K>>>) -> Reply {
+    spec fn reply(self,owners:Seq<StageFile<K>>) -> Reply {
         match self {
             Self::Group(r,at,i) => replay::group_reply(at,i,r),
             Self::Scan(at,i,cursor,r) => Reply::Field(at,i,cursor,match r { Ok(field) => Ok(field), Err(_) => Err(()) }),
             Self::Encode(at,i,cursor,path,r) => Reply::Encode(at,i,cursor,path,r),
             Self::Read(files,receipt,r,at,path) => Reply::Read(at,path,read_data(files,receipt,r)),
-            Self::Edit(_,_,_,decision,_,(at,i,word)) => {
+            Self::Edit(_,_,decision,_,(at,i,word)) => {
                 let proposal: Result<Option<Vec<u8>>, replay::Failure<Cause<E,Os<K>,S::Issue>>> =
                     replay::project_proposal(decision);
                 replay::word_reply(at,i,S::observed(&word),proposal)
@@ -1060,10 +1025,10 @@ spec fn halt<K:Environment+Kernel,E,S:Vocabulary>(action:Action<K,E,S>) -> Optio
         Action::Encode(..) => None,
         Action::Read(_,_,r,..) => observed_failure(r,|e| Cause::Load(e)),
         Action::Stage(_,_,_,r,..) => observed_failure(r,|e| Cause::Stage(e)),
-        Action::Edit(_,_,_,decision,review,..) => match replay::project_proposal(decision) {
+        Action::Edit(_,_,decision,review,..) => match replay::project_proposal(decision) {
             Err(stop) => Some(stop),
             Ok(_) => match review {
-                Some((_,checked)) => observed_failure(checked,|e| Cause::Grammar(e)),
+                Some(checked) => observed_failure(checked,|e| Cause::Grammar(e)),
                 None => None,
             },
         },
@@ -1117,7 +1082,7 @@ spec fn word_group(log:History,at:Address,i:int) -> bool {
 
 #[verifier::prophetic]
 spec fn transition<K:Environment+Kernel,
-    F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+    F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>>(
     syntax:&S,root:Words,log:History,reply:Reply,before:Point<K,F>,action:Action<K,E,S>,after:Point<K,F>,
     selected:Option<S::Word<'static>>,
 ) -> bool {
@@ -1154,22 +1119,23 @@ spec fn transition<K:Environment+Kernel,
                 Err(e) => data is None && ((!S::relative() || load::absolute_path(path)) ==> e.0 == path),
             }
         },
-        Action::Edit(unused,mid,counts,decision,review,(addr,i,word)) => {
-            let released_at = match review { Some((io,_)) => io, None => after.io };
+        Action::Edit(offered,mid,decision,review,(addr,i,word)) => {
+            let unused = replay::declined(offered,decision);
+            let released_at = if review is Some { mid } else { after.io };
             &&& word_group(log,addr,i)
             &&& selected == Some(word)
-            &&& callback::handed_off(before.editor,after.editor,word,before.owners,after.owners,unused,decision)
-            &&& editor_returned(&LinuxDescriptors(before.io),&LinuxDescriptors(mid),log,before.owners,
-                callback::offered(before.owners,after.owners,unused,decision))
+            &&& before.editor.called(&after.editor,word,offered,decision)
+            &&& replay::commit(before.owners,offered,after.owners,decision)
+            &&& !F::route().rewrites() ==> before.owners == after.owners && unused.len()==0 &&
+                (decision==Ok(replay::Edit::Keep) || decision==Ok(replay::Edit::Stop))
+            &&& editor_returned(&LinuxDescriptors(before.io),&LinuxDescriptors(mid),log,before.owners,offered)
             &&& held(log,&after.io)
-            &&& released(unused,(mid,released_at,counts))
-            &&& command_drop::kept(after.owners,descriptor_table(&mid),descriptor_table(&released_at))
+            &&& staged::released::<&[u8],_>(unused,&LinuxDescriptors(mid),&LinuxDescriptors(released_at))
             &&& (review is Some) == (decision matches Ok(replay::Edit::Replace(_)))
-            &&& review matches Some((io,checked)) ==> {
+            &&& review matches Some(checked) ==> {
                 let full = log.push(reply);
                 &&& replay::replacement(full) matches Some((origin,raw)) && verdict(syntax,origin,raw,checked) &&
-                    validation(&io,&after.io,after.owners,full,S::gnu(),raw,checked is Ok)
-                &&& native_commit::retains(&before.io,&io)
+                    validation(&mid,&after.io,after.owners,full,S::gnu(),raw,checked is Ok)
             }
         },
         Action::Stage(ready,occurrence,words,result,at) => {
@@ -1182,12 +1148,12 @@ spec fn transition<K:Environment+Kernel,
 
 #[verifier::prophetic]
 spec fn trace<K:Environment+Kernel,
-    F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+    F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>>(
     steps:Steps<K,F,E,S>, log:History, start:Start<K,F,S>, end:Point<K,F>,
 ) -> bool {
     &&& log.len() == steps.len() && log == replies(steps) && at(steps,start,log.len() as int)==end
     &&& native_commit::retains(&start.io,&end.io)
-    &&& private_stages(log,end)
+    &&& valid_owners(end.owners,&end.io)
     &&& forall|i:int| 0<=i<log.len() ==> {
         &&& transition::<K,F,E,S>(&start.syntax,start.root,log.take(i),#[trigger] log[i],at(steps,start,i),steps[i].0,steps[i].1,classified_word(steps,i))
         &&& native_commit::retains(&steps[i].1.io,&end.io)
@@ -1196,7 +1162,7 @@ spec fn trace<K:Environment+Kernel,
 }
 
 proof fn encoded_stages<K:Environment+Kernel,
-    F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+    F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>>(
     steps:Steps<K,F,E,S>, log:History, start:Start<K,F,S>, end:Point<K,F>,
 )
     requires trace::<K,F,E,S>(steps,log,start,end),
@@ -1218,85 +1184,80 @@ proof fn encoded_stages<K:Environment+Kernel,
     }
 }
 
-// Rust I/O safety at a returning extension cut.
-spec fn occupied<K:Kernel>(files:Seq<Arc<StageFile<K>>>,io:&K) -> bool {
-    forall|i:int| 0<=i<files.len() ==> descriptor_table(io).contains_key((#[trigger] files[i]).slot())
+spec fn occupied<K:Kernel>(files:Seq<StageFile<K>>,io:&K) -> bool {
+    staged::occupied(files,descriptor_table(io))
 }
 
-spec fn private_stages<K:Kernel,F>(log:History,point:Point<K,F>) -> bool {
-    &&& occupied(point.owners,&point.io)
-    &&& forall|reg:Registration| #[trigger] observations::registrations(log).contains(reg) ==>
-        crate::native_arc::strong(point.owners,reg.image.slot)==crate::native_arc::FIRST
+spec fn valid_owners<K:Kernel>(files:Seq<StageFile<K>>,io:&K) -> bool {
+    occupied(files,io) && owner_slots(files).no_duplicates()
 }
 
-proof fn preserve_private_stages<K:Environment+Kernel,
-    F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+proof fn owners_join<K:Kernel>(left:Seq<StageFile<K>>,right:Seq<StageFile<K>>,io:&K)
+    requires valid_owners(left,io), valid_owners(right,io),
+        owner_slots(left).to_set().disjoint(owner_slots(right).to_set()),
+    ensures valid_owners(left+right,io),
+{
+    let a = owner_slots(left);
+    let b = owner_slots(right);
+    assert(owner_slots(left+right) =~= a+b);
+    assert forall|i:int,j:int| 0<=i<a.len() && 0<=j<b.len() implies a[i]!=b[j] by {
+        assert(a.to_set().contains(a[i]));
+        assert(b.to_set().contains(b[j]));
+    }
+    vstd::seq_lib::lemma_no_dup_in_concat(a,b);
+    assert forall|i:int| 0<=i<(left+right).len() implies {
+        let file = #[trigger] (left+right)[i];
+        &&& file.slot() <= i32::MAX
+        &&& descriptor_table(io).contains_key(file.slot())
+        &&& descriptor_table(io)[file.slot()].description == file.description()
+    } by {
+        if i<left.len() { assert((left+right)[i] == left[i]); }
+        else { assert((left+right)[i] == right[i-left.len()]); }
+    }
+}
+
+proof fn preserve_inputs<K:Environment+Kernel,
+    F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>>(
     syntax:&S,root:Words,prior:History,before:Point<K,F>,action:Action<K,E,S>,after:Point<K,F>,
     selected:Option<S::Word<'static>>,
 )
-    requires private_stages(prior,before),
+    requires valid_owners(before.owners,&before.io),
         transition::<K,F,E,S>(syntax,root,prior,action.reply(after.owners),before,action,after,selected),
-    ensures private_stages(prior.push(action.reply(after.owners)),after),
+    ensures valid_owners(after.owners,&after.io),
 {
-    let reply = action.reply(after.owners);
-    observations::append(prior,reply);
-    if let Action::Edit(unused,mid,_,decision,..) = action {
-        let offered = callback::offered(before.owners,after.owners,unused,decision);
-        assert(occupied(before.owners,&mid));
-        assert(after.owners==before.owners || after.owners==before.owners+offered);
-        assert(occupied(after.owners,&mid)) by {
-            assert forall|j:int| 0<=j<after.owners.len() implies
-                descriptor_table(&mid).contains_key((#[trigger] after.owners[j]).slot()) by {
-                if j>=before.owners.len() { assert(after.owners[j]==offered[j-before.owners.len()]); }
+    match action {
+        Action::Edit(offered,mid,decision,review,..) => {
+            let released_at = if review is Some { mid } else { after.io };
+            let unused = replay::declined(offered,decision);
+            assert(valid_owners(before.owners,&mid));
+            if decision matches Ok(replay::Edit::Replace(_)) {
+                owners_join(before.owners,offered,&mid);
+                assert(unused =~= Seq::<StageFile<K>>::empty());
             }
-        }
-    }
-    if let Action::Read(files,..) = action {
-        assert(descriptor_table(&before.io)==descriptor_table(&files.actor()));
-        assert(occupied(before.owners,&files.actor()));
-    }
-    if let Action::Stage(ready,..) = action {
-        assert(occupied(before.owners,&ready));
-        assert(held(prior,&ready));
-    }
-    assert forall|j:int| 0<=j<after.owners.len() implies
-        descriptor_table(&after.io).contains_key((#[trigger] after.owners[j]).slot()) by {
-        if let Action::Stage(_,_,_,Ok(_),..) = action {
-            if j<before.owners.len() { assert(after.owners[j]==before.owners[j]); }
-            else { assert(after.owners[j]==after.owners.last()); }
-        } else if action is Edit {
-            let released = action->Edit_4.unwrap_or((after.io,Ok(()))).0;
-            assert(descriptor_table(&released).contains_key(after.owners[j].slot()));
-        } else if j<before.owners.len() {
-            assert(descriptor_table(&before.io).contains_key(before.owners[j].slot()));
-        }
-    }
-    assert forall|reg:Registration| #[trigger] observations::registrations(prior.push(reply)).contains(reg) implies
-        crate::native_arc::strong(after.owners,reg.image.slot)==crate::native_arc::FIRST by {
-        let slot=reg.image.slot;
-        if let Reply::Stage(new)=reply {
-            let owner=after.owners.last();
-            let ready = action->Stage_0;
-            if new==reg {
-                assert(!descriptor_table(&ready).contains_key(slot));
-                assert(!inheritance::captured(before.owners,slot));
-                crate::native_arc::absent(before.owners,slot);
-            } else {
-                assert(observations::registrations(prior).contains(reg));
-                assert(descriptor_table(&ready).contains_key(slot));
-                assert(owner.slot()!=slot);
+            assert(valid_owners(after.owners,&mid));
+            assert(owner_slots(after.owners).to_set().disjoint(owner_slots(unused).to_set()));
+            assert forall|i:int| 0<=i<after.owners.len() implies {
+                let file = #[trigger] after.owners[i];
+                &&& file.slot() <= i32::MAX
+                &&& descriptor_table(&released_at).contains_key(file.slot())
+                &&& descriptor_table(&released_at)[file.slot()].description == file.description()
+            } by {
+                assert(owner_slots(after.owners)[i] == after.owners[i].slot());
+                assert(owner_slots(after.owners).to_set().contains(after.owners[i].slot()));
             }
-            before.owners.lemma_filter_push(owner,crate::native_arc::at(slot));
-        } else if action is Edit {
-            let suffix=after.owners.skip(before.owners.len() as int);
-            let offered = callback::offered(before.owners,after.owners,action->Edit_0,action->Edit_3);
-            assert(observations::registrations(prior).contains(reg));
-            assert(suffix == offered || suffix.len()==0);
-            assert(!inheritance::captured(suffix,slot));
-            crate::native_arc::absent(suffix,slot);
-            crate::native_arc::occurrences(before.owners,suffix,slot);
-            assert(after.owners =~= before.owners + suffix);
-        }
+            assert(occupied(after.owners,&released_at));
+        },
+        Action::Read(files,..) => {
+            assert(descriptor_table(&before.io)==descriptor_table(&files.actor()));
+            assert(occupied(before.owners,&files.actor()));
+        },
+        Action::Stage(ready,_,_,Ok(_),_) => {
+            let owner = after.owners.last();
+            assert(occupied(before.owners,&ready));
+            assert(!owner_slots(before.owners).contains(owner.slot()));
+            assert(owner_slots(after.owners) =~= owner_slots(before.owners).push(owner.slot()));
+        },
+        _ => {},
     }
 }
 
@@ -1347,12 +1308,12 @@ spec fn stopped_at<E,O,S:Classify+Fields>(log:History,root:Words,fault:replay::F
     }
 }
 
-impl<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
-     F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>> Walker<D,K,F,E,S> {
+impl<D:Inputs<K>,K:Environment+Kernel,
+     F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>> Walker<D,K,F,E,S> {
     spec fn log(&self) -> History { self.receipts.log() }
 
-    fn finish_scope(mut self) -> (r:(K,Owners<Arc<StageFile<K>>>))
-        ensures S::gnu() ==> observations::gnu_profile(self.log(),self.receipts.root@),
+    fn finish_scope(mut self) -> (r:(K,Owners<StageFile<K>>))
+        ensures occupied(self.files.0@,&self.storage.0) ==> occupied(r.1.0@,&r.0), S::gnu() ==> observations::gnu_profile(self.log(),self.receipts.root@),
             scope_end(&self.storage.0,&r.0,self.log(),self.files.0@), r.1==self.files,
     {
         proof { use_type_invariant(&self.receipts); }
@@ -1360,7 +1321,7 @@ impl<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         let ghost before=self.storage.0;
         self.inputs.after_syntax(&mut self.storage,self.syntax,&self.files,Ghost(log));
         let ghost mid=self.storage.0;
-        self.inputs.after_editor_drop::<Arc<StageFile<K>>,E,S,F>(&mut self.storage,&self.files,self.editor,Ghost(log));
+        self.inputs.after_editor_drop::<StageFile<K>,E,S,F>(&mut self.storage,&self.files,self.editor,Ghost(log));
         proof {
             native_commit::retain(&before,&mid,&self.storage.0);
             assert(self.storage.0.slots_at(before.history().len() as int + 1)==native_commit::current_slots(&mid));
@@ -1435,7 +1396,7 @@ impl<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
                         assert(native_commit::retains(&self.storage.0,&self.storage.0));
                     }
                 }
-                preserve_private_stages::<K,F,E,S>(
+                preserve_inputs::<K,F,E,S>(
                     &start.syntax,start.root,before.log(),before.point(),action,self.point(),
                     classified_word(before.receipts.steps@,last));
                 assert(trace::<K,F,E,S>(steps,log,start,self.point()));
@@ -1446,8 +1407,8 @@ impl<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
 
 }
 
-impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
-     F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>> replay::Traversal<Frame<'a>> for Walker<D,K,F,E,S> {
+impl<'a,D:Inputs<K>,K:Environment+Kernel,
+     F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>> replay::Traversal<Frame<'a>> for Walker<D,K,F,E,S> {
     type Error = replay::Failure<Cause<E,Os<K>,S::Issue>>;
     type File = StageFile<K>;
     type Native = K;
@@ -1462,14 +1423,14 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     }
 
     closed spec fn proposal(&self) -> Result<Option<Vec<u8>>,Self::Error> {
-        replay::project_proposal(self.receipts.steps@.last().0->Edit_3)
+        replay::project_proposal(self.receipts.steps@.last().0->Edit_2)
     }
 
     #[verifier::prophetic]
     closed spec fn delivered(&self,word:S::Word<'_>,after:&Self,r:Result<Option<Vec<u8>>,Self::Error>) -> bool {
         let action = after.receipts.steps@.last().0;
         &&& after.receipts.steps@ == self.receipts.steps@.push((action,after.point()))
-        &&& action matches Action::Edit(_,_,_,decision,_,(_,_,invoked))
+        &&& action matches Action::Edit(_,_,decision,_,(_,_,invoked))
             && invoked == word && replay::project_proposal(decision) == r
         &&& transition::<K,F,E,S>(&self.syntax,self.receipts.root@,self.log(),after.log().last(),
             self.point(),action,after.point(),classified_word(self.receipts.steps@,self.receipts.steps@.len() as int))
@@ -1488,7 +1449,7 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     closed spec fn progress(&self) -> replay::Progress<Self::Error,Self::File,Self::Native,Self::Origin> {
         replay::Progress { history: self.log(), root_words: self.receipts.root@, bytes_left: self.remaining, owners: self.files.0@,
             storage: self.storage.0, input_origin: if held(self.log(),&self.storage.0)
-                && (self.fault() is None ==> callback::admitted::<Arc<StageFile<K>>,E,S,F>(self.editor))
+                && (self.fault() is None ==> callback::admitted::<StageFile<K>,E,S,F>(self.editor))
                 && model::backed(observations::registrations(self.log()),self.files.0@)
                 && trace::<K,F,E,S>(self.receipts.steps@,self.log(),self.origin(),self.point()) { Some(self.origin()) } else { None },
             fault: self.fault(), fault_at: |log,root,fault| stopped_at(log,root,fault,&self.syntax) && failure(self.receipts.steps@,fault) }
@@ -1533,61 +1494,49 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     fn edit(&mut self,frame:&Frame<'a>,index:usize,word:S::Word<'_>,before_word:&[u8]) -> (output:Result<Option<Vec<u8>>,Self::Error>) {
         let ghost invoked_word = word;
         let source = source_bytes(&frame.source);
-        let ghost mut review = None;
-        replay::edit_word!(output, &mut self.files, before_word, source;
-            call(staged, decision) {
-                proof! { assert(self.editor.ready(invoked_word)); }
-                let (staged,decision) = self.editor.invoke(word);
-                observe_offer(&mut self.inputs,&mut self.storage,verus_exec_expr!(Ghost(old(self).log())),
-                    &self.files,&staged);
-                proof_decl! { let ghost mid = self.storage; let ghost offered = staged.0@; let ghost decision_snapshot = decision; }
+        assert(self.editor.ready(invoked_word));
+        let (staged,decision) = self.editor.invoke(word);
+        self.inputs.after_editor(&mut self.storage,Ghost(old(self).log()),Ghost(self.files.0@),Ghost(staged.0@));
+        let ghost mid = self.storage;
+        let ghost offered = staged.0@;
+        let ghost decision_snapshot = decision;
+        let ghost proposal: Result<Option<Vec<u8>>,Self::Error> = replay::project_proposal(decision_snapshot);
+        let ghost reply = replay::word_reply(frame.at@,index as int,S::observed(&invoked_word),proposal);
+        let ghost log = self.log().push(reply);
+        let ghost rest = replay::declined(offered,decision_snapshot);
+        proof {
+            observations::preserve_source(old(self).log(),log,self.receipts.root@,frame.at@);
+            assert(valid_owners(offered,&self.storage.0));
+        }
+        let mut checked = Ghost(None);
+        let syntax = &self.syntax;
+        let validate = |value:&Vec<u8>| -> (r:Result<(),S::Issue>)
+            requires !value@.contains(0),
+            ensures syntax.permits(FieldCall::Check(value@,r)), r is Ok ==> S::ordinary(value@),
+                S::gnu() ==> (r is Ok) == !observations::gnu_include(value@),
+            { syntax.validate_replacement(value) };
+        let output = replay::apply_edit::<&[u8],_,_,_>(
+            &mut self.storage,&mut self.files,staged,decision,before_word,source,validate,&mut checked);
+        let ghost retired = self.storage.0;
+        let ghost report = match checked@ { Some((word,answer)) => Some((word@,answer)), None => None };
+        proof {
+            if let Some((value,answer)) = checked@ {
+                assert(replay::replacement(log)==Some((spelling_vec(frame.source),value@)));
+                assert(verdict(&self.syntax,spelling(source),value@,answer));
+                assert(S::gnu() && !value@.contains(0) && answer is Err ==> observations::gnu_include(value@));
             }
-            release {
-                proof_decl! {
-                    let ghost proposal: Result<Option<Vec<u8>>,Self::Error> = replay::project_proposal(decision_snapshot);
-                    let ghost reply = replay::word_reply(frame.at@,index as int,S::observed(&invoked_word),proposal);
-                    let ghost log = self.log().push(reply);
-                    let ghost rest = staged.0@;
-                }
-                proof! { observations::preserve_source(old(self).log(),log,self.receipts.root@,frame.at@); }
-                let priors = drop_inputs(&mut self.storage.0,staged,&mut self.files.0);
-                proof_decl! { let ghost retired = self.storage.0; }
+            if let Ok(Some(accepted)) = &output {
+                let (value,answer) = checked@->Some_0;
+                assert(answer is Ok && *accepted == value);
+                assert(verdict(&self.syntax,spelling(source),value@,answer));
             }
-            check(value) {
-                let answer = self.syntax.validate_replacement(&value);
-                proof! {
-                    if let Ok(unit) = answer { assert(unit == ()); }
-                    assert(self.syntax.permits(FieldCall::Check(value@,answer)));
-                }
-                answer
-            }
-            observed(checked) {
-                self.inputs.after_validation(&mut self.storage,&self.syntax,&self.files,verus_exec_expr!(Ghost(log)),&value,&checked);
-                proof! {
-                    assert(replay::replacement(log)==Some((spelling_vec(frame.source),value@)));
-                    assert(spelling(source)==spelling_vec(frame.source));
-                    assert(verdict(&self.syntax,spelling(source),value@,checked)) by {
-                        let outcome = checked;
-                        if !value@.contains(0) {
-                            match outcome {
-                                Ok(unit) => { assert(unit==()); assert(self.syntax.permits(FieldCall::Check(value@,Ok(())))); },
-                                Err((path,GrammarError::Replacement(error))) => {
-                                    assert(location(path)==spelling(source));
-                                    assert(self.syntax.permits(FieldCall::Check(value@,Err(error))));
-                                },
-                                _ => { assert(false); },
-                            }
-                        }
-                    }
-                    review = Some((retired,checked));
-                }
-            }
-        );
+        }
+        self.inputs.after_validation(&mut self.storage,&self.syntax,&self.files,Ghost(log),Ghost(report));
+        let ghost review = match report { Some((_,answer)) => Some(answer), None => None };
         proof {
             native_commit::retain(&old(self).storage.0,&mid.0,&retired);
             native_commit::retain(&old(self).storage.0,&retired,&self.storage.0);
             observations::append(old(self).log(),reply);
-            assert(observations::effects(log) == observations::effects(old(self).log())+seq![reply.effect()->Some_0]);
             assert(replay::prefix(old(self).files.0@,self.files.0@)) by {
                 if proposal matches Ok(Some(_)) {
                     assert forall|i:int| 0 <= i < old(self).files.0@.len() implies old(self).files.0@[i] == #[trigger] self.files.0@[i] by {};
@@ -1597,28 +1546,14 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             if model::backed(regs,old(self).files.0@) {
                 model::keep_owners(regs,old(self).files.0@,self.files.0@);
                 if old(self).progress().holds_stages() {
-                    keep_registered(regs,self.files.0@,mid.table(),descriptor_table(&retired));
+                    if rest.len()==0 { assert(owner_slots(rest) =~= Seq::<u32>::empty()); }
+                    keep_registered(regs,old(self).files.0@,rest,mid.table(),descriptor_table(&retired));
                 }
             }
             assert(old(self).editor.called(&self.editor,invoked_word,offered,decision_snapshot));
-            if decision_snapshot matches Ok(replay::Edit::Replace(_)) {
-                assert(self.files.0@.skip(old(self).files.0@.len() as int) =~= offered);
-            }
-            assert(callback::offered(old(self).files.0@,self.files.0@,rest,decision_snapshot)==offered);
-            assert(callback::handed_off(old(self).editor,self.editor,invoked_word,
-                old(self).files.0@,self.files.0@,rest,decision_snapshot));
         }
-        let ghost action = Action::Edit(rest,mid.0,priors@,decision_snapshot,review,(frame.at@,index as int,invoked_word));
-        proof {
-            assert(halt(action) == match output { Ok(_) => None, Err(error) => Some(error) }) by {
-                match decision_snapshot {
-                    Ok(replay::Edit::Replace(_)) => {},
-                    Ok(replay::Edit::Keep) => {},
-                    Ok(replay::Edit::Stop) => {},
-                    Err(_) => {},
-                }
-            }
-        }
+        let ghost action = Action::Edit(offered,mid.0,decision_snapshot,review,(frame.at@,index as int,invoked_word));
+        assert(halt(action) == match output { Ok(_) => None, Err(error) => Some(error) });
         self.record(Ghost(action),Ghost(*old(self)));
         output
     }
@@ -1651,9 +1586,7 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         proof {
             reveal(crate::paths::follows);
             assert(history@ == old(self).log().push(reply));
-            assert(reply.effect() == Some(crate::model::Event::Read(at@,path@)));
             observations::append(old(self).log(),reply);
-            assert(observations::effects(history@) == observations::effects(old(self).log())+seq![reply.effect()->Some_0]);
         }
         self.record(Ghost(action),Ghost(*old(self)));
         match loaded {
@@ -1731,10 +1664,6 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             observations::append(self.log(),reply);
         }
         self.record(Ghost(action),Ghost(*old(self)));
-        proof {
-            assert(reply.effect() == Some(crate::model::Event::NextField(frame.at@,group as int,cursor as int)));
-            assert(observations::effects(self.log()) == observations::effects(old(self).log()) + seq![reply.effect()->Some_0]);
-        }
         match field { Ok(f) => Ok(f), Err(e) => Err(e.into()) }
     }
 
@@ -1770,23 +1699,10 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     }
 }
 
-// The terminal receipt starts after destruction of the caller's editor.
-fn drop_inputs<K:ArcDrop,F:OpenFile>(io:&mut K,files:Owners<Arc<F>>,live:&mut Vec<Arc<F>>) -> (counts:Ghost<Seq<usize>>)
-    ensures *final(live)==*old(live), command_drop::kept(old(live)@,descriptor_table(old(io)),descriptor_table(final(io))),
-        command_drop::retired(files.0@,counts@,descriptor_table(old(io)),descriptor_table(final(io))),
-        command_drop::decrements(old(io),final(io),files.0@,counts@), command_drop::includes_pending(files.0@,counts@),
-    no_unwind
-{
-    proof { io.descriptor_cut(); }
-    let counts = release_arcs(io, files.0.as_slice(), live);
-    proof { io.descriptor_cut(); }
-    counts
-}
+type WalkEnd<K> = (K,K);
 
-type WalkEnd<K> = (K,K,Seq<usize>);
-
-impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
-     F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>> replay::Session<Frame<'a>,Cause<E,Os<K>,S::Issue>> for Walker<D,K,F,E,S> {
+impl<'a,D:Inputs<K>,K:Environment+Kernel,
+     F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>> replay::Session<Frame<'a>,Cause<E,Os<K>,S::Issue>> for Walker<D,K,F,E,S> {
     fn into_argv(frame:Frame<'a>) -> Vec<Vec<u8>> { replay::args_owned(frame.args) }
     closed spec fn certified(&self) -> bool { S::gnu() ==> observations::gnu_profile(self.log(),self.receipts.root@) }
     type End = WalkEnd<K>;
@@ -1794,19 +1710,20 @@ impl<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     closed spec fn finished(&self,keep:bool,end:Self::End) -> bool {
         let owners = self.files.0@;
         &&& scope_end(&self.storage.0,&end.0,self.log(),owners)
-        &&& if keep { end.0 == end.1 && end.2.len() == 0 } else { released(owners,end) }
+        &&& if keep { end.0 == end.1 } else { staged::released::<&[u8],_>(owners,&LinuxDescriptors(end.0),&LinuxDescriptors(end.1)) }
     }
 
     fn discard(self,end:&mut Ghost<Self::End>) {
-        let (mut io,files) = self.finish_scope();
+        let (io,files) = self.finish_scope();
         let ghost start = io;
-        let priors = drop_inputs(&mut io,files,&mut Vec::new());
-        *end = Ghost((start,io,priors@));
+        let mut storage = LinuxDescriptors(io);
+        staged::retire::<&[u8],_>(&mut storage,files);
+        *end = Ghost((start,storage.0));
     }
 
-    fn into_files(self,end:&mut Ghost<Self::End>) -> Owners<Arc<Self::File>> {
+    fn into_files(self,end:&mut Ghost<Self::End>) -> Owners<Self::File> {
         let (io,files) = self.finish_scope();
-        *end = Ghost((io,io,Seq::empty()));
+        *end = Ghost((io,io));
         files
     }
 }
@@ -1849,8 +1766,8 @@ proof fn from_field(log:History,r:Reply)
 }
 
 #[verifier::spinoff_prover]
-proof fn resolution<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
-    S:Syntax<K>+Vocabulary<Issue=Os<K>>,F:callback::Editor<Arc<StageFile<K>>,Os<K>,S>>(
+proof fn resolution<'a,D:Inputs<K>,K:Environment+Kernel,
+    S:Syntax<K>+Vocabulary<Issue=Os<K>>,F:callback::Editor<StageFile<K>,Os<K>,S>>(
     frame:&Frame<'a>,depth:nat,before:Walker<D,K,F,Os<K>,S>,after:Walker<D,K,F,Os<K>,S>,
     output:Outcome<StageFile<K>,Diagnostic<Os<K>>>,route:callback::Route,
     report:Report<StageFile<K>,Diagnostic<Os<K>>>,i:int,
@@ -1911,8 +1828,8 @@ proof fn resolution<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
 
 // A returned file error identifies the last attempt. Earlier includes
 // can spend bytes and the encoder can change the descriptor table.
-proof fn file_refusal<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
-    F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+proof fn file_refusal<'a,D:Inputs<K>,K:Environment+Kernel,
+    F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>>(
     frame:&Frame<'a>,depth:nat,before:Walker<D,K,F,E,S>,after:Walker<D,K,F,E,S>,
     output:Outcome<StageFile<K>,Cause<E,Os<K>,S::Issue>>,route:callback::Route,
     report:Report<StageFile<K>,Cause<E,Os<K>,S::Issue>>,cause:Cause<E,Os<K>,S::Issue>,
@@ -1962,8 +1879,8 @@ proof fn file_refusal<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
 
 // Public callback and syntax failures already carry io::Error. Exercise
 // all five public observations on the actual cause returned by the session.
-fn diagnose<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
-    S:Syntax<K>+Vocabulary<Issue=Os<K>>,F:callback::Editor<Arc<StageFile<K>>,Os<K>,S>>(
+fn diagnose<'a,D:Inputs<K>,K:Environment+Kernel,
+    S:Syntax<K>+Vocabulary<Issue=Os<K>>,F:callback::Editor<StageFile<K>,Os<K>,S>>(
     Ghost(frame):Ghost<&Frame<'a>>,Ghost(depth):Ghost<nat>,
     Ghost(before):Ghost<Walker<D,K,F,Os<K>,S>>,Ghost(after):Ghost<Walker<D,K,F,Os<K>,S>>,
     Ghost(output):Ghost<Outcome<StageFile<K>,Diagnostic<Os<K>>>>,Ghost(route):Ghost<callback::Route>,
@@ -1998,8 +1915,8 @@ fn diagnose<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
 
 // All four entry routes expose the original reason. A NUL fails before
 // calling the validator and therefore cannot acquire its message.
-proof fn gnu_rejection<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
-    F:callback::Editor<Arc<StageFile<K>>,E,Gnu<K>>,E>(
+proof fn gnu_rejection<'a,D:Inputs<K>,K:Environment+Kernel,
+    F:callback::Editor<StageFile<K>,E,Gnu<K>>,E>(
     frame:&Frame<'a>,depth:nat,before:Walker<D,K,F,E,Gnu<K>>,after:Walker<D,K,F,E,Gnu<K>>,
     output:Outcome<StageFile<K>,Cause<E,Os<K>,Os<K>>>,route:callback::Route,
     report:Report<StageFile<K>,Cause<E,Os<K>,Os<K>>>,cause:Cause<E,Os<K>,Os<K>>,
@@ -2025,7 +1942,7 @@ proof fn gnu_rejection<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
 }
 
 proof fn no_owners<K:Environment+Kernel,
-    F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+    F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>>(
     steps:Steps<K,F,E,S>,log:History,start:Start<K,F,S>,end:Point<K,F>,i:int,
 )
     requires trace::<K,F,E,S>(steps,log,start,end), !F::route().rewrites(),
@@ -2040,46 +1957,34 @@ proof fn no_owners<K:Environment+Kernel,
     }
 }
 
-// A returned walk transfers or retires the unique local owner of a stage.
-proof fn registered_delivery<D:Inputs<K>,K:Environment+Kernel+ArcDrop,
-    F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+// A returned walk transfers or retires the actual owner of each stage.
+spec fn delivered<F:OpenFile,K:Observations>(files:Seq<F>,end:WalkEnd<K>,keep:bool,reg:Registration) -> bool {
+    exists|j:int| 0<=j<files.len() && #[trigger] model::backs(files[j],reg.image)
+        && (keep || {
+            &&& command_drop::close_at(&end.1,end.0.history().len()+j,reg.image.slot)
+            &&& !crate::native_directory::descriptors(native_commit::current_slots(&end.1)).contains_key(reg.image.slot)
+        })
+}
+
+proof fn registered_delivery<D:Inputs<K>,K:Environment+Kernel,
+    F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>>(
     walk:Walker<D,K,F,E,S>,end:WalkEnd<K>,keep:bool,reg:Registration,
-) -> (j:int)
-    requires walk.progress().holds_stages(), walk.finished(keep,end), private_stages(walk.log(),walk.point()),
+)
+    requires walk.progress().holds_stages(), walk.finished(keep,end),
         observations::registrations(walk.log()).contains(reg),
-    ensures {
-        let files = walk.files.0@;
-        let slot = reg.image.slot;
-        &&& crate::native_arc::strong(files,slot)==crate::native_arc::FIRST
-        &&& 0<=j<files.len() && model::backs(files[j],reg.image)
-        &&& if keep { end.2.len()==0 && held(walk.log(),&end.1) }
-        else {
-            &&& command_drop::sampled(&end.1,end.0.history().len()+command_drop::extent(end.2.take(j)),files[j],end.2[j])
-            &&& (descriptor_table(&end.1).contains_key(slot) <==> end.2[j]>1)
-            &&& end.2[j]>1 ==> descriptor_table(&end.1)[slot]==descriptor_table(&end.0)[slot]
-        }
-    },
+    ensures delivered(walk.files.0@,end,keep,reg),
 {
+    reveal(command_drop::batch_close);
     let files = walk.files.0@;
     let i = choose|i:int| 0<=i<files.len() && #[trigger] model::backs(files[i],reg.image);
-    if keep { return i; }
-    let slot = reg.image.slot;
-    let j = crate::native_arc::last_owner(files,i);
-    let shared = end.2[j]>1;
-    assert forall|k:int| 0<=k<files.len() && (#[trigger] files[k]).slot()==slot implies
-        command_drop::observed_count(crate::native_arc::strong(files.skip(k),slot),end.2[k],shared)
-        by { assert(end.2[k]>0); }
-    command_drop::batch_lifetime(files,end.2,descriptor_table(&end.0),descriptor_table(&end.1),slot,shared);
-    let by_slot = crate::native_arc::at::<StageFile<K>>(slot);
-    files.lemma_filter_contains(by_slot,i);
-    files.lemma_filter_contains(by_slot,j);
-    j
+    assert(owner_slots(files)[i]==reg.image.slot);
+    assert(owner_slots(files).to_set().contains(reg.image.slot));
 }
 
 // Lifting a visitor cannot create a replacement. Any staging attempt
 // would need an earlier replacement, including attempts that fail.
 proof fn visit_effects<K:Environment+Kernel,
-    F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+    F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>>(
     steps:Steps<K,F,E,S>,log:History,start:Start<K,F,S>,end:Point<K,F>,
 )
     requires trace::<K,F,E,S>(steps,log,start,end), !F::route().rewrites(),
@@ -2120,12 +2025,12 @@ proof fn gnu_profile<P:Environment>()
 // Fix the actual history before quantifying over later reads. A callback
 // break shares the public None report with an unchanged traversal but
 // supplies only the prefix law in replay::returned.
-fn entry<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
-    F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+fn entry<'a,D:Inputs<K>,K:Environment+Kernel,
+    F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>>(
     args:&'a [Vec<u8>], input:D, storage:K, syntax:S, edit:F, route:callback::Route, depth:u8, bytes:usize,
     actual:&mut Ghost<Receipt<Walker<D,K,F,E,S>,WalkEnd<K>>>,
 ) -> (r:Report<StageFile<K>,Cause<E,Os<K>,S::Issue>>)
-    requires callback::admitted::<Arc<StageFile<K>>,E,S,F>(edit), route==F::route(),
+    requires callback::admitted::<StageFile<K>,E,S,F>(edit), route==F::route(),
     ensures exists|initial:Walker<D,K,F,E,S>,frame:Frame<'a>,after:Walker<D,K,F,E,S>,
         output:Outcome<StageFile<K>,Cause<E,Os<K>,S::Issue>>| {
         &&& root(args@,initial,&frame,bytes,route.rewrites())
@@ -2134,6 +2039,8 @@ fn entry<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         &&& #[trigger] replay::returned(&frame,depth as nat,initial,after,output)
         &&& reported(route,output,r)
         &&& after.progress().holds_stages()
+        &&& forall|reg:Registration| #[trigger] observations::registrations(after.log()).contains(reg) ==>
+            delivered(after.files.0@,final(actual)@.1,r matches Report::Edit(Ok(Some(_))),reg)
         &&& native_commit::retains(&storage,&after.storage.0)
         &&& trace::<K,F,E,S>(after.receipts.steps@,after.log(),Start {io:storage,left:bytes,editor:edit,syntax,root:word_bytes(args@)},after.point())
         &&& after.fault() matches Some(fault) ==> stopped_at(after.log(),after.receipts.root@,fault,&syntax) && failure(after.receipts.steps@,fault)
@@ -2169,11 +2076,16 @@ fn entry<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     proof {
         let after = actual@.0;
         let output = observed;
+        let keep = r matches Report::Edit(Ok(Some(_)));
+        assert forall|reg:Registration| #[trigger] observations::registrations(after.log()).contains(reg) implies
+            delivered(after.files.0@,actual@.1,keep,reg) by {
+            registered_delivery(after,actual@.1,keep,reg);
+        }
         if output matches Ok(ControlFlow::Break(_)) {
             let log = after.log();
             let i = log.len()-1;
             assert(log[i] is Word);
-            assert(after.receipts.steps@[i].0 matches Action::Edit(_,_,_,Ok(replay::Edit::Stop),None,..));
+            assert(after.receipts.steps@[i].0 matches Action::Edit(_,_,Ok(replay::Edit::Stop),None,..));
         }
         if built_in::<S>() {
             witness(after.log(),word_bytes(args@));
@@ -2199,10 +2111,10 @@ fn entry<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
     r
 }
 
-type PreparedTool = Tool<Owners<Arc<Lease>>>;
+type PreparedTool = Tool<Owners<Arc<Vec<Lease>>>>;
 type Transfer<C> = (C,Command,Seq<child_exec::Effect>);
 
-pub(crate) open spec fn inherited_owner<F:OpenFile,C:CallerHooks>(owner:Arc<F>,origin:ForkOrigin,child:&C) -> bool {
+pub(crate) open spec fn inherited_owner<F:OpenFile,C:CallerHooks>(owner:F,origin:ForkOrigin,child:&C) -> bool {
     &&& owner.slot() >= 3 && origin.2.contains_key(owner.slot())
     &&& origin.2[owner.slot()].description == owner.description()
     &&& launch_channel::installed_owner(owner,child)
@@ -2212,13 +2124,13 @@ pub(crate) open spec fn inherited_owner<F:OpenFile,C:CallerHooks>(owner:Arc<F>,o
 // prepared suffix, including repetitions. An optional scratch lease has
 // its own fresh slot in the next hook. Neither hook can erase the other.
 pub(crate) proof fn prepared_install<F:OpenFile,C:CallerHooks>(
-    prior:&PreparedTool,args:Vec<Vec<u8>>,owners:Owners<Arc<F>>,tool:&PreparedTool,
+    prior:&PreparedTool,args:Vec<Vec<u8>>,owners:Owners<F>,tool:&PreparedTool,
     capture:u8,identity:int,admission:Admission,origin:ForkOrigin,lease:Option<Lease>,state:Transfer<C>,writer:i32,
 )
     requires tool.prepared(prior,args,owners), submitted(tool,capture,identity,admission,origin,lease),
         launch_channel::installed(state,origin,writer),
     ensures ({
-        let all = prior.inputs.0@ + owners.0@.map_values(|f:Arc<F>| Lease::view_of(f));
+        let all = inheritance::batch_owners(prior.inputs.0@) + owners.0@.map_values(|f:F| Lease::view_of(f));
         let image = child_exec::installed_image(&state.0);
         &&& state.1.fork_fields() == origin.1
         &&& origin.0 == (admission.handle,admission.pid) && image.5.0 == admission.pid
@@ -2229,9 +2141,9 @@ pub(crate) proof fn prepared_install<F:OpenFile,C:CallerHooks>(
         &&& if launch_channel::shell_fallback(&state.0) {
             child_exec::family::<C::Task>() is Gnu && image.0 == b"/bin/sh"@
         } else { word_bytes(image.1) == origin.1.2.1 }
-        &&& state.1.lease_hook(if lease is Some {2} else {1}) == if all.len() == 0 { None } else { Some(all) }
+        &&& state.1.lease_hook(if lease is Some {2} else {1}) == if tool.inputs.0.len() == 0 { None } else { Some(all) }
         &&& lease matches Some(file) ==> state.1.lease_hook(1) matches Some(extra) && {
-            &&& extra.len() == 1 && staged::duplicate_of(&file,&*extra[0])
+            &&& extra.len() == 1 && staged::duplicate_of(&file,&extra[0])
             &&& !inheritance::captured(all,extra[0].slot())
             &&& inheritance::marked(extra[0],origin.2,true)
             &&& inherited_owner(extra[0],origin,&state.0)
@@ -2244,12 +2156,12 @@ pub(crate) proof fn prepared_install<F:OpenFile,C:CallerHooks>(
     }),
 {
     launch_channel::installed_inputs(state,origin,writer);
-    let all = tool.inputs.0@;
+    let all = inheritance::batch_owners(tool.inputs.0@);
     let hooks = origin.1.1;
     let trailing = if lease is Some { 2int } else { 1int };
     let prefix = if lease is Some { hooks.drop_last().drop_last() } else { hooks.drop_last() };
     if hooks.len() > trailing { assert(prefix.last() == hooks[hooks.len()-1-trailing]); }
-    assert(state.1.lease_hook(trailing) == if all.len() == 0 { None } else { Some(all) });
+    assert(state.1.lease_hook(trailing) == if tool.inputs.0.len() == 0 { None } else { Some(all) });
     assert forall|slot:u32| #[trigger] native_parent::preserved_later(hooks,state.2,
         hooks.len()-1-trailing,slot) by {
         if lease is Some { assert(hooks[hooks.len()-2] is Lease); }
@@ -2261,7 +2173,7 @@ pub(crate) proof fn prepared_install<F:OpenFile,C:CallerHooks>(
     }
     assert forall|i:int| 0 <= i < owners.0@.len() implies
         inherited_owner(#[trigger] owners.0@[i],origin,&state.0) by {
-        let j = prior.inputs.0@.len() + i;
+        let j = inheritance::batch_owners(prior.inputs.0@).len() + i;
         assert(all[j] == Lease::view_of(owners.0@[i]));
         assert(launch_channel::installed_owner(all[j],&state.0));
         Lease::preserves_owner(owners.0@[i]);
@@ -2306,7 +2218,7 @@ spec fn sampled<K:Environment+Kernel,F,E,S:Vocabulary>(steps:Steps<K,F,E,S>,log:
     }
 }
 
-proof fn reopened<K:Environment+Kernel,F:callback::Editor<Arc<StageFile<K>>,E,S>,E,S:Syntax<K>>(
+proof fn reopened<K:Environment+Kernel,F:callback::Editor<StageFile<K>,E,S>,E,S:Syntax<K>>(
     steps:Steps<K,F,E,S>,log:History,start:Start<K,F,S>,end:Point<K,F>,reads:ChildReads,edited:bool)
     requires trace::<K,F,E,S>(steps,log,start,end), !S::relative(), reopens(steps,log,reads,edited),
     ensures same_contents(log,child_bytes(reads),edited), sampled(steps,log,reads,edited),
@@ -2336,12 +2248,12 @@ proof fn reopened<K:Environment+Kernel,F:callback::Editor<Arc<StageFile<K>>,E,S>
 
 // Derive expansion over the installed child's reads. Shell fallback
 // retains the descriptors but changes argv.
-proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
-    F:callback::Editor<Arc<StageFile<K>>,E,Gnu<K>>,E,C:CallerHooks>(
+proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel,
+    F:callback::Editor<StageFile<K>,E,Gnu<K>>,E,C:CallerHooks>(
     original:Seq<Vec<u8>>,frame:&Frame<'a>,depth:nat,bytes:usize,
     initial:Walker<D,K,F,E,Gnu<K>>,observed:Walker<D,K,F,E,Gnu<K>>,
     output:Outcome<StageFile<K>,Cause<E,Os<K>,Os<K>>>,
-    args:Vec<Vec<u8>>,owners:Owners<Arc<StageFile<K>>>,
+    args:Vec<Vec<u8>>,owners:Owners<StageFile<K>>,
     prior:&PreparedTool,tool:&PreparedTool,capture:u8,identity:int,
     admission:Admission,origin:ForkOrigin,lease:Option<Lease>,state:Transfer<C>,writer:i32,
     reads:ChildReads,contents:spec_fn(FileIdentity)->Seq<u8>,
@@ -2354,7 +2266,7 @@ proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
         tool.prepared(prior,args,owners),
         submitted(tool,capture,identity,admission,origin,lease),
         launch_channel::installed(state,origin,writer),
-        staged_reopens(observed.log(),child_exec::installed_image(&state.0),reads,|description:int| K::inode(description),contents),
+        staged_reopens(observed.log(),child_exec::installed_image(&state.0),reads,|description:int| crate::file_identity::inode(description),contents),
         !launch_channel::shell_fallback(&state.0),
     ensures child_expands(observed.log(),child_exec::installed_image(&state.0),depth,reads),
         sampled(observed.receipts.steps@,observed.log(),reads,true), observed.progress().holds_stages(),
@@ -2384,7 +2296,7 @@ proof fn child_rewrites<'a,D:Inputs<K>,K:Environment+Kernel+ArcDrop,
             assert(image.1.skip(1)[j] == image.1[j+1]);
         }
     }
-    installed_rewrite(log,depth,owners.0@,child.table(),image,reads,|description:int| K::inode(description),contents);
+    installed_rewrite(log,depth,owners.0@,child.table(),image,reads,|description:int| crate::file_identity::inode(description),contents);
 }
 
 }

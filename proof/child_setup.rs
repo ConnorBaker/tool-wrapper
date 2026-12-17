@@ -27,7 +27,7 @@ pub(super) open spec fn child_prefix(replies: Seq<Result<(),i32>>, result: Resul
 }
 
 pub(super) open spec fn prepared<
-    C: native_pipes::ForkChild + supervised_command::Child,
+    C: supervised_command::Child,
     I: command_setup::Linux,
     G: native_group::Child,
 >(
@@ -39,7 +39,7 @@ pub(super) open spec fn prepared<
 }
 
 pub(super) open spec fn effects<
-    C: native_pipes::ForkChild + supervised_command::Child,
+    C: supervised_command::Child,
     I: command_setup::Linux,
     G: native_group::Child,
 >(
@@ -77,22 +77,6 @@ pub(super) open spec fn admissible(
     &&& guarded(input.config.original@,table)
     &&& (input.command.cwd_bytes() matches Some(path) ==> !supervised_command::nul(path))
     &&& (input.command.pgroup matches Some(pgid) && pgid >= 0)
-}
-
-pub(super) trait Prepare: Sized + native_pipes::ForkChild + supervised_command::Child {
-    // This receipt covers the dependency's returning prefix before SIGPIPE
-    // reset and hooks. The same child's identity and launch writer survive.
-    fn prepare<I: command_setup::Linux, G: native_group::Child>(
-        &mut self, input: Inputs, ids: &mut I, group: &mut G,
-    ) -> (r: Result<(),i32>)
-        requires admissible(input,old(self).table()), old(group).pid() > 0,
-        ensures native_pipes::same_high(old(self).table(),final(self).table()),
-            final(self).pid() == old(self).pid(),
-            final(group).pid() == old(group).pid(),
-            prepared(input,old(self),final(self),old(ids),final(ids),old(group),final(group),r),
-            r is Ok ==> forall|fd:u32| fd < 3 ==>
-                native_pipes::assigned(input.config.child.sources(),fd,input.config.original@,old(self).table(),
-                    #[trigger] after_exec(fd,final(self).table()));
 }
 
 }

@@ -2,9 +2,9 @@
 
 #[cfg(verus_keep_ghost)]
 use crate::{native_arguments::byte_words, std_os_str::os_owned_bytes};
+use std::{env, os::unix::ffi::OsStringExt};
 #[cfg(verus_keep_ghost)]
 use std::{env::ArgsOs, ffi::OsString};
-use std::{env, os::unix::ffi::OsStringExt};
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, std_specs::iter::IteratorSpec};
 

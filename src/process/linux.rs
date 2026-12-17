@@ -7,10 +7,9 @@ use super::{
 use libc::SIGCHLD;
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group};
 use rustix::termios::tcgetpgrp;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::unix::fs::OpenOptionsExt;
 use std::process::Command;
 use supervision::Delivery;
 
@@ -94,11 +93,7 @@ impl launch::Parent for LinuxLaunch {
     ) {
         // SAFETY: the hook owns its copies of the saved signal state and uses
         // only the parent-death prctl, getppid, signal-state syscalls and _exit.
-        unsafe {
-            launch::register_hook(command, move || {
-                child_hook::run(&mut LinuxSignalIo, &setup)
-            });
-        }
+        unsafe { child_hook::install(command, setup, || LinuxSignalIo) }
     }
 
     fn spawn(
@@ -242,11 +237,7 @@ impl group::Terminal for LinuxLaunch {
     type Handle = File;
 
     fn open_tty(&mut self) -> Option<File> {
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open("/dev/tty")
-            .ok()
+        group::open_tty().ok()
     }
 
     fn process_group(&mut self) -> i32 {
@@ -255,7 +246,7 @@ impl group::Terminal for LinuxLaunch {
         unsafe { libc::getpgrp() }
     }
 
-    fn foreground_group(&mut self, tty: File) -> Option<i32> {
+    fn foreground_group(&mut self, tty: &File) -> Option<i32> {
         tcgetpgrp(tty).ok().map(Pid::as_raw_pid)
     }
 
@@ -264,11 +255,9 @@ impl group::Terminal for LinuxLaunch {
     }
 
     fn terminal_stream(&mut self, stream: group::Stream) -> bool {
-        match stream {
-            group::Stream::Stderr => tcgetpgrp(io::stderr()).is_ok(),
-            group::Stream::Stdin => tcgetpgrp(io::stdin()).is_ok(),
-            group::Stream::Stdout => tcgetpgrp(io::stdout()).is_ok(),
-        }
+        // SAFETY: The raw query also accepts vacant standard slots and reports
+        // EBADF. A live descriptor is only required for the owning tty query.
+        unsafe { libc::tcgetpgrp(stream as i32) > 0 }
     }
 }
 

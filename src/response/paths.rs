@@ -194,7 +194,6 @@ pub(super) fn walk<F, I: Traversal<F>>(
             obs::keys(io.progress().history).no_duplicates(),
             obs::grows(old(io).progress().history,io.progress().history,lane),
             obs::fresh(io.progress().history,obs::field_suffix(at,group as int,cursor as int)),
-            prefix(old(io).progress().visits(), io.progress().visits()),
             cursor <= input.len(), edits.original() == input@, edits.cursor().unwrap_or(0) <= cursor,
             edits.cursor() is None ==> !changed && edits.value() == input@,
             !I::file_relative() && !changed ==> edits.cursor() is None,
@@ -299,7 +298,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
             obs::lookup_observed(scanned,scanned.len()-1);
             assert(obs::lookup(scanned,field_key) == Some(Reply::Field(at,group as int,prior_cursor,Ok(Some(field)))));
         }
-        let decision = include::visit(io,frame,group,input,&field,depth);
+        let decision = include::visit(io, frame, group, input, &field, depth);
         proof! {
             let current = io.progress().history;
             assert forall|key:obs::Key| #[trigger] child_region(key) implies
@@ -367,10 +366,12 @@ pub(super) fn walk<F, I: Traversal<F>>(
             assert(render::staged_at(before_encode,child_at,path) == staged);
         }
         let encoded = io.encode_file(
-            frame, group,
+            frame,
+            group,
             #[cfg(verus_keep_ghost)]
             verus_exec_expr!(Ghost(prior_cursor)),
-            decoded, sep,
+            decoded,
+            sep,
         );
         proof! {
             let current = io.progress().history;

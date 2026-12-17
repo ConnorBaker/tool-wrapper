@@ -1,3 +1,4 @@
+pub(super) use super::caller_hook::ignore_sigpipe;
 use super::{Arguments, CallerState, Tool, arguments, caller, command_words};
 use command_words::{LaunchSource, LauncherArgs};
 use libc::SIGPIPE;
@@ -8,7 +9,9 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(test)]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+#[cfg(test)]
+use std::process::Command;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 static INVOCATION: AtomicU8 = AtomicU8::new(caller::INITIAL_INVOCATION);
@@ -30,7 +33,8 @@ const _: () = {
 
 #[doc(hidden)]
 pub extern "C" fn save_invocation() {
-    caller::capture(&mut StartupQueries, libc::SIG_IGN);
+    let bits = caller::capture(&mut StartupQueries, libc::SIG_IGN);
+    INVOCATION.store(bits, Ordering::Relaxed);
 }
 
 struct StartupQueries;
@@ -39,7 +43,7 @@ impl caller::Capture for StartupQueries {
     fn query(&mut self, probe: caller::Probe) -> caller::Reading {
         let mut handler = 0;
         let result = match probe {
-            caller::Probe::Flags(fd) => descriptor_flags(fd),
+            caller::Probe::Flags(fd) => caller::descriptor_flags(fd),
             caller::Probe::Pipe => {
                 let mut action = MaybeUninit::<libc::sigaction>::uninit();
                 // SAFETY: a null input queries the disposition; output is valid writable storage.
@@ -64,88 +68,6 @@ impl caller::Capture for StartupQueries {
             handler,
         }
     }
-
-    fn save(&mut self, bits: u8) {
-        INVOCATION.store(bits, Ordering::Relaxed);
-    }
-}
-
-impl CallerState {
-    /// Restore absent standard descriptors and an ignored `SIGPIPE` at exec.
-    /// Use this for a command that inherits the caller's standard streams.
-    /// For each absent standard slot, defer closure until exec. A flag-setting
-    /// error other than `EBADF` stops the hook before subsequent effects.
-    pub fn restore(self, command: &mut Command) {
-        if let Some(hook) = self.restore_hook() {
-            // SAFETY: fcntl and signal are async-signal-safe.
-            unsafe { super::launch::register_hook(command, hook) };
-        }
-    }
-
-    fn restore_hook(self) -> Option<impl FnMut() -> io::Result<()>> {
-        caller::needs_restore(self).then_some(move || caller::restore(&mut Restore, self))
-    }
-
-    /// Exercise the same closure that a command registers with pre_exec.
-    #[cfg(kani)]
-    #[doc(hidden)]
-    pub fn check_restore_hook(self) -> Option<io::Result<()>> {
-        self.restore_hook().map(|mut hook| hook())
-    }
-}
-
-struct Restore;
-
-pub(super) fn descriptor_flags(fd: i32) -> i32 {
-    descriptor_control(fd, libc::F_GETFD, 0)
-}
-
-fn descriptor_control(fd: i32, command: i32, value: i32) -> i32 {
-    // The pinned libcs read one variadic word even for F_GETFD.
-    #[cfg(target_env = "gnu")]
-    let argument = caller::fcntl_word(value) as *mut libc::c_void;
-    #[cfg(not(target_env = "gnu"))]
-    let argument = caller::fcntl_word(value) as libc::c_ulong;
-    // SAFETY: F_GETFD and F_SETFD accept raw slots, including closed ones.
-    // Their third word is never dereferenced.
-    unsafe { libc::fcntl(fd, command, argument) }
-}
-
-// Kani replaces this typed boundary because its C linker does not transmit the
-// variadic operand. The native trace checks the actual F_SETFD call.
-#[doc(hidden)]
-pub fn set_descriptor_flags(fd: u32, flags: libc::c_int) -> libc::c_int {
-    descriptor_control(fd as libc::c_int, libc::F_SETFD, flags)
-}
-
-impl caller::RestoreIo for Restore {
-    type Error = io::Error;
-
-    fn close_on_exec(&mut self, fd: u32) -> io::Result<()> {
-        // Keep its binding until exec in case std uses it to report a launch error.
-        if set_descriptor_flags(fd, libc::FD_CLOEXEC) == 0 {
-            return Ok(());
-        }
-        // EBADF already satisfies the requested exec state.
-        let error = io::Error::last_os_error();
-        if caller::closed_slot(error.raw_os_error()) {
-            Ok(())
-        } else {
-            Err(error)
-        }
-    }
-
-    fn ignore_pipe(&mut self) -> io::Result<()> {
-        ignore_sigpipe()
-    }
-}
-
-pub(super) fn ignore_sigpipe() -> io::Result<()> {
-    // SAFETY: SIGPIPE is a valid catchable signal and SIG_IGN a valid action.
-    if unsafe { libc::signal(SIGPIPE, libc::SIG_IGN) } == libc::SIG_ERR {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// Report what `wrap_tool!`'s startup hook captured. Without the hook, nothing is reported closed or ignored.
@@ -224,7 +146,10 @@ impl<C: FnOnce(Tool) -> io::Result<i32>> super::entry::Startup<C> for Startup {
                 .as_ref()
                 .map(|path| path.as_os_str().as_bytes()),
         );
-        crate::diagnostic::stderr(crate::diagnostic::Line::Startup(OsStr::from_bytes(label), &error));
+        crate::diagnostic::stderr(crate::diagnostic::Line::Startup(
+            OsStr::from_bytes(label),
+            &error,
+        ));
     }
 }
 

@@ -8,7 +8,7 @@ use crate::file_bytes::positioned_write;
 use crate::rewrite;
 use crate::staged::{OpenFile, same_descriptor};
 use crate::transfers::libc::EINTR;
-use crate::transfers::{History as _, advancing};
+use crate::transfers::advancing;
 use vstd::prelude::*;
 
 verus! {
@@ -231,8 +231,6 @@ spec fn observation(c: Control) -> admission::Observation<u32,Error> {
     }
 }
 
-struct FileInspection<K: Kernel> { native: K, origin: Ghost<K> }
-
 // Admission can append only the metadata and flag observations. It
 // cannot move either transfer cursor or change the descriptor's contents.
 spec fn observed<K:Kernel>(origin:&K, c:Control) -> bool {
@@ -256,73 +254,48 @@ spec fn inspected<K:Kernel>(origin:&K, end:&K) -> bool {
         observed(origin,#[trigger] end.control()[i])
 }
 
-impl<K: Kernel> FileInspection<K> {
-    #[verifier::type_invariant]
-    spec fn stable(self) -> bool { inspected(&self.origin@,&self.native) }
-}
-
-proof fn advance<K: Kernel>(before: FileInspection<K>, after: FileInspection<K>)
-    requires before.stable(), before.origin == after.origin,
-        same_descriptor(&before.native,&after.native), before.native.bytes() == after.native.bytes(),
-        before.native.flags() == after.native.flags(), before.native.buffered() == after.native.buffered(),
-        transfers_unchanged(&before.native,&after.native),
-        after.native.control() == before.native.control().push(after.native.control().last()),
-        observed(&before.origin@,after.native.control().last()),
-    ensures after.stable(),
-{
-    assert forall|i:int| before.origin@.control().len() <= i < after.native.control().len()
-        implies observed(&before.origin@,#[trigger] after.native.control()[i]) by {
-        if i < before.native.control().len() { assert(after.native.control()[i] == before.native.control()[i]); }
-        else { assert(after.native.control()[i] == after.native.control().last()); }
-    }
-}
-
-impl<K: Kernel> admission::Inspection<u32,Error> for FileInspection<K> {
-    type Frame = K;
-    closed spec fn frame(&self) -> K { self.origin@ }
-    closed spec fn events(&self) -> Seq<admission::Observation<u32,Error>> {
-        self.native.control().map_values(|c:Control| observation(c))
-    }
-
-    fn metadata(&mut self, file: &u32) -> (r: Result<(bool,u64),Error>) {
-        proof { use_type_invariant(&*self); }
-        let ghost before = *self;
-        let stat = self.native.fstat(*file);
-        proof {
-            advance(before,*self);
-            assert(self.events() =~= before.events().push(observation(self.native.control().last())));
+impl<K: Kernel> admission::Inspection<u32,Error> for K {
+    type Key = u32;
+    closed spec fn key(file:&u32) -> u32 { *file }
+    closed spec fn preserved(before:&K,after:&K) -> bool { inspected(before,after) }
+    proof fn preserve(before:&K,middle:&K,after:&K) {
+        assert forall|i:int| before.control().len() <= i < after.control().len()
+            implies observed(before,#[trigger] after.control()[i]) by {
+            if i < middle.control().len() { assert(after.control()[i] == middle.control()[i]); }
         }
+    }
+    closed spec fn events(&self) -> Seq<admission::Observation<u32,Error>> {
+        self.control().map_values(|c:Control| observation(c))
+    }
+
+    fn metadata(&mut self,file:&u32) -> (r:Result<(bool,u64),Error>) {
+        let stat = self.fstat(*file);
+        assert(self.events() =~= old(self).events().push(observation(self.control().last())));
         let metadata = stat?;
         Ok((metadata.st_mode & KIND == REGULAR, #[verifier::truncate] (metadata.st_size as u64)))
     }
 
-    fn appends(&mut self, file: &u32) -> (r: Result<bool,Error>) {
-        proof { use_type_invariant(&*self); }
-        let ghost before = *self;
-        let result = appends_at(&mut self.native, *file);
-        proof {
-            advance(before,*self);
-            assert(self.events() =~= before.events().push(observation(self.native.control().last())));
-        }
+    fn appends(&mut self,file:&u32) -> (r:Result<bool,Error>) {
+        let result = appends_at(self,*file);
+        assert(self.events() =~= old(self).events().push(observation(self.control().last())));
         result
     }
 }
 
-fn inspect<K:Kernel>(io:&mut FileInspection<K>, file:&u32, expected:Option<u64>)
+fn inspect<K:Kernel>(io:&mut K, file:&u32, expected:Option<u64>)
     -> (r:Result<u64,admission::Rejection<Error>>)
-    requires *file == old(io).origin@.slot(), old(io).native == old(io).origin@,
+    requires *file == old(io).slot(),
     ensures
-        inspected(&old(io).native,&final(io).native),
+        inspected(old(io),final(io)),
         admission::admitted(final(io).events().skip(old(io).events().len() as int), *file,expected,r),
-        r matches Ok(size) ==> size == final(io).native.bytes().len() && final(io).native.flags() & APPEND == 0,
+        r matches Ok(size) ==> size == final(io).bytes().len() && final(io).flags() & APPEND == 0,
 {
     let status = admission::admit(io,file,expected);
     proof {
-        use_type_invariant(&*io);
         if let Ok(size) = status {
             let at = old(io).events().len() as int;
             let events = io.events().skip(at);
-            let history = io.native.control();
+            let history = io.control();
             assert(events[0] == observation(history[at]));
             assert(events[1] == observation(history[at+1]));
             assert(history[at] matches Control::Stat(fd,Ok(meta)) && fd == *file && meta.st_mode & KIND == REGULAR);
@@ -386,8 +359,8 @@ pub(crate) closed spec fn write_attempt<K:Kernel>(before:K, after:K, offset:u64,
     result:Result<(),Error>) -> bool {
     ||| result is Err && flag_event(before,after,result)
     ||| exists|checked:K, raw:Result<(),write::Error>|
-        #[trigger] pwrite::writing(&pwrite::Scoped(checked),&pwrite::Scoped(after),offset,bytes,raw) &&
-            flag_event(before,checked,Ok(())) && pwrite::Scoped(after).follows(&pwrite::Scoped(checked))
+        #[trigger] write::completed(&checked,&after,offset,bytes,raw) &&
+            flag_event(before,checked,Ok(())) && pwrite::observed(&checked,&after)
             && checked.control() == after.control()
             && checked.flags() == after.flags() && read::Reader::calls(&checked) == read::Reader::calls(&after)
             && read::Reader::errno_reads(&checked) == read::Reader::errno_reads(&after) && result == write_result(raw)
@@ -436,9 +409,9 @@ pub(crate) broadcast proof fn write_progress<K:Kernel>(a:K,b:K,at:u64,bytes:Seq<
         mode_progress(a,b,r);
     } else {
         let (checked,raw) = choose|checked:K,raw:Result<(),write::Error>|
-            #[trigger] pwrite::writing(&pwrite::Scoped(checked),&pwrite::Scoped(b),at,bytes,raw) &&
+            #[trigger] write::completed(&checked,&b,at,bytes,raw) &&
             flag_event(a,checked,Ok(())) && r == write_result(raw);
-        pwrite::progress(&pwrite::Scoped(checked),&pwrite::Scoped(b),at,bytes,raw);
+        pwrite::progress(&checked,&b,at,bytes,raw);
     }
 }
 
@@ -542,13 +515,12 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
             }
             return Err(error);
         }
-        let (result, writer) = pwrite::write_file(self.kernel, bytes, offset);
-        self.kernel = writer.0;
+        let result = write::all(&mut self.kernel,bytes,offset);
         let out = written_result(result);
         proof {
             checked.live();
             self.kernel.live();
-            assert(pwrite::writing(&pwrite::Scoped(checked),&pwrite::Scoped(self.kernel),offset,bytes@,result));
+            assert(write::completed(&checked,&self.kernel,offset,bytes@,result));
         }
         out
     }
@@ -923,13 +895,12 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
         self.size()
     }
 
-    fn file(inspection: &mut FileInspection<K>, file: &u32, allocator: &mut Option<A>)
+    fn file(inspection: &mut K, file: &u32, allocator: &mut Option<A>)
         -> (r: Result<Self,Error>)
-        requires *file == old(inspection).origin@.slot(),
-            old(inspection).native == old(inspection).origin@,
+        requires *file == old(inspection).slot(),
             *old(allocator) matches Some(a) && a.permitted_reservations().contains(a.reservations()),
         ensures
-            inspected(&old(inspection).native,&final(inspection).native),
+            inspected(old(inspection),final(inspection)),
             *final(allocator) == if r is Err { *old(allocator) } else { None },
             exists|status: Result<u64,admission::Rejection<Error>>|
                 #[trigger] admission::admitted(final(inspection).events().skip(old(inspection).events().len() as int),
@@ -938,14 +909,14 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
                     (Err(error),Err(cause)) => error == rejected(cause),
                     _ => false,
                 },
-            r matches Ok(Self::File(open)) ==> open.size == final(inspection).native.bytes().len() &&
-                open.file.kernel == final(inspection).native && open.file.kernel.flags() & APPEND == 0 && open.file.ready(),
+            r matches Ok(Self::File(open)) ==> open.size == final(inspection).bytes().len() &&
+                open.file.kernel == *final(inspection) && open.file.kernel.flags() & APPEND == 0 && open.file.ready(),
             r matches Ok(Self::File(open)) ==> open.file.allocator == old(allocator).unwrap(),
             r matches Ok(Self::File(open)) ==> open.file.operations@.len() == 0,
     {
         let size = inspect(inspection,file,None).map_err(admission_error)?;
         let file = Backing {
-            kernel: inspection.native,
+            kernel: *inspection,
             allocator: allocator.take().unwrap(),
             operations: Ghost(Seq::empty()),
         };

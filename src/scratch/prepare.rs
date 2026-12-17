@@ -59,6 +59,7 @@ pub(super) enum Marker {
     Invalid,
 }
 
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
 pub(super) struct MarkerFile {
     pub regular: bool,
     pub uid: u32,

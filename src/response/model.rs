@@ -1,7 +1,6 @@
 //! Vocabulary for the observable effects and ownership of response files.
 
 use crate::staged::OpenFile;
-use std::sync::Arc;
 use vstd::prelude::*;
 
 #[path = "../../proof/gnu_expansion.rs"]
@@ -15,12 +14,6 @@ verus! {
         pub word: Words,
         pub replacement: Option<Seq<u8>>,
     }
-    pub(super) enum Event {
-        NextField(Address, int, int),
-        Read(Address, Seq<u8>),
-        Word(Observation),
-    }
-    pub(super) type Trace = Seq<Event>;
 
     // A child is identified by its parent, argument group, and starting byte
     // in the group's path list. No filesystem snapshot is assumed.
@@ -44,21 +37,21 @@ verus! {
         pub image: Image,
     }
     pub(super) type Registrations = Set<Registration>;
-    pub(super) open spec fn backs<F: OpenFile>(owner: Arc<F>, image: Image) -> bool {
+    pub(super) open spec fn backs<F: OpenFile>(owner: F, image: Image) -> bool {
         &&& owner.slot() == image.slot
         &&& owner.description() == image.description
         &&& owner.bytes() == image.bytes
     }
 
-    pub(super) open spec fn has_owner<F: OpenFile>(owners: Seq<Arc<F>>, occurrence: Registration) -> bool {
+    pub(super) open spec fn has_owner<F: OpenFile>(owners: Seq<F>, occurrence: Registration) -> bool {
         exists|i:int| 0 <= i < owners.len() && #[trigger] backs(owners[i], occurrence.image)
     }
 
-    pub(super) open spec fn backed<F: OpenFile>(registrations: Registrations, owners: Seq<Arc<F>>) -> bool {
+    pub(super) open spec fn backed<F: OpenFile>(registrations: Registrations, owners: Seq<F>) -> bool {
         forall|occurrence: Registration| #[trigger] registrations.contains(occurrence) ==> has_owner(owners, occurrence)
     }
 
-    pub(super) proof fn keep_owners<F: OpenFile>(registrations: Registrations, old: Seq<Arc<F>>, current: Seq<Arc<F>>)
+    pub(super) proof fn keep_owners<F: OpenFile>(registrations: Registrations, old: Seq<F>, current: Seq<F>)
         requires backed(registrations,old), super::replay::prefix(old,current),
         ensures backed(registrations,current),
     {
@@ -68,8 +61,8 @@ verus! {
         }
     }
 
-    pub(super) proof fn register_owner<F: OpenFile>(registrations: Registrations, owners: Seq<Arc<F>>,
-        occurrence: Registration, owner: Arc<F>)
+    pub(super) proof fn register_owner<F: OpenFile>(registrations: Registrations, owners: Seq<F>,
+        occurrence: Registration, owner: F)
         requires backed(registrations,owners), backs(owner,occurrence.image),
         ensures backed(registrations.insert(occurrence),owners.push(owner)),
     {
@@ -82,7 +75,7 @@ verus! {
     // Instantiate the same storage/encoder call that Walker uses for GNU.
     // The read-back slice is a kernel observation of the registered file.
     fn gnu_staged_input<N, D: crate::staged::Storage<N>>(
-        storage: &mut D, files: &mut crate::staged::Owners<Arc<D::File>>, name: N,
+        storage: &mut D, files: &mut crate::staged::Owners<D::File>, name: N,
         words: &[Vec<u8>], readback: &[u8],
     ) {
         use crate::staged::OpenFile;
@@ -90,7 +83,7 @@ verus! {
             ensures r == !w@.contains(0),
         { super::bounds::nul_free(w.as_slice()) };
         let encode = crate::quoting::double_quoted_lines;
-        let observe = |storage:&mut D, _live:&crate::staged::Owners<Arc<D::File>>, _image:&Result<Vec<u8>,usize>,
+        let observe = |storage:&mut D, _live:&crate::staged::Owners<D::File>, _image:&Result<Vec<u8>,usize>,
             _checked:Ghost<nat>, _context:&mut ()| -> (r:())
             ensures *final(storage)==*old(storage),
         {};
@@ -103,7 +96,7 @@ verus! {
             let ghost owner = files.0@.last();
             let ghost bytes = choose|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes)
                 && crate::staged::stored(before,files.0@,bytes@,Ok::<_,crate::staged::StoreError<D::Error>>(path))
-                && crate::staged::store_success(&ready@,storage,name,bytes@,*owner);
+                && crate::staged::store_success(&ready@,storage,name,bytes@,owner);
             assert(files.0@ == before.push(owner));
             assert(owner.slot() >= 3 && owner.offset() == 0 && crate::staged::names_slot(path@, owner.slot()));
             let ghost argv = crate::quoting::word_bytes(words@);

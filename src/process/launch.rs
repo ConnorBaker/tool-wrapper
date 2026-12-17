@@ -1,8 +1,8 @@
 //! Supervised launch in the parent, and the hook that returns to exec in the child.
 
-use super::child::{Outcome, WaitStatus};
 #[cfg(verus_keep_ghost)]
 use super::child::WaitError;
+use super::child::{Outcome, WaitStatus};
 use super::entry::LAUNCH_FAILED;
 use super::group;
 use super::reap::{self, ChildCleanup};
@@ -23,6 +23,7 @@ use vstd::prelude::*;
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(ensures
     crate::std_command::registered(old(command),final(command),crate::std_command::callback_id(callback)),
+    crate::std_command::stored_callback(callback),
 ))]
 pub(crate) unsafe fn register_hook<F: FnMut() -> io::Result<()> + Send + Sync + 'static>(
     command: &mut Command,
@@ -342,7 +343,7 @@ verus! {
 proof_trait! {
     trait Parent {
         spec {
-            type Actor: crate::native_group::Observed<Error=Self::Error> + crate::native_pipes::Prepare;
+            type Actor: crate::native_group::Observed<Error=Self::Error> + crate::native_pipes::Linux;
             spec fn actor(&self) -> Self::Actor;
             spec fn has_nul(command:&Self::Command) -> bool;
             spec fn streams(command:&Self::Command) -> crate::native_pipes::Streams;
@@ -408,7 +409,7 @@ proof_trait! {
                         && inheritance::appended::<Self::Command>(old(command).registrations(),
                             final(command).registrations(),final(command).captures().last())
                         && inheritance::duplicated_table::<<Self::Command as HookTarget>::File,Self::Error>(
-                            old(self).table(),final(self).table(),file,Ok(*final(command).captures().last()[0])),
+                            old(self).table(),final(self).table(),file,Ok(final(command).captures().last()[0])),
                     Err(error) => *final(command) == *old(command) && final(self).table() == old(self).table()
                         && Self::lease_denied(&old(self).actor(),&final(self).actor(),file.slot(),error)
                         && final(self).state() == (State {
@@ -577,7 +578,7 @@ verus! {
             (_,Some(file)) => {
                 let owners = command.captures().last();
                 &&& inheritance::lease_capture(file,original.captures(),command.captures())
-                &&& inheritance::duplicated_table::<C::File,E>(before,after,&file,Ok(*owners[0]))
+                &&& inheritance::duplicated_table::<C::File,E>(before,after,&file,Ok(owners[0]))
             },
         }
     }
@@ -605,7 +606,7 @@ verus! {
             &&& inheritance::captured_bindings(command.captures(),table)
             &&& match lease {
                 Some(file) => {
-                    let copy = *command.captures().last()[0];
+                    let copy = command.captures().last()[0];
                     table[copy.slot()] == (inheritance::Descriptor { description: file.description(), close_on_exec: true })
                 },
                 None => true,
@@ -704,7 +705,7 @@ verus! {
 
     // Group and lease operations precede spawn. Supervision can later
     // consume the remaining peers without changing the launch observation.
-    pub(super) closed spec fn stream_report<K:crate::native_pipes::Prepare,M>(
+    pub(super) closed spec fn stream_report<K:crate::native_pipes::Linux,M>(
         before:&K,after:&K,choices:crate::native_pipes::Streams,invalid:bool,stage:Stage<M,K::Error>
     ) -> bool {
         spawn_reply(stage) matches Some(reply) ==> exists|entry:K,returned:K|

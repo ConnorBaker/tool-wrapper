@@ -113,12 +113,12 @@ pub(super) open spec fn reported_edit<E,W>(report:RunResult<E,W>)->Option<Result
 }
 
 pub(super) open spec fn edited<P:PublicationPath,C:Editor>(
-    archive:&C::Io,log:Seq<publication::Event<P,native_commit::File,C,Error>>,editor:C,answer:Option<Result<(),Error>>,
+    archive:&C::Io,log:Seq<publication::Event<P,std::fs::File,C,Error>>,editor:C,answer:Option<Result<(),Error>>,
 )->bool {
     &&& answer matches Some(value) ==> log.len()>2 &&
         (log[2] matches publication::Event::Edit(file,size,c,Ok(r)) && c==editor && r==value &&
             (log[1] matches publication::Event::Stat(f,Ok(entry)) && f==file && entry.version.size==size &&
-                crate::native_publication_io::invocation(archive,c,file,entry.version,r)))
+                crate::native_publication_io::invocation(archive,c,crate::native_publication_io::key(&file),entry.version,r)))
     &&& forall|i:int| 0<=i<log.len() ==>
         (#[trigger] log[i] matches publication::Event::Edit(_,_,c,Ok(r)) ==> i==2 && c==editor && answer==Some(r))
 }
@@ -127,12 +127,17 @@ pub(super) open spec fn edited<P:PublicationPath,C:Editor>(
 proof fn stage_edit<I:NativeIo,P:PublicationPath,C:Editor<Io=I>>(
     archive:&I,fs:&Native<I,P,C>,pending:Pending<P>,editor:C,result:Result<(),PublicationError<Error>>,
 )
-    requires fs.native_receipts(), publication::owner_operands(fs.events()),
+    requires fs.retired(), publication::owner_operands(fs.events()),
         native_commit::retains(&fs.actor(),archive), publication::finished(fs.events(),*pending.0.staged.path_value(),pending.0.staged.destination(),pending.0.mode,editor,result),
     ensures edited(archive,fs.events(),editor,editor_result(result)),
 {
     let log=fs.events();
+    let last=log.len()-1;
+    let entry=log[1]->Stat_1->Ok_0;
+    let mode=pending.0.mode;
+    assert(publication::terminal(log[last],entry,last,mode)==Some(result));
     if log.len()>2 {
+        assert(publication::terminal(log[2],entry,2,mode)==if last==2 { Some(result) } else { None });
         fs.editor_at(archive);
         if let publication::Event::Edit(_,_,_,Ok(Ok(value)))=log[2] { assert(value==()); }
     }
@@ -268,15 +273,14 @@ fn retire_capture<I:NativeIo+CleanupView,P:PublicationPath,C:DiscardEditor<Io=I>
 #[verifier::reject_recursive_types(P)]
 #[verifier::reject_recursive_types(C)]
 #[verifier::reject_recursive_types(W)]
-struct StageEffects<I:NativeIo+CleanupView,P:PublicationPath,C:DiscardEditor<Io=I>,S,W> {
+struct StageEffects<I:NativeIo+CleanupView,P:PublicationPath,C:DiscardEditor<Io=I>,W> {
     stage: Ghost<completion::CompletionState<Captured<I,P,C>,W>>,
-    scratch: core::marker::PhantomData<S>,
 }
 
-impl<I:NativeIo+CleanupView,P:PublicationPath,C:DiscardEditor<Io=I>,S,W>
-    completion::Resources<Captured<I,P,C>> for StageEffects<I,P,C,S,W>
+impl<I:NativeIo+CleanupView,P:PublicationPath,C:DiscardEditor<Io=I>,W>
+    completion::Resources<Captured<I,P,C>> for StageEffects<I,P,C,W>
 {
-    type Scratch = Option<S>;
+    type Scratch = ();
     type Error = W;
     type Discarded = StageRetirement<I,P,C>;
     type Origin = ();
@@ -309,20 +313,6 @@ impl<I:NativeIo+CleanupView,P:PublicationPath,C:DiscardEditor<Io=I>,S,W>
     }
 }
 
-fn finish_stage<I,P,C,S,W>(
-    report:producer::RunResult<W>, captured:Captured<I,P,C>,
-) -> (r:Result<Captured<I,P,C>,(producer::RunResult<W>,StageRetirement<I,P,C>)>)
-    where I:NativeIo+CleanupView, P:PublicationPath, C:DiscardEditor<Io=I>,
-    ensures if report.result() == Ok(crate::child::Outcome::Exited(crate::child::WaitStatus(0))) {
-        r == Ok(captured)
-    } else {
-        r matches Err((actual,retired)) && actual == report && retired.before@ == captured && retired.finished()
-    },
-{
-    let mut effects = StageEffects { stage:Ghost(completion::CompletionState::Pending), scratch:core::marker::PhantomData };
-    producer::finish_gate(&mut effects,report,None::<S>,captured)
-}
-
 pub(super) type EnteredStage<I,P,C> = (reservation::Reserved<P,TempDir>,C,Native<I,P,C>);
 pub(super) type CompletedStage<I,P,C> = (Native<I,P,C>,I,NativeCleanup<I>);
 
@@ -338,12 +328,12 @@ pub(super) closed spec fn staged_completion<I:NativeIo+CurrentRoot,P:Publication
     &&& reservation::after_supervision(reserved,edit,report,closed.events(),result.outcome)
     &&& cleaned(&closed.actor(),&cleaned_actor,native.libc_target(),path,removal)
     &&& result.cleanup == StagingCleanup::Attempted(cleanup_result(path,removal))
-    &&& if report.result() == Ok(crate::child::Outcome::Exited(crate::child::WaitStatus(0))) {
-        &&& cleaned_actor == *after && closed.archived_on(after)
-        &&& closed.native_commit(*reserved.staged.path_value(),reserved.staged.destination(),reserved.mode)
-    } else {
+    &&& if result.outcome matches Ok(PublishOutcome::ProducerReturned(_)) {
         &&& closed == native
         &&& edit.discarded(&cleaned_actor,after)
+    } else {
+        &&& cleaned_actor == *after && closed.archived_on(after)
+        &&& closed.native_commit(*reserved.staged.path_value(),reserved.staged.destination(),reserved.mode)
     }
 }
 
@@ -359,7 +349,8 @@ pub(super) fn finish_observed_stage<I:NativeIo+CleanupView,P:PublicationPath,C:D
 {
     let (reserved,edit,native) = stage;
     let callback = Captured { pending:Pending(reserved), edit, native };
-    let (result,actor,evidence) = match finish_stage::<I,P,C,(),W>(report,callback) {
+    let mut effects = StageEffects { stage:Ghost(completion::CompletionState::Pending) };
+    let (result,actor,evidence) = match producer::finish_gate(&mut effects,report,(),callback) {
         Err((denial,retired)) => {
             let result = publication::remove_attempt(Ok(PublishOutcome::ProducerReturned(denial)),retired.reply);
             (result,retired.after,Ghost((stage.2,retired.stage@.0,retired.stage@.1)))
@@ -527,7 +518,7 @@ pub(super) fn reserve_and_build<K,S,M,B,W>(
     where K:CwdKernel, S:PathIo, M:BuilderWorld<MkdirScope=CoordinateScope>+CleanupView,
         B:FnOnce(&Vec<u8>)->Result<Command,Error>,
     requires cwd.unused(), cwd.observations().len() == 0, stat.history().len() == 0, actor.mkdirs().len() == 0,
-        target == K::libc(), target == actor.native_target(),
+        target == K::libc(), target == actor.native_target(), target.abi() == crate::installed_open::abi(),
         builder_domain::<K,S,M,B>(input@,target,command),
     ensures preparation_returned(input@,target,&r.2,&r.3,command,&actor,&r.0,r.1),
         r.1 matches Err((report,_)) ==> reported_edit(report) is None,
@@ -613,7 +604,7 @@ fn produce<A,P,R,G,B,C,H,S>(
     ensures produced(final(reservation),final(fs),final(tool),final(resources),destination@,command,edit,r),
         publication::owner_operands(final(fs).events()),
         final(fs).events().len() > 0 ==> final(fs).retired(),
-        final(fs).events().len() > 0 ==> final(fs).releases() == publication::released(final(fs).events()),
+        final(fs).events().len() > 0 ==> final(fs).releases() == publication::released(final(fs).events()).map_values(|owner:H| P::owner_key(&owner)),
 {
     reservation::produce(reservation,fs,tool,resources,destination,command,None,edit)
 }

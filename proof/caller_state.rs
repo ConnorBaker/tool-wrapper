@@ -101,4 +101,28 @@ fn native_caller_capture_and_restore() {
     );
 }
 
+#[kani::proof]
+#[kani::unwind(9)]
+fn repeated_capture_replaces_the_installed_byte() {
+    assert_eq!(caller_state().closed_stdio, [false; 3]);
+    assert!(!caller_state().sigpipe_ignored);
+
+    let initial = kani::any::<bool>();
+    let restores = [0; 4];
+    for absent in [initial, !initial] {
+        let queries = [if absent { libc::EBADF as u16 } else { 0 }, 0, 0, 0];
+        // SAFETY: Both lists stay live through save_invocation.
+        let size = unsafe {
+            caller_script(queries.as_ptr(), restores.as_ptr(), 0, 0, u32::from(absent))
+        };
+        assert_eq!(size, size_of::<libc::sigaction>());
+        save_invocation();
+        let state = caller_state();
+        assert_eq!(state.closed_stdio, [absent, false, false]);
+        assert_eq!(state.sigpipe_ignored, absent);
+        // SAFETY: The script was installed and the capture has returned.
+        assert_eq!(unsafe { caller_effects() }, 0);
+    }
+}
+
 fn main() {}

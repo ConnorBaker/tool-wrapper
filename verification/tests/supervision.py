@@ -248,6 +248,10 @@ def launcher_entry(probe, directory):
     public_path = directory / "my-tool"
     failure = run(public_path, "error")
     assert (failure.returncode, failure.stderr) == (1, b"my-tool wrapper: error: injected adapter error\n"), failure
+    effect = run(public_path, "effect")
+    assert (effect.returncode, effect.stderr) == (
+        1, b"my-tool wrapper: error: adapter formatter effect\ninjected adapter error\n"
+    ), effect
     returned = run(public_path, bytes([0xff]))
     assert (returned.returncode, returned.stderr) == (255, b""), returned
     captured = run(public_path, "capture", close_stdin=True)

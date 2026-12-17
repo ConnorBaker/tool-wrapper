@@ -1,5 +1,10 @@
 //! Choose the child's launch group and the corresponding forwarding policy.
 
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    os::unix::fs::OpenOptionsExt,
+};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -35,16 +40,24 @@ impl Group {
     }
 }
 
+#[derive(Clone, Copy)]
+#[repr(i32)]
 pub(super) enum Stream {
-    Stderr,
-    Stdin,
-    Stdout,
+    Stderr = 2,
+    Stdin = 0,
+    Stdout = 1,
 }
 
 proof_trait! {
     trait Terminal {
         spec {
+            type Frame;
             spec fn owns(&self, tty: Self::Handle) -> bool;
+            spec fn frame(&self, tty: Option<Self::Handle>) -> Self::Frame;
+            spec fn retained(before: &Self, after: &Self) -> bool;
+            proof fn retain(before: &Self, mid: &Self, after: &Self)
+                requires Self::retained(before,mid), Self::retained(mid,after),
+                ensures Self::retained(before,after);
             spec fn opened(before: &Self, after: &Self, tty: Option<Self::Handle>) -> bool;
             spec fn read_group(before: &Self, after: &Self, pgid: i32) -> bool;
             spec fn read_foreground(before: &Self, after: &Self, tty: Self::Handle, pgid: Option<i32>) -> bool;
@@ -55,22 +68,32 @@ proof_trait! {
 
         fn open_tty(&mut self) -> (r: Option<Self::Handle>) {
             ensures Self::opened(old(self),final(self),r),
+                Self::retained(old(self),final(self)),
+                final(self).frame(r) == old(self).frame(None),
                 r matches Some(tty) ==> final(self).owns(tty),
         }
         fn process_group(&mut self) -> (r: i32) {
             ensures Self::read_group(old(self),final(self),r),
+                Self::retained(old(self),final(self)),
+                forall|tty:Option<Self::Handle>| #[trigger] final(self).frame(tty) == old(self).frame(tty),
                 forall|tty:Self::Handle| #[trigger] old(self).owns(tty) ==> final(self).owns(tty),
         }
-        fn foreground_group(&mut self, tty: Self::Handle) -> (r: Option<i32>) {
-            requires old(self).owns(tty),
-            ensures Self::read_foreground(old(self),final(self),tty,r),
+        fn foreground_group(&mut self, tty: &Self::Handle) -> (r: Option<i32>) {
+            requires old(self).owns(*tty),
+            ensures Self::read_foreground(old(self),final(self),*tty,r),
+                Self::retained(old(self),final(self)), final(self).owns(*tty),
+                final(self).frame(Some(*tty)) == old(self).frame(Some(*tty)),
         }
         fn release_tty(&mut self, tty: Self::Handle) -> (r: ()) {
             requires old(self).owns(tty),
             ensures Self::released(old(self),final(self),tty),
+                Self::retained(old(self),final(self)),
+                final(self).frame(None) == old(self).frame(Some(tty)),
         }
         fn terminal_stream(&mut self, stream: Stream) -> (r: bool) {
             ensures Self::probed(old(self),final(self),stream,r),
+                Self::retained(old(self),final(self)),
+                final(self).frame(None) == old(self).frame(None),
         }
     }
 }
@@ -112,8 +135,10 @@ verus! {
         if pgid <= 0 {
             T::released(queried,after,tty) && selected == Group::ChildLed
         } else {
-            exists|closed: T, fg: Option<i32>| {
-                &&& #[trigger] T::read_foreground(queried,&closed,tty,fg)
+            exists|observed: T, closed: T, fg: Option<i32>|
+                #![trigger T::read_foreground(queried,&observed,tty,fg), T::released(&observed,&closed,tty)] {
+                &&& T::read_foreground(queried,&observed,tty,fg)
+                &&& T::released(&observed,&closed,tty)
                 &&& foreground_selected(&closed,after,pgid,fg,selected)
             }
         }
@@ -139,7 +164,10 @@ verus! {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures standard_streams(old(io),final(io),r),))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    standard_streams(old(io),final(io),r), T::retained(old(io),final(io)),
+    final(io).frame(None) == old(io).frame(None),
+))]
 fn probe_standard<T: Terminal>(io: &mut T) -> bool {
     proof_decl! { let ghost before = *io; }
     let err = io.terminal_stream(Stream::Stderr);
@@ -153,6 +181,7 @@ fn probe_standard<T: Terminal>(io: &mut T) -> bool {
     }
     let input = io.terminal_stream(Stream::Stdin);
     proof_decl! { let ghost checked_input = *io; }
+    proof! { T::retain(&before,&checked_err,io); }
     if input {
         proof! {
             assert(after_stderr(&checked_err,io,&checked_input,false,true,true));
@@ -162,6 +191,7 @@ fn probe_standard<T: Terminal>(io: &mut T) -> bool {
     }
     let output = io.terminal_stream(Stream::Stdout);
     proof! {
+        T::retain(&before,&checked_input,io);
         assert(after_stderr(&checked_err,io,&checked_input,false,false,output));
         assert(standard_streams(&before,io,output));
     }
@@ -169,7 +199,9 @@ fn probe_standard<T: Terminal>(io: &mut T) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures selection(old(io),final(io),r), r matches Group::Shared(pgid) ==> pgid > 0,
+    ensures selection(old(io),final(io),r), T::retained(old(io),final(io)),
+        final(io).frame(None) == old(io).frame(None),
+        r matches Group::Shared(pgid) ==> pgid > 0,
 ))]
 pub(super) fn choose<T: Terminal>(io: &mut T) -> Group {
     proof_decl! { let ghost before = *io; }
@@ -184,9 +216,27 @@ pub(super) fn choose<T: Terminal>(io: &mut T) -> Group {
     };
     let pgid = io.process_group();
     proof_decl! { let ghost queried = *io; let ghost handle = tty; }
+    proof! {
+        T::retain(&before,&opened,io);
+        assert(io.frame(Some(handle)) == before.frame(None));
+    }
     // An inherited process group may have no number in this PID namespace.
-    if pgid <= 0 {
-        io.release_tty(tty);
+    let visible = pgid > 0;
+    let foreground = if visible {
+        io.foreground_group(&tty)
+    } else {
+        None
+    };
+    proof_decl! { let ghost observed = *io; }
+    proof! {
+        if visible {
+            T::retain(&before,&queried,io);
+        }
+    }
+    io.release_tty(tty);
+    proof_decl! { let ghost closed = *io; }
+    proof! { T::retain(&before,&observed,io); }
+    if !visible {
         proof! {
             assert(after_group(&queried,io,handle,pgid,Group::ChildLed));
             assert(after_open(&opened,io,Some(handle),Group::ChildLed));
@@ -194,8 +244,6 @@ pub(super) fn choose<T: Terminal>(io: &mut T) -> Group {
         }
         return Group::ChildLed;
     }
-    let foreground = io.foreground_group(tty);
-    proof_decl! { let ghost closed = *io; }
     // A background job with terminal streams can be foregrounded by its shell.
     let selected = if foreground == Some(pgid) || probe_standard(io) {
         Group::Shared(pgid)
@@ -203,6 +251,9 @@ pub(super) fn choose<T: Terminal>(io: &mut T) -> Group {
         Group::ChildLed
     };
     proof! {
+        if foreground != Some(pgid) {
+            T::retain(&before,&closed,io);
+        }
         assert(foreground_selected(&closed,io,pgid,foreground,selected));
         assert(after_group(&queried,io,handle,pgid,selected));
         assert(after_open(&opened,io,Some(handle),selected));
@@ -217,4 +268,29 @@ pub(super) fn choose<T: Terminal>(io: &mut T) -> Group {
 pub(super) fn configure(command: &mut std::process::Command, group: Group) {
     use std::os::unix::process::CommandExt;
     command.process_group(group.argument());
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const NOCTTY: i32 = 256;
+
+#[cfg(not(verus_keep_ghost))]
+const _: () = assert!(NOCTTY == libc::O_NOCTTY);
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures crate::std_terminal::returned(b"/dev/tty"@,true,256,r),
+))]
+#[inline]
+pub(super) fn open_tty() -> io::Result<File> {
+    let path = "/dev/tty";
+    proof! {
+        reveal_strlit("/dev/tty");
+        reveal_byteslit(b"/dev/tty");
+        crate::std_terminal::string_path(path);
+        vstd::string::is_ascii_spec_bytes(path);
+        assert(crate::std_terminal::pathname(path)->Some_0 =~= b"/dev/tty"@);
+    }
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(NOCTTY)
+        .open(path)
 }

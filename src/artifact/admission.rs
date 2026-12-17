@@ -13,17 +13,21 @@ pub(super) enum Rejection<E> {
 proof_trait! {
     trait Inspection<H,E> {
         spec {
-            type Frame;
-            spec fn frame(&self) -> Self::Frame;
-            spec fn events(&self) -> Seq<Observation<H,E>>;
+            type Key;
+            spec fn key(file:&H) -> Self::Key;
+            spec fn preserved(before:&Self,after:&Self) -> bool;
+            proof fn preserve(before:&Self,middle:&Self,after:&Self)
+                requires Self::preserved(before,middle), Self::preserved(middle,after),
+                ensures Self::preserved(before,after);
+            spec fn events(&self) -> Seq<Observation<Self::Key,E>>;
         }
         fn metadata(&mut self, file: &H) -> (r: Result<(bool,u64),E>) {
-            ensures final(self).frame() == old(self).frame(),
-                final(self).events() == old(self).events().push(Observation::Metadata(*file,r)),
+            ensures Self::preserved(old(self),final(self)),
+                final(self).events() == old(self).events().push(Observation::Metadata(Self::key(file),r)),
         }
         fn appends(&mut self, file: &H) -> (r: Result<bool,E>) {
-            ensures final(self).frame() == old(self).frame(),
-                final(self).events() == old(self).events().push(Observation::Appends(*file,r)),
+            ensures Self::preserved(old(self),final(self)),
+                final(self).events() == old(self).events().push(Observation::Appends(Self::key(file),r)),
         }
     }
 }
@@ -77,14 +81,15 @@ pub(super) fn require_positioned<E>(observed: Result<bool, E>) -> Result<(), Rej
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures final(io).frame() == old(io).frame(), final(io).events().len() > old(io).events().len(),
-        admitted(final(io).events().skip(old(io).events().len() as int), *file, expected, r),
+    ensures I::preserved(old(io),final(io)), final(io).events().len() > old(io).events().len(),
+        admitted(final(io).events().skip(old(io).events().len() as int), I::key(file), expected, r),
 ))]
 pub(super) fn admit<H, E, I: Inspection<H, E>>(
     io: &mut I,
     file: &H,
     expected: Option<u64>,
 ) -> Result<u64, Rejection<E>> {
+    proof_decl! { let ghost start = *io; }
     let (regular, size) = match io.metadata(file) {
         Ok(metadata) => metadata,
         Err(error) => return Err(Rejection::Io(error)),
@@ -92,7 +97,10 @@ pub(super) fn admit<H, E, I: Inspection<H, E>>(
     if !regular {
         return Err(Rejection::NotRegular);
     }
-    require_positioned(io.appends(file))?;
+    proof_decl! { let ghost middle = *io; }
+    let append = io.appends(file);
+    proof! { I::preserve(&start,&middle,io); }
+    require_positioned(append)?;
     if matches!(expected, Some(expected) if expected != size) {
         return Err(Rejection::ChangedLength);
     }

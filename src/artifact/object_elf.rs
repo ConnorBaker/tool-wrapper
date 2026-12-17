@@ -3,11 +3,11 @@
 use super::table_driver::{self, Identified, Rejection};
 use super::{
     Artifact, ElfHeaderVersion, FileArtifact, elf, malformed_elf, metadata_cache, object_header,
-    object_layout, object_row,
+    object_row,
 };
 use crate::file_bytes::{read_until, within};
 use object::LittleEndian;
-use object::elf::{self as abi, FileHeader64, ProgramHeader64, SectionHeader64};
+use object::elf::{FileHeader64, ProgramHeader64, SectionHeader64};
 use object::read::ReadRef;
 use object::read::elf::{FileHeader, SectionHeader};
 use std::cell::{Cell, OnceCell};
@@ -95,31 +95,12 @@ impl<'a> ReadRef<'a> for Metadata<'a, '_> {
 
 type Header = FileHeader64<LittleEndian>;
 
-macro_rules! field_layout {
-    ($record:ty, $($field:ident: $at:literal,)+) => {
-        $(assert!(std::mem::offset_of!($record, $field) == $at);)+
-    };
-}
-
-macro_rules! identification {
-    ($($name:ident = $value:literal),+) => {
-        $(assert!(abi::$name.0 == $value);)+
-    };
-}
-
 // The positioned-read contracts use these exact widths at any file offset.
 const _: () = {
     assert!(size_of::<Header>() == 64 && align_of::<Header>() == 1);
     assert!(size_of::<SectionHeader64<LittleEndian>>() == 64);
     assert!(align_of::<SectionHeader64<LittleEndian>>() == 1);
     assert!(size_of::<ProgramHeader64<LittleEndian>>() as u64 == table_driver::PROGRAM_HEADER_SIZE);
-    object_layout::fields!(
-        field_layout,
-        Header,
-        abi::Ident,
-        SectionHeader64<LittleEndian>
-    );
-    object_layout::identification!(identification);
 };
 
 struct Decoded<'a, 'file> {

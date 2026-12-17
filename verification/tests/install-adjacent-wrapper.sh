@@ -72,6 +72,40 @@
         test "${#private[@]}" -eq 0
     )
 
+    # A failed copy can leave data at the private name. Even when cleanup
+    # fails, the original inode stays public and comparison is never reached.
+    (
+        mkdir partial-copy
+        cd partial-copy
+        cp -- "$vendor_executable" program
+        ln -- program original
+        head -c 4194304 /dev/zero | tr '\000' x >payload
+        chmod 0755 payload
+        install() {
+            strace -qq -yy -s 32 -o transfer -e trace=ioctl,copy_file_range,write \
+                -e inject=ioctl:error=EOPNOTSUPP -e inject=copy_file_range:error=ENOSYS \
+                -e inject=write:error=ENOSPC:when=2 "$(type -P install)" "$@"
+        }
+        rm() {
+            strace -qq -o cleanup -e trace=unlinkat -e inject=unlinkat:error=EACCES \
+                "$(type -P rm)" "$@"
+        }
+        cmp() { : > compared; command cmp "$@"; }
+        status=0
+        installAdjacentWrapper program ./payload || status=$?
+        test "$status" -eq 1
+        test program -ef original
+        [[ ! -e .program-wrapped && ! -L .program-wrapped && ! -e compared ]]
+        private=(.tool-wrapper.*)
+        test "${#private[@]}" -eq 1
+        size=$(stat -c %s -- "${private[0]}")
+        test "$size" -gt 0
+        test "$size" -lt "$(stat -c %s -- payload)"
+        command cmp -n "$size" -- payload "${private[0]}"
+        grep -Eq 'write\([^>]*\.tool-wrapper\..*ENOSPC.*INJECTED' transfer
+        grep -Eq 'unlinkat\(.*\.tool-wrapper\..*EACCES.*INJECTED' cleanup
+    )
+
     # Observe the Linux operations of an unmodified invocation, including
     # what was synced and which two names participated in the atomic change.
     mkdir traced

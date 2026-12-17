@@ -9,12 +9,11 @@ use super::inheritance::{
 };
 use super::launch_channel;
 use super::native_commit::{
-    self, Abi, Call, OpenRequest, Reply, arm, current_slots, extend as append_reply, fd_reply,
-    fd_word, finished as open_finished, interrupted as open_interrupted, musl_return, x86,
+    self, Abi, Call, Reply, current_slots, fd_reply, finished as open_finished,
 };
 use super::native_directory::{Slots as PhysicalSlots, descriptors};
 use super::native_fcntl::Target as OpenTarget;
-use super::native_stdio_guard::{self as low, Channel, Holder, LaunchError, PipeHistory};
+use super::native_stdio_guard::{self as low, Channel, LaunchError, PipeHistory};
 use super::signals::UnrestoredStop;
 use super::stdio_guard::{
     Cut, Slots, Supervised, admit, child_pid, extended, has_output, no_peers, occupied,
@@ -30,7 +29,7 @@ use crate::std_child;
 use crate::supervised_command::ChildState;
 use crate::supervised_command::{self, Env};
 use crate::supervision::Peer;
-use std::{process::Child, sync::Arc};
+use std::{os::fd::OwnedFd, process::Child};
 use vstd::prelude::*;
 
 use vstd::iset::ISet;
@@ -91,37 +90,18 @@ pub(super) struct Lease {
 impl Lease {
     // Logical observation of a response owner's existing File in the launch
     // model. No dup, open, close or new physical owner occurs at this cut.
-    pub(super) closed spec fn view_of<F:OpenFile>(f:Arc<F>) -> Arc<Lease> {
-        Arc::new(Lease { slot:f.slot(), description:Ghost(f.description()), bytes:Ghost(f.bytes()),
-            offset:Ghost(f.offset()), cloexec:Ghost(f.close_on_exec()) })
+    pub(super) closed spec fn view_of<F:OpenFile>(f:F) -> Lease {
+        Lease { slot:f.slot(), description:Ghost(f.description()), bytes:Ghost(f.bytes()),
+            offset:Ghost(f.offset()), cloexec:Ghost(f.close_on_exec()) }
     }
 
-    pub(super) proof fn preserves_owner<F:OpenFile>(f:Arc<F>)
+    pub(super) proof fn preserves_owner<F:OpenFile>(f:F)
         ensures ({
             let v = Self::view_of(f);
             &&& v.slot() == f.slot() && v.description() == f.description()
             &&& v.bytes() == f.bytes() && v.offset() == f.offset() && v.close_on_exec() == f.close_on_exec()
         }),
     {}
-
-    pub(super) fn inputs<F:OpenFile>(owners:&[Arc<F>]) -> (r:Vec<Arc<Lease>>)
-        ensures r@ == owners@.map_values(|f:Arc<F>| Self::view_of(f)),
-    {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < owners.len()
-            invariant i <= owners.len(), out.len() == i,
-                forall|j:int| 0 <= j < i ==> #[trigger] out@[j] == Self::view_of(owners@[j]),
-            decreases owners.len()-i,
-        {
-            let file = &owners[i];
-            out.push(Arc::new(Lease { slot:file.raw_slot(), description:Ghost(file.description()),
-                bytes:Ghost(file.bytes()), offset:Ghost(file.offset()), cloexec:Ghost(file.close_on_exec()) }));
-            i += 1;
-        }
-        assert(out@ =~= owners@.map_values(|f:Arc<F>| Self::view_of(f)));
-        out
-    }
 
     pub(super) fn opened_directory(slot: u32, Ghost(description): Ghost<int>) -> (r: Self)
         ensures r.slot() == slot, r.description() == description, r.close_on_exec(),
@@ -149,11 +129,11 @@ pub(super) enum CommandHook {
 pub(super) enum Capture {
     Caller(int),
     Restore(crate::caller::CallerState),
-    Lease(Seq<Arc<Lease>>),
+    Lease(Seq<Lease>),
     Supervisor(ChildSetup<Mask,Action>),
 }
 
-pub(super) open spec fn captured_lease(hooks: Seq<Capture>, trailing: int) -> Option<Seq<Arc<Lease>>> {
+pub(super) open spec fn captured_lease(hooks: Seq<Capture>, trailing: int) -> Option<Seq<Lease>> {
     let ordinal = hooks.len() - 1 - trailing;
     if 0 <= ordinal < hooks.len() {
         match hooks[ordinal] {
@@ -214,13 +194,13 @@ impl HookTarget for Command {
         (fields.1,fields.2,fields.3)
     }
 
-    open spec fn with_lease(image:LaunchImage,owners:Seq<Arc<Lease>>) -> LaunchImage {
+    open spec fn with_lease(image:LaunchImage,owners:Seq<Lease>) -> LaunchImage {
         (image.0.push(Capture::Lease(owners)),image.1,image.2)
     }
 
     open spec fn invocation(&self) -> (int,Option<i32>) { (self.identity@,self.pgroup) }
 
-    closed spec fn captures(&self) -> Seq<Seq<Arc<Lease>>> {
+    closed spec fn captures(&self) -> Seq<Seq<Lease>> {
         self.hooks@.filter(|h: CommandHook| h is Lease).map_values(|h: CommandHook| h->Lease_0.owners())
     }
 
@@ -246,7 +226,7 @@ impl HookTarget for Command {
 impl Command {
     pub(super) open spec fn tool_caller(&self,restore:Option<crate::caller::CallerState>) -> bool {
         let first = match restore { Some(state) => seq![Capture::Restore(state)], None => Seq::empty() };
-        self.fork_fields().1 == first + self.captures().map_values(|files:Seq<Arc<Lease>>| Capture::Lease(files))
+        self.fork_fields().1 == first + self.captures().map_values(|files:Seq<Lease>| Capture::Lease(files))
     }
 
     pub(super) fn from_tool(
@@ -286,7 +266,7 @@ impl Command {
         proof {
             let prefix = match restore { Some(state) => seq![Capture::Restore(state)], None => Seq::empty() };
             assert(result.fork_fields().1 =~=
-                prefix + result.captures().map_values(|files:Seq<Arc<Lease>>| Capture::Lease(files)));
+                prefix + result.captures().map_values(|files:Seq<Lease>| Capture::Lease(files)));
         }
         result
     }
@@ -303,7 +283,7 @@ impl Command {
         assert(self.captures()[k]==self.hooks@[i]->Lease_0.owners());
     }
 
-    pub(super) open spec fn lease_hook(&self,trailing:int) -> Option<Seq<Arc<Lease>>> {
+    pub(super) open spec fn lease_hook(&self,trailing:int) -> Option<Seq<Lease>> {
         captured_lease(self.fork_fields().1,trailing)
     }
 
@@ -385,6 +365,8 @@ pub(super) struct ChildReceipt {
 
 impl ChildReceipt {
     pub(super) closed spec fn owns(&self, child: &Child) -> bool {
+        &&& launch_channel::channel_endpoints(self.process.channel().begin,self.process.channel().end)
+            matches Some(ends) && std_child::fork_point(child) == Some((self.process.key(),ends))
         &&& self.process.key().1 == std_child::pid(child)
         &&& self.pipes.slots() == std_child::pipes(child)
         &&& self.process.fork_fields().0.1 == std_child::launch_configuration(child).0
@@ -396,6 +378,7 @@ impl ChildReceipt {
 
     pub(super) proof fn closed_input_of(&self, before: &Child, after: &Child)
         requires self.owns(before), std_child::pid(after) == std_child::pid(before),
+            std_child::fork_point(after) == std_child::fork_point(before),
             std_child::pipes(after) == (None,std_child::pipes(before).1,std_child::pipes(before).2),
             std_child::launch_configuration(after) == std_child::launch_configuration(before),
         ensures self.without_input().owns(after),
@@ -436,16 +419,6 @@ spec fn bound_owner(table: DescriptorTable, owner: Option<FileDesc>) -> bool {
         && table[fd.slot as u32].description == fd.description@
 }
 
-spec fn peers(before: DescriptorTable, after: DescriptorTable, child: ChildStdio, parent: Option<FileDesc>) -> bool {
-    let adopted = release(after,parent);
-    &&& fresh(before,child.owned())
-    &&& fresh(adopted,parent)
-    &&& release(adopted,child.owned()) == before
-    &&& bound_owner(after,parent)
-    &&& bound_owner(adopted,child.owned())
-    &&& occupied(before,3) ==> occupied(after,3)
-}
-
 pub(super) open spec fn libc_call(target:OpenTarget, path:Seq<u8>, flags:i32, mode:u32) -> Call {
     match target {
         OpenTarget::Gnu(abi) => Call::Open(if abi is Arm { 56 } else { 257 },Some(-100i32),path,flags as u32,mode),
@@ -455,27 +428,6 @@ pub(super) open spec fn libc_call(target:OpenTarget, path:Seq<u8>, flags:i32, mo
 
 pub(super) open spec fn device_call(target:OpenTarget, path:Seq<u8>, flags:i32) -> Call {
     libc_call(target,path,flags,0)
-}
-
-pub(super) open spec fn marker_call(target:OpenTarget,path:Seq<u8>) -> Call {
-    libc_call(target,path,0x800c1,0o600)
-}
-
-pub(super) open spec fn device_request(path:Seq<u8>, flags:i32) -> bool {
-    path == b"/dev/null"@ && (flags == 0x80000 || flags == 0x80001)
-        || path == b"/dev/tty"@ && flags == 0x80100
-}
-
-pub(super) proof fn open_cloexec(target:OpenTarget, path:Seq<u8>, flags:i32, mode:u32)
-    requires device_request(path,flags) || flags==0x800c1,
-    ensures (libc_call(target,path,flags,mode)->Open_3 & 0x80000u32) != 0,
-        (flags as u32 & 0x80000u32) != 0,
-{
-    let raw = libc_call(target,path,flags,mode)->Open_3;
-    let flags = flags as u32;
-    assert((raw & 0x80000u32) != 0 && (flags & 0x80000u32) != 0) by (bit_vector)
-        requires flags == 0x80000u32 || flags == 0x80001u32 || flags == 0x80100u32 || flags == 0x800c1u32,
-            raw == flags || raw == (flags | 0o400000u32) || raw == (flags | 0o100000u32);
 }
 
 spec fn open_reply<K: Linux>(result: Result<FileDesc,K::Error>) -> Reply {
@@ -507,7 +459,7 @@ pub(super) open spec fn repeated_cloexec_recorded(target:OpenTarget, observed:Se
         observed.last().0 == flag && (observed.last().1 is Done || observed.last().1 is Error)
 }
 
-pub(super) open spec fn device_cut<K: DeviceKernel>(before:&K, after:&K, path:Seq<u8>, flags:i32, reply:Reply)
+pub(super) open spec fn device_cut<K: Linux>(before:&K, after:&K, path:Seq<u8>, flags:i32, reply:Reply)
     -> bool
 {
     let end = device_attempts(before.target(),after.history(),reply).len() as int;
@@ -520,7 +472,7 @@ pub(super) open spec fn device_cut<K: DeviceKernel>(before:&K, after:&K, path:Se
         && current_slots(after)[fd as u32].directory is None
 }
 
-pub(super) open spec fn device_opened<K: DeviceKernel>(
+pub(super) open spec fn device_opened<K: Linux>(
     before:&K, after:&K, path:Seq<u8>, flags:i32, result:Result<i32,i32>,
 ) -> bool {
     &&& device_cut(before,after,path,flags,fd_reply(result))
@@ -528,22 +480,6 @@ pub(super) open spec fn device_opened<K: DeviceKernel>(
     &&& after.pipe_history() == before.pipe_history()
     &&& after.null_device() == before.null_device()
     &&& after.checks_ub() == before.checks_ub()
-}
-
-proof fn carry_device<K: DeviceKernel>(before:&K, during:&K, after:&K, path:Seq<u8>, flags:i32, reply:Reply)
-    requires native_commit::retains(before,during), native_commit::unchanged_slots(before,during),
-        device_cut(during,after,path,flags,reply),
-    ensures device_cut(before,after,path,flags,reply),
-        reply == Reply::Error(4) ==> native_commit::unchanged_slots(before,after),
-{
-    native_commit::retain(before,during,after);
-    let end = device_attempts(before.target(),after.history(),reply).len() as int;
-    assert forall|i:int| before.history().len() <= i < end implies
-        #[trigger] after.slots_at(i) == current_slots(before) by {
-        if i < during.history().len() {
-            assert(after.slots_at(i) == during.slots_at(i));
-        }
-    }
 }
 
 spec fn pipe_call(target: OpenTarget, flags:i32) -> Call {
@@ -620,40 +556,9 @@ spec fn pipe_route<K:low::Linux>(before:&K, after:&K, reply:Reply) -> bool {
     }
 }
 
-pub(super) trait DeviceKernel: low::Linux {
+pub(super) trait Linux: low::Linux {
     spec fn null_device(&self) -> int;
-
-    fn raw_open_device(&mut self, opcode: u32, dir: Option<i32>, path: &[u8], flags: u32, mode: u32,
-        options: Ghost<i32>)
-        -> (raw:i64)
-        requires device_request(path@,options@),
-            Call::Open(opcode,dir,path@,flags,mode) == device_call(old(self).target(),path@,options@),
-        ensures -4095 <= raw <= i32::MAX,
-            native_commit::retry_attempt(old(self),final(self),Call::Open(opcode,dir,path@,flags,mode),fd_word(raw)),
-            native_commit::opening(old(self),final(self),Call::Open(opcode,dir,path@,flags,mode),fd_word(raw)),
-            raw >= 0 ==> first_vacancy(descriptors(current_slots(old(self))),0,raw as u32)
-                && current_slots(final(self))[raw as u32].directory is None,
-            final(self).pipe_history().allocated == old(self).pipe_history().allocated,
-            final(self).pipe_history().launches == old(self).pipe_history().launches, final(self).null_device() == old(self).null_device(),
-            final(self).checks_ub() == old(self).checks_ub();
-
-    // Musl repeats the flag write after atomic CLOEXEC allocation. A returning
-    // flag call, successful or failed, preserves this already marked binding.
-    fn raw_repeat_cloexec(&mut self, opcode:u32, fd:i32, command:i32, value:i32) -> (raw:i64)
-        requires fd >= 0, command == 2, value == 1, old(self).target() is Musl,
-            opcode == super::native_fcntl::call(old(self).target().abi(),fd,command,value).opcode,
-            old(self).table().contains_key(fd as u32), old(self).table()[fd as u32].close_on_exec,
-        ensures -4095 <= raw <= 0, native_commit::unchanged_slots(old(self),final(self)),
-            final(self).history() == old(self).history().push((
-                Call::SetFlags(opcode,fd,value as u64),native_commit::unit_word(raw))),
-            final(self).pipe_history().allocated == old(self).pipe_history().allocated,
-            final(self).pipe_history().launches == old(self).pipe_history().launches, final(self).null_device() == old(self).null_device(),
-            final(self).checks_ub() == old(self).checks_ub();
-
 }
-
-pub(super) trait Linux: DeviceKernel {}
-impl<K:DeviceKernel> Linux for K {}
 
 spec fn same_description(original: FileDesc, duplicate: FileDesc) -> bool {
     duplicate.slot >= 3 && original.object@ == duplicate.object@
@@ -697,7 +602,7 @@ spec fn transfer<K:Linux>(a:&K,b:&K,setting:Stdio,read:bool,r:Result<Pair,K::Err
     &&& native_commit::retains(a,b)
     &&& route(a,b,setting,read,r)
     &&& match r {
-        Ok((child,parent)) => parent_pipe(setting,read,child,parent) && peers(a.table(),b.table(),child,parent),
+        Ok((child,parent)) => parent_pipe(setting,read,child,parent) && acquired(a.table(),b.table(),seq![child.owned(),parent]),
         Err(e) => low::descriptor_failure(a.history().len(),b,e) && b.table() == a.table(),
     }
 }
@@ -833,64 +738,6 @@ spec fn duplicate_effect<K:Linux>(before:&K, after:&K, source:FileDesc, r:Result
     }
 }
 
-fn libc_request(target:OpenTarget,path:&[u8],flags:i32,mode:i32)->(r:OpenRequest<'_>)
-    requires flags==0x800c1 || device_request(path@,flags),
-    ensures r.call()==libc_call(target,path@,flags,if flags==0x800c1 {mode as u32} else {0u32}),
-{
-    let flags = flags as u32;
-    let mode = if flags == 0x800c1 { mode as u32 } else { 0 };
-    match target {
-        OpenTarget::Gnu(Abi::Arm) => OpenRequest {
-            opcode: arm::__NR_OPENAT, start: Some(arm::AT_FDCWD), path, flags, mode,
-        },
-        OpenTarget::Gnu(Abi::X86) => OpenRequest {
-            opcode: x86::__NR_OPENAT, start: Some(arm::AT_FDCWD), path, flags, mode,
-        },
-        OpenTarget::Musl(abi) => native_commit::open_request(abi,path,flags,mode),
-    }
-}
-
-pub(super) fn marker_request(target:OpenTarget,path:&[u8],write:bool,mode:u32,exclusive:bool)
-    -> (r:OpenRequest<'_>)
-    requires write, mode==0o600, exclusive,
-    ensures r.call()==marker_call(target,path@), (r.flags & 0x80000u32)!=0,
-{
-    proof { open_cloexec(target,path@,0x800c1,mode); }
-    libc_request(target,path,0x800c1,mode as i32)
-}
-
-pub(super) fn repeat_open_cloexec(target:OpenTarget,fd:i64,flags:u32)->(r:bool)
-    ensures r==(target is Musl && fd>=0 && (flags & 0x80000u32)!=0),
-{
-    matches!(target,OpenTarget::Musl(_)) && fd >= 0 && flags & 0x80000 != 0
-}
-
-pub(super) fn open_result(target:OpenTarget,raw:i64)->(r:Result<i32,i32>)
-    requires -4095 <= raw <= i32::MAX,
-    ensures fd_reply(r)==fd_word(raw),
-        r==if raw<0 {Err((-(raw as int)) as i32)} else {Ok(raw as i32)},
-{
-    let (value,error) = match target {
-        OpenTarget::Gnu(_) => gnu_return(raw),
-        OpenTarget::Musl(_) => musl_return(raw),
-    };
-    cvt_open(value,error)
-}
-
-pub(super) fn gnu_return(raw: i64) -> (r: (i32,i32))
-    requires -4095 <= raw <= i32::MAX,
-    ensures if raw < 0 { r == (-1i32,(-(raw as int)) as i32) } else { r.0 == raw },
-    no_unwind
-{
-    if raw < 0 { (-1, -(raw as i32)) } else { (raw as i32, 0) }
-}
-
-fn cvt_open(raw: i32, error: i32) -> (r: Result<i32,i32>)
-    ensures r == if raw == -1 { Err(error) } else { Ok(raw) },
-{
-    if raw == -1 { Err(error) } else { Ok(raw) }
-}
-
 spec fn null_state<K: Linux>(before: &K, after: &K, flags: i32, result: Result<FileDesc,K::Error>) -> bool {
     &&& after.pipe_history().allocated == before.pipe_history().allocated
     &&& after.pipe_history().launches == before.pipe_history().launches && after.null_device() == before.null_device()
@@ -901,87 +748,6 @@ spec fn null_state<K: Linux>(before: &K, after: &K, flags: i32, result: Result<F
         Err(error) => error.os_errno() is Some && after.table() == before.table(),
     }
 }
-
-fn repeat_cloexec<K:DeviceKernel>(io:&mut K,fd:i32,command:i32,value:i32)
-    requires fd >= 0, command == 2, value == 1, old(io).target() is Musl,
-        old(io).table().contains_key(fd as u32), old(io).table()[fd as u32].close_on_exec,
-    ensures native_commit::retains(old(io),final(io)),
-        final(io).history().len() == old(io).history().len() + 1,
-        final(io).history() == old(io).history().push(final(io).history().last()),
-        final(io).history().drop_last() =~= old(io).history(),
-        repeated_cloexec_recorded(old(io).target(),final(io).history(),Reply::Opened(fd)),
-        current_slots(final(io)) == current_slots(old(io)), final(io).table() == old(io).table(),
-        final(io).pipe_history() == old(io).pipe_history(), final(io).null_device() == old(io).null_device(),
-        final(io).checks_ub() == old(io).checks_ub(),
-{
-    let request = super::native_fcntl::request(io.open_target(),fd,command,value);
-    proof { io.descriptor_cut(); }
-    let _ = io.raw_repeat_cloexec(request.opcode,fd,command,value);
-    proof { io.descriptor_cut(); }
-}
-
-fn open_once<K: DeviceKernel>(io: &mut K, path: &[u8], flags: i32, mode: i32) -> (r: Result<i32,i32>)
-    requires device_request(path@,flags), mode == 0o666,
-    ensures device_cut(old(io),final(io),path@,flags,fd_reply(r)),
-        final(io).pipe_history() == old(io).pipe_history(), final(io).null_device() == old(io).null_device(),
-        final(io).checks_ub() == old(io).checks_ub(),
-        device_attempts(old(io).target(),final(io).history(),fd_reply(r)) ==
-            old(io).history().push((device_call(old(io).target(),path@,flags),fd_reply(r))),
-        repeated_cloexec_recorded(old(io).target(),final(io).history(),fd_reply(r)),
-        r == Err(4) ==> final(io).interruptions_left(device_call(old(io).target(),path@,flags)) <
-            old(io).interruptions_left(device_call(old(io).target(),path@,flags)),
-{
-    let target = io.open_target();
-    let request=libc_request(target,path,flags,mode);
-    let flags_u32=flags as u32;
-    proof { open_cloexec(target,path@,flags,0); io.descriptor_cut(); }
-    let raw=io.raw_open_device(request.opcode,request.start,request.path,request.flags,request.mode,Ghost(flags));
-    proof { io.descriptor_cut(); }
-    if repeat_open_cloexec(target,raw,flags_u32) {
-        let ghost allocated=*io;
-        repeat_cloexec(io,raw as i32,2,1);
-        proof { native_commit::retain(old(io),&allocated,io); }
-    }
-    open_result(target,raw)
-}
-
-}
-
-#[verus_spec(r =>
-    requires device_request(path@,flags), mode == 0o666,
-    ensures device_opened(old(io),final(io),path@,flags,r),
-)]
-pub(super) fn retry_device<K: DeviceKernel>(
-    io: &mut K,
-    path: &[u8],
-    flags: i32,
-    mode: i32,
-) -> Result<i32, i32> {
-    proof_decl! { let ghost start = io.history(); let ghost call = device_call(io.target(),path@,flags); }
-    #[verus_spec(invariant
-        open_interrupted(call,start,io.history()), start == old(io).history(),
-        native_commit::retains(old(io),io),
-        call == device_call(io.target(),path@,flags), io.target() == old(io).target(),
-        device_request(path@,flags), mode == 0o666,
-        native_commit::unchanged_slots(old(io),io),
-        io.pipe_history() == old(io).pipe_history(), io.null_device() == old(io).null_device(),
-        io.checks_ub() == old(io).checks_ub(),
-        decreases io.interruptions_left(call),
-    )]
-    loop {
-        proof_decl! { let ghost prior = *io; }
-        let answer = open_once(io, path, flags, mode);
-        proof! {
-            carry_device(old(io),&prior,io,path@,flags,fd_reply(answer));
-            append_reply(call,start,prior.history(),fd_reply(answer));
-        }
-        if answer != Err(EINTR) {
-            return answer;
-        }
-    }
-}
-
-verus! {
 
 impl StdioPipes {
     pub(super) closed spec fn slots(&self) -> (Option<i32>,Option<i32>,Option<i32>) {
@@ -1061,30 +827,8 @@ proof fn each_suffix_owner(table:DescriptorTable, preceding:Seq<Option<FileDesc>
     }
 }
 
-spec fn setup_inventory(before: DescriptorTable, after: DescriptorTable, ours: StdioPipes, theirs: ChildPipes) -> bool {
-    let owners = theirs.owners() + ours.owners();
-    &&& exclusive(after,owners)
-    &&& slots(owners).disjoint(before.dom().to_iset())
-    &&& without(after,slots(owners)) == before
-    &&& occupied(before,3) ==> occupied(after,3)
-}
-
-// The Unix Command dependency prepares its child and parent stdio owners.
-pub(crate) trait Prepare: Linux + Sized {
-    fn prepare_stdio(&mut self, command: &Command, default: Stdio, needs_stdin: bool)
-        -> (r: Result<(StdioPipes,ChildPipes),Self::Error>)
-        requires default is Inherit, needs_stdin,
-        ensures in_place_prepared(command,old(self),final(self),r),
-            r is Err ==> final(self).table() == old(self).table();
-}
-
-pub(super) fn prepare<K:Prepare>(io:&mut K,command:&Command,default:Stdio,needs_stdin:bool)
-    -> (r:Result<(StdioPipes,ChildPipes),K::Error>)
-    requires default is Inherit, needs_stdin,
-    ensures in_place_prepared(command,old(io),final(io),r),
-        r is Err ==> final(io).table() == old(io).table(),
-{
-    io.prepare_stdio(command,default,needs_stdin)
+spec fn acquired(before: DescriptorTable, after: DescriptorTable, owners: Seq<Option<FileDesc>>) -> bool {
+    exclusive(after,owners) && without(after,slots(owners)) == before
 }
 
 pub(super) closed spec fn in_place_prepared<K:Linux>(command:&Command,before:&K,after:&K,
@@ -1094,10 +838,30 @@ pub(super) closed spec fn in_place_prepared<K:Linux>(command:&Command,before:&K,
     &&& ordered(settings(command,Stdio::Inherit,true),before,after,result)
     &&& match result {
         Ok((ours,theirs)) => prepared(command,Stdio::Inherit,true,ours,theirs)
-            && setup_inventory(before.table(),after.table(),ours,theirs)
+            && acquired(before.table(),after.table(),theirs.owners()+ours.owners())
             && after.pipe_history().allocated == before.pipe_history().allocated + allocated_pipes(ours),
         Err(error) => after.table() == before.table() && low::descriptor_failure(before.history().len(),after,error),
     }
+}
+
+// Inheriting the standard streams allocates no owners and cannot fail.
+pub(super) proof fn inherit_stdio<K:Linux>(command:&Command,before:&K,after:&K,
+    r:Result<(StdioPipes,ChildPipes),K::Error>)
+    requires command.stdin is None, command.stdout is None, command.stderr is None,
+        in_place_prepared(command,before,after,r),
+    ensures *after == *before, r is Ok,
+        r->Ok_0.1.sources() == seq![None::<i32>,None::<i32>,None::<i32>],
+{
+    reveal(route);
+    let streams = settings(command,Stdio::Inherit,true);
+    let (cuts,drops) = choose|cuts:Seq<(K,Result<Pair,K::Error>)>,drops:Seq<K>| partition(streams,before,after,r,cuts,drops);
+    assert(cuts[0].1 is Ok && cuts[0].0 == *before);
+    if cuts.len() > 1 { assert(cuts[1].1 is Ok && cuts[1].0 == *before); }
+    if cuts.len() > 2 { assert(cuts[2].1 is Ok && cuts[2].0 == *before); }
+    assert(cuts.last().1 is Ok) by {
+        assert(cuts.len() == 1 || cuts.len() == 2 || cuts.len() == 3);
+    }
+    assert(r->Ok_0.1.sources() =~= seq![None::<i32>,None::<i32>,None::<i32>]);
 }
 
 pub(super) closed spec fn retire_child(table:DescriptorTable,child:&ChildPipes) -> DescriptorTable {
@@ -1191,7 +955,7 @@ spec fn spawn_order<K:Linux>(choices:Streams,invalid:bool,a:&K,b:&K,
         }
         &&& exists|ready:K,ours:StdioPipes,child:ChildPipes|
             #[trigger] ordered(choices,a,&ready,Ok((ours,child)))
-            && setup_inventory(a.table(),ready.table(),ours,child)
+            && acquired(a.table(),ready.table(),child.owners()+ours.owners())
             && native_commit::retains(&ready,b)
             && ready.pipe_history().launches == a.pipe_history().launches
             && ready.pipe_history().allocated == b.pipe_history().allocated
@@ -1271,7 +1035,7 @@ spec fn command_returned<K:Linux>(command:&Command,before:&K,after:&K,entry:Mask
 }
 
 impl<K:LaunchKernel> Slots for Guarded<K> {
-    type Owner = Holder;
+    type Owner = OwnedFd;
     type Child = Spawned;
     type Command = Command;
     type Error = K::Error;
@@ -1281,7 +1045,7 @@ impl<K:LaunchKernel> Slots for Guarded<K> {
         self.start@ <= self.kernel.history().len()
             && (count > 0 ==> low::reserved(self.start@,&self.kernel,(count-1) as u32))
     }
-    closed spec fn descriptor(owner: Holder) -> (u32,Descriptor) { owner.identity() }
+    closed spec fn descriptor(owner: OwnedFd) -> (u32,Descriptor) { low::placeholder(&owner) }
     closed spec fn peers(child: Spawned) -> DescriptorTable { bindings(process(&child).fork_table(),parent_pipes(&child).owners()) }
     closed spec fn admitted(command: &Command) -> bool { command.hooks@.len() > 0 }
     closed spec fn same_command(before: &Command, after: &Command) -> bool {
@@ -1315,11 +1079,11 @@ impl<K:LaunchKernel> Slots for Guarded<K> {
         command_returned(command,&before.kernel,&after.kernel,before.entry@,after.issued@,r)
     }
 
-    fn reserve(&mut self, slot: u32) -> (r: Result<Option<Holder>,K::Error>) {
+    fn reserve(&mut self, slot: u32) -> (r: Result<Option<OwnedFd>,K::Error>) {
         low::reserve(&mut self.kernel,slot)
     }
 
-    fn release(&mut self, owner: Holder) {
+    fn release(&mut self, owner: OwnedFd) {
         low::release(&mut self.kernel,owner)
     }
 
@@ -1349,7 +1113,7 @@ pub(super) type Admitted = ((int,i32),(Peer,Peer));
 
 // The stdin writer in the returned child identifies the close on the same
 // actor history. The output endpoints still belong to that child.
-pub(super) closed spec fn stream_setup<K:Prepare>(before:&K,after:&K,choices:Streams,invalid:bool,
+pub(super) closed spec fn stream_setup<K:Linux>(before:&K,after:&K,choices:Streams,invalid:bool,
     result:Result<Admitted,K::Error>) -> bool {
     exists|at:K,cut,r| #[trigger] protected(before,&at,choices,invalid,cut,r)
         && native_commit::retains(&at,after) && at.pipe_history() == after.pipe_history()
@@ -1380,7 +1144,7 @@ verus! {
 // Command::spawn owns validation, private stream preparation and the fork
 // protocol. The contract relates its reply to the descriptor and fork receipts
 // consumed by the wrapper, including the failure before any launch.
-trait LaunchKernel: Prepare {
+trait LaunchKernel: Linux {
     fn command_spawn(&mut self, command: &mut Command, entry: Ghost<Mask>)
         -> (returned: (Result<Spawned,Self::Error>,Tracked<Option<launch_channel::ParentFork>>))
         requires occupied(old(self).table(),3), old(command).hooks@.len() > 0,
@@ -1601,14 +1365,6 @@ pub(super) open spec fn preserves_launch_context<C: ChildState + ?Sized>(before:
     &&& after.trace() == before.trace()
 }
 
-pub(super) trait ForkChild: ChildState {
-    // The Unix Command dependency performs dup2 in descriptor order. The
-    // receipt exposes every retry and the exact prefix before a terminal error.
-    fn remap_stdio(&mut self, stdio: &ChildPipes) -> (r: Result<(),i32>)
-        ensures preserves_launch_context(old(self),final(self)),
-            routes(stdio.sources(),recorded(old(self)),recorded(final(self)),r);
-}
-
 spec fn interrupts(moves: Seq<Move>, start: int, source: i32, target: i32) -> bool {
     forall|i: int| start <= i < moves.len() ==>
         #[trigger] moves[i] == Move { source, target, result: Err(EINTR) }
@@ -1650,11 +1406,6 @@ pub(super) closed spec fn recorded<K: ChildState + ?Sized>(io: &K) -> Snapshot {
     Snapshot {table:io.table(),moves:io.moves()}
 }
 
-pub(super) proof fn preserves_remap<K: ForkChild>(before: &K, after: &K)
-    requires before.table() == after.table(), before.moves() == after.moves(),
-    ensures recorded(before) == recorded(after),
-{}
-
 spec fn evolved(before: DescriptorTable, after: DescriptorTable, source: i32, target: i32, r: Result<(),i32>) -> bool {
     if r is Ok {
         before.contains_key(source as u32) && after == moved(before,source,target)
@@ -1694,6 +1445,24 @@ pub(super) closed spec fn routes(sources: Seq<Option<i32>>, before: Snapshot, af
         #[trigger] route_prefix(sources,before,after,r,states,results)
 }
 
+pub(super) proof fn inherited_route<A:ChildState,B:ChildState>(before:&A,after:&B,result:Result<(),i32>)
+    requires routes(seq![None::<i32>,None::<i32>,None::<i32>],recorded(before),recorded(after),result),
+    ensures recorded(before) == recorded(after), before.table() == after.table(),
+        before.moves() == after.moves(), result == Ok(()),
+{
+    let sources = seq![None::<i32>,None::<i32>,None::<i32>];
+    let (cuts,replies) = choose|cuts:Seq<Snapshot>,replies:Seq<Result<(),i32>>|
+        route_prefix(sources,recorded(before),recorded(after),result,cuts,replies);
+    assert(bound(sources[0],0,cuts[0],cuts[1],replies[0]));
+    if replies.len() > 1 { assert(bound(sources[1],1,cuts[1],cuts[2],replies[1])); }
+    if replies.len() > 2 { assert(bound(sources[2],2,cuts[2],cuts[3],replies[2])); }
+    assert(replies.last() == Ok(())) by {
+        assert(replies.len() == 1 || replies.len() == 2 || replies.len() == 3);
+    }
+    assert(result is Ok);
+    assert(result->Ok_0 == ());
+}
+
 proof fn preserved(
     sources: Seq<Option<i32>>, states: Seq<Snapshot>, results: Seq<Result<(),i32>>,
     before: int, after: int, fd: u32,
@@ -1715,7 +1484,7 @@ proof fn preserved(
 }
 
 // A prepared CLOEXEC descriptor can already occupy its own target.
-pub(super) proof fn in_place_self_dup<C:ForkChild>(child:&ChildPipes,before:&C,after:&C,slot:u32)
+pub(super) proof fn in_place_self_dup<C:ChildState>(child:&ChildPipes,before:&C,after:&C,slot:u32)
     requires slot < 3, child.sources()[slot as int] == Some(slot as i32),
         routes(child.sources(),recorded(before),recorded(after),Ok(())),
         before.table().contains_key(slot), before.table()[slot].close_on_exec,
@@ -1744,13 +1513,6 @@ pub(super) open spec fn assigned(sources: Seq<Option<i32>>, slot: u32, original:
 }
 
 
-}
-
-#[verus_spec(r => ensures preserves_launch_context(old(io),final(io)),
-    routes(stdio.sources(),recorded(old(io)),recorded(final(io)),r),
-)]
-pub(super) fn remap<K: ForkChild>(io: &mut K, stdio: &ChildPipes) -> Result<(), i32> {
-    io.remap_stdio(stdio)
 }
 
 verus! {

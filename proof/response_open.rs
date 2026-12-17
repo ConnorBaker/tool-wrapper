@@ -1,27 +1,26 @@
 //! Refine the shared reader's file effects to the Linux adapter contract.
 
+use crate::file_identity::StatusSource;
 use super::{File, Kernel};
 use crate::file_identity::{Entry, Version};
 use crate::native_commit::{
     Abi, Call, Observations, Reply, allocated, carrying_close, current_slots, finished, open_call,
-    open_nonblocking, opening, restored_slots, retain, retains, unchanged_slots,
+    opening, restored_slots, retain, retains, unchanged_slots,
 };
 use crate::native_direct_output::{
-    PathIo, close_call, entry_follow, entry_from_file, entry_reply, entry_value, followed_entry,
-    retire_file, stat_fd,
+    PathIo, close_call, entry_follow, entry_reply, entry_value, followed_entry,
+    stat_fd,
 };
 use crate::read_budget::{
     self, FileEvent, ReadError, ReadOperation, ReadSource, ReadState, RegularFiles,
 };
 use crate::response_diagnostic::IoDiagnostic;
+use crate::native_task::HOST;
+use crate::installed_open::{OpenMode,slot};
+use crate::native_publication_io::installed_files::{open_installed,retire_installed,status_installed};
 use vstd::prelude::*;
 
 verus! {
-
-mod flags {
-    pub const RDONLY: u32 = 0;
-    pub const NOCTTY: u32 = 0o400;
-}
 
 pub(crate) trait Namespace: PathIo {
     type Handle: Kernel;
@@ -103,7 +102,7 @@ spec fn checked<N:Namespace>(before:&N,after:&N,abi:Abi,event:Event<N>) -> bool 
         },
         FileEvent::Stat(fd,result) => unchanged_slots(before,after) && 0<=fd<=i32::MAX &&
             seen==start.push((stat_fd(abi,fd as i32),reply)) &&
-            crate::native_metadata::sampled::<N>(current_slots(before),seen.last()) &&
+            crate::native_metadata::sampled(current_slots(before),seen.last()) &&
             exists|raw:Result<Entry,i32>| #[trigger] entry_reply(raw,reply) &&
                 status::<N,_>(raw,result,|info:Entry|(info.version,info.regular)),
         FileEvent::Closed(fd,_) => 0<=fd<=i32::MAX && seen==start.push((close_call(abi,fd as i32),reply))
@@ -130,7 +129,6 @@ proof fn predecessor<N:Namespace>(start:&N,end:&N,abi:Abi,log:Seq<Event<N>>) -> 
 
 pub(crate) struct RegularInput<N:Namespace> {
     native:N,
-    abi:Abi,
     start:Ghost<N>,
     log:Ghost<Seq<Event<N>>>,
     retired:Ghost<Option<File<N::Handle>>>,
@@ -146,7 +144,6 @@ impl<N: Namespace> RegularInput<N> {
             final(self).origin().1 == *old(io), *final(io) == old(self).actor(),
     {
         core::mem::swap(&mut self.native,io);
-        self.abi = crate::native_task::HOST;
         self.log = Ghost(Seq::empty());
         self.retired = Ghost(None);
     }
@@ -168,7 +165,7 @@ impl<N: Namespace> RegularInput<N> {
             &&& end.history()[n-1].0==close_call(self.origin().0,fd as i32)
             &&& end.slots_at(n-2).contains_key(slot) && end.slots_at(n-2)==end.slots_at(n-1)
             &&& self.events()[2] matches FileEvent::Stat(_,Ok((info,_))) ==>
-                crate::native_metadata::describes::<N>(end.slots_at(n-2),fd as i32,info.sampled_identity())
+                crate::native_metadata::describes(end.slots_at(n-2),fd as i32,info.sampled_identity())
             &&& !current_slots(&end).contains_key(slot)
             &&& self.retired() matches Some(file) && file.on_owner(fd) &&
                 self.events()[3]==FileEvent::Closed(fd,file.state())
@@ -182,7 +179,7 @@ impl<N: Namespace> RegularInput<N> {
 
     pub(crate) open spec fn identifies(&self,id:crate::file_identity::FileIdentity) -> bool {
         let end=self.actor();
-        self.retired() matches Some(file) && crate::native_metadata::describes::<N>(
+        self.retired() matches Some(file) && crate::native_metadata::describes(
             end.slots_at(end.history().len()-2),file.handle() as i32,id)
     }
 
@@ -295,7 +292,7 @@ impl<N: Namespace> RegularInput<N> {
         &&& end.history()[n-1].1 matches Reply::Metadata(s)
             && entry_value(s).regular && info==entry_value(s).version
             && info.sampled_length()==s.size
-        &&& crate::native_metadata::describes::<N>(current_slots(&end),fd as i32,info.sampled_identity())
+        &&& crate::native_metadata::describes(current_slots(&end),fd as i32,info.sampled_identity())
         &&& forall|i:int| start.history().len()<=i<n-1 ==>
             #[trigger] end.slots_at(i)==current_slots(&start)
         &&& end.slots_at(n-1)==current_slots(&end)
@@ -316,7 +313,7 @@ impl<N: Namespace> RegularInput<N> {
             let log=self.log@;
             let first=self.origin().1;
             let last=self.native;
-            let abi=self.abi;
+            let abi=HOST;
             let acquired=predecessor(&first,&last,abi,log);
             let inspected=predecessor(&first,&acquired,abi,log.drop_last());
             predecessor(&first,&inspected,abi,log.drop_last().drop_last());
@@ -353,7 +350,7 @@ impl<N: Namespace> RegularInput<N> {
         let first = self.origin().1;
         let last = self.native;
         let slots = current_slots(&first);
-        let abi = self.abi;
+        let abi = HOST;
         let prior = predecessor(&first,&last,abi,log);
         if log.len() == 4 {
             let acquired = predecessor(&first,&prior,abi,log.drop_last());
@@ -389,9 +386,9 @@ impl<N: Namespace> RegularInput<N> {
     }
 
     fn append(&mut self,Ghost(before):Ghost<Self>,Ghost(event):Ghost<Event<N>>)
-        requires before.log@.len()==0 || before.recorded(), old(self).abi==before.abi,
-            checked(&before.native,&old(self).native,before.abi,event), old(self).closure(event),
-        ensures final(self).abi==old(self).abi, final(self).native==old(self).native,
+        requires before.log@.len()==0 || before.recorded(),
+            checked(&before.native,&old(self).native,HOST,event), old(self).closure(event),
+        ensures final(self).native==old(self).native,
             final(self).events()==before.events().push(event),
             final(self).origin()==before.origin(), final(self).recorded(),
     {
@@ -400,10 +397,10 @@ impl<N: Namespace> RegularInput<N> {
         proof { retain(&self.start@,&before.native,&self.native); }
         self.log=Ghost(before.log@.push(event));
         assert(self.log@.drop_last() =~= before.log@);
-        assert(run(&self.start@,&before.native,before.abi,before.log@));
-        assert(checked(&before.native,&self.native,self.abi,self.log@.last()));
+        assert(run(&self.start@,&before.native,HOST,before.log@));
+        assert(checked(&before.native,&self.native,HOST,self.log@.last()));
         reveal_with_fuel(run,2);
-        assert(run(&self.start@,&self.native,self.abi,self.log@));
+        assert(run(&self.start@,&self.native,HOST,self.log@));
     }
 }
 
@@ -413,33 +410,32 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
     type Metadata = Version;
 
     type Origin=(Abi,N);
-    closed spec fn origin(&self) -> Self::Origin { (self.abi,if self.log@.len()==0 {self.native} else {self.start@}) }
+    closed spec fn origin(&self) -> Self::Origin { (HOST,if self.log@.len()==0 {self.native} else {self.start@}) }
     closed spec fn recorded(&self) -> bool {
         retains(&self.origin().1,&self.native) &&
-            run(&self.origin().1,&self.native,self.abi,self.log@) &&
+            run(&self.origin().1,&self.native,HOST,self.log@) &&
             (self.log@.len()>0 ==> self.closure(self.log@.last()))
     }
     closed spec fn events(&self) -> Seq<FileEvent<Self::Metadata, Self::Error>> { self.log@ }
     fn path_regular(&mut self, path: &[u8]) -> Result<bool, Self::Error> {
         self.retired=Ghost(None);
-        let raw=entry_follow(&mut self.native,self.abi,path);
-        assert(followed_entry(self.abi,path@,self.native.history().skip(old(self).native.history().len() as int),raw));
+        let raw=entry_follow(&mut self.native,path);
+        assert(followed_entry(HOST,path@,self.native.history().skip(old(self).native.history().len() as int),raw));
         let result=path_result::<N>(raw);
         let ghost event=FileEvent::Path(path@,result);
-        assert(observed_path(&old(self).native,&self.native,self.abi,path@,result));
+        assert(observed_path(&old(self).native,&self.native,HOST,path@,result));
         self.append(Ghost(*old(self)),Ghost(event));
         result
     }
 
     fn open(&mut self, path: &[u8]) -> Result<Self::File, Self::Error> {
-        proof {
-            assert(!path@.contains(0u8));
-            assert((flags::RDONLY | flags::NOCTTY) == 0o400u32) by (bit_vector);
-            assert((0o400u32 | 0o2004000u32) == 0o2004400u32) by (bit_vector);
-        }
-        let raw=open_nonblocking(&mut self.native,self.abi,path, flags::RDONLY | flags::NOCTTY);
-        let opened=io_result::<N,_>(raw);
-        let ghost event=FileEvent::Open(path@,match &opened {Ok(f)=>Ok(f.descriptor as int),Err(e)=>Err(*e)});
+        let raw = open_installed(&mut self.native,path,OpenMode::Input);
+        let opened = match raw {
+            Ok(owner) => Ok(owner),
+            Err(crate::native_artifact::Error::Os(code)) => Err(N::from_raw_os_error(code)),
+            Err(_) => unreachable!(),
+        };
+        let ghost event=FileEvent::Open(path@,match &opened {Ok(f)=>Ok(slot(f) as int),Err(e)=>Err(*e)});
         self.append(Ghost(*old(self)),Ghost(event));
         let owner=opened?;
         let inner=self.native.stream();
@@ -447,7 +443,7 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
     }
 
     fn stat(&mut self, file: &Self::File) -> Result<(Self::Metadata,bool),Self::Error> {
-        let raw=entry_from_file(&mut self.native,self.abi,&file.owner);
+        let raw=status_installed(&mut self.native,StatusSource::Descriptor(&file.owner));
         assert(entry_reply(raw,self.native.history().last().1));
         let result=opened_result::<N>(raw);
         self.append(Ghost(*old(self)),Ghost(FileEvent::Stat(file.handle(),result)));
@@ -457,7 +453,7 @@ impl<N: Namespace> RegularFiles for RegularInput<N> {
     fn close(&mut self,file:Self::File) {
         let ghost event=FileEvent::Closed(file.handle(),file.state());
         self.retired=Ghost(Some(file));
-        retire_file(&mut self.native,self.abi,file.owner);
+        retire_installed(&mut self.native,file.owner);
         self.append(Ghost(*old(self)),Ghost(event));
     }
 

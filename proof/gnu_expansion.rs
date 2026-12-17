@@ -1,6 +1,6 @@
 //! Compare native response visits with the pinned C-locale GNU expansion.
 
-use super::{Address, Event, Image, Registration, Trace, Words, backs};
+use super::{Address, Image, Registration, Words, backs};
 use crate::{
     chronology as order,
     exec_runtime::{install_effects, installed_descriptor},
@@ -14,7 +14,6 @@ use crate::{
     response_input::response_open::{self, Namespace, Os, RegularInput},
     staged::OpenFile,
 };
-use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -43,8 +42,8 @@ pub(crate) open spec fn include_word(word:Bytes) -> bool { obs::gnu_include(word
 
 
 pub(crate) open spec fn reported(log:History,installed:bool) -> Words {
-    obs::effects(log).filter(|event:Event| event is Word)
-        .map_values(|event:Event| callback_word(event->Word_0,installed))
+    log.filter(|reply:Reply| reply is Word)
+        .map_values(|reply:Reply| callback_word(reply->Word_2,installed))
 }
 
 pub(crate) open spec fn callback_word(word:super::Observation,installed:bool) -> Bytes {
@@ -54,9 +53,7 @@ pub(crate) open spec fn callback_word(word:super::Observation,installed:bool) ->
 proof fn observed_join(a:History,b:History,installed:Option<nat>)
     ensures reported(a+b,installed is Some)==reported(a,installed is Some)+reported(b,installed is Some),
 {
-    History::filter_distributes_over_add(a,b,|reply:Reply| reply.effect() is Some);
-    assert(obs::effects(a+b)=~=obs::effects(a)+obs::effects(b));
-    Trace::filter_distributes_over_add(obs::effects(a),obs::effects(b),|event:Event| event is Word);
+    History::filter_distributes_over_add(a,b,|reply:Reply| reply is Word);
     assert(reported(a+b,installed is Some)=~=reported(a,installed is Some)+reported(b,installed is Some));
 }
 
@@ -64,10 +61,7 @@ pub(crate) proof fn observed_single(reply:Reply,installed:Option<nat>)
     ensures reported(seq![reply],installed is Some) ==
         if reply is Word { seq![callback_word(reply->Word_2,installed is Some)] } else { Words::empty() },
 {
-    let empty=History::empty();
-    obs::append(empty,reply);
     reveal_with_fuel(Seq::filter,2);
-    assert(obs::effects(empty)=~=Trace::empty() && empty.push(reply)=~=seq![reply]);
     assert(reported(seq![reply],installed is Some)=~=
         if reply is Word { seq![callback_word(reply->Word_2,installed is Some)] } else { Words::empty() });
 }
@@ -242,11 +236,11 @@ pub(crate) proof fn native_visits<I:replay::Session<F,E>,F,E>(
 
 }
 
-spec fn backing_index<F:OpenFile>(owners:Seq<Arc<F>>, image:Image) -> int {
+spec fn backing_index<F:OpenFile>(owners:Seq<F>, image:Image) -> int {
     choose|i:int| 0 <= i < owners.len() && #[trigger] backs(owners[i],image)
 }
 
-proof fn installed_stage<F:OpenFile>(stage:Image,owner:Arc<F>,ready:DescriptorTable,
+proof fn installed_stage<F:OpenFile>(stage:Image,owner:F,ready:DescriptorTable,
     installed:InstalledImage)
     requires backs(owner,stage), crate::staged::names_slot(stage.path,owner.slot()),
         inheritance::marked(owner,ready,false),
@@ -266,11 +260,11 @@ fn read_staged<N:Namespace>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut
     -> (r:Result<Vec<u8>,read::ReadError<Os<N>>>)
     requires old(input).events().len()==0, path@==stage.path,
         installed.3.contains_key(stage.slot), installed.3[stage.slot]==stage.description,
-        contents(N::inode(stage.description))==stage.bytes,
+        contents(crate::file_identity::inode(stage.description))==stage.bytes,
     ensures read::read_result::<RegularInput<N>>(final(input).events(),stage.path,*old(remaining),*final(remaining),
             match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),
         ({
-            let id=N::inode(installed.3[stage.slot]);
+            let id=crate::file_identity::inode(installed.3[stage.slot]);
             &&& !path@.contains(0u8) && final(input).available(stage.bytes) ==>
                 final(input).budgeted(*old(remaining),*final(remaining),match r {Ok(b)=>Ok(b@),Err(e)=>Err(e)},stage.bytes)
             &&& final(input).identifies(id) && final(input).stable(contents(id)) ==> match r {
@@ -332,7 +326,7 @@ pub(crate) open spec fn staged_reopens(log:History,installed:InstalledImage,read
 // Each staged occurrence is discharged by the same chronological registration
 // that produced its edited field, including nested response images.
 pub(crate) proof fn installed_rewrite<F:OpenFile>(
-    log:History,depth:nat,owners:Seq<Arc<F>>,ready:DescriptorTable,installed:InstalledImage,
+    log:History,depth:nat,owners:Seq<F>,ready:DescriptorTable,installed:InstalledImage,
     reads:ChildReads,object:spec_fn(int)->FileIdentity,contents:spec_fn(FileIdentity)->Bytes,
 )
     requires

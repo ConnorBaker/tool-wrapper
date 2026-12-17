@@ -4,7 +4,6 @@
 use super::staged::OpenFile;
 use super::staged::{self, Storage, StoreError};
 use crate::read_budget::ReadError;
-use std::sync::Arc;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -12,7 +11,7 @@ pub(super) type ReservedInput<F, E> = Result<(Vec<u8>, F), StoreError<E>>;
 
 verus! {
     pub(super) open spec fn reserved<N,D:Storage<N>>(
-        storage:&D, end:&D, name:N, before:Seq<Arc<D::File>>, after:Seq<Arc<D::File>>,
+        storage:&D, end:&D, name:N, before:Seq<D::File>, after:Seq<D::File>,
         r:ReservedInput<D::File,D::Error>,
     ) -> bool {
         match r {
@@ -23,9 +22,8 @@ verus! {
                 &&& !storage.table().contains_key(writer.slot())
                 &&& !storage.table().contains_key(retained.slot())
                 &&& exists|made:D| #[trigger] staged::created(storage,&made,name,Ok(writer))
-                    && staged::copied(&made,end,&writer,Ok(*retained))
-                &&& end.releases() == storage.releases()
-                &&& staged::names_slot(path@,retained.slot()) && staged::duplicate_of(&writer,&*retained)
+                    && staged::copied(&made,end,&writer,Ok(retained))
+                &&& staged::names_slot(path@,retained.slot()) && staged::duplicate_of(&writer,&retained)
                 &&& writer.close_on_exec() && writer.bytes().len() == 0 && writer.offset() == 0
             },
         }
@@ -33,12 +31,11 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures old(storage).releases().is_prefix_of(final(storage).releases()),
-        reserved(old(storage),final(storage),name,old(files)@,final(files)@,r),
+    ensures reserved(old(storage),final(storage),name,old(files)@,final(files)@,r),
 ))]
 pub(super) fn reserve<N, D: Storage<N>>(
     storage: &mut D,
-    files: &mut Vec<Arc<D::File>>,
+    files: &mut Vec<D::File>,
     name: N,
 ) -> ReservedInput<D::File, D::Error> {
     let file = staged::create_input(storage, name)?;
@@ -52,7 +49,7 @@ pub(super) fn reserve<N, D: Storage<N>>(
         }
     }
     let (file, retained) = copied?;
-    let path = staged::register(files, Arc::new(retained));
+    let path = staged::register(files, retained);
     Ok((path, file))
 }
 

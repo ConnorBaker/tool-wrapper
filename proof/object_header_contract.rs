@@ -1,6 +1,6 @@
 //! Pinned ELF64 identification and field contracts for a shared slice.
 
-use crate::elf_wire_rows::wire_value;
+use crate::{elf_wire_rows::wire_value, object_layout as layout};
 use object::LittleEndian;
 use object::elf::{DataEncoding, FileClass, FileHeader64, FileType, FileVersion, Ident, Machine, OsAbi};
 use object::read::{Error, ReadRef, elf::FileHeader};
@@ -38,12 +38,23 @@ pub uninterp spec fn borrowed_bytes<R>(source: R) -> Option<Seq<u8>>;
 pub uninterp spec fn header_bytes<H>(h: &H) -> Seq<u8>;
 
 pub open spec fn supported(bytes: Seq<u8>) -> bool {
-    bytes.len() >= 64 && bytes[0] == 0x7f && bytes[1] == b'E' && bytes[2] == b'L' && bytes[3] == b'F'
-        && bytes[4] == 2 && (bytes[5] == 1 || bytes[5] == 2) && bytes[6] == 1
+    let magic = layout::E_IDENT as int + layout::EI_MAGIC;
+    let endian = bytes[layout::EI_DATA as int];
+    &&& bytes.len() >= 64 && bytes.subrange(magic,magic + 4) == b"\x7fELF"@
+    &&& bytes[layout::EI_CLASS as int] == 2 && (endian == 1 || endian == 2)
+    &&& bytes[layout::EI_VERSION as int] == 1
 }
 
 pub open spec fn admitted(bytes: Seq<u8>) -> bool {
-    supported(bytes) && bytes[5] == 1
+    supported(bytes) && bytes[layout::EI_DATA as int] == 1
+}
+
+pub proof fn admission_prefix(bytes: Seq<u8>)
+    requires bytes.len() >= 64,
+    ensures admitted(bytes.take(64)) == admitted(bytes),
+{
+    let magic = layout::E_IDENT as int + layout::EI_MAGIC;
+    assert(bytes.take(64).subrange(magic, magic + 4) =~= bytes.subrange(magic, magic + 4));
 }
 
 #[verifier::external_body]
@@ -63,7 +74,7 @@ pub trait ExFileHeader: std::fmt::Debug + object::Pod {
             ((r is Ok) == supported(bytes) && (r matches Ok(h) ==> header_bytes(h) == bytes.take(64))));
 
     fn endian(&self) -> (r: Result<Self::Endian, Error>)
-        ensures little_header::<Self>() ==> (r is Ok) == (header_bytes(self)[5] != 2);
+        ensures little_header::<Self>() ==> (r is Ok) == (header_bytes(self)[layout::EI_DATA as int] != 2);
 }
 
 // Concrete getters are the declared ELF64 fields at the offsets asserted by
@@ -72,29 +83,29 @@ pub assume_specification<E: object::Endian>[<FileHeader64<E> as FileHeader>::e_i
     header: &FileHeader64<E>,
 ) -> (r: &Ident)
     ensures little_header::<FileHeader64<E>>() ==>
-        (r.os_abi.0 == header_bytes(header)[7] && r.abi_version == header_bytes(header)[8]);
+        (r.os_abi.0 == header_bytes(header)[layout::EI_OSABI as int] && r.abi_version == header_bytes(header)[layout::EI_ABIVERSION as int]);
 pub assume_specification<E: object::Endian>[<FileHeader64<E> as FileHeader>::e_type](
     header: &FileHeader64<E>, endian: <FileHeader64<E> as FileHeader>::Endian,
-) -> (r: FileType) ensures little_header::<FileHeader64<E>>() ==> r.0 == wire_value!(header_bytes(header),16,u16);
+) -> (r: FileType) ensures little_header::<FileHeader64<E>>() ==> r.0 == wire_value!(header_bytes(header),layout::E_TYPE,u16);
 pub assume_specification<E: object::Endian>[<FileHeader64<E> as FileHeader>::e_machine](
     header: &FileHeader64<E>, endian: <FileHeader64<E> as FileHeader>::Endian,
-) -> (r: Machine) ensures little_header::<FileHeader64<E>>() ==> r.0 == wire_value!(header_bytes(header),18,u16);
+) -> (r: Machine) ensures little_header::<FileHeader64<E>>() ==> r.0 == wire_value!(header_bytes(header),layout::E_MACHINE,u16);
 pub assume_specification<E: object::Endian>[<FileHeader64<E> as FileHeader>::e_version](
     header: &FileHeader64<E>, endian: <FileHeader64<E> as FileHeader>::Endian,
-) -> (r: u32) ensures little_header::<FileHeader64<E>>() ==> r == wire_value!(header_bytes(header),20,u32);
+) -> (r: u32) ensures little_header::<FileHeader64<E>>() ==> r == wire_value!(header_bytes(header),layout::E_VERSION,u32);
 pub assume_specification<E: object::Endian>[<FileHeader64<E> as FileHeader>::e_phoff](
     header: &FileHeader64<E>, endian: <FileHeader64<E> as FileHeader>::Endian,
-) -> (r: <FileHeader64<E> as FileHeader>::Word) ensures little_header::<FileHeader64<E>>() ==> r == wire_value!(header_bytes(header),32,u64);
+) -> (r: <FileHeader64<E> as FileHeader>::Word) ensures little_header::<FileHeader64<E>>() ==> r == wire_value!(header_bytes(header),layout::E_PHOFF,u64);
 pub assume_specification<E: object::Endian>[<FileHeader64<E> as FileHeader>::e_shoff](
     header: &FileHeader64<E>, endian: <FileHeader64<E> as FileHeader>::Endian,
-) -> (r: <FileHeader64<E> as FileHeader>::Word) ensures little_header::<FileHeader64<E>>() ==> r == wire_value!(header_bytes(header),40,u64);
+) -> (r: <FileHeader64<E> as FileHeader>::Word) ensures little_header::<FileHeader64<E>>() ==> r == wire_value!(header_bytes(header),layout::E_SHOFF,u64);
 pub assume_specification<E: object::Endian>[<FileHeader64<E> as FileHeader>::e_ehsize](
     header: &FileHeader64<E>, endian: <FileHeader64<E> as FileHeader>::Endian,
-) -> (r: u16) ensures little_header::<FileHeader64<E>>() ==> r == wire_value!(header_bytes(header),52,u16);
+) -> (r: u16) ensures little_header::<FileHeader64<E>>() ==> r == wire_value!(header_bytes(header),layout::E_EHSIZE,u16);
 pub assume_specification<E: object::Endian>[<FileHeader64<E> as FileHeader>::e_phentsize](
     header: &FileHeader64<E>, endian: <FileHeader64<E> as FileHeader>::Endian,
-) -> (r: u16) ensures little_header::<FileHeader64<E>>() ==> r == wire_value!(header_bytes(header),54,u16);
+) -> (r: u16) ensures little_header::<FileHeader64<E>>() ==> r == wire_value!(header_bytes(header),layout::E_PHENTSIZE,u16);
 pub assume_specification<E: object::Endian>[<FileHeader64<E> as FileHeader>::e_shnum](
     header: &FileHeader64<E>, endian: <FileHeader64<E> as FileHeader>::Endian,
-) -> (r: u16) ensures little_header::<FileHeader64<E>>() ==> r == wire_value!(header_bytes(header),60,u16);
+) -> (r: u16) ensures little_header::<FileHeader64<E>>() ==> r == wire_value!(header_bytes(header),layout::E_SHNUM,u16);
 }

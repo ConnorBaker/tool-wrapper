@@ -3,7 +3,7 @@
 use std::process::Command as StdCommand;
 use vstd::prelude::*;
 
-use crate::caller::{self, CallerState};
+use crate::caller::CallerState;
 use crate::exec_runtime::copy_word;
 use crate::supervised_command::safe_string;
 use crate::std_command as words;
@@ -39,31 +39,13 @@ verus! {
     }
 }
 
-pub(super) struct Command {
-    line: CommandLine,
-    saw_nul: bool,
-    closures: Vec<CallerState>,
-}
-
 pub(super) struct CommandLine {
     command: StdCommand,
 }
 
 verus! {
-    impl Command {
-        pub(super) open spec fn program(&self) -> Seq<u8> { self.line_view().program() }
-        pub(super) closed spec fn line_view(&self) -> CommandLine { self.line }
-        pub(super) fn line(&self) -> (r: &CommandLine)
-            ensures *r == self.line_view(),
-        { &self.line }
-        pub(super) closed spec fn hooks(&self) -> Seq<CallerState> { self.closures@ }
-        pub(super) closed spec fn inherits(&self) -> bool { !self.saw_nul }
-    }
-
     pub(super) open spec fn nul_free(bytes: Seq<u8>) -> bool { !bytes.contains(0u8) }
-    pub(super) open spec fn caller_hooks(state: CallerState) -> Seq<CallerState> {
-        if caller::restore_needed(state) { seq![state] } else { Seq::empty() }
-    }
+
 }
 
 verus! {
@@ -81,27 +63,12 @@ verus! {
 } }
 }
 
-#[verus_spec(hook => ensures hook == if caller::restore_needed(state) { Some(state) } else { None },)]
-fn restore_hook(state: CallerState) -> Option<CallerState> {
-    if caller::needs_restore(state) {
-        Some(state)
-    } else {
-        None
-    }
-}
-
 verus! {
-impl Command {
-    // The static command has inherited streams and only caller-state hooks.
-    pub(super) fn release(self) -> (word:Vec<u8>)
-        requires self.inherits(),
-        ensures word@==self.program(),
-    {
-        copy_word(self.line.get_program_cstr())
-    }
-}
-
 impl CommandLine {
+    #[verifier::prophetic]
+    pub(super) closed spec fn restores(&self,state:CallerState) -> bool {
+        crate::caller_hook::installed(&self.command,state)
+    }
     pub(super) closed spec fn program(&self) -> Seq<u8> { words::program(&self.command) }
     pub(super) closed spec fn first(&self) -> Seq<u8> { words::first(&self.command) }
     pub(super) closed spec fn tail(&self) -> Seq<Seq<u8>> { words::tail(&self.command) }
@@ -123,8 +90,6 @@ impl CommandLine {
     }
 }
 }
-
-pub(super) use materialization::prepare;
 
 #[verus_verify]
 #[path = "command_materialization.rs"]

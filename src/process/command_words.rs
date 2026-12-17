@@ -9,12 +9,15 @@ use crate::std_path::path_bytes;
 use crate::unix_path::file_name;
 #[cfg(verus_keep_ghost)]
 use crate::unix_path::prefix;
-use std::ffi::{OsStr, OsString};
-use std::os::unix::{ffi::{OsStrExt, OsStringExt}, process::CommandExt};
-use std::path::PathBuf;
-use std::process::Command;
 #[cfg(verus_keep_ghost)]
 use crate::{std_command as unix, std_os_str};
+use std::ffi::{OsStr, OsString};
+use std::os::unix::{
+    ffi::{OsStrExt, OsStringExt},
+    process::CommandExt,
+};
+use std::path::PathBuf;
+use std::process::Command;
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, std_specs::iter::IteratorSpec};
 
@@ -304,7 +307,10 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == label(
     explicit, match launcher { Some(p) => name_bytes(p@), None => None },
 ),))]
-pub(super) fn diagnostic_label<'a>(explicit: Option<&'a [u8]>, launcher: Option<&'a [u8]>) -> &'a [u8] {
+pub(super) fn diagnostic_label<'a>(
+    explicit: Option<&'a [u8]>,
+    launcher: Option<&'a [u8]>,
+) -> &'a [u8] {
     let basename = match launcher {
         Some(path) => file_name(path),
         None => None,

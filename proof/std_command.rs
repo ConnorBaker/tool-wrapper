@@ -36,6 +36,24 @@ pub uninterp spec fn callback_id<F>(callback: F) -> int;
 #[verus::trusted]
 pub uninterp spec fn callbacks(command: &Command) -> Seq<int>;
 
+// The identity denotes the registered callable and its contract. A spawn
+// receipt can retain the identity even if child preparation prevents dispatch.
+#[verus::trusted]
+#[verifier::prophetic]
+pub uninterp spec fn callback_ready(id: int) -> bool;
+
+#[verus::trusted]
+#[verifier::prophetic]
+pub uninterp spec fn callback_returned(id: int, reply: io::Result<()>) -> bool;
+
+#[verus::trusted]
+#[verifier::prophetic]
+pub open spec fn stored_callback<F: FnMut() -> io::Result<()>>(callback: F) -> bool {
+    &&& callback_ready(callback_id(callback)) == callback.requires(())
+    &&& forall|reply: io::Result<()>| #[trigger] callback_returned(callback_id(callback),reply)
+        <==> callback.ensures((),reply)
+}
+
 #[verus::trusted]
 pub open spec fn registered(before: &Command, after: &Command, callback: int) -> bool {
     &&& callbacks(after) == callbacks(before).push(callback)
@@ -52,7 +70,7 @@ pub assume_specification<'a, F: FnMut() -> io::Result<()> + Send + Sync + 'stati
     <Command as CommandExt>::pre_exec::<F>
 ](command: &'a mut Command, callback: F) -> (r: &'a mut Command)
     ensures registered(old(command),final(command),callback_id(callback)),
-        *final(r) == *final(command);
+        stored_callback(callback), *final(r) == *final(command);
 
 #[verus::trusted]
 pub open spec fn stored(word: Seq<u8>) -> Seq<u8> {

@@ -4,7 +4,8 @@
 #[path = "response_open.rs"]
 pub(super) mod response_open;
 
-use crate::native_commit::File as NativeFile;
+use crate::installed_open::slot;
+use std::{fs::File as NativeFile,os::fd::AsRawFd};
 use crate::read_budget::{ReadOperation, ReadSource, ReadState};
 use crate::response_diagnostic::IoDiagnostic;
 use crate::response_take::{self, Transfer, collected, receipts, terminal_read_error};
@@ -74,17 +75,17 @@ pub(super) struct File<K: Kernel> {
 impl<K: Kernel> File<K> {
     fn measure(&mut self) -> (r: Result<u64, K::Error>)
         ensures final(self).owner==old(self).owner, final(self).initial==old(self).initial,
-            sought(&old(self).inner,&final(self).inner,final(self).owner.descriptor,SeekFrom::Measure,r),
+            sought(&old(self).inner,&final(self).inner,slot(&final(self).owner),SeekFrom::Measure,r),
     {
-        self.inner.seek_file(self.owner.descriptor,SeekFrom::Measure)
+        self.inner.seek_file(self.owner.as_raw_fd(),SeekFrom::Measure)
     }
 
     fn rewind_zero(&mut self) -> (r: Result<(), K::Error>)
         ensures final(self).owner==old(self).owner, final(self).initial==old(self).initial,
-            sought(&old(self).inner,&final(self).inner,final(self).owner.descriptor,SeekFrom::Rewind,
+            sought(&old(self).inner,&final(self).inner,slot(&final(self).owner),SeekFrom::Rewind,
                 match r { Ok(()) => Ok(0), Err(e) => Err(e) }),
     {
-        self.inner.seek_file(self.owner.descriptor,SeekFrom::Rewind)?;
+        self.inner.seek_file(self.owner.as_raw_fd(),SeekFrom::Rewind)?;
         Ok(())
     }
 
@@ -102,7 +103,7 @@ impl<K: Kernel> File<K> {
     fn capped(&mut self, limit: u64) -> (r: Result<Vec<u8>, K::Error>)
         ensures old(self).received(final(self),limit as int,match r {Ok(bytes)=>Ok(bytes@),Err(e)=>Err(e)}),
     {
-        self.inner.read_file_capped(self.owner.descriptor,limit)
+        self.inner.read_file_capped(self.owner.as_raw_fd(),limit)
     }
 }
 
@@ -209,8 +210,8 @@ impl<K: Kernel> File<K> {
     }
 
     spec fn rewound(&self, length:u64, result:Result<u64,K::Error>)->bool {
-        exists|measured:K| #[trigger] sought(&self.initial@,&measured,self.owner.descriptor,SeekFrom::Measure,Ok(length))
-            && sought(&measured,&self.inner,self.owner.descriptor,SeekFrom::Rewind,result)
+        exists|measured:K| #[trigger] sought(&self.initial@,&measured,slot(&self.owner),SeekFrom::Measure,Ok(length))
+            && sought(&measured,&self.inner,slot(&self.owner),SeekFrom::Rewind,result)
     }
 
     spec fn streamed(&self, length:u64, result:Result<Seq<u8>,K::Error>)->bool {
@@ -223,17 +224,17 @@ impl<K: Kernel> ReadSource for File<K> {
     type Error = K::Error;
     type Initial=K;
     closed spec fn initial(&self)->K { self.initial@ }
-    closed spec fn handle(&self) -> int { self.owner.descriptor as int }
+    closed spec fn handle(&self) -> int { slot(&self.owner) as int }
     closed spec fn state(&self) -> ReadState<K::Error> { self.observation@ }
 
     closed spec fn witnessed(&self) -> bool {
         match self.state() {
             ReadState::Open => self.inner==self.initial@,
-            ReadState::AtEnd(n) => sought(&self.initial@,&self.inner,self.owner.descriptor,SeekFrom::Measure,Ok(n)),
+            ReadState::AtEnd(n) => sought(&self.initial@,&self.inner,slot(&self.owner),SeekFrom::Measure,Ok(n)),
             ReadState::Rewound(n) => self.rewound(n,Ok(0)),
             ReadState::Observed(n,bytes) => self.streamed(n,Ok(bytes)),
             ReadState::Failed(ReadOperation::Measure,e) =>
-                sought(&self.initial@,&self.inner,self.owner.descriptor,SeekFrom::Measure,Err(e)),
+                sought(&self.initial@,&self.inner,slot(&self.owner),SeekFrom::Measure,Err(e)),
             ReadState::Failed(ReadOperation::Rewind(n),e) => self.rewound(n,Err(e)),
             ReadState::Failed(ReadOperation::Read(n),e) => self.streamed(n,Err(e)),
             _ => false,
@@ -254,8 +255,8 @@ impl<K: Kernel> ReadSource for File<K> {
         self.observation = Ghost(match &result {
             Ok(()) => ReadState::Rewound(length), Err(e) => ReadState::Failed(ReadOperation::Rewind(length),*e),
         });
-        assert(sought(&self.initial@,&old(self).inner,self.owner.descriptor,SeekFrom::Measure,Ok(length)));
-        assert(sought(&old(self).inner,&self.inner,self.owner.descriptor,SeekFrom::Rewind,match result {Ok(_)=>Ok(0),Err(e)=>Err(e)}));
+        assert(sought(&self.initial@,&old(self).inner,slot(&self.owner),SeekFrom::Measure,Ok(length)));
+        assert(sought(&old(self).inner,&self.inner,slot(&self.owner),SeekFrom::Rewind,match result {Ok(_)=>Ok(0),Err(e)=>Err(e)}));
         assert(self.rewound(length,match result {Ok(_)=>Ok(0),Err(e)=>Err(e)}));
         result
     }

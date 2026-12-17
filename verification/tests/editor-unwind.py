@@ -395,7 +395,11 @@ PUBLICATION = r"^publish\(_1: &mut I"
 
 def publication_retirement(mir, abort):
     native = Body(mir, r"::retire\(_1: &mut Filesystem, _2: std::fs::File\)")
-    native.returning(r"_\d+ = std::mem::drop::<std::fs::File>\((?:copy|move) _2\)", abort=abort)
+    native.returning(r"_\d+ = (?:files::open::)?retire_file\((?:copy|move) _2\)", abort=abort)
+    close = Body(mir, r"^(?:files::open::)?retire_file\(_1: std::fs::File\)")
+    close.returning(r"_\d+ = (?:files::open::)?drop_file\((?:copy|move) _1\)", abort=abort)
+    drop = Body(mir, r"^(?:files::open::)?drop_file\(_1: std::fs::File\)")
+    drop.returning(r"_\d+ = std::mem::drop::<std::fs::File>\((?:copy|move) _1\)", abort=abort)
 
     publication = Body(mir, PUBLICATION)
     assert "debug editor => _4;" in publication.body, publication.name
@@ -498,38 +502,38 @@ def terminal_retirement(mir, abort):
     owner = unique(re.findall(r"(_\d+) = move \(\(_\d+ as Some\)\.0: <T as .*Terminal>::Handle\);",
                               choice.body), "terminal owner")
     assert f"debug tty => {owner};" in choice.body, choice.name
-    group = choice.call(r"<T as Terminal>::process_group\(")
-    retire = choice.call(r"<T as Terminal>::release_tty\(")
-    observe = choice.call(r"<T as Terminal>::foreground_group\(")
-    for target, method in ((observe, "foreground_group"), (retire, "release_tty")):
-        _, (*moves, call) = choice.blocks[target]
-        taken = re.search(rf"::{method}\(copy _1, {PLACE}\) ->", call)[1]
-        assert taken == owner or f"{taken} = move {owner};" in moves, call
-        choice.check_unwind(target, abort, ())
-    call = choice.blocks[group][1][-1]
-    pgid = re.fullmatch(r"(_\d+) = <T as Terminal>::process_group\(copy _1\) -> .*", call)
-    assert pgid, call
-    decision = re.search(RETURN, call)[1]
-    _, (compare, branch) = choice.blocks[decision]
-    positive = re.fullmatch(rf"(_\d+) = Le\(copy {pgid[1]}, const 0_i32\);", compare)
-    assert positive and branch == f"switchInt(move {positive[1]}) -> [0: {observe}, otherwise: {retire}];"
-    call = choice.blocks[retire][1][-1]
-    assert choice.blocks[re.search(RETURN, call)[1]][1][0] == "_0 = process::group::Group::ChildLed;"
+    group, _, query = choice.site(r"<T as Terminal>::process_group\(",
+                                   r"(_\d+) = <T as Terminal>::process_group\(copy _1\) ->")
+    observe, borrows, sample = choice.site(r"<T as Terminal>::foreground_group\(",
+                                          r"::foreground_group\(copy _1, " + PLACE + r"\)")
+    retire, moves, release_call = choice.site(r"<T as Terminal>::release_tty\(",
+                                              r"::release_tty\(copy _1, " + PLACE + r"\)")
+    assert f"{sample[1]} = &{owner};" in borrows, sample.string
+    assert release_call[1] == owner or f"{release_call[1]} = move {owner};" in moves, release_call.string
     choice.check_unwind(group, abort, (owner,))
+    choice.check_unwind(observe, abort, (owner,), before=("::process_group(",),
+                        forbidden=("::release_tty(",))
+    choice.check_unwind(retire, abort, (), before=("::process_group(",))
+
+    _, (compare, branch) = choice.blocks[re.search(RETURN, query.string)[1]]
+    visible = re.fullmatch(rf"(_\d+) = Gt\(copy {query[1]}, const 0_i32\);", compare)[1]
+    nonpositive = re.fullmatch(rf"switchInt\(copy {visible}\) -> \[0: (bb\d+), otherwise: {observe}\];", branch)[1]
+    assert list(choice.at(retire, forbidden=("::foreground_group(",), entry=(nonpositive, {})))
+    assert list(choice.at(retire, entry=(re.search(RETURN, sample.string)[1], {})))
+    _, (decision,) = choice.blocks[re.search(RETURN, release_call.string)[1]]
+    child_led = re.fullmatch(rf"switchInt\(copy {visible}\) -> \[0: (bb\d+), otherwise: bb\d+\];", decision)[1]
+    assert choice.blocks[child_led][1][0] == "_0 = process::group::Group::ChildLed;"
     streams = choice.call(r"probe_standard::<T>\(")
-    choice.check_unwind(streams, abort, (), before=("::foreground_group(",),
-                        forbidden=("::release_tty(", f"drop({owner})"))
+    choice.check_unwind(streams, abort, (), before=("::release_tty(",), forbidden=(f"drop({owner})",))
 
     release = Body(mir, r"::release_tty\(_1: &mut LinuxLaunch, _2: std::fs::File\)")
     release.call(r"std::mem::drop::<std::fs::File>\((?:move|copy) _2\)")
 
-    # The pinned wrapper consumes the File in rustix, before converting the
-    # result to an Option. rustix borrows only inside that owning callee.
-    foreground = Body(mir, r"::foreground_group\(_1: &mut LinuxLaunch, _2: std::fs::File\)")
-    tcgetpgrp = foreground.call(r"rustix::termios::tcgetpgrp::<std::fs::File>")
-    assert re.search(r"tcgetpgrp::<std::fs::File>\((?:move|copy) _2\)", foreground.blocks[tcgetpgrp][1][-1])
+    foreground = Body(mir, r"::foreground_group\(_1: &mut LinuxLaunch, _2: &std::fs::File\)")
+    query = r"rustix::termios::tcgetpgrp::<&std::fs::File>"
+    foreground.site(query, query + r"\((?:move|copy) _2\)")
     option = foreground.call(r"Result::<rustix::process::Pid, Errno>::ok\(")
-    assert list(foreground.at(option, ("tcgetpgrp::<std::fs::File>",)))
+    assert list(foreground.at(option, (query,)))
 
 
 def staged_rewrite(mir, abort):
@@ -571,9 +575,13 @@ def response_retirement(mir, abort):
     )
     take.check_unwind_edge(take.blocks["bb0"][1][-1], {}, abort, ("(_1.4: F)",))
     discard = Body(mir, r"^response::<impl .*>::discard\(_1: Walker<S, F>\)")
+    detach = r"<Walker<S, F> as Session<.*>>::into_files\((?:copy|move) _1\)"
+    _, preparation, detached = discard.site(detach, rf"^(_\d+) = {detach} ->")
+    storage = unique(re.findall(r"(_\d+) = &mut _\d+;", " ".join(preparation)), discard.name)
     discard.returning(
-        r"_3 = <Walker<S, F> as Session<.*>>::into_files\(copy _1\)",
-        r"_2 = std::mem::drop::<Owners<.*>>\(move _3\)",
+        rf"{storage} = &mut _\d+; {detached[1]} = {detach}",
+        rf"_\d+ = retire::<&CStr, LinuxDescriptors>\((?:copy|move) {storage}, move {detached[1]}\)",
+        abort=abort,
     )
 
 
@@ -732,7 +740,8 @@ def check(path, abort):
         boundary(mir, abort, signature, call, drops, file=drops == ("file",))
     admission_dispatch(mir, abort)
     publication_retirement(mir, abort)
-    direct_preflight_retirement(mir)
+    elf_plan_admission(mir)
+    direct_producer_admission(mir)
     direct_file_retirement(mir)
     print(f"{path.name}: parent signal unwind, terminal retirement, reservation, builder, editor, direct file and publication cleanup laws hold")
 
@@ -751,13 +760,25 @@ def admission_dispatch(mir, abort):
     body.check_unwind(discard, abort, (error, "_5"))
 
 
+def elf_plan_admission(mir):
+    edit = Body(mir, r"^edit_elf_sections_with_versions\(")
+    for gate, effect in (("::check_edit_mode(", "object_elf::tables("),
+                         ("elf::prepare::<", "sections::edit::<")):
+        _, _, reply = edit.site(re.escape(gate), r"^(_\d+) = ")
+        requested = edit.call(re.escape(effect))
+        assert list(edit.at(requested, before=(gate,))), (edit.name, effect)
+        returned = re.search(RETURN, reply.string)[1]
+        assert not list(edit.at(requested, entry=(returned, {reply[1]: 1}))), (edit.name, gate)
+
+
 def direct_file_retirement(mir):
     # The open reply owns the handle until a branch extracts it. Track the
     # actual handle through update and cleanup borrows and consuming calls.
     body = Body(mir, r"^direct::edit\(")
     _, _, call = body.site(r"^_\d+ = .*::open\(copy _1, copy _2\)", r"^(_\d+) = ")
     opening = call[1]
-    source = f"((({opening} as Ok).0: (H, file_identity::Entry)).0: H)"
+    opened = f"(({opening} as Ok).0: (H, file_identity::Entry))"
+    source = f"({opened}.0: H)"
     start = re.search(RETURN, call.string)[1]
     pending = [(start, {opening: reply}, None if reply else source, False, False) for reply in (0, 1)]
     reached = set()
@@ -772,11 +793,18 @@ def direct_file_retirement(mir):
         assert not cleanup
         flags = body.after(statements, flags)
         for line in statements:
-            if transfer := re.fullmatch(r"(_\d+) = move (.+);", line):
-                if transfer[2] == source:
-                    assert live == source, ("duplicate file extraction", block, live)
-                if transfer[2] == live:
-                    live = transfer[1]
+            if transfer := re.fullmatch(r"(_\d+) = (move|copy) (.+);", line):
+                target, how, operand = transfer.groups()
+                if operand == opened:
+                    assert how == "move" and live == source, ("duplicate open tuple move", block, live)
+                    live = f"({target}.0: H)"
+                elif operand == source or re.fullmatch(r"\(_\d+\.0: H\)", operand):
+                    # Rustc can spell the extraction of a moved tuple field as copy.
+                    assert live == operand, ("wrong file extraction", block, live, line)
+                    live = target
+                elif operand == live:
+                    assert how == "move", ("split live file", block, line)
+                    live = target
         if "::update(" in exit or "::unlink(" in exit:
             assert live, ("borrow after release", block, exit)
             borrow = unique((line.split()[0] for line in statements if line.endswith(f" = &{live};")), exit)
@@ -812,16 +840,32 @@ def direct_file_retirement(mir):
     assert reached == {"update", "unlink", "close", "abandon before update", "abandon after update"}, reached
 
 
-def direct_preflight_retirement(mir):
+def direct_producer_admission(mir):
     produce = Body(mir, r"^direct::produce\(")
     assert "debug editor => _6;" in produce.body and "debug launch => _4;" in produce.body
+    edit = "drop(_6)"
+    launch = "drop(_4)"
+    preflight = ("::lookup(", " = direct::observe::")
+
+    # The successful preflight moves its original launch and editor into the
+    # shared gate, leaving launch diagnostics to the caller.
+    gate, statements, owners = produce.site(
+        r"= gate::<R, G, C>\(",
+        r"\(copy _2, copy _3, move (_\d+), move (_\d+), move (_\d+), const false\) ->",
+    )
+    assigned = dict(re.fullmatch(LOCAL, line).groups() for line in statements)
+    assert tuple(assigned.get(owner) for owner in owners.groups()) == (
+        "move (_4.0: <R as process::producer::Runner>::Command)",
+        "move (_4.1: <R as process::producer::Runner>::Scratch)",
+        "move _6",
+    ), (produce.name, owners.string)
+    assert list(produce.at(gate, before=preflight, forbidden=("::from_residual(", edit, launch)))
+
     rejected = produce.call(r"::from_residual\(")
     returned = produce.call(r"^return;")
     command = produce.call(r"^drop\(_4\)")
-    edit = "drop(_6)"
-    launch = "drop(_4)"
     forbidden = ("gate::<", "edit_admitted::<")
-    failures = list(produce.at(rejected, before=("::lookup(", " = direct::observe::"),
+    failures = list(produce.at(rejected, before=preflight,
                                forbidden=(*forbidden, edit, launch)))
     assert failures, (produce.name, "unreachable preflight rejection")
     for flags in failures:

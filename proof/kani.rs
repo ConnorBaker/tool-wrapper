@@ -204,7 +204,7 @@ impl inheritance::DescriptorFlags for &Flags {
 #[kani::unwind(6)]
 fn command_closure_retains_and_releases_its_files() {
     use std::sync::Arc;
-    let files = [Arc::new(3), Arc::new(4)];
+    let files = [Arc::new(vec![3, 4]), Arc::new(vec![5])];
     let [first, second] = files.each_ref().map(Arc::downgrade);
     let flags = Flags {
         failures: kani::any(),
@@ -217,11 +217,12 @@ fn command_closure_retains_and_releases_its_files() {
     drop(files);
     assert_eq!((first.strong_count(), second.strong_count()), (1, 1));
 
-    // Bits 3 and 4 track exactly the two descriptors captured by the command.
-    let (result, enabled, attempts) = match (called, enable_failures & 0b11000) {
+    // Bits 3 and 4 are in the first batch. Bit 5 is in the second.
+    let (result, enabled, attempts) = match (called, enable_failures & 0b111000) {
         (false, _) => (Ok(()), 0, 0),
-        (true, 0) => (Ok(()), 0b11000, 2),
-        (true, 0b10000) => (Err(4), 0b01000, 2),
+        (true, 0) => (Ok(()), 0b111000, 3),
+        (true, 0b100000) => (Err(5), 0b011000, 3),
+        (true, mask) if mask & 0b001000 == 0 => (Err(4), 0b001000, 2),
         (true, _) => (Err(3), 0, 1),
     };
     if called {
@@ -229,16 +230,21 @@ fn command_closure_retains_and_releases_its_files() {
         assert_eq!(flags.inherited.get(), enabled);
         kani::cover!(result == Err(3), "failure at first descriptor");
         kani::cover!(result == Err(4), "failure at second descriptor");
+        kani::cover!(result == Err(5), "enable visits the second batch");
     }
     assert_eq!(enables.get(), attempts);
     assert_eq!(restores.get(), 0);
     drop(callback);
-    assert_eq!(restores.get(), if called { 2 } else { 0 });
+    assert_eq!(restores.get(), if called { 3 } else { 0 });
     assert_eq!(flags.inherited.get(), enabled & restore_failures);
     assert!(first.upgrade().is_none() && second.upgrade().is_none());
     kani::cover!(!called, "uncalled hook dropped");
     kani::cover!(
-        called && enabled == 24 && flags.inherited.get() == 8,
-        "second restore succeeds after first fails"
+        called && enabled == 56 && flags.inherited.get() == 8,
+        "later restores succeed after the first fails"
+    );
+    kani::cover!(
+        called && result == Err(3) && restores.get() == 3,
+        "partial enable still restores both batches"
     );
 }

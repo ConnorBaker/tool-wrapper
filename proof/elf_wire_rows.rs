@@ -4,6 +4,7 @@
 use crate::{
     bytes,
     file_bytes::{located, subregion},
+    object_layout as layout,
     object_row::RowKind,
 };
 #[cfg(verus_keep_ghost)]
@@ -13,25 +14,22 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 #[allow(unused_macros)] // The second Verus pass erases its specification calls.
 macro_rules! wire_value {
-    ($raw:expr, $field:ident, $at:literal, $ty:ident) => {
-        wire_value!($raw, $at, $ty)
+    ($raw:expr, $at:expr, u8) => {
+        verus_proof_expr!($raw[$at as int])
     };
-    ($raw:expr, $at:literal, u8) => {
-        verus_proof_expr!($raw[$at])
-    };
-    ($raw:expr, $at:literal, u16) => {
+    ($raw:expr, $at:expr, u16) => {
         verus_proof_expr!(vstd::bytes::spec_u16_from_le_bytes(
-            $raw.subrange($at, $at as int + 2)
+            $raw.subrange($at as int, $at as int + 2)
         ))
     };
-    ($raw:expr, $at:literal, u32) => {
+    ($raw:expr, $at:expr, u32) => {
         verus_proof_expr!(vstd::bytes::spec_u32_from_le_bytes(
-            $raw.subrange($at, $at as int + 4)
+            $raw.subrange($at as int, $at as int + 4)
         ))
     };
-    ($raw:expr, $at:literal, u64) => {
+    ($raw:expr, $at:expr, u64) => {
         verus_proof_expr!(vstd::bytes::spec_u64_from_le_bytes(
-            $raw.subrange($at, $at as int + 8)
+            $raw.subrange($at as int, $at as int + 8)
         ))
     };
 }
@@ -47,22 +45,22 @@ pub(crate) open spec fn row_at(image: Seq<u8>, shoff: u64, i: int) -> Seq<u8> {
 
 #[verus::trusted]
 pub open spec fn name_index(raw: Seq<u8>) -> u32 {
-    vstd::bytes::spec_u32_from_le_bytes(raw.subrange(0, 4))
+    wire_value!(raw,layout::SH_NAME,u32)
 }
 
 #[verus::trusted]
 pub open spec fn row_kind(raw: Seq<u8>) -> RowKind {
     RowKind {
-        kind: vstd::bytes::spec_u32_from_le_bytes(raw.subrange(4, 8)),
-        compressed: vstd::bytes::spec_u64_from_le_bytes(raw.subrange(8, 16)) & 0x800 != 0,
+        kind: wire_value!(raw,layout::SH_TYPE,u32),
+        compressed: wire_value!(raw,layout::SH_FLAGS,u64) & 0x800 != 0,
     }
 }
 
 #[verus::trusted]
 pub open spec fn file_range(raw: Seq<u8>) -> Option<(u64, u64)> {
     if row_kind(raw).kind == 8 { None } else {
-        Some((vstd::bytes::spec_u64_from_le_bytes(raw.subrange(24, 32)),
-              vstd::bytes::spec_u64_from_le_bytes(raw.subrange(32, 40))))
+        Some((wire_value!(raw,layout::SH_OFFSET,u64),
+              wire_value!(raw,layout::SH_SIZE,u64)))
     }
 }
 

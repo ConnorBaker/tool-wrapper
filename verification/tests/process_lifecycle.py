@@ -323,7 +323,9 @@ def launch_channel(probe):
     assert "= -1 EINTR" in first_wait and last_wait.endswith(f" = {child}"), report
     assert ", 0, NULL)" in first_wait and ", 0, NULL)" in last_wait, report
     assert fork_index < closed(report, start, outgoing) < interrupted_recv < settled_recv, report
-    assert settled_recv < interrupted_wait < settled_wait < closed(report, start, incoming), report
+    receiver_closed = closed(report, start, incoming)
+    assert settled_recv < interrupted_wait < settled_wait < receiver_closed, report
+    assert receiver_closed < closed(report, start, "2") < closed(report, start, "0"), report
 
 
 def fork_masks(probe, *, musl):
@@ -380,7 +382,7 @@ def closed_stdio_spawn(probe):
     def trace(expected, fault=None):
         inject = ["-e", f"inject={fault}"] if fault else []
         run = subprocess.run(
-            ["strace", "--kill-on-exit", "-qq", "-e",
+            ["strace", "--kill-on-exit", "-qq", "-e", "raw=fcntl", "-e",
              "trace=fcntl,open,openat,close,socketpair,clone,clone3,fork,vfork", *inject, *command],
             check=True, capture_output=True, text=True, timeout=TIMEOUT,
         )
@@ -394,9 +396,10 @@ def closed_stdio_spawn(probe):
     (first_index, first), (second_index, second) = placeholders
     assert "O_CLOEXEC" in first and first.endswith(" = 0"), lines
     assert "O_CLOEXEC" in second and second.endswith(" = 2"), lines
-    assert lines[first_index - 1].startswith("fcntl(0, F_GETFD)") and "EBADF" in lines[first_index - 1], lines
-    assert lines[second_index - 2].startswith("fcntl(1, F_GETFD)") and lines[second_index - 2].endswith(" = 0"), lines
-    assert lines[second_index - 1].startswith("fcntl(2, F_GETFD)") and "EBADF" in lines[second_index - 1], lines
+    # The raw form checks the F_GETFD command and the zero variadic word.
+    assert lines[first_index - 1].startswith("fcntl(0, 0x1, 0)") and "EBADF" in lines[first_index - 1], lines
+    assert lines[second_index - 2].startswith("fcntl(0x1, 0x1, 0)") and lines[second_index - 2].endswith(" = 0"), lines
+    assert lines[second_index - 1].startswith("fcntl(0x2, 0x1, 0)") and "EBADF" in lines[second_index - 1], lines
     (channel,) = [i for i, line in enumerate(lines) if line.startswith("socketpair(")]
     assert second_index < channel, lines
 
@@ -724,7 +727,7 @@ def foreground_hangup(probe):
             os.close(wrapper_fd)
 
 
-def background_job(probe):
+def background_job(probe, *, musl):
     # This session leader stays foreground, like a shell launching a job.
     # The shim has pipes on fd 0/1 and closes fd 2 before group selection.
     # Its temporary /dev/tty open will occupy that otherwise free slot.
@@ -734,10 +737,48 @@ tty = os.open("/dev/tty", os.O_RDONLY)
 assert os.tcgetpgrp(tty) != os.getpgid(os.getppid())
 os.write(1, b"G" if os.getpgrp() == os.getpid() else b"P")
 """
-    result = subprocess.run(
-        [probe, "close-stderr", sys.executable, "-IS", "-c", vendor], process_group=0
-    )
-    sys.exit(result.returncode)
+    flags = r"O_RDONLY\|O_NOCTTY\|" + (r"O_LARGEFILE\|" if musl else "") + "O_CLOEXEC"
+    request = rf'open(?:at\(AT_FDCWD, |\()"/dev/tty", {flags}\)'
+
+    def tty_opens(lines):
+        return [i for i, line in enumerate(lines)
+                if line.startswith(("open(", "openat(")) and '"/dev/tty"' in line]
+
+    with TemporaryDirectory() as directory:
+        trace = Path(directory) / "tty"
+
+        def run(*faults):
+            result = subprocess.run(
+                ["strace", "--kill-on-exit", "-qq", "-e", "trace=open,openat,close,fcntl,ioctl,getpgrp,getpgid",
+                 "-o", trace, *faults, probe, "close-stderr", sys.executable, "-IS", "-c", vendor],
+                process_group=0, check=True, timeout=TIMEOUT, stdout=subprocess.PIPE,
+            )
+            assert result.stdout == b"G", result.stdout
+            return trace.read_text().splitlines()
+
+        normal = run()
+        opened, = tty_opens(normal)
+        syscall = normal[opened].split("(", 1)[0]
+        ordinal = sum(line.startswith(syscall + "(") for line in normal[:opened + 1])
+        retry = run("-e", f"inject={syscall}:error=EINTR:when={ordinal}")
+        interrupted, retried = tty_opens(retry)
+        assert retried == interrupted + 1, retry
+        assert re.fullmatch(rf"{request}\s+= -1 EINTR .* \(INJECTED\)", retry[interrupted]), retry
+
+        for lines, start in ((normal, opened), (retry, retried)):
+            assert re.fullmatch(rf"{request}\s+= 2", lines[start]), lines
+            group = start + 1
+            if musl:
+                assert re.fullmatch(r"fcntl\(2, F_SETFD, FD_CLOEXEC\)\s+= 0", lines[group]), lines
+                group += 1
+            assert re.fullmatch(r"(getpgid\(0\)|getpgrp\(\))\s+= [1-9]\d*", lines[group]), lines
+            calls = [(i, int(match[1]), line) for i, line in enumerate(lines[group + 1:], group + 1)
+                     if (match := re.match(r"ioctl\((\d+), TIOCGPGRP,", line))]
+            assert [fd for _, fd, _ in calls] == [2, 2, 0, 1], lines
+            owner, stderr, stdin, stdout = calls
+            assert owner[0] == group + 1 and owner[2].endswith(" = 0"), lines
+            assert any(re.fullmatch(r"close\(2\)\s+= 0", line) for line in lines[owner[0] + 1:stderr[0]]), lines
+            assert " = -1 EBADF " in stderr[2] and all(" = -1 ENOTTY " in c[2] for c in (stdin, stdout)), lines
 
 
 if __name__ == "__main__":
@@ -751,7 +792,8 @@ if __name__ == "__main__":
         session_leader(sys.argv[2])
         sys.exit(0)
     if sys.argv[1] == "--background-job":
-        background_job(sys.argv[2])
+        background_job(sys.argv[2], musl=sys.argv[3] == "musl")
+        sys.exit(0)
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     libc = ctypes.CDLL(None, use_errno=True)
     libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
@@ -778,9 +820,10 @@ if __name__ == "__main__":
     parent_death(sys.argv[1], early=False)
     forwarding(sys.argv[1], terminal=True)
     forwarding(sys.argv[1], terminal=False)
-    with launch([sys.executable, "-IS", __file__, "--background-job", sys.argv[1]], terminal=True) as (job, _):
-        expect(job.stdout, b"G")
-        assert job.wait(timeout=TIMEOUT) == 0
+    for probe, libc_name in zip(sys.argv[1:3], ("gnu", "musl"), strict=True):
+        with launch([sys.executable, "-IS", __file__, "--background-job", probe, libc_name],
+                    terminal=True) as (job, _):
+            assert job.wait(timeout=TIMEOUT) == 0
     foreground_hangup(sys.argv[1])
     master_hangup(sys.argv[1], "running")
     master_hangup(sys.argv[1], "stopped")

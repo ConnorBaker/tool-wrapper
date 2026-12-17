@@ -20,6 +20,9 @@ verus! {
 pub(super) type Image = (DescriptorTable,usize);
 // Process identity, current directory identity, and the thread's blocked set.
 pub(super) type ProcessContext = (i32, int, Set<i32>);
+// The first three fields are the accepted execve request's path, argv and
+// environment. The remaining fields describe the replacement's inherited
+// resources. Linux may select an interpreter and supply different words.
 pub(super) type InstalledImage = (Seq<u8>, Seq<Vec<u8>>, Seq<Vec<u8>>, Map<u32, int>, usize, ProcessContext);
 type Observations = Seq<(Probe,Reading)>;
 pub(super) type CaptureRecord = (Observations,u8);
@@ -213,10 +216,18 @@ fn handler_of(action:Option<Action>) -> (r:usize)
     match action { Some(a) => a.sa_sigaction, None => unreachable!() }
 }
 
-fn observe<K:Linux>(kernel:&mut K, probe:Probe) -> (r:Reading)
+spec fn capture_window<K:Linux>(kernel:&K, prior:Observations) -> bool {
+    let log = kernel.queries().skip(prior.len() as int);
+    &&& prior.is_prefix_of(kernel.queries())
+    &&& forall|i:int| 0 <= i < log.len() ==> describes(kernel.image(), #[trigger] log[i])
+}
+
+fn observe<K:Linux>(kernel:&mut K, probe:Probe, Ghost(prior):Ghost<Observations>) -> (r:Reading)
     requires !(old(kernel).errno_state() is Pending), probe matches Probe::Flags(fd) ==> 0 <= fd < 3,
+        capture_window(old(kernel),prior),
     ensures final(kernel).image() == old(kernel).image(), describes(old(kernel).image(),(probe,r)),
         final(kernel).queries() == old(kernel).queries().push((probe,r)),
+        capture_window(final(kernel),prior),
         final(kernel).installed() == old(kernel).installed(),
         exec_frame(final(kernel)) == exec_frame(old(kernel)), final(kernel).pipe_calls()==old(kernel).pipe_calls(),
         final(kernel).errno_state() == if r.result < 0 { Errno::Read(r.errno) } else { Errno::Clear },
@@ -232,24 +243,29 @@ fn observe<K:Linux>(kernel:&mut K, probe:Probe) -> (r:Reading)
         },
     };
     let errno = if result < 0 { kernel.errno() } else { 0 };
-    Reading { result,errno,handler }
+    let r = Reading { result,errno,handler };
+    proof {
+        let previous = old(kernel).queries().skip(prior.len() as int);
+        let log = kernel.queries().skip(prior.len() as int);
+        assert(prior =~= kernel.queries().take(prior.len() as int));
+        assert(log =~= previous.push((probe,r)));
+        assert forall|i:int| 0<= i < log.len() implies describes(kernel.image(), #[trigger] log[i]) by {
+            if i < previous.len() { assert(log[i] == previous[i]); }
+        }
+    }
+    r
 }
 
 struct StartupQueries<K:Linux> {
     kernel: K,
-    word: AtomicU8,
-    permission: Tracked<PermissionU8>,
-    log: Ghost<Observations>,
     prior: Ghost<Observations>,
-    saved: Ghost<bool>,
 }
 
 impl<K:Linux> StartupQueries<K> {
     #[verifier::type_invariant]
     spec fn connected(&self) -> bool {
-        &&& self.word.id() == self.permission@.id()
         &&& !(self.kernel.errno_state() is Pending)
-        &&& forall|i:int| 0 <= i < self.log@.len() ==> describes(self.kernel.image(), #[trigger] self.log@[i])
+        &&& capture_window(&self.kernel,self.prior@)
     }
 }
 
@@ -258,46 +274,22 @@ impl<K:Linux> Capture for StartupQueries<K> {
     // The capture driver starts at an empty local log. Each append
     // preserves its equality to the suffix of actual primitive replies.
     closed spec fn observed(&self) -> Self::Observation {
-        (self.prior@,self.kernel.queries() == self.prior@ + self.log@,
+        (self.prior@,self.prior@.is_prefix_of(self.kernel.queries()),
             self.kernel.image(),self.kernel.installed(),exec_frame(&self.kernel),self.kernel.pipe_calls())
     }
-    closed spec fn reads(&self) -> Observations { self.log@ }
-    closed spec fn stored(&self) -> Option<u8> {
-        if self.saved@ { Some(self.permission@.value()) } else { None }
-    }
+    closed spec fn reads(&self) -> Observations { self.kernel.queries().skip(self.prior@.len() as int) }
     closed spec fn interruptions(&self) -> nat { self.kernel.interrupts() }
 
     fn query(&mut self, probe:Probe) -> Reading {
         proof { use_type_invariant(&*self); }
-        let r = observe(&mut self.kernel,probe);
-        let ghost previous = self.log@;
-        self.log = Ghost(previous.push((probe,r)));
+        let ghost previous = self.reads();
+        let r = observe(&mut self.kernel,probe,self.prior);
         proof {
-            assert(self.prior@ + self.log@ =~= (self.prior@ + previous).push((probe,r)));
-            assert(self.kernel.queries().drop_last() =~= old(self).kernel.queries());
-            assert((self.prior@ + self.log@).drop_last() =~= self.prior@ + previous);
+            assert(self.reads() =~= previous.push((probe,r)));
             assert(libc::EINTR == caller::INTERRUPTED);
-            assert forall|i:int| 0<= i < self.log@.len() implies describes(self.kernel.image(), #[trigger] self.log@[i]) by {
-                if i < previous.len() { assert(self.log@[i] == previous[i]); }
-            }
         }
         r
     }
-
-    fn save(&mut self,bits:u8) {
-        proof { use_type_invariant(&*self); }
-        store(&self.word,&mut self.permission,bits);
-        self.saved = Ghost(true);
-    }
-}
-
-fn store(word:&AtomicU8, permission:&mut Tracked<PermissionU8>, bits:u8)
-    requires word.id() == old(permission)@.id(),
-    ensures word.id() == final(permission)@.id(), final(permission)@.value() == bits,
-    no_unwind
-{
-    let permission = Tracked(permission.borrow_mut());
-    word.store(permission,bits);
 }
 
 pub(super) fn load(word:&AtomicU8, permission:Tracked<&PermissionU8>) -> (state:CallerState)
@@ -305,13 +297,11 @@ pub(super) fn load(word:&AtomicU8, permission:Tracked<&PermissionU8>) -> (state:
     ensures caller::decodes(permission@.value(),state),
 { caller::unpack(word.load(permission)) }
 
-// The no-hook path reads the actual static initializer before any save.
+// The linked initializer supplies this byte when the load reads from it.
 pub(super) fn without_hook() -> (state:CallerState)
     ensures !caller::restore_needed(state),
 {
-    let (word,permission)=AtomicU8::new(caller::INITIAL_INVOCATION);
-    let state=load(&word,Tracked(permission.borrow()));
-    assert(permission@.value()==0);
+    let state = caller::unpack(caller::INITIAL_INVOCATION);
     assert(0u8 & 1==0 && 0u8 & 2==0 && 0u8 & 4==0 && 0u8 & 8==0) by(bit_vector);
     assert forall|fd:int| 0<=fd<3 implies !#[trigger] state.closed_stdio@[fd] by {
         assert(fd==0 || fd==1 || fd==2);
@@ -346,27 +336,23 @@ pub(super) open spec fn recorded<K:Linux>(initial:&K, after:&K, receipt:CaptureR
     &&& forall|i:int| 0 <= i < log.len() ==> describes(initial.image(), #[trigger] log[i])
 }
 
-// Keep the constructor's atomic and its permission until command creation.
+// The startup contract ties this capture to the later load of the installed byte.
 pub(super) struct Saved {
-    word:AtomicU8,
-    permission:Tracked<PermissionU8>,
+    bits:u8,
     log:Ghost<Observations>,
 }
 
 impl Saved {
-    #[verifier::type_invariant]
-    spec fn owns(&self) -> bool { self.permission@.id()==self.word.id() }
-
     pub(super) closed spec fn record(&self) -> CaptureRecord {
-        (self.log@,self.permission@.value())
+        (self.log@,self.bits)
     }
 
-    pub(super) fn read(self) -> (state:CallerState)
+    pub(super) fn value(&self) -> (state:CallerState)
         ensures caller::decodes(self.record().1,state),
     {
-        proof { use_type_invariant(&self); }
-        load(&self.word,Tracked(self.permission.borrow()))
+        caller::unpack(self.bits)
     }
+
 }
 
 pub(super) fn startup<K:Linux>(kernel:K) -> (r:(K, Saved))
@@ -375,17 +361,14 @@ pub(super) fn startup<K:Linux>(kernel:K) -> (r:(K, Saved))
         r.0.frame() == kernel.frame(),
         recorded(&kernel,&r.0,r.1.record()),
 {
-    let (word,permission) = AtomicU8::new(caller::INITIAL_INVOCATION);
-    let prior = Ghost(kernel.queries());
-    proof { assert(kernel.queries() + Seq::<(Probe,Reading)>::empty() =~= kernel.queries()); }
-    let mut io = StartupQueries { kernel, word, permission, prior, log:Ghost(Seq::empty()), saved:Ghost(false) };
-    caller::capture(&mut io,libc::SIG_IGN);
+    let mut io = StartupQueries { kernel, prior:Ghost(kernel.queries()) };
+    let bits = caller::capture(&mut io,libc::SIG_IGN);
+    let ghost log = io.reads();
     proof {
         use_type_invariant(&io);
-        assert(io.reads() == io.log@);
-        assert(io.kernel.queries() =~= kernel.queries() + io.log@);
+        assert(io.kernel.queries() =~= kernel.queries() + log);
     }
-    (io.kernel,Saved {word:io.word,permission:io.permission,log:io.log})
+    (io.kernel,Saved {bits,log:Ghost(log)})
 }
 
 pub(super) fn last_error<K:Linux>(kernel:&mut K) -> (r:i32)
@@ -417,20 +400,6 @@ pub(super) open spec fn pipe_effect<K:Linux>(before:&K,after:&K,action:usize,r:R
     &&& pipe_attempt(before,after,action,r is Ok)
     &&& after.image() == (before.image().0,if r is Ok { action } else { before.image().1 })
     &&& after.errno_state() == match r { Ok(()) => Errno::Clear, Err(e) => Errno::Read(e) }
-}
-
-pub(super) fn default_pipe<K:Linux>(kernel:&mut K) -> (r:Result<(),i32>)
-    requires old(kernel).image().1 != libc::SIG_ERR,
-    ensures pipe_effect(old(kernel),final(kernel),libc::SIG_DFL,r), final(kernel).marks() == old(kernel).marks(),
-        final(kernel).installed() == old(kernel).installed(),
-        exec_frame(final(kernel)) == exec_frame(old(kernel)), final(kernel).image().1 != libc::SIG_ERR,
-    no_unwind
-{
-    assert(libc::SIG_DFL != libc::SIG_ERR);
-    if kernel.signal(libc::SIGPIPE,libc::SIG_DFL) == libc::SIG_ERR {
-        return Err(last_error(kernel));
-    }
-    Ok(())
 }
 
 // These are actual F_SETFD operands and signed Linux replies. A closed slot

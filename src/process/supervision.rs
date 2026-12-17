@@ -1,5 +1,6 @@
 //! Supervise a child using the observations and effects supplied by the OS.
 
+use core::ops::ControlFlow;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -565,57 +566,56 @@ pub(super) struct JobControl {
     pub requested: Option<i32>,
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl JobControl {
-    #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(observed), open))]
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        ensures r == self.observed(child),
-            child matches Child::Stopped(signal) ==> r.0.stopped_by == Some(signal),
-            child is Continued ==> r.0.stopped_by is None && r.0.requested is None,
-    ))]
-    pub(super) fn observe(self, child: Child) -> (Self, Option<WaitStatus>) {
-        match child {
-            Child::Stopped(signal) => (
-                Self {
-                    stopped_by: Some(signal),
-                    ..self
-                },
-                None,
-            ),
-            Child::Continued => (
-                Self {
-                    stopped_by: None,
-                    requested: None,
-                },
-                None,
-            ),
-            Child::Exited(status) => (self, Some(status)),
-            Child::Unchanged => (self, None),
+verus! {
+    impl JobControl {
+        pub(super) open spec fn stopped_after(self, child: Child) -> Option<i32> {
+            match child {
+                Child::Stopped(signal) => Some(signal),
+                Child::Continued => None,
+                _ => self.stopped_by,
+            }
+        }
+
+        pub(super) open spec fn polled(self, child: Child) -> (Self, ControlFlow<WaitStatus,Option<i32>>) {
+            let stopped_by = self.stopped_after(child);
+            let requested = if child is Continued || stopped_by is Some { None } else { self.requested };
+            let due = if stopped_by == self.requested { self.requested } else { None };
+            match child {
+                Child::Exited(status) => (self, ControlFlow::Break(status)),
+                _ => (JobControl { stopped_by, requested }, ControlFlow::Continue(due)),
+            }
         }
     }
+}
 
-    #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(matched), open))]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JobControl {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        ensures r == self.matched(),
-            r.1 == if self.stopped_by == self.requested { self.requested } else { None },
-            r.0.stopped_by == self.stopped_by,
-            r.0.requested == if self.stopped_by is Some { None } else { self.requested },
+        ensures (*final(self),r) == old(self).polled(child),
     ))]
-    pub(super) fn matching_stop(self) -> (Self, Option<i32>) {
-        match (self.stopped_by, self.requested) {
-            (Some(stopped), Some(requested)) => (
-                Self {
+    fn poll(&mut self, child: Child) -> ControlFlow<WaitStatus, Option<i32>> {
+        match child {
+            Child::Exited(status) => return ControlFlow::Break(status),
+            Child::Stopped(signal) => self.stopped_by = Some(signal),
+            Child::Continued => {
+                *self = Self {
+                    stopped_by: None,
                     requested: None,
-                    ..self
-                },
-                if stopped == requested {
-                    Some(requested)
-                } else {
-                    None
-                },
-            ),
-            _ => (self, None),
+                }
+            }
+            Child::Unchanged => {}
         }
+        let stop = if self.stopped_by.is_some() {
+            let request = self.requested.take();
+            if request == self.stopped_by {
+                request
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        ControlFlow::Continue(stop)
     }
 
     #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(requested_by), open))]
@@ -689,11 +689,17 @@ fn relay<S: DirectChild>(
                 assert(routing::interval(owner,received,checked,checked));
             }
         }
-        let (observed, exited) = job.observe(polled?);
-        *job = observed;
-        if exited.is_some() || (!delivery.from_kernel && job.stopped_by.is_none()) {
-            proof! { assert(routing::interval(owner,received,effects.chronology(),effects.chronology())); }
-            return Ok(exited);
+        let next = job.poll(polled?);
+        proof! {
+            if next is Break || (!delivery.from_kernel && job.stopped_by.is_none()) {
+                assert(routing::interval(owner,received,effects.chronology(),effects.chronology()));
+            }
+        }
+        if let ControlFlow::Break(status) = next {
+            return Ok(Some(status));
+        }
+        if !delivery.from_kernel && job.stopped_by.is_none() {
+            return Ok(None);
         }
     }
     proof_decl! { let ghost checked = effects.chronology(); }
@@ -771,18 +777,15 @@ pub(super) fn supervise<S: DirectChild>(
             extend_stops::<S::Error>(effects.state().admission,before_wait,before_wait,effects.chronology(),None);
         }
         proof_decl! { let ghost at_poll = job; }
-        let (observed, exited) = job.observe(polled?);
-        job = observed;
-        if let Some(status) = exited {
-            return Ok(status);
-        }
+        let stop = match job.poll(polled?) {
+            ControlFlow::Break(status) => return Ok(status),
+            ControlFlow::Continue(stop) => stop,
+        };
         proof_decl! { let ghost after_poll = effects.schedule(); }
         proof! {
             job::decision::<S::Error>(owner,before_wait,effects.chronology(),at_poll,polled->Ok_0);
         }
         // A stop signal and the child's wait status can arrive in either order.
-        let (matched, stop) = job.matching_stop();
-        job = matched;
         proof_decl! { let ghost before_stop = effects.chronology(); }
         if let Some(signal) = stop {
             let suspended = effects.suspend(signal);

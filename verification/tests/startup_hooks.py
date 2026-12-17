@@ -130,11 +130,12 @@ def long_installed_path(shim, probe, directory):
     (nested / ".tool-wrapped").symlink_to(probe)
     trace = directory / "executable-lookups"
 
-    def run(*options, stderr_target=subprocess.PIPE):
+    def run(*options, stderr_target=subprocess.PIPE, close_stdout=False):
         result = subprocess.run(
             ["strace", "-qq", "-s", "1024", "-e",
-             "trace=poll,ppoll,readlink,readlinkat,execve,rt_sigaction,write,writev,exit,exit_group",
+             "trace=poll,ppoll,readlink,readlinkat,execve,rt_sigaction,fcntl,write,writev,exit,exit_group",
              "-o", trace, *options, wrapper, "captured-state", "_"],
+            preexec_fn=(lambda: os.close(1)) if close_stdout else None,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_target, timeout=10,
         )
         lines = trace.read_text().splitlines()
@@ -160,6 +161,27 @@ def long_installed_path(shim, probe, directory):
     result, reads, execs, lines = run("-e", f"inject={poll}:error=EIO:when=1")
     assert result.returncode == -signal.SIGABRT and not reads and len(execs) == 1, lines
     assert not any(line.startswith(("exit(", "exit_group(")) for line in lines), lines
+
+    # The packaged shim resets SIGPIPE and marks the repaired stdout before lookup.
+    result, reads, execs, lines = run(close_stdout=True)
+    assert result.returncode == 18 and not result.stderr and len(execs) == 2, lines
+    mark = "fcntl(1, F_SETFD, FD_CLOEXEC)"
+    index, = (i for i, line in enumerate(lines[:lines.index(execs[-1])]) if line.startswith(mark))
+    assert any(line.startswith("fcntl(1, F_GETFD)") and "EBADF" in line
+               for line in lines[:index]), lines
+    reset = "rt_sigaction(SIGPIPE, {sa_handler=SIG_DFL"
+    assert any(line.startswith(reset) and line.endswith(" = 0")
+               for line in lines[lines.index(reads[-1]) + 1:index]), lines
+    ordinal = sum(line.startswith("fcntl(") for line in lines[:index + 1])
+    result, _, execs, lines = run("-e", f"inject=fcntl:error=EPERM:when={ordinal}", close_stdout=True)
+    injected, = (line for line in lines if "(INJECTED)" in line)
+    assert injected.startswith(mark) and "EPERM" in injected, lines
+    assert result.returncode == 127 and len(execs) == 1, lines
+    assert not any(line.startswith("fcntl(") for line in lines[lines.index(injected) + 1:]), lines
+    exits = [line.split(" ", 1)[0] for line in lines if line.startswith(("exit(", "exit_group("))]
+    assert exits == ["exit_group(127)"], lines
+    diagnostic = b"tool wrapper: error: exec " + os.fsencode(nested / ".tool-wrapped")
+    assert result.stderr == diagnostic + b": Operation not permitted (os error 1)\n", result.stderr
 
     (nested / ".tool-wrapped").unlink()
     result, reads, execs, lines = run()

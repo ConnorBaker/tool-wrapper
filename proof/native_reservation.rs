@@ -245,26 +245,6 @@ fn directory_path(directory: &TempDir) -> &[u8] {
 verus! {
 pub(super) type ReservedOutput = Result<Reserved<Vec<u8>,TempDir>,PublicationError<Error>>;
 
-spec fn converted(seen:Lookup<bool,i32>) -> Lookup<bool,Error> {
-    match seen {
-        Lookup::Present(value) => Lookup::Present(value),
-        Lookup::Missing(errno) => Lookup::Missing(Error::Os(errno)),
-        Lookup::Failed(errno) => Lookup::Failed(Error::Os(errno)),
-    }
-}
-
-fn inspect<I:PathIo>(io:&mut I, abi:Abi, path:&[u8]) -> (r:Lookup<bool,Error>)
-    ensures initially_examined(abi,path@,old(io).history(),final(io).history()),
-        r == converted(initial_observation(path@,final(io).history())),
-        path@.contains(0) ==> r == Lookup::Failed(Error::Os(22)),
-{
-    match initial(io,abi,path) {
-        Lookup::Present(value) => Lookup::Present(value),
-        Lookup::Missing(errno) => Lookup::Missing(Error::Os(errno)),
-        Lookup::Failed(errno) => Lookup::Failed(Error::Os(errno)),
-    }
-}
-
 spec fn resolution_error(error:ResolveError<i32>) -> Error {
     match error {
         ResolveError::EmptyPath => Error::EmptyDestination,
@@ -303,7 +283,7 @@ pub(super) closed spec fn reserved(input:Seq<u8>, target:Target,
                 let (parent,name) = coordinates(path);
                 &&& same_name(input,path)
                 &&& initially_examined(target.abi(),path,Seq::empty(),stat)
-                &&& match publication::destination_ok(InspectDestination,converted(initial_observation(path,stat))) {
+                &&& match publication::destination_ok(InspectDestination,initial_observation(path,stat)) {
                     Err(e) => attempts.len() == 0 && r == Err(e),
                     Ok(mode) => match r {
                         Err(PublicationError::NotPublished(UnpublishedCause::Io(
@@ -412,7 +392,7 @@ impl<W:WorkingDirectory<Error=i32>,S:PathIo,M:Create> Reservation for Adapter<W,
         let calls = self.mkdir.mkdirs();
         &&& cwd_effect(self.origin@.0,self.cwd)
         &&& native_commit::unchanged_history(&self.origin@.1,&self.mkdir)
-        &&& self.abi == self.mkdir.native_target().abi()
+        &&& self.abi == self.mkdir.native_target().abi() && self.abi == crate::installed_open::abi()
         &&& self.origin@.1.native_target() == self.mkdir.native_target()
         &&& self.origin@.0.observations().len() == 0
         &&& if log.len() == 0 { cwd.len() == 0 } else {
@@ -421,7 +401,7 @@ impl<W:WorkingDirectory<Error=i32>,S:PathIo,M:Create> Reservation for Adapter<W,
         &&& if log.len() < 2 { stat.len() == 0 } else {
             log[1] matches Event::Lookup(path,r)
                 && initially_examined(self.abi,path@,Seq::empty(),stat)
-                && r == converted(initial_observation(path@,stat))
+                && r == initial_observation(path@,stat)
         }
         &&& if log.len() < 3 { calls.len() == 0 } else {
             log[2] matches Event::Create(at,stem,mode,r)
@@ -447,7 +427,7 @@ impl<W:WorkingDirectory<Error=i32>,S:PathIo,M:Create> Reservation for Adapter<W,
 
     fn lookup(&mut self,path:&Vec<u8>) -> Lookup<bool,Error> {
         proof { assert(self.stat.history() =~= Seq::<(StatCall,StatReply)>::empty()); }
-        let answer = inspect(&mut self.stat,self.abi,path.as_slice());
+        let answer = initial(&mut self.stat,path.as_slice());
         self.log = Ghost(self.log@.push(Event::Lookup(*path,answer)));
         answer
     }
@@ -485,7 +465,7 @@ pub(super) fn reserve_native<W:WorkingDirectory<Error=i32>,S:PathIo,M:Create>(
     cwd:W,stat:S,mkdir:M,abi:Abi,input:&[u8],
 ) -> (r:(W,S,M,ReservedOutput))
     requires cwd.observations().len() == 0, stat.history().len() == 0, mkdir.mkdirs().len() == 0,
-        abi == mkdir.native_target().abi(),
+        abi == mkdir.native_target().abi(), abi == crate::installed_open::abi(),
     ensures reserved(input@,mkdir.native_target(),r.0.observations(),r.1.history(),r.2.mkdirs(),r.3),
         native_commit::unchanged_history(&mkdir,&r.2),
         r.3 is Ok ==> native_mkdir::at_latest(&r.2),

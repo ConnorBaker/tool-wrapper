@@ -16,7 +16,11 @@ pub use generated::{DirectEditError, GeneratedFile};
 mod hook;
 pub(crate) mod inheritance;
 mod inputs;
+mod open;
 pub use inputs::RewriteError;
+#[cfg(feature = "publish")]
+pub(crate) use open::sync_file;
+pub(crate) use open::{OpenMode, open_file, retire_file};
 #[cfg(kani)]
 #[path = "../proof/response_owners.rs"]
 mod response_owners;
@@ -29,10 +33,11 @@ use crate::staged;
 pub use crate::staged::{StoreError, StoreOperation};
 
 pub use crate::file_identity::Version as FileVersion;
-use crate::file_identity::{Entry, FileIdentity, same_identity};
+use crate::file_identity::{FileIdentity, StatusSource, same_identity, status};
 use crate::path_prefix_map::PathPrefixMap;
-use rustix::fs::{MemfdFlags, Mode, OFlags};
-use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd, retry_on_intr};
+#[cfg(test)]
+use rustix::fs::OFlags;
+use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
 use std::env;
 use std::ffi::{CStr, OsStr, OsString};
 use std::fmt;
@@ -69,7 +74,8 @@ pub fn anonymous_file(name: &CStr) -> io::Result<File> {
 
 /// Owns anonymous files named in arguments. Commands prepared by
 /// `Tool::command` inherit them and keep their descriptor paths valid.
-pub type InputFiles = staged::Owners<Arc<File>>;
+pub type InputFiles = staged::Owners<File>;
+pub(crate) type InputBatches = staged::Owners<Arc<Vec<File>>>;
 
 impl InputFiles {
     /// Store the contents and return the inherited file's path as argument bytes.
@@ -131,15 +137,11 @@ impl InputFiles {
     pub(crate) const fn len(&self) -> usize {
         self.0.len()
     }
-
-    pub(crate) fn attach(&self, command: &mut Command) {
-        inheritance::attach(command, &self.0);
-    }
 }
 
 impl staged::OpenFile for File {
     fn raw_slot(&self) -> u32 {
-        self.as_raw_fd() as u32
+        staged::raw_slot(self.as_raw_fd())
     }
 }
 
@@ -166,10 +168,7 @@ impl staged::Duplicate for LinuxDescriptors {
 
 impl staged::Storage<&CStr> for LinuxDescriptors {
     fn create(&mut self, name: &CStr) -> io::Result<File> {
-        Ok(File::from(rustix::fs::memfd_create(
-            name,
-            MemfdFlags::CLOEXEC,
-        )?))
+        open::memfd_file(name)
     }
 
     fn write_at_zero(&self, file: &mut File, contents: &[u8]) -> io::Result<()> {
@@ -177,7 +176,7 @@ impl staged::Storage<&CStr> for LinuxDescriptors {
     }
 
     fn release(&mut self, file: File) {
-        drop(file);
+        retire_file(file);
     }
 }
 
@@ -218,17 +217,8 @@ pub(crate) fn file_identity(info: &Metadata) -> FileIdentity {
 /// A missing path or failed metadata lookup returns `false`.
 #[must_use]
 pub fn special_file(path: &Path) -> bool {
-    Entry::follow(path.as_os_str().as_bytes()).is_ok_and(|info| !info.is_regular())
-}
-
-pub(crate) fn open_nonblocking(path: impl AsRef<Path>, flags: OFlags) -> io::Result<File> {
-    let flags = flags | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = retry_on_intr(|| rustix::fs::open(path.as_ref(), flags, Mode::empty()))?;
-    Ok(File::from(fd))
-}
-
-pub(crate) fn open_output(path: &Path) -> io::Result<File> {
-    open_nonblocking(path, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NOCTTY)
+    status(StatusSource::Path(None, path.as_os_str().as_bytes(), true))
+        .is_ok_and(|info| !info.is_regular())
 }
 
 /// Open a regular input and return its descriptor and the version observed on it.
@@ -248,20 +238,20 @@ impl read_budget::RegularFiles for RegularInput {
     type Metadata = FileVersion;
 
     fn path_regular(&mut self, path: &[u8]) -> io::Result<bool> {
-        Ok(Entry::follow(path)?.regular)
+        Ok(status(StatusSource::Path(None, path, true))?.regular)
     }
 
     fn open(&mut self, path: &[u8]) -> io::Result<File> {
-        open_nonblocking(OsStr::from_bytes(path), OFlags::RDONLY | OFlags::NOCTTY)
+        open_file(Path::new(OsStr::from_bytes(path)), OpenMode::Input)
     }
 
     fn stat(&mut self, file: &File) -> io::Result<(FileVersion, bool)> {
-        let entry = Entry::from_file(file)?;
+        let entry = status(StatusSource::Descriptor(file))?;
         Ok((entry.version, entry.regular))
     }
 
     fn close(&mut self, file: File) {
-        drop(file);
+        retire_file(file);
     }
 }
 
@@ -369,10 +359,14 @@ mod tests {
             Err(error) => return Err(error),
         }
         assert_eq!(
-            Entry::follow(dangling.as_os_str().as_bytes())
-                .err()
-                .unwrap()
-                .raw_os_error(),
+            status(StatusSource::Path(
+                None,
+                dangling.as_os_str().as_bytes(),
+                true
+            ))
+            .err()
+            .unwrap()
+            .raw_os_error(),
             Some(libc::ENOENT)
         );
 
@@ -382,7 +376,10 @@ mod tests {
             invalid.resize(bytes.len() + suffix_length, 0);
             assert!(!special_file(Path::new(OsStr::from_bytes(&invalid))));
             assert_eq!(
-                Entry::follow(&invalid).err().unwrap().raw_os_error(),
+                status(StatusSource::Path(None, &invalid, true))
+                    .err()
+                    .unwrap()
+                    .raw_os_error(),
                 Some(libc::EINVAL)
             );
         }
@@ -394,7 +391,7 @@ mod tests {
     {
         let mut inputs = InputFiles::default();
         let (path, mut writer) = inputs.reserve(c"reserved").map_err(|e| e.source)?;
-        let mut retained = inputs.0[0].as_ref();
+        let mut retained = &inputs.0[0];
         assert_eq!(path, descriptor_path(retained).as_bytes());
         assert_eq!(
             path,

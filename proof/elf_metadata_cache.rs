@@ -6,6 +6,7 @@ use vstd::prelude::*;
 
 verus! {
 #[derive(Copy, Clone, PartialEq, Eq)]
+#[verus::trusted]
 pub(crate) enum ReadFailure { Os(i32), UnexpectedEof, Allocation, AddressRange }
 
 pub(crate) proof fn cold_key(keys: Seq<Interval>, at:u64, n:u64)

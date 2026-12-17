@@ -57,6 +57,14 @@ def check(gnu, musl, shell, directory):
             expected = f"launch {errno.ENOEXEC}"
         assert result == expected, (result, trace)
 
+    (second / "probe-env").touch()
+    for probe in (gnu, musl):
+        result = subprocess.run(
+            [probe, "in-place-environment", second], env={"PATH": str(first), "LC_ALL": "C"},
+            capture_output=True, check=True, timeout=10,
+        )
+        assert f"os error {errno.EACCES}".encode() in result.stderr, result.stderr
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as scratch:

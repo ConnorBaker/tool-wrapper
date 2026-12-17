@@ -7,9 +7,10 @@ use super::native_directory::descriptors;
 use super::native_fcntl as fcntl;
 use super::native_pipes::Process;
 use super::stdio_guard::{self, Reservation, occupied};
-use crate::child::WaitError;
+use crate::{child::WaitError, installed_open, std_wait::io_errno};
 use crate::launch_channel::{self, Event};
 use crate::native_task::Current;
+use std::os::fd::{AsRawFd, OwnedFd};
 use vstd::iset::ISet;
 use vstd::prelude::*;
 
@@ -17,23 +18,9 @@ pub(super) const EBADF: i32 = 9;
 
 verus! {
 
-pub(super) struct Holder {
-    slot: u32,
-    descriptor: Ghost<Descriptor>,
-}
-
-impl Holder {
-    #[verifier::type_invariant]
-    spec fn standard_slot(&self) -> bool { self.slot < 3 }
-
-    pub(super) closed spec fn identity(&self) -> (u32,Descriptor) { (self.slot,self.descriptor@) }
-
-    fn as_raw_fd(&self) -> (n: i32)
-        ensures n == self.slot, 0 <= n,
-    {
-        proof { use_type_invariant(self); }
-        self.slot as i32
-    }
+pub(super) open spec fn placeholder(owner:&OwnedFd) -> (u32,Descriptor) {
+    (installed_open::slot(owner) as u32,
+        Descriptor { description:installed_open::description(owner), close_on_exec:true })
 }
 
 // The error type, not the syscall actor, determines the meaning of an errno.
@@ -111,6 +98,7 @@ pub(super) open spec fn setup_error<K:Linux>(before:&K, after:&K, error:K::Error
 pub(super) struct Channel {
     pub(super) begin: Seq<Event>,
     pub(super) end: Seq<Event>,
+    pub(super) child: Option<launch_channel::ChildObservation>,
 }
 
 impl Channel {
@@ -124,12 +112,14 @@ impl Channel {
 
     pub(super) open spec fn admits(self,child:launch_channel::Birth) -> bool {
         &&& self.origin() matches Some(origin) && origin.0 == child
+        &&& launch_channel::paired(self)
         &&& launch_channel::launch_trace(self.begin,self.end,
             launch_channel::LaunchSide::Parent(launch_channel::Outcome::Admit(child.1)))
     }
 
     pub(super) open spec fn reports<E:LaunchError>(self,error:E) -> bool {
-        error.os_errno() matches Some(n) && launch_channel::launch_trace(self.begin,self.end,
+        &&& launch_channel::paired(self)
+        &&& error.os_errno() matches Some(n) && launch_channel::launch_trace(self.begin,self.end,
             launch_channel::LaunchSide::Parent(launch_channel::Outcome::Error(n)))
     }
 }
@@ -206,9 +196,8 @@ pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=Pi
     type Error: LaunchError;
     spec fn checks_ub(&self) -> bool;
 
-    // Returning libc F_GETFD, with the error observed on the calling thread.
-    // Only EBADF reports a vacancy. Other errors leave admission failed.
-    fn probe_standard(&mut self, slot: u32) -> (r: Result<(),Self::Error>)
+    // Record the reply from the raw standard slot on the descriptor timeline.
+    fn record_standard_probe(&mut self, slot:u32, reply:Result<u32,i32>)
         requires slot < 3,
         ensures retains(old(self),final(self)),
             current_slots(final(self)) == current_slots(old(self)),
@@ -216,40 +205,37 @@ pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=Pi
             final(self).pipe_history() == old(self).pipe_history(),
             final(self).checks_ub() == old(self).checks_ub(),
             final(self).history() == old(self).history().push((
-                status_flags(old(self).target(),slot as i32),final(self).history().last().1)),
-            match r {
-                Ok(()) => final(self).history().last().1 is Flags && old(self).table().contains_key(slot),
-                Err(e) => e.os_errno() matches Some(n) && 0 < n <= 4095
-                    && final(self).history().last().1 == Reply::Error(n)
-                    && (n == EBADF ==> !old(self).table().contains_key(slot)),
-            };
+                status_flags(old(self).target(),slot as i32),
+                match reply { Ok(flags) => Reply::Flags(flags), Err(n) => Reply::Error(n) }));
 
     // Rustix opens "/" with O_PATH | O_CLOEXEC. On success the owner
     // denotes the lowest available slot, under exclusive descriptor work.
-    fn open_standard(&mut self, slot: u32) -> (r: Result<Holder,Self::Error>)
+    fn record_standard_open(&mut self, slot:u32, Ghost(r):Ghost<Result<(u32,Descriptor),i32>>)
         requires first_hole(old(self).table(),slot),
+            match r {
+                Ok((fd,descriptor)) => fd == slot && descriptor.close_on_exec,
+                Err(n) => 0 < n <= 4095,
+            },
         ensures retains(old(self),final(self)),
             final(self).pipe_history() == old(self).pipe_history(),
             final(self).checks_ub() == old(self).checks_ub(),
             final(self).history() == old(self).history().push((
                 reservation_call(old(self).target().abi()),final(self).history().last().1)),
             match r {
-                Ok(owner) => owner.identity().0 == slot && owner.identity().1.close_on_exec
-                    && final(self).history().last().1 == Reply::Opened(slot as i32)
-                    && final(self).table() == old(self).table().insert(slot,owner.identity().1)
+                Ok((_,descriptor)) => final(self).history().last().1 == Reply::Opened(slot as i32)
+                    && final(self).table() == old(self).table().insert(slot,descriptor)
                     && current_slots(final(self)) == current_slots(old(self)).insert(
                         slot,current_slots(final(self))[slot])
                     && current_slots(final(self))[slot].directory is Some
-                    && current_slots(final(self))[slot].descriptor == owner.identity().1,
-                Err(e) => e.os_errno() matches Some(n) && 0 < n <= 4095
-                    && final(self).history().last().1 == Reply::Error(n)
+                    && current_slots(final(self))[slot].descriptor == descriptor,
+                Err(n) => final(self).history().last().1 == Reply::Error(n)
                     && final(self).table() == old(self).table()
                     && current_slots(final(self)) == current_slots(old(self)),
             };
 
     // Dropping one OwnedFd closes that live slot once, regardless of a
     // late close error. A checked std build can first query the same slot.
-    fn drop_descriptor(&mut self, fd: i32) -> (r: ())
+    fn observe_descriptor_drop(&mut self, fd: i32) -> (r: ())
         requires fd >= 0, old(self).table().contains_key(fd as u32),
         ensures retired_trace(old(self),final(self),old(self).target(),old(self).checks_ub(),fd),
             final(self).checks_ub() == old(self).checks_ub(),
@@ -278,14 +264,14 @@ pub(super) open spec fn retired_trace<K: Observations>(before:&K, after:&K, targ
 }
 
 
-pub(super) open spec fn reserved_slot<K:Linux>(before:&K, after:&K, slot:u32, r:Result<Option<Holder>,K::Error>) -> bool {
+pub(super) open spec fn reserved_slot<K:Linux>(before:&K, after:&K, slot:u32, r:Result<Option<OwnedFd>,K::Error>) -> bool {
     &&& r is Ok ==> reserved(before.history().len(),after,slot)
     &&& retains(before,after)
     &&& after.pipe_history() == before.pipe_history()
     &&& match r {
-        Ok(Some(owner)) => owner.identity().0 == slot && owner.identity().1.close_on_exec
+        Ok(Some(owner)) => placeholder(&owner).0 == slot && placeholder(&owner).1.close_on_exec
             && !before.table().contains_key(slot)
-            && after.table() == before.table().insert(slot,owner.identity().1)
+            && after.table() == before.table().insert(slot,placeholder(&owner).1)
             && current_slots(after) == current_slots(before).insert(slot,current_slots(after)[slot]),
         Ok(None) => before.table().contains_key(slot) && after.table() == before.table()
             && current_slots(after) == current_slots(before),
@@ -295,7 +281,7 @@ pub(super) open spec fn reserved_slot<K:Linux>(before:&K, after:&K, slot:u32, r:
 }
 
 impl<K:Linux> Reservation for K {
-    type Owner = Holder;
+    type Owner = OwnedFd;
     type Error = K::Error;
 
     closed spec fn ready(&self, slot:u32) -> bool {
@@ -310,12 +296,12 @@ impl<K:Linux> Reservation for K {
         &&& origin.pipe_history() == current.pipe_history()
     }
 
-    closed spec fn finished(origin:&Self, current:&Self, slot:u32, r:Result<Option<Holder>,K::Error>) -> bool {
+    closed spec fn finished(origin:&Self, current:&Self, slot:u32, r:Result<Option<OwnedFd>,K::Error>) -> bool {
         reserved_slot(origin,current,slot,r)
     }
 
-    closed spec fn slot(owner:Holder) -> i32 {
-        owner.identity().0 as i32
+    closed spec fn slot(owner:OwnedFd) -> i32 {
+        installed_open::slot(&owner)
     }
 
     closed spec fn vacant(error:&K::Error) -> bool {
@@ -323,17 +309,32 @@ impl<K:Linux> Reservation for K {
     }
 
     fn probe(&mut self, slot:u32) -> Result<(),K::Error> {
-        self.probe_standard(slot)
+        let ghost table = self.table();
+        let ghost known = if table.contains_key(slot) { Some(table[slot].close_on_exec) } else { None };
+        let reply = match stdio_guard::probe_slot(slot,Ghost(known)) {
+            Ok(flags) => Ok(flags),
+            Err(error) => Err(error.raw_os_error().unwrap()),
+        };
+        self.record_standard_probe(slot,reply);
+        match reply { Ok(_) => Ok(()), Err(n) => Err(K::Error::from_errno(n)) }
     }
 
-    fn open_root(&mut self, slot:u32, Ghost(origin):Ghost<Self>) -> Result<Holder,K::Error> {
+    fn open_root(&mut self, slot:u32, Ghost(origin):Ghost<Self>) -> Result<OwnedFd,K::Error> {
         let ghost checked = *self;
-        let result = self.open_standard(slot);
+        let reply = stdio_guard::open_placeholder(Ghost(self.table().dom()),Ghost(slot));
+        let ghost observed = match &reply {
+            Ok(owner) => Ok(placeholder(owner)),
+            Err(error) => Err(io_errno(error).unwrap()),
+        };
+        self.record_standard_open(slot,Ghost(observed));
         proof { native_commit::retain(&origin,&checked,self); }
-        result
+        match reply {
+            Ok(owner) => Ok(owner),
+            Err(error) => Err(K::Error::from_errno(error.raw_os_error().unwrap())),
+        }
     }
 
-    fn number(owner:&Holder) -> i32 {
+    fn number(owner:&OwnedFd) -> i32 {
         owner.as_raw_fd()
     }
 
@@ -341,7 +342,7 @@ impl<K:Linux> Reservation for K {
         K::Error::number(error) == Some(EBADF)
     }
 
-    fn conflict(&mut self, _owner:Holder) -> K::Error {
+    fn conflict(&mut self, _owner:OwnedFd) -> K::Error {
         proof { assert(false); }
         unreachable!()
     }
@@ -353,23 +354,25 @@ pub(super) fn close_owned<K:Linux>(io:&mut K, fd:i32)
         final(io).table() == old(io).table().remove(fd as u32),
         final(io).pipe_history() == old(io).pipe_history(),
 {
-    io.drop_descriptor(fd);
+    io.observe_descriptor_drop(fd);
 }
 
-pub(super) fn reserve<K:Linux>(io:&mut K, slot:u32) -> (r:Result<Option<Holder>,K::Error>)
+pub(super) fn reserve<K:Linux>(io:&mut K, slot:u32) -> (r:Result<Option<OwnedFd>,K::Error>)
     requires slot < 3, occupied(old(io).table(),slot),
     ensures reserved_slot(old(io),final(io),slot,r),
 {
     stdio_guard::reserve_slot(io,slot)
 }
 
-pub(super) fn release<K:Linux>(io:&mut K, owner:Holder)
-    requires old(io).table().contains_pair(owner.identity().0,owner.identity().1),
-    ensures retired(old(io),final(io),owner.identity().0 as i32),
-        final(io).table() == old(io).table().remove(owner.identity().0),
+pub(super) fn release<K:Linux>(io:&mut K, owner:OwnedFd)
+    requires old(io).table().contains_pair(placeholder(&owner).0,placeholder(&owner).1),
+    ensures retired(old(io),final(io),placeholder(&owner).0 as i32),
+        final(io).table() == old(io).table().remove(placeholder(&owner).0),
         final(io).pipe_history() == old(io).pipe_history(),
 {
-    close_owned(io,owner.as_raw_fd());
+    let fd = owner.as_raw_fd();
+    stdio_guard::retire_placeholder(owner);
+    close_owned(io,fd);
 }
 
 }

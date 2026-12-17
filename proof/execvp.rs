@@ -354,6 +354,17 @@ impl Source {
         lookup_report(self.abi,self.observed_path(),
             file,argv,context,stack_limit(self.stackblock_bytes),self.errno,calls,result)
     }
+
+    pub(super) proof fn literal_musl(
+        &self,file: Bytes,argv: Words,context: Context,calls: Seq<Call>,result: Reply,
+    )
+        requires self.abi is Musl, file.contains(b'/'), self.report(file,argv,context,calls,result),
+        ensures calls.len() == 1, calls[0].origin is Command, calls[0].path == file,
+            calls[0].args == argv, calls[0].context == context,
+            calls[0].image_agrees(), calls[0].reply() == result,
+    {
+        assert(trial(self.abi,file,argv,context,calls,result));
+    }
 }
 
 } // verus!

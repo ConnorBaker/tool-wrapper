@@ -1,17 +1,18 @@
 //! Track and edit the fresh output of a producer.
 
 use super::generated_state::{Error, Tracked};
+use super::open::close_output;
 use super::{
-    DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry, direct, open_output,
+    DirectCleanup, DirectEditCause, DirectEditOutcome, OpenMode, RejectedEntry, direct, open_file,
     quoted_path,
 };
 use crate::artifact::Artifact;
-use crate::file_identity::Entry;
+use crate::file_identity::{Entry, StatusSource, status};
 use crate::process::{RunCompletion, RunReport, Tool};
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::fd::IntoRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -23,7 +24,7 @@ use std::process::Command;
 pub struct GeneratedFile(Tracked<PathBuf>);
 
 fn output_metadata(path: &Path) -> io::Result<Option<Entry>> {
-    match Entry::at(rustix::fs::CWD, path) {
+    match status(StatusSource::Path(None, path.as_os_str().as_bytes(), false)) {
         Ok(entry) => Ok(Some(entry)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -40,8 +41,8 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, Fil
     }
 
     fn open(&mut self, path: &PathBuf) -> io::Result<(File, Entry)> {
-        let file = open_output(path)?;
-        let entry = Entry::from_file(&file)?;
+        let file = open_file(path, OpenMode::Generated)?;
+        let entry = status(StatusSource::Descriptor(&file))?;
         Ok((file, entry))
     }
 
@@ -50,22 +51,11 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, Fil
     }
 
     fn close(&mut self, file: File) -> direct::Close<io::Error> {
-        // SAFETY: into_raw_fd consumes the sole owner. Linux releases the slot
-        // even when close reports EINTR, so never retry with this number.
-        if unsafe { libc::close(file.into_raw_fd()) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                direct::Close::Interrupted
-            } else {
-                direct::Close::Failed(error)
-            }
-        } else {
-            direct::Close::Released
-        }
+        close_output(file)
     }
 
     fn abandon(&mut self, file: File) {
-        drop(file);
+        super::retire_file(file);
     }
 
     fn unlink(&mut self, path: &PathBuf, _open_file: &File) -> io::Result<()> {

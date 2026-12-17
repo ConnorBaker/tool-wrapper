@@ -6,17 +6,6 @@ use crate::file_bytes::positioned_write;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-// The mode check can fail before a plan or callback exists.
-macro_rules! edit_admitted {
-    ($editor:expr, |$io:ident| $prepare:block) => {{
-        let $io = $editor;
-        $io.check_edit_mode()?;
-        let plan = $prepare;
-        sections::edit($io, plan)
-    }};
-}
-pub(super) use edit_admitted;
-
 verus! {
     pub(super) struct Visit {
         pub offset: u64, pub before: Seq<u8>, pub after: Seq<u8>, pub selected: bool,
@@ -190,22 +179,17 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires accepts_visits(old(io).callback()),
         old(io).ready(), old(io).witnessed(), old(io).visits().len() == 0, old(io).payload() is Ready,
-        projected matches Ok(p) ==> elf::fits(p@,old(io).image().len()) && elf::disjoint(p@),
-    ensures edited(old(io), final(io), elf::meaning(projected), r),
+        elf::fits(plan@,old(io).image().len()), elf::disjoint(plan@),
+    ensures edited(old(io), final(io), Ok(plan@), r),
         final(io).entry() == old(io).entry(),
-        projected is Err ==> *final(io) == *old(io),
 ))]
-pub(super) fn edit<E: Edits>(
-    io: &mut E,
-    projected: Result<elf::Plan, E::Error>,
-) -> Result<bool, E::Error> {
+pub(super) fn edit<E: Edits>(io: &mut E, plan: elf::Plan) -> Result<bool, E::Error> {
     proof! { assert(callbacks(io.callback(),io.callback(),io.visits())); }
-    let plan = projected?;
     let ranges = plan.ranges();
     let mut i = 0;
     let mut changed = false;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant elf::meaning(projected) == Ok(ranges@),
+        invariant ranges@ == plan@,
             elf::fits(ranges@,old(io).image().len()), elf::disjoint(ranges@),
             io.ready(), io.witnessed(), io.descriptor() == old(io).descriptor(), io.entry() == old(io).entry(),
             callbacks(old(io).callback(),io.callback(),io.visits()),

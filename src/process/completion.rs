@@ -255,7 +255,10 @@ pub(super) fn apply<I: ExitIo>(io: &mut I, directive: ExitDirective) -> Result<i
             && exit_phase(status,final(io).phase()) && exit_path(status,old(io),final(io)),
     },
 ))]
-pub(super) fn returning<I: ExitIo<Terminated = Returned>>(io: &mut I, directive: ExitDirective) -> i32 {
+pub(super) fn returning<I: ExitIo<Terminated = Returned>>(
+    io: &mut I,
+    directive: ExitDirective,
+) -> i32 {
     match apply(io, directive) {
         Ok(code) => code,
         Err(_) => {
@@ -266,6 +269,14 @@ pub(super) fn returning<I: ExitIo<Terminated = Returned>>(io: &mut I, directive:
 }
 
 verus! {
+    pub(super) open spec fn directive_result<E>(outcome:Result<Outcome<E>,E>) -> Result<ExitDirective,E> {
+        match outcome {
+            Err(error) => Err(error),
+            Ok(Outcome::LaunchFailed(_)) => Ok(ExitDirective::Code(LAUNCH_FAILED)),
+            Ok(Outcome::Exited(status)) => Ok(ExitDirective::Wait(status)),
+        }
+    }
+
     #[verifier::prophetic]
     pub(super) open spec fn diagnosed<E,D,F:FnOnce(&mut D,&E)>(
         write:F,before:&D,after:&D,error:E,
@@ -277,11 +288,9 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires report.result() matches Ok(Outcome::LaunchFailed(error)) ==>
         forall|d:&mut D| *d == *old(diagnostic) ==> #[trigger] write.requires((d,&error)),
-    ensures match report.result() {
-        Err(error) => r == Err(error) && *final(diagnostic) == *old(diagnostic),
-        Ok(Outcome::LaunchFailed(error)) => r == Ok(ExitDirective::Code(LAUNCH_FAILED))
-            && diagnosed(write,old(diagnostic),final(diagnostic),error),
-        Ok(Outcome::Exited(status)) => r == Ok(ExitDirective::Wait(status)) && *final(diagnostic) == *old(diagnostic),
+    ensures r == directive_result(report.result()), match report.result() {
+        Ok(Outcome::LaunchFailed(error)) => diagnosed(write,old(diagnostic),final(diagnostic),error),
+        _ => *final(diagnostic) == *old(diagnostic),
     },
 ))]
 pub(super) fn directive<E, D>(

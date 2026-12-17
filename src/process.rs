@@ -2,6 +2,7 @@
 
 mod arguments;
 mod caller;
+mod caller_hook;
 mod child;
 mod command_words;
 pub(crate) mod completion;
@@ -24,12 +25,12 @@ mod wake;
 pub use caller::CallerState;
 #[cfg(kani)]
 #[doc(hidden)]
-pub use invocation::set_descriptor_flags;
+pub use caller_hook::set_descriptor_flags;
 pub use invocation::{Invocation, caller_state, save_invocation, wrapper_main};
 
 use crate::artifact::Artifact;
 use crate::diagnostic;
-use crate::files::InputFiles;
+use crate::files::{InputBatches, InputFiles};
 use crate::scratch::ScratchDirectory;
 use exec::{LinuxExec, launch_failed};
 use linux::LinuxExit;
@@ -92,7 +93,7 @@ impl<E: std::fmt::Display> std::fmt::Display for ChildCleanup<E> {
 }
 
 /// The installed wrapper, vendor executable, caller arguments, and staged inputs.
-pub type Tool = tool::Tool<InputFiles>;
+pub type Tool = tool::Tool<InputBatches>;
 
 impl Tool {
     /// Private options supplied before the installed path by a shared launcher.
@@ -122,7 +123,7 @@ impl Tool {
                 (command, ())
             },
             |mut command| {
-                self.inputs.attach(&mut command);
+                crate::files::inheritance::attach(&mut command, &self.inputs.0);
                 (command, ())
             },
         );

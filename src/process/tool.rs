@@ -3,6 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(verus_keep_ghost)]
 use super::command_words;
@@ -113,17 +114,16 @@ impl<F> Tool<F> {
 }
 
 verus! {
-    impl<F> Tool<Owners<F>> {
+    impl<F> Tool<Owners<Arc<Vec<F>>>> {
         pub closed spec fn prepared_with(self, old:Self, words:Vec<Vec<u8>>, files:Owners<F>) -> bool {
-            self == (Tool { args:words, inputs:self.inputs, ..old })
-                && self.inputs.0@ == old.inputs.0@ + files.0@
+            &&& self == (Tool { args:words, inputs:self.inputs, ..old })
+            &&& if files.0@.len()==0 { self.inputs == old.inputs }
+            else {
+                &&& self.inputs.0@.drop_last() == old.inputs.0@
+                &&& self.inputs.0@.len() == old.inputs.0@.len()+1
+                &&& self.inputs.0@.last()@ == files.0@
+            }
         }
-
-        pub(crate) proof fn prepared_parts(self, old:Self, words:Vec<Vec<u8>>, files:Owners<F>)
-            requires self.prepared_with(old,words,files),
-            ensures self == (Tool {args:words,inputs:self.inputs,..old}),
-                self.inputs.0@ == old.inputs.0@ + files.0@, self.keeps_names(&old),
-        {}
     }
 }
 
@@ -182,7 +182,10 @@ impl<F> Tool<Owners<F>> {
             inputs: Owners(Vec::new()),
         })
     }
+}
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<F> Tool<Owners<Arc<Vec<F>>>> {
     /// Use staged arguments when available and retain their files for subsequent launches.
     #[must_use = "the returned tool owns the prepared invocation"]
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -192,9 +195,13 @@ impl<F> Tool<Owners<F>> {
         },
     ))]
     pub fn with_prepared_args(mut self, prepared: Option<PreparedArgs<Owners<F>>>) -> Self {
-        if let Some(PreparedArgs { args, mut inputs }) = prepared {
+        proof_decl! { let ghost self_before = self; }
+        if let Some(PreparedArgs { args, inputs }) = prepared {
             self.args = args;
-            self.inputs.0.append(&mut inputs.0);
+            if !inputs.0.is_empty() {
+                self.inputs.0.push(Arc::new(inputs.0));
+                proof! { assert(self.inputs.0@.drop_last() =~= self_before.inputs.0@); }
+            }
         }
         self
     }

@@ -1,12 +1,15 @@
 //! Store and retain the open files named in arguments.
 
 #[cfg(verus_keep_ghost)]
+use crate::command_drop::{append_close, batch_close, close_attempt};
+#[cfg(verus_keep_ghost)]
 use crate::inheritance::{Descriptor, DescriptorTable, duplicated_table};
 #[cfg(verus_keep_ghost)]
-use crate::native_commit::{Observations, retains};
-use std::sync::Arc;
+use crate::native_commit::{Observations, retain, retains};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 /// The failed step of retaining an anonymous input.
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +54,16 @@ impl<T> Default for Owners<T> {
     fn default() -> Self {
         Self(Vec::new())
     }
+}
+
+// File::as_raw_fd returns the same live nonnegative descriptor.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(slot =>
+    requires raw >= 0,
+    ensures slot == raw,
+))]
+pub(crate) fn raw_slot(raw: i32) -> u32 {
+    raw as u32
 }
 
 // A live File supplies its process-local slot for the entire retained lifetime.
@@ -116,7 +129,7 @@ pub(super) fn slot_path(slot: u32) -> Vec<u8> {
 #[cfg_attr(verus_keep_ghost, verus_spec(path =>
     ensures final(files)@ == old(files)@.push(file), names_slot(path@, final(files)@.last().slot()),
 ))]
-pub(super) fn register<F: OpenFile>(files: &mut Vec<Arc<F>>, file: Arc<F>) -> Vec<u8> {
+pub(super) fn register<F: OpenFile>(files: &mut Vec<F>, file: F) -> Vec<u8> {
     let path = slot_path(file.raw_slot());
     files.push(file);
     path
@@ -130,14 +143,13 @@ proof_trait! {
             spec fn duplicates(&self, file: Self::File, result: Result<Self::File,Self::Error>) -> bool;
             spec fn duplicate_scope(&self, after: &Self, file: &Self::File, result: Result<Self::File,Self::Error>) -> bool;
             spec fn table(&self) -> DescriptorTable;
-            spec fn releases(&self) -> Seq<(u32,int)>;
         }
         type File: OpenFile;
         type Error;
         fn above_stdio(&mut self, file: &Self::File) -> (r: Result<Self::File, Self::Error>) {
             ensures retains(&old(self).descriptor_actor(),&final(self).descriptor_actor()),
                 old(self).duplicates(*file,r), r matches Ok(copy) ==> duplicate_of(file,&copy),
-                final(self).releases() == old(self).releases(), old(self).duplicate_scope(final(self),file,r),
+                old(self).duplicate_scope(final(self),file,r),
                 duplicated_table(old(self).table(),final(self).table(),file,r),
         }
     }
@@ -146,6 +158,8 @@ proof_trait! {
 proof_trait! {
     trait Storage<N>: Duplicate {
         spec {
+            // A created file allows a buffered write at registration.
+            spec fn buffered(file:Self::File) -> bool;
             // The actual outcomes of the creation and write operations used by the driver.
             spec fn creates(&self, after:&Self, name:N, result:Result<Self::File,Self::Error>) -> bool;
             spec fn closes(&self, after:&Self, file:Self::File) -> bool;
@@ -153,11 +167,12 @@ proof_trait! {
         }
         fn create(&mut self, name: N) -> (r: Result<Self::File, Self::Error>) {
             ensures retains(&old(self).descriptor_actor(),&final(self).descriptor_actor()),
-                old(self).creates(final(self),name,r), final(self).releases() == old(self).releases(),
+                old(self).creates(final(self),name,r),
                 created_table(old(self).table(),final(self).table(),r),
+                r matches Ok(file) ==> Self::buffered(file),
         }
         fn write_at_zero(&self, file: &mut Self::File, contents: &[u8]) -> (r: Result<(), Self::Error>) {
-            requires old(file).bytes().len() == 0,
+            requires old(file).bytes().len() == 0, Self::buffered(*old(file)),
             ensures self.writes(*old(file),*final(file),contents@,match r { Ok(()) => Ok(()), Err(e) => Err(e) }),
                 same_descriptor(old(file), final(file)), r is Ok ==> final(file).bytes() == contents@,
                 r is Err ==> final(file).bytes().is_prefix_of(contents@) && final(file).bytes().len() < contents.len(),
@@ -167,8 +182,8 @@ proof_trait! {
                 old(self).table()[file.slot()].description == file.description(),
             ensures retains(&old(self).descriptor_actor(),&final(self).descriptor_actor()),
                 old(self).closes(final(self),file),
+                close_attempt(&old(self).descriptor_actor(),&final(self).descriptor_actor(),file.slot()),
                 final(self).table() == old(self).table().remove(file.slot()),
-                final(self).releases() == old(self).releases().push((file.slot(),file.description())),
         }
     }
 }
@@ -177,8 +192,9 @@ verus! {
     pub(super) open spec fn created<N,D:Storage<N> + ?Sized>(
         before:&D, after:&D, name:N, result:Result<D::File,D::Error>,
     ) -> bool {
-        &&& before.creates(after,name,result) && after.releases() == before.releases()
+        &&& before.creates(after,name,result)
         &&& created_table(before.table(),after.table(),result)
+        &&& result matches Ok(file) ==> D::buffered(file)
     }
 
     pub(super) open spec fn created_table<F:OpenFile,E>(
@@ -199,7 +215,6 @@ verus! {
         before:&D, after:&D, file:&D::File, result:Result<D::File,D::Error>,
     ) -> bool {
         &&& before.duplicates(*file,result) && before.duplicate_scope(after,file,result)
-        &&& after.releases() == before.releases()
         &&& duplicated_table(before.table(),after.table(),file,result)
         &&& result matches Ok(copy) ==> duplicate_of(file,&copy)
     }
@@ -207,9 +222,8 @@ verus! {
     pub(super) open spec fn copy_then_release<N,D:Storage<N>>(
         storage:&D, end:&D, file:D::File, result:Result<D::File,D::Error>,
     ) -> bool {
-        &&& exists|copy:D| #[trigger] copied(storage,&copy,&file,result)
+        exists|copy:D| #[trigger] copied(storage,&copy,&file,result)
             && copy.closes(end,file) && end.table() == copy.table().remove(file.slot())
-        &&& end.releases() == storage.releases().push((file.slot(),file.description()))
     }
 
     // None requests a separate writer. Some(empty) requests a finished, empty input.
@@ -224,8 +238,7 @@ verus! {
                 #[trigger] created(storage,&made,name,Ok(empty))
                 && made.writes(empty,partial,bytes,Err(failure.source)) && same_descriptor(&empty,&partial)
                 && partial.bytes().is_prefix_of(bytes) && partial.bytes().len() < bytes.len()
-                && #[trigger] made.closes(end,partial)
-                && end.releases() == storage.releases().push((partial.slot(),partial.description())),
+                && #[trigger] made.closes(end,partial),
             StoreOperation::Duplicate => match image {
                 None => exists|made:D,writer:D::File| #[trigger] created(storage,&made,name,Ok(writer))
                     && copy_then_release::<N,D>(&made,end,writer,Err(failure.source)),
@@ -253,7 +266,7 @@ verus! {
     }
 
     pub(super) open spec fn stored<F: OpenFile,E>(
-        before: Seq<Arc<F>>, after: Seq<Arc<F>>, contents: Seq<u8>, result: Result<Vec<u8>, E>,
+        before: Seq<F>, after: Seq<F>, contents: Seq<u8>, result: Result<Vec<u8>, E>,
     ) -> bool {
         match result {
             Err(_) => after == before,
@@ -267,6 +280,96 @@ verus! {
     }
 }
 
+verus! {
+    pub(super) open spec fn owner_slots<F:OpenFile>(files:Seq<F>) -> Seq<u32> {
+        files.map_values(|file:F| file.slot())
+    }
+
+    pub(super) open spec fn occupied<F:OpenFile>(files:Seq<F>,table:DescriptorTable) -> bool {
+        forall|i:int| 0<=i<files.len() ==> {
+            let file = #[trigger] files[i];
+            &&& file.slot() <= i32::MAX
+            &&& table.contains_key(file.slot())
+            &&& table[file.slot()].description == file.description()
+        }
+    }
+
+    pub(super) open spec fn released<N,D:Storage<N>>(files:Seq<D::File>,before:&D,after:&D) -> bool {
+        let prior = before.descriptor_actor();
+        let end = after.descriptor_actor();
+        &&& retains(&prior,&end)
+        &&& batch_close(&end,files,prior.history().len() as int,end.history().len() as int)
+        &&& after.table() =~= before.table().remove_keys(owner_slots(files).to_set())
+    }
+
+    proof fn retire_next<N,D:Storage<N>>(start:&D,before:&D,after:&D,files:Seq<D::File>,file:D::File)
+        requires released::<N,D>(files,start,before), after.table() == before.table().remove(file.slot()),
+            close_attempt(&before.descriptor_actor(),&after.descriptor_actor(),file.slot()),
+        ensures released::<N,D>(files.push(file),start,after),
+    {
+        let prior = start.descriptor_actor();
+        let mid = before.descriptor_actor();
+        let end = after.descriptor_actor();
+        append_close(&mid,&end,files,file,prior.history().len() as int);
+        retain(&prior,&mid,&end);
+        owner_slots(files).lemma_push_to_set_commute(file.slot());
+        assert(owner_slots(files.push(file)) =~= owner_slots(files).push(file.slot()));
+        assert(after.table() =~= start.table().remove_keys(owner_slots(files.push(file)).to_set()));
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires occupied(files.0@,old(storage).table()), owner_slots(files.0@).no_duplicates(),
+    ensures released::<N,D>(files.0@,old(storage),final(storage)),
+        files.0@.len()==0 ==> *old(storage)==*final(storage),
+))]
+#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
+pub(crate) fn retire<N, D: Storage<N>>(storage: &mut D, files: Owners<D::File>) {
+    proof_decl! { let ghost all = files.0@; }
+    proof! {
+        reveal(batch_close);
+        assert(all.take(0) =~= Seq::<D::File>::empty());
+        assert(owner_slots(all.take(0)) =~= Seq::<u32>::empty());
+        assert(storage.table().remove_keys(owner_slots(all.take(0)).to_set()) =~= storage.table());
+    }
+    let mut rest = files.0.into_iter();
+    proof_decl! { let ghost mut i:int = 0; }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 0<=i<=all.len(), rest.remaining() == all.skip(i),
+            rest.obeys_prophetic_iter_laws(),
+            occupied(all.skip(i),storage.table()), i==0 ==> *storage==*old(storage),
+            released::<N,D>(all.take(i),old(storage),storage),
+        decreases all.len()-i,
+    ))]
+    loop {
+        let Some(file) = rest.next() else {
+            proof! {
+                assert(i==all.len());
+                assert(all.take(i) =~= all);
+            }
+            return;
+        };
+        proof_decl! { let ghost before = *storage; let ghost owner = file; }
+        proof! { assert(all.skip(i)[0] == owner); }
+        storage.release(file);
+        proof! {
+            assert forall|j:int| 0<=j<all.skip(i+1).len() implies {
+                let live = #[trigger] all.skip(i+1)[j];
+                &&& live.slot() <= i32::MAX
+                &&& storage.table().contains_key(live.slot())
+                &&& storage.table()[live.slot()].description == live.description()
+            } by {
+                assert(all.skip(i+1)[j] == all.skip(i)[j+1]);
+                assert(owner_slots(all)[i+j+1] != owner_slots(all)[i]);
+            }
+            assert(all.take(i+1) =~= all.take(i).push(owner));
+            retire_next::<N,D>(old(storage),&before,storage,all.take(i),owner);
+            assert(rest.remaining() =~= all.skip(i+1));
+            i = i + 1;
+        }
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures retains(&old(storage).descriptor_actor(),&final(storage).descriptor_actor()),
         match r {
@@ -275,7 +378,6 @@ verus! {
                 created(old(storage),final(storage),name,Err(source)),
             _ => false,
         },
-        final(storage).releases() == old(storage).releases(),
 ))]
 pub(super) fn create_input<N, D: Storage<N>>(
     storage: &mut D,
@@ -296,7 +398,6 @@ type DuplicatedInput<F, E> = Result<(F, F), StoreError<E>>;
     requires file.slot() <= i32::MAX, old(storage).table().contains_key(file.slot()),
         old(storage).table()[file.slot()].description == file.description(),
     ensures retains(&old(storage).descriptor_actor(),&final(storage).descriptor_actor()),
-        old(storage).releases().is_prefix_of(final(storage).releases()),
         match r {
             Ok((original, retained)) => original == file
                 && copied(old(storage),final(storage),&file,Ok(retained)),
@@ -325,13 +426,12 @@ pub(super) fn duplicate_input<N, D: Storage<N>>(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures stored(old(files)@, final(files)@, contents@, r),
-        old(storage).releases().is_prefix_of(final(storage).releases()),
         r matches Err(e) ==> store_error(old(storage),final(storage),name,Some(contents@),e),
-        r is Ok ==> store_success(old(storage),final(storage),name,contents@,*final(files)@.last()),
+        r is Ok ==> store_success(old(storage),final(storage),name,contents@,final(files)@.last()),
 ))]
 pub(super) fn store<N, D: Storage<N>>(
     storage: &mut D,
-    files: &mut Vec<Arc<D::File>>,
+    files: &mut Vec<D::File>,
     name: N,
     contents: &[u8],
 ) -> Result<Vec<u8>, StoreError<D::Error>> {
@@ -360,11 +460,11 @@ pub(super) fn store<N, D: Storage<N>>(
     } else {
         (file, None)
     };
-    let path = register(files, Arc::new(retained));
+    let path = register(files, retained);
     if let Some(file) = replaced {
-        proof! { assert(copied(&made,storage,&filled,Ok(*files@.last()))); }
+        proof! { assert(copied(&made,storage,&filled,Ok(files@.last()))); }
         storage.release(file);
-        proof! { assert(copy_then_release::<N,D>(&made,storage,filled,Ok(*files@.last()))); }
+        proof! { assert(copy_then_release::<N,D>(&made,storage,filled,Ok(files@.last()))); }
     }
     Ok(path)
 }
@@ -447,20 +547,20 @@ verus! {
             Ok(path) => accepted_prefix(words,accepts,words.len() as int)
                 && exists|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes) && reported(words@.len(),Ok(bytes))
                     && stored(old(files).0@,final(files).0@,bytes@,Ok::<_,StoreError<D::Error>>(path))
-                    && store_success(&final(ready)@,final(storage),name,bytes@,*final(files).0@.last()),
+                    && store_success(&final(ready)@,final(storage),name,bytes@,final(files).0@.last()),
         }
     },
 ))]
 pub(super) fn stage_encoded<N, D: Storage<N>, #[cfg(verus_keep_ghost)] O>(
     storage: &mut D,
-    files: &mut Owners<Arc<D::File>>,
+    files: &mut Owners<D::File>,
     name: N,
     words: &[Vec<u8>],
     accepts: impl Fn(&Vec<u8>) -> bool,
     encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
     #[cfg(verus_keep_ghost)] observe: impl FnOnce(
         &mut D,
-        &Owners<Arc<D::File>>,
+        &Owners<D::File>,
         &Result<Vec<u8>, usize>,
         Ghost<nat>,
         &mut O,
