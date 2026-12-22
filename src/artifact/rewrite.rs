@@ -1,5 +1,9 @@
 //! Apply a whole-artifact callback to a fixed buffer or a positioned file snapshot.
 
+#[cfg(not(verus_keep_ghost))]
+use super::storage::{FileStorage, Positioned};
+#[cfg(verus_keep_ghost)]
+use crate::artifact_storage::{FileStorage, Positioned};
 #[cfg(verus_keep_ghost)]
 use crate::file_bytes::positioned_write;
 #[cfg(verus_keep_ghost)]
@@ -80,136 +84,167 @@ pub(super) fn borrowed<E: FixedSizeError, C: FnOnce(&[u8]) -> Decision<E>>(
 }
 
 verus! {
-    pub(super) enum Operation<E> {
-        Read(u64, Result<(), E>),
-        Resize(u64, Result<(), E>),
-        Write(u64, Seq<u8>, Result<(), E>),
-    }
-
     pub(super) open spec fn resized(image: Seq<u8>, size: u64) -> Seq<u8> {
         Seq::new(size as nat, |i: int| if i < image.len() { image[i] } else { 0u8 })
     }
 }
 
 proof_trait! {
-    trait Backing {
+    trait RetireEditor<F: Positioned, C> {
         spec {
-            open spec fn ready(&self) -> bool { true }
-            open spec fn descriptor(&self) -> Option<(u32,int,int,bool)> { None }
-            spec fn image(&self) -> Seq<u8>;
-            spec fn buffered(&self) -> bool;
-            // Native evidence for exactly the operations since this state.
-            spec fn witnessed(&self, end: &Self) -> bool;
-            spec fn operations(&self) -> Seq<Operation<Self::Error>>;
+            spec fn ready(&self, loan: &Self::Loan, descriptor: Option<(u32,int,int,bool)>) -> bool;
+            spec fn completed(&self, end: &Self, loan: &Self::Loan, file: &F, unused: Option<C>) -> bool;
         }
-        type Error;
-        fn snapshot(&mut self, size: u64) -> (r: Result<Vec<u8>, Self::Error>) {
-            requires old(self).ready(), size <= old(self).image().len(),
-            ensures old(self).witnessed(final(self)),
-                final(self).ready(), final(self).descriptor() == old(self).descriptor(), final(self).image() == old(self).image(), final(self).buffered() == old(self).buffered(),
-                final(self).operations() == old(self).operations().push(Operation::Read(size, match r {
-                    Err(e) => Err(e), Ok(_) => Ok(()),
-                })), r matches Ok(bytes) ==> size <= old(self).image().len() && bytes@ == old(self).image().take(size as int),
+        type Loan;
+        fn discard(&mut self, loan: &Self::Loan, file: &F, edit: C) -> (r: ()) {
+            requires old(self).ready(loan,file.descriptor()),
+            ensures old(self).completed(final(self), loan, file, Some(edit)),
         }
-        fn resize(&mut self, size: u64) -> (r: Result<(), Self::Error>) {
-            requires old(self).ready(),
-            ensures forall|start: &Self| start.witnessed(old(self)) ==> #[trigger] start.witnessed(final(self)),
-                final(self).ready(), final(self).descriptor() == old(self).descriptor(), final(self).operations() == old(self).operations().push(Operation::Resize(size, r)),
-                final(self).buffered() == old(self).buffered(),
-                final(self).image() == if r is Ok { resized(old(self).image(), size) } else { old(self).image() },
-        }
-        fn write(&mut self, offset: u64, bytes: &[u8]) -> (r: Result<(), Self::Error>) {
-            requires offset == 0, bytes.len() <= old(self).image().len(), old(self).ready(),
-            ensures forall|start: &Self| start.witnessed(old(self)) ==> #[trigger] start.witnessed(final(self)),
-                final(self).ready(), final(self).descriptor() == old(self).descriptor(), final(self).operations() == old(self).operations().push(Operation::Write(offset, bytes@, r)),
-                final(self).buffered() == old(self).buffered(),
-                positioned_write(old(self).image(), offset, bytes@, final(self).image(), old(self).buffered(), r),
+        fn finish(&mut self, loan: &Self::Loan, file: &F) -> (r: ()) {
+            requires old(self).ready(loan,file.descriptor()),
+            ensures old(self).completed(final(self), loan, file, None),
         }
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<F: Positioned, C> RetireEditor<F, C> for () {
+    type Loan = ();
+
+    fn discard(&mut self, _: &(), _: &F, edit: C) {
+        drop(edit);
+    }
+
+    fn finish(&mut self, _: &(), _: &F) {}
 }
 
 verus! {
     #[verifier::prophetic]
-    pub(super) open spec fn finished<E,C:FnOnce(&[u8])->Decision<E>>(
-        edit:C, actual:Actual<E>, original:u64, size:u64, before:Seq<u8>, after:Seq<u8>,
-        buffered:bool, operations:Seq<Operation<E>>, result:Result<(), E>,
+    pub(super) open spec fn file_finished<F:Positioned,C:FnOnce(&[u8])->Decision<F::Error>>(
+        before:&FileStorage<F>, after:&FileStorage<F>, edit:C, actual:Actual<F::Error>, r:Result<(),F::Error>,
     ) -> bool {
-        let unchanged = before == after && original == size;
-        &&& operations.len() >= 1
-        &&& match operations[0] {
-            Operation::Read(n, Err(e)) => actual is None && n == original && operations.len() == 1 && result == Err(e) && unchanged,
-            Operation::Read(n, Ok(())) => actual matches Some((input,reply)) && n == original && n <= before.len() &&
-                input == before.take(n as int) && returned(edit,input,reply) &&
-                match reply {
-                    Err(e) => operations.len() == 1 && unchanged && result == Err(e),
-                    Ok(None) => operations.len() == 1 && unchanged && result == Ok(()),
-                    Ok(Some(bytes)) => {
-                        let wanted = bytes.len() as u64;
-                        let write = Operation::Write(0, bytes@, result);
-                        if wanted == original {
-                            operations.len() == 2 && operations[1] == write && size == original &&
-                                positioned_write(before, 0, bytes@, after, buffered, result)
-                        } else {
-                            operations.len() >= 2 && match operations[1] {
-                                Operation::Resize(s, Err(e)) => s == wanted && operations.len() == 2 &&
-                                    result == Err(e) && unchanged,
-                                Operation::Resize(s, Ok(())) => s == wanted && operations.len() == 3 &&
-                                    operations[2] == write && size == wanted &&
-                                    positioned_write(resized(before, wanted), 0, bytes@, after, buffered, result),
-                                _ => false,
-                            }
-                        }
+        &&& before.file.descriptor() == after.file.descriptor()
+        &&& before.file.buffered() == after.file.buffered()
+        &&& before.file.retained(&after.file)
+        &&& exists|checked:F,gate:Result<(),F::Error>|
+            #[trigger] before.file.mode_checked(&checked,gate) &&
+            match gate {
+                Err(e) => r == Err(e) && after.file == checked && after.size == before.size && actual is None
+                    && after.file.image() == before.file.image(),
+                Ok(()) => exists|snap:F,read:Result<Vec<u8>,F::Error>|
+                    #[trigger] checked.range_read(&snap,0,before.size,read) &&
+                    match read {
+                        Err(e) => r == Err(e) && after.file == snap && after.size == before.size && actual is None
+                            && after.file.image() == before.file.image(),
+                        Ok(bytes) => actual matches Some((input,reply)) && input == bytes@ && input == before.file.image()
+                            && returned(edit,input,reply) && match reply {
+                                Err(e) => r == Err(e) && after.file == snap && after.size == before.size
+                                    && after.file.image() == before.file.image(),
+                                Ok(None) => r == Ok(()) && after.file == snap && after.size == before.size
+                                    && after.file.image() == before.file.image(),
+                                Ok(Some(bytes)) => exists|sized:F,resize:Result<(),F::Error>|
+                                    #[trigger] replacement(before,after,&snap,&sized,resize,bytes@,r),
+                            },
                     },
-                },
-            _ => false,
+            }
+    }
+
+    pub(super) open spec fn replacement<F:Positioned>(
+        before:&FileStorage<F>, after:&FileStorage<F>, snap:&F, sized:&F,
+        resize:Result<(),F::Error>, bytes:Seq<u8>, r:Result<(),F::Error>,
+    ) -> bool {
+        let wanted = bytes.len() as u64;
+        &&& if wanted == before.size { *sized == *snap && resize is Ok }
+            else { snap.resize_observed(sized,wanted,resize) }
+        &&& match resize {
+            Err(e) => r == Err(e) && after.size == before.size && after.file == *sized
+                && after.file.image() == before.file.image(),
+            Ok(()) => after.size == wanted && sized.range_written(&after.file,0,bytes,r)
+                && positioned_write(resized(before.file.image(),wanted),0,bytes,after.file.image(),before.file.buffered(),r),
         }
     }
 }
-
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).ready(), *old(size) <= old(io).image().len(), old(actual)@ is None,
-        callable(edit,old(io).image().take(*old(size) as int)),
-    ensures old(io).witnessed(final(io)), final(io).ready(), final(io).descriptor() == old(io).descriptor(),
-        final(io).buffered() == old(io).buffered(), old(io).operations().is_prefix_of(final(io).operations()),
-        finished(edit, final(actual)@, *old(size), *final(size), old(io).image(), final(io).image(),
-            old(io).buffered(), final(io).operations().skip(old(io).operations().len() as int), r),
-        *old(size) == old(io).image().len() ==> *final(size) == final(io).image().len(),
-        *old(size) == old(io).image().len() && r is Ok ==> final(actual)@ is Some && match final(actual)@.unwrap().1 {
-            Ok(Some(bytes)) => final(io).image() == bytes@ && *final(size) == bytes.len(),
-            Ok(None) => final(io).image() == old(io).image() && *final(size) == *old(size),
-            _ => false,
-        },
+    requires old(open).file.ready(), old(open).size == old(open).file.image().len(), old(actual)@ is None,
+        callable(edit,old(open).file.image()), old(on).ready(loan,old(open).file.descriptor()),
+    ensures final(open).file.ready(), final(open).size == final(open).file.image().len(),
+        file_finished(old(open),final(open),edit,final(actual)@,r),
+        old(on).completed(final(on),loan,&final(open).file,if final(actual)@ is None { Some(edit) } else { None }),
 ))]
-pub(super) fn file<F: Backing, C: FnOnce(&[u8]) -> Decision<F::Error>>(
-    io: &mut F,
-    size: &mut u64,
+pub(super) fn file<F: Positioned, C: FnOnce(&[u8]) -> Decision<F::Error>, R: RetireEditor<F, C>>(
+    open: &mut FileStorage<F>,
     edit: C,
+    on: &mut R,
+    loan: &R::Loan,
     #[cfg(verus_keep_ghost)] actual: &mut Ghost<Actual<F::Error>>,
 ) -> Result<(), F::Error> {
-    proof! {
-        if *size == io.image().len() {
-            assert(io.image().take(*size as int) =~= io.image());
+    let gate = open.file.check_mode();
+    proof_decl! { let ghost checked = open.file; }
+    let snapshot = match gate {
+        Ok(()) => open.file.read_owned(0, open.size),
+        Err(error) => Err(error),
+    };
+    proof_decl! { let ghost snap = open.file; }
+    let snapshot = match snapshot {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            on.discard(loan, &open.file, edit);
+            proof! {
+                assert(old(open).file.mode_checked(&checked,gate));
+                if gate is Ok {
+                    old(open).file.retained_through(&checked,&snap);
+                    assert(checked.range_read(&snap,0,old(open).size,Err(error)));
+                }
+            }
+            return Err(error);
         }
+    };
+    proof! {
+        assert(gate is Ok);
+        assert(checked.range_read(&snap,0,old(open).size,Ok(snapshot)));
+        old(open).file.retained_through(&checked,&snap);
+        assert(snapshot@ =~= old(open).file.image());
     }
-    let Some(bytes) = call(
+    let reply = call(
         edit,
-        &io.snapshot(*size)?,
+        &snapshot,
         #[cfg(verus_keep_ghost)]
         actual,
-    )?
-    else {
-        return Ok(());
-    };
-    let new_size = bytes.len() as u64;
-    if *size != new_size {
-        io.resize(new_size)?;
-        *size = new_size;
-    }
-    let result = io.write(0, &bytes);
-    proof! {
-        if *old(size) == old(io).image().len() && result is Ok {
-            assert(io.image() =~= bytes@);
+    );
+    drop(snapshot);
+    let result = match reply {
+        Err(error) => Err(error),
+        Ok(None) => Ok(()),
+        Ok(Some(bytes)) => {
+            let new_size = bytes.len() as u64;
+            let resize = if open.size == new_size {
+                Ok(())
+            } else {
+                open.file.resize(new_size)
+            };
+            proof_decl! { let ghost sized = open.file; }
+            let res = match resize {
+                Err(error) => Err(error),
+                Ok(()) => {
+                    open.size = new_size;
+                    open.file.write_range(0, &bytes)
+                }
+            };
+            proof! {
+                if old(open).size != new_size {
+                    old(open).file.retained_through(&snap,&sized);
+                }
+                if resize is Ok {
+                    old(open).file.retained_through(&sized,&open.file);
+                    assert(sized.image() =~= resized(old(open).file.image(),new_size));
+                }
+                assert(replacement(old(open),open,&snap,&sized,resize,bytes@,res));
+                assert(file_finished(old(open),open,edit,actual@,res));
+            }
+            res
         }
-    }
+    };
+    on.finish(loan, &open.file);
+    proof! { assert(old(open).file.mode_checked(&checked, gate)); }
     result
 }

@@ -1,6 +1,7 @@
 //! Unix component coordinates for commands, response files and output adapters.
 
 use crate::{
+    public_files::{Cwd, CwdKernel, cwd_effect},
     reservation::directory_spelling,
     unix_path::{entry_spelling, prefix},
 };
@@ -13,13 +14,6 @@ verus! {
     #[verus::trusted]
     pub open spec fn rooted(path: Seq<u8>) -> bool {
         path.len() > 0 && path[0] == b'/'
-    }
-
-    proof fn root_bytes()
-        ensures rooted(ROOT@), rooted(DOUBLE_ROOT@),
-    {
-        assert(ROOT@ =~= seq![b'/']);
-        assert(DOUBLE_ROOT@ =~= seq![b'/',b'/']);
     }
 
     spec fn double_root(path: Seq<u8>) -> bool {
@@ -94,32 +88,7 @@ verus! {
 
     pub(crate) enum ResolveError<E> { EmptyPath, CurrentDirectory(E) }
 
-    // The lexical part of std::path::absolute, after the root or cwd is known.
-    pub(crate) trait AbsolutePath {
-        fn absolute_spelling(base:&[u8], input:&[u8], at:Ghost<int>) -> (r:Vec<u8>)
-            requires clean_root(base@), input.len() > 0, terminal(input@,at@),
-            ensures r@ == absolute_spelling(base@,input@), rooted(r@),
-                bare_name(input@.skip(at@)) ==> final_name(r@,input@.skip(at@));
-    }
-
-    pub(crate) trait WorkingDirectory: Sized {
-        spec fn observations(&self) -> Seq<Result<Seq<u8>,Self::Error>>;
-        spec fn sampled(before:Self, after:Self) -> bool;
-        type Error;
-        type Path: AbsolutePath;
-        fn current_dir(&mut self) -> (r: Result<Vec<u8>,Self::Error>)
-            ensures final(self).observations() == old(self).observations().push(
-                match r { Ok(path) => Ok(path@), Err(e) => Err(e) }),
-                r matches Ok(path) ==> clean_root(path@), Self::sampled(*old(self), *final(self));
-    }
-
-    pub(crate) open spec fn cwd_effect<I:WorkingDirectory>(before:I,after:I) -> bool {
-        let reports = after.observations();
-        after == before || (reports.len() > 0 &&
-            reports == before.observations().push(reports.last()) && I::sampled(before,after))
-    }
-
-    pub(crate) closed spec fn resolution<E>(input: Seq<u8>, observations: Seq<Result<Seq<u8>,E>>,
+    pub(crate) open spec fn resolution<E>(input: Seq<u8>, observations: Seq<Result<Seq<u8>,E>>,
         result: Result<Vec<u8>,ResolveError<E>>) -> bool {
         resolved_bytes(input,observations) == Some(match result {
             Ok(path) => Ok(path@),
@@ -143,31 +112,17 @@ verus! {
         } else { None }
     }
 
-    fn absolute<I: WorkingDirectory>(io:&mut I,path:&[u8],Ghost(at):Ghost<int>)
-        -> (r:Result<Vec<u8>,ResolveError<I::Error>>)
-        requires terminal(path@,at),
-        ensures resolution(path@,final(io).observations().skip(old(io).observations().len() as int),r),
-            cwd_effect(*old(io),*final(io)),
-            r matches Ok(p) ==> rooted(p@) && (bare_name(path@.skip(at)) ==> final_name(p@,path@.skip(at))),
-    {
-        if path.is_empty() {
-            return Err(ResolveError::EmptyPath);
-        }
-        if path[0] == b'/' {
-            let base = if path.len() >= 2 && path[1] == b'/' && (path.len() == 2 || path[2] != b'/') {
-                DOUBLE_ROOT.as_slice()
-            } else {
-                ROOT.as_slice()
-            };
-            proof { root_bytes(); }
-            Ok(I::Path::absolute_spelling(base,path,Ghost(at)))
-        } else {
-            match io.current_dir() {
-                Ok(base) => Ok(I::Path::absolute_spelling(base.as_slice(),path,Ghost(at))),
-                Err(error) => Err(ResolveError::CurrentDirectory(error)),
-            }
-        }
-    }
+    pub(super) proof fn resolution_samples<E>(input:Seq<u8>,observations:Seq<Result<Seq<u8>,E>>,
+        answer:Result<Seq<u8>,ResolveError<E>>)
+        requires resolved_bytes(input,observations)==Some(answer),
+        ensures observations.len()==if input.len()==0 || rooted(input) { 0nat } else { 1nat },
+            answer matches Err(ResolveError::EmptyPath) ==> input.len()==0,
+            input.len()==0 ==> answer==Err(ResolveError::EmptyPath),
+            answer matches Err(ResolveError::CurrentDirectory(error)) ==> observations==seq![Err(error)],
+            observations.len()==1 ==> match observations[0] {
+                Err(error) => answer==Err(ResolveError::CurrentDirectory(error)), Ok(_) => true,
+            },
+    {}
 
     #[verus::trusted]
     pub(crate) closed spec fn terminal(path: Seq<u8>, start: int) -> bool {
@@ -478,38 +433,8 @@ pub(super) proof fn reserved_child(parent:Seq<u8>,path:Seq<u8>,child:Seq<u8>)
     last_name(path,path,at);
 }
 
-// Response file spellings are arbitrary bytes. Each call owns only its
-// suffix of the cwd history, even when the walker has previously loaded files.
-pub(super) fn absolute_response<I:WorkingDirectory<Error=i32>>(io:&mut I,spelling:&[u8])
+pub(super) fn resolve_output<K:CwdKernel>(io:&mut Cwd<K>,input:&[u8])
     -> (r:Result<Vec<u8>,ResolveError<i32>>)
-    ensures cwd_effect(*old(io),*final(io)),
-        ({
-            let delta=final(io).observations().skip(old(io).observations().len() as int);
-            &&& resolution(spelling@,delta,r)
-            &&& resolved_bytes(spelling@,delta) == Some(match r {
-                Ok(p) => Ok(p@), Err(e) => Err(e),
-            })
-            &&& if spelling.len()==0 {
-                *final(io)==*old(io) && r==Err(ResolveError::EmptyPath)
-            } else if spelling@[0]==b'/' {
-                *final(io)==*old(io) && r is Ok
-            } else {
-                delta.len()==1 && match delta[0] {
-                    Ok(_) => r is Ok,
-                    Err(e) => r==Err(ResolveError::CurrentDirectory(e)),
-                }
-            }
-        }),
-        r matches Ok(p) ==> p.len()>0 && p@[0]==b'/',
-{
-    proof { terminal_exists(spelling@); }
-    let ghost at=choose|i:int| #[trigger] terminal(spelling@,i);
-    let at_arg=Ghost(at);
-    absolute(io,spelling,at_arg)
-}
-
-pub(super) fn resolve_output<I:WorkingDirectory>(io:&mut I,input:&[u8])
-    -> (r:Result<Vec<u8>,ResolveError<I::Error>>)
     requires old(io).observations().len() == 0, !directory_spelling(input@),
     ensures resolution(input@,final(io).observations(),r), cwd_effect(*old(io),*final(io)),
         resolved_bytes(input@,final(io).observations()) == Some(match r {
@@ -520,7 +445,7 @@ pub(super) fn resolve_output<I:WorkingDirectory>(io:&mut I,input:&[u8])
     proof { terminal_exists(input@); }
     let ghost at = choose|i:int| #[trigger] terminal(input@,i);
     proof { if input.len() > 0 { directory_or_name(input@,at); } }
-    let result = absolute(io,input,Ghost(at));
+    let result = io.absolute(input);
     proof {
         if let Ok(path) = &result {
             assert(input.len() > 0);
@@ -535,7 +460,7 @@ pub(super) fn resolve_output<I:WorkingDirectory>(io:&mut I,input:&[u8])
 // Scratch admits only a nonempty final ordinary component. That makes the
 // standard library's empty-path error unreachable and preserves the cwd error.
 verus! {
-    pub(crate) fn absolute_entry<I:WorkingDirectory>(io:&mut I,path:&[u8],Ghost(at):Ghost<int>)->(r:Result<Vec<u8>,I::Error>)
+    pub(crate) fn absolute_entry<K:CwdKernel>(io:&mut Cwd<K>,path:&[u8],Ghost(at):Ghost<int>)->(r:Result<Vec<u8>,i32>)
         requires old(io).observations().len()==0,0<=at<path.len(),at==0 || path@[at-1]==b'/',
             crate::prepare::component(path@.skip(at)),
         ensures resolution(path@,final(io).observations(),match r {Ok(p)=>Ok(p),Err(e)=>Err(ResolveError::CurrentDirectory(e))}),
@@ -547,7 +472,7 @@ verus! {
             assert(name[i-at]==path@[i]); if name[i-at]==b'/' {assert(name.contains(b'/'));}
         }
         assert(terminal(path@,at) && bare_name(name));
-        match absolute(io,path,Ghost(at)) {
+        match io.absolute(path) {
             Ok(resolved)=>Ok(resolved), Err(ResolveError::CurrentDirectory(e))=>Err(e),
             Err(ResolveError::EmptyPath)=>unreachable!(),
         }

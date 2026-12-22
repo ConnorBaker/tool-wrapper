@@ -1,13 +1,14 @@
-//! Check affine callback ownership at the public rewrite boundary.
+//! Check affine callback ownership at the public response walk.
 
 use super::InputFiles;
-use crate::response::{Edit, Gnu, Limits, rewrite};
+use crate::response::{Edit, Gnu, Limits, walk};
 use rustix::fs::{MemfdFlags, memfd_create as create_memfd};
 use rustix::io::Errno;
 use std::ffi::CStr;
 use std::fs::File;
 use std::io;
 use std::mem;
+use std::ops::ControlFlow::{Break, Continue};
 use std::ops::Drop;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
@@ -59,21 +60,21 @@ fn case<const KEEP_FIRST: bool, const DECISION: u8>() -> usize {
     let label = CStr::from_bytes_with_nul(b"r\0").unwrap();
     let mut saved = InputFiles::default();
     let mut calls = 0;
-    let result = rewrite(
+    let result = walk(
         &[vec![b'a'], vec![b'b']],
         Gnu,
         Limits { depth: 0, bytes: 0 },
-        |word, files: &mut InputFiles| {
-            assert!(files.0.is_empty());
+        |word| {
+            let mut files = InputFiles::default();
             calls += 1;
             if calls == 1 {
                 assert_eq!(word, b"a");
                 files.stage(label, word).unwrap();
                 if decision == PAIR {
-                    saved = mem::take(files);
+                    saved = mem::take(&mut files);
                 }
                 Ok(if keep_first {
-                    Edit::Replace(vec![b'x'])
+                    Edit::Replace(vec![b'x'], files)
                 } else {
                     Edit::Keep
                 })
@@ -85,15 +86,15 @@ fn case<const KEEP_FIRST: bool, const DECISION: u8>() -> usize {
                     u8::from(!keep_first && decision != PAIR)
                 );
                 if decision == PAIR {
-                    mem::swap(files, &mut saved);
+                    mem::swap(&mut files, &mut saved);
                 }
                 files.stage(label, word).unwrap();
                 match decision {
                     UNCHANGED => Ok(Edit::Keep),
-                    REPLACED | PAIR => Ok(Edit::Replace(vec![b'y'])),
+                    REPLACED | PAIR => Ok(Edit::Replace(vec![b'y'], files)),
                     BREAK => Ok(Edit::Stop),
                     ERROR => Err(io::Error::from_raw_os_error(5)),
-                    INVALID => Ok(Edit::Replace(vec![0])),
+                    INVALID => Ok(Edit::Replace(vec![0], files)),
                     _ => unreachable!(),
                 }
             }
@@ -105,7 +106,7 @@ fn case<const KEEP_FIRST: bool, const DECISION: u8>() -> usize {
     let accepted_first = keep_first || decision == PAIR;
     let accepted_second = matches!(decision, REPLACED | PAIR);
     let handed_over = match result {
-        Ok(Some(prepared)) => {
+        Ok(Continue(Some(prepared))) => {
             assert!(
                 matches!(decision, UNCHANGED | REPLACED | PAIR) && (keep_first || accepted_second)
             );
@@ -136,8 +137,12 @@ fn case<const KEEP_FIRST: bool, const DECISION: u8>() -> usize {
             drop(prepared);
             count
         }
-        Ok(None) => {
-            assert!(decision == BREAK || (!keep_first && decision == UNCHANGED));
+        Ok(Break(())) => {
+            assert!(decision == BREAK);
+            0
+        }
+        Ok(Continue(None)) => {
+            assert!(!keep_first && decision == UNCHANGED);
             0
         }
         Err(error) => {

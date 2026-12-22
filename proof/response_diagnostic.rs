@@ -1,167 +1,88 @@
 //! Public observations of a response error, including a failed formatter.
 use crate::inputs::RewriteError;
-use crate::issue::{GrammarError, INDEX_PREFIX, PATH_PREFIX, PATH_SUFFIX, Reason};
+use crate::issue::{Cause, GrammarError, INDEX_PREFIX, PATH_PREFIX, PATH_SUFFIX, Reason};
 use crate::load::{FileError, LoadError};
 use crate::quoted_path::{self as quote, observed};
 use crate::read_budget::ReadError;
 use crate::staged::{StageError, StoreError};
+use crate::std_wait::io_errno;
+use std::io::{self, ErrorKind};
 use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 broadcast use vstd::seq_lib::group_seq_properties;
 
-// Keep all undeclared standard kinds distinct through the opaque K.
-pub(crate) enum Category<K> {
-    Other, InvalidData, InvalidInput, FileTooLarge, WriteZero, OutOfMemory, Interrupted, Remaining(K),
-}
-pub(crate) type Diagnostic<E> = crate::issue::Cause<E,E,E,E>;
+#[verus::trusted]
+#[verifier::external_type_specification]
+pub struct ExErrorKind(ErrorKind);
 
-// The direct get_ref observer stops at the outer payload. StringError
-// records the literal bytes copied by String::from.
-// Other leaves the code and category opaque for unrelated errors.
-pub(crate) enum Payload<E> { Response(Diagnostic<E>), Read(ReadError<E>), StringError(&'static [u8]) }
-pub(crate) enum Data<E,K> {
-    Simple(Category<K>), Custom((Category<K>,Payload<E>)),
-    SimpleMessage((Category<K>,Seq<u8>)), Other(Option<i32>,Category<K>),
+#[verus::trusted]
+pub type Category = ErrorKind;
+
+// Observe only the outer payload. A message records whether get_ref()
+// sees a boxed StringError. Other leaves unrelated payloads opaque.
+#[verus::trusted]
+pub enum Details {
+    Response(Cause),
+    Read(ReadError),
+    Message(bool, Seq<u8>),
+    Other,
 }
-pub(crate) open spec fn string_bytes<E>(p:Payload<E>) -> Option<Seq<u8>> {
-    if let Payload::StringError(text)=p { Some(text@) } else { None }
+
+#[verus::trusted]
+pub uninterp spec fn category(error:&io::Error) -> Category;
+#[verus::trusted]
+pub uninterp spec fn details(error:&io::Error) -> Details;
+#[verus::trusted]
+pub assume_specification[io::Error::kind](error:&io::Error) -> (k:Category)
+    ensures k == category(error);
+
+// An OS code identifies the OS representation. Only inspect details
+// on other errors, including std's inline messages and typed wrappers.
+#[verus::trusted(spec)]
+pub open spec fn carries(e:io::Error,kind:Category,payload:Details) -> bool {
+    io_errno(&e) is None && category(&e)==kind && details(&e)==payload
 }
-pub(crate) open spec fn observations<E,K>(data:Data<E,K>)->(Option<i32>,Option<Payload<E>>,Category<K>,Option<Seq<u8>>) {
-    match data {
-        Data::Other(code,k) => (code,None,k,None),
-        Data::SimpleMessage((kind, msg)) => (None,None,kind,Some(msg)),
-        Data::Simple(kind) => (None,None,kind,None),
-        Data::Custom((kind, payload)) => (None,Some(payload),kind,string_bytes(payload)),
+
+#[verus::trusted(spec)]
+pub(crate) open spec fn literal(e:io::Error,kind:Category,boxed:bool,text:Seq<u8>) -> bool {
+    carries(e,kind,Details::Message(boxed,text))
+}
+
+#[verus::trusted(spec)]
+pub(crate) open spec fn simple_message(e:&io::Error) -> Option<(Category,Seq<u8>)> {
+    match (io_errno(e),details(e)) {
+        (None,Details::Message(false,text)) => Some((category(e),text)),
+        _ => None,
     }
 }
 
-// The std::io::Error boundary exposes the category, original OS code,
-// typed custom payload or literal message. Its private layout is irrelevant
-// to these observations.
-pub(crate) trait NativeError: Sized {
-    type Rest;
-    spec fn data(&self)->Data<Self,Self::Rest>;
-
-    fn new_simple_message(msg:Ghost<(Category<Self::Rest>,Seq<u8>)>) -> (e:Self)
-        ensures e.data()==Data::SimpleMessage(msg@);
-
-    fn new_custom(custom:(Category<Self::Rest>,Payload<Self>)) -> (e:Self)
-        ensures e.data()==Data::Custom(custom);
-
-    fn read_code(&self) -> (code:Option<i32>) ensures code==observations(self.data()).0;
-    fn read_kind(&self) -> (k:Category<Self::Rest>) ensures k==observations(self.data()).2;
-}
-
-pub(crate) trait IoDiagnostic: NativeError {
-    fn raw_os_error(&self) -> (code:Option<i32>) ensures code==self.raw_errno();
-    fn kind(&self) -> (k:Category<Self::Rest>) ensures k==self.category();
-    spec fn raw_errno(&self) -> Option<i32>;
-    spec fn category(&self) -> Category<Self::Rest>;
-    spec fn payload(&self) -> Option<Diagnostic<Self>>;
-    spec fn read_payload(&self) -> Option<ReadError<Self>>;
-    // Standard literal Display bytes. Unrelated, opaque errors leave
-    // get_ref().is_some() unknown. An OS code identifies the Os arm.
-    spec fn message(&self) -> Option<Seq<u8>>;
-    spec fn has_ref(&self) -> Option<bool>;
-    fn new(k:Category<Self::Rest>,error:Diagnostic<Self>) -> (r:Self)
-        ensures r.category()==k, r.payload()==Some(error), r.read_payload() is None, r.raw_errno() is None;
-    fn new_read(k:Category<Self::Rest>,error:ReadError<Self>) -> (r:Self)
-        ensures r.category()==k, r.read_payload()==Some(error), r.payload() is None, r.raw_errno() is None;
-}
-impl<E:NativeError> IoDiagnostic for E {
-    open spec fn message(&self) -> Option<Seq<u8>> { observations(self.data()).3 }
-    open spec fn has_ref(&self) -> Option<bool> {
-        if self.data() matches Data::Other(None,_) { None } else { Some(observations(self.data()).1 is Some) }
-    }
-    fn new(k:Category<Self::Rest>,error:Diagnostic<Self>) -> Self { Self::new_custom((k,Payload::Response(error))) }
-    fn new_read(k:Category<Self::Rest>,error:ReadError<Self>) -> Self { Self::new_custom((k,Payload::Read(error))) }
-    fn raw_os_error(&self)->Option<i32> { self.read_code() }
-    fn kind(&self)->Category<Self::Rest> { self.read_kind() }
-    open spec fn raw_errno(&self) -> Option<i32> { observations(self.data()).0 }
-    open spec fn category(&self) -> Category<Self::Rest> { observations(self.data()).2 }
-    open spec fn payload(&self) -> Option<Diagnostic<Self>> {
-        if let Some(Payload::Response(d))=observations(self.data()).1 { Some(d) } else { None }
-    }
-    open spec fn read_payload(&self) -> Option<ReadError<Self>> {
-        if let Some(Payload::Read(d))=observations(self.data()).1 { Some(d) } else { None }
-    }
-}
-
-pub(crate) open spec fn literal<E:IoDiagnostic>(e:E,kind:Category<E::Rest>,boxed:bool,text:Seq<u8>) -> bool {
-    &&& e.category()==kind && e.has_ref()==Some(boxed) && e.message()==Some(text)
-    &&& e.raw_errno() is None && e.payload() is None && e.read_payload() is None
-}
-
-pub(crate) trait Literal: IoDiagnostic {
-    fn from_static(kind:Category<Self::Rest>,text:&'static [u8]) -> (e:Self)
-        ensures literal(e,kind,true,text@);
-    fn constant(msg:Ghost<(Category<Self::Rest>,Seq<u8>)>) -> (e:Self)
-        ensures literal(e,msg@.0,false,msg@.1);
-}
-impl<E:NativeError> Literal for E {
-    fn from_static(kind:Category<Self::Rest>,text:&'static [u8]) -> Self {
-        Self::new_custom((kind,Payload::StringError(text)))
-    }
-    fn constant(msg:Ghost<(Category<Self::Rest>,Seq<u8>)>) -> Self {
-        Self::new_simple_message(msg)
-    }
-}
-
-// Kernel errors and literal rejections cannot impersonate a typed wrapper.
-pub(crate) proof fn disjoint_payloads<E:NativeError>(e:E)
-    ensures e.raw_errno() is Some ==> e.has_ref()==Some(false) && e.message() is None,
-            e.payload() is Some || e.read_payload() is Some ==> e.has_ref()==Some(true),
-            e.raw_errno() is Some || e.message() is Some ==> e.payload() is None && e.read_payload() is None,
-            e.payload() is Some ==> e.read_payload() is None,
-{}
-
-impl<E> Diagnostic<E> {
-    pub(crate) open spec fn classification(&self) -> Category<E::Rest> where E:IoDiagnostic {
-        if let Some(e)=self.original() { e.category() }
+impl Cause {
+    pub open(crate) spec fn classification(&self) -> Category {
+        if let Some(e)=self.original() { category(e) }
         else if let Self::Load(FileError {source:LoadError::Read(read),..}) = self { read.classification() }
         else if self matches Self::Grammar((_,GrammarError::Depth | GrammarError::InvalidGroup)) {
             Category::Other
         } else { Category::InvalidData }
     }
 
-    pub(crate) fn path(&self) -> (p:Option<&[u8]>)
-        ensures self.filename()==match p { Some(path)=>Some(path@), None=>None },
-    { self.path_bytes() }
-
-    pub(crate) fn source(&self) -> (e:Option<&E>)
+    pub(crate) fn source(&self) -> (e:Option<&io::Error>)
         ensures e==self.original(),
     { self.io_error() }
-
-    pub(crate) fn kind(&self) -> (k:Category<E::Rest>) where E:IoDiagnostic,
-        ensures k==self.classification(),
-    {
-        match self.reason() {
-            Reason::Read(read) => read.kind(),
-            Reason::Io(error) => error.kind(),
-            Reason::Limit(_) => Category::Other,
-            _ => Category::InvalidData,
-        }
-    }
-
-    pub(crate) fn into_io_error(self) -> (r:E) where E:IoDiagnostic,
-        ensures r.category()==self.classification(), r.raw_errno() is None,
-            r.payload()==Some(self), r.read_payload() is None,
-    { E::new(self.kind(), self) }
 }
 
 type Bytes = Seq<u8>;
-pub(crate) type Call<E,F> = Option<(E, Bytes, Result<(),F>)>;
+pub(crate) type Call<F> = Option<(io::Error, Bytes, Result<(),F>)>;
 
 // The number uses standard unsigned Display. The underlying I/O error can
 // run arbitrary user code, so its actual entry point and reply matter.
-pub(crate) trait Formatter<E,U:quote::Unicode>: quote::Writer<U> {
+pub(crate) trait Formatter<U:quote::Unicode>: quote::Writer<U> {
     spec fn decimal(i:usize) -> Bytes;
     fn index(&mut self, i:usize) -> (r:Result<(),Self::Error>)
         requires old(self).failure() is None,
         ensures observed(old(self).accepted(),final(self).accepted(),final(self).failure(),Self::decimal(i),r);
-    fn error(&mut self, error:&E, call:&mut Ghost<Call<E,Self::Error>>) -> (r:Result<(),Self::Error>)
+    fn error(&mut self, error:&io::Error, call:&mut Ghost<Call<Self::Error>>) -> (r:Result<(),Self::Error>)
         requires old(self).failure() is None, old(call)@ is None,
         ensures final(call)@ == Some((*error,old(self).accepted(),r)),
             old(self).accepted().is_prefix_of(final(self).accepted()),
@@ -187,7 +108,7 @@ fn header<U:quote::Unicode,W:quote::Writer<U>>(f:&mut W, codec:&U, left:&[u8], p
     f.bytes(right)
 }
 
-impl<E> Diagnostic<E> {
+impl Cause {
     spec fn header<U:quote::Unicode>(&self) -> Bytes {
         match self.filename() {
             None => Seq::empty(),
@@ -195,7 +116,7 @@ impl<E> Diagnostic<E> {
         }
     }
 
-    spec fn rendered_reason<U:quote::Unicode,W:Formatter<E,U>>(&self) -> Bytes {
+    spec fn rendered_reason<U:quote::Unicode,W:Formatter<U>>(&self) -> Bytes {
         match self.reported_reason() {
             Reason::Message(text) | Reason::Limit(text) => text.spec_bytes(),
             Reason::Index(i) => INDEX_PREFIX.spec_bytes() + W::decimal(i),
@@ -204,7 +125,7 @@ impl<E> Diagnostic<E> {
         }
     }
 
-    fn fmt<U:quote::Unicode,W:Formatter<E,U>>(&self, f:&mut W, codec:&U, call:&mut Ghost<Call<E,W::Error>>)
+    fn render<U:quote::Unicode,W:Formatter<U>>(&self, f:&mut W, codec:&U, call:&mut Ghost<Call<W::Error>>)
         -> (r:Result<(),W::Error>)
         requires old(f).failure() is None, old(call)@ is None,
         ensures ({
@@ -222,19 +143,19 @@ impl<E> Diagnostic<E> {
         }),
     {
         broadcast use append;
-        if let Some(path) = self.path() {
+        if let Some(path) = self.path_bytes() {
             header(f, codec, PATH_PREFIX.as_bytes(), path, PATH_SUFFIX.as_bytes())?;
         }
         match self.reason() {
             Reason::Message(text) | Reason::Limit(text) => f.bytes(text.as_bytes()),
             Reason::Index(i) => { f.bytes(INDEX_PREFIX.as_bytes())?; f.index(i) },
-            Reason::Read(read) => read.fmt::<U,W>(f,call),
+            Reason::Read(read) => read.render::<U,W>(f,call),
             Reason::Io(error) => f.error(error, call),
         }
     }
 }
 
-impl<E> ReadError<E> {
+impl ReadError {
     pub(crate) open spec fn reason(&self) -> Bytes {
         match self {
             Self::Io(..) => Seq::empty(),
@@ -245,12 +166,12 @@ impl<E> ReadError<E> {
         }
     }
 
-    pub(crate) fn source(&self) -> (r:Option<&E>)
+    pub(crate) fn source(&self) -> (r:Option<&io::Error>)
         ensures r==self.original(),
     { self.io_error() }
 
-    pub(crate) fn fmt<U:quote::Unicode,W:Formatter<E,U>>(
-        &self,f:&mut W,call:&mut Ghost<Call<E,W::Error>>,
+    pub(crate) fn render<U:quote::Unicode,W:Formatter<U>>(
+        &self,f:&mut W,call:&mut Ghost<Call<W::Error>>,
     ) -> (r:Result<(),W::Error>)
         requires old(f).failure() is None, old(call)@ is None,
         ensures match self.original() {
@@ -267,40 +188,20 @@ impl<E> ReadError<E> {
             Self::LengthMismatch {..} => f.bytes(b"input length differs from its contents"),
         } }
 
-    pub(crate) open spec fn classification(&self) -> Category<E::Rest> where E:IoDiagnostic {
-        if let Some(e)=self.original() { e.category() }
+    pub open(crate) spec fn classification(&self) -> Category {
+        if let Some(e)=self.original() { category(e) }
         else if self is TooLarge { Category::FileTooLarge }
         else if self is LengthMismatch { Category::InvalidData }
         else { Category::Other }
     }
-
-    pub(crate) fn kind(&self) -> (k:Category<E::Rest>) where E:IoDiagnostic,
-        ensures k==self.classification(),
-    { match self {
-            Self::Io(_,e) => e.kind(),
-            Self::TooLarge {..} => Category::FileTooLarge,
-            Self::LengthMismatch {..} => Category::InvalidData,
-            _ => Category::Other,
-        } }
-
-    pub(crate) fn into_io_error(self) -> (r:E) where E:IoDiagnostic,
-        ensures r.category()==self.classification(),
-            match self {
-                Self::Io(_,e) => r==e,
-                _ => r.read_payload()==Some(self) && r.payload() is None && r.raw_errno() is None,
-            },
-    { match self {
-            Self::Io(_,e) => e,
-            reason => E::new_read(reason.kind(),reason),
-        } }
 }
 
-impl<E> StoreError<E> {
-    fn source(&self) -> (e:Option<&E>)
+impl StoreError {
+    fn source(&self) -> (e:Option<&io::Error>)
         ensures e==Some(&self.source),
     { Some(&self.source) }
 
-    fn fmt<U:quote::Unicode,W:Formatter<E,U>>(&self, f:&mut W, call:&mut Ghost<Call<E,W::Error>>)
+    fn render<U:quote::Unicode,W:Formatter<U>>(&self, f:&mut W, call:&mut Ghost<Call<W::Error>>)
         -> (r:Result<(),W::Error>)
         requires old(f).failure() is None, old(call)@ is None,
         ensures final(call)@==Some((self.source,old(f).accepted(),r))
@@ -308,24 +209,12 @@ impl<E> StoreError<E> {
     { f.error(&self.source,call) }
 }
 
-impl<E> RewriteError<E> {
-    fn source(&self) -> (e:Option<&E>)
+impl RewriteError {
+    fn source(&self) -> (e:Option<&io::Error>)
         ensures e==self.original(),
     { self.io_error() }
 
-    fn into_io_error(self) -> (r:E) where E:IoDiagnostic,
-        ensures match self.original() {
-            Some(e) => r==*e,
-            None => self matches Self::Read(read)
-                && r.category()==read.classification() && r.raw_errno() is None
-                && r.read_payload()==Some(read) && r.payload() is None,
-        },
-    { match self {
-            Self::Read(read) => read.into_io_error(),
-            Self::Edit(e) | Self::Store(StoreError {source:e,..}) => e,
-        } }
-
-    fn fmt<U:quote::Unicode,W:Formatter<E,U>>(&self, f:&mut W, call:&mut Ghost<Call<E,W::Error>>)
+    fn render<U:quote::Unicode,W:Formatter<U>>(&self, f:&mut W, call:&mut Ghost<Call<W::Error>>)
         -> (r:Result<(),W::Error>)
         requires old(f).failure() is None, old(call)@ is None,
         ensures match self.original() {
@@ -335,7 +224,7 @@ impl<E> RewriteError<E> {
                 && observed(old(f).accepted(),final(f).accepted(),final(f).failure(),read.reason(),r)),
         },
     { match self {
-            Self::Read(read) => read.fmt::<U,W>(f,call),
+            Self::Read(read) => read.render::<U,W>(f,call),
             Self::Edit(e) | Self::Store(StoreError {source:e,..}) => f.error(e,call),
         } }
 }

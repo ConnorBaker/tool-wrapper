@@ -19,7 +19,6 @@ mod public_producer;
 #[verus_verify]
 mod public_values;
 
-mod native_fd_status;
 #[verus_verify]
 mod native_metadata;
 mod native_mkdir;
@@ -74,10 +73,10 @@ mod native_unlink;
 #[verus_verify]
 mod native_direct_output;
 
-#[verus_verify]
-mod native_publication_io;
 #[path = "../src/files/open.rs"]
 mod installed_open;
+#[verus_verify]
+mod native_publication_io;
 
 #[path = "../src/process/forwarding.rs"]
 mod forwarding;
@@ -162,6 +161,8 @@ mod archive_thin_api;
 mod artifact_exact_write;
 #[verus_verify]
 mod artifact_read;
+#[path = "../src/process/linux/child_hook.rs"]
+mod child_hook;
 #[verus_verify]
 mod elf_exact_read;
 #[verus_verify]
@@ -170,25 +171,22 @@ mod elf_wire_admission;
 mod elf_wire_rows;
 #[verus_verify]
 mod elf_wire_tables;
-#[verus::trusted]
-mod object_contracts;
-#[verus::trusted]
-mod object_header_contract;
-#[path = "../src/artifact/object_layout.rs"]
-mod object_layout;
-#[verus_verify]
-#[path = "../src/artifact/object_header.rs"]
-mod object_header;
-#[verus_verify]
-#[path = "../src/artifact/object_row.rs"]
-mod object_row;
 #[verus_verify]
 mod exec_runtime;
 mod execvp;
+mod linux_hook_abi;
 #[verus_verify]
 mod native_arguments;
 #[verus_verify]
 mod native_artifact;
+#[verus_verify]
+#[path = "../src/artifact/object_header.rs"]
+mod object_header;
+#[path = "../src/artifact/object_layout.rs"]
+mod object_layout;
+#[verus_verify]
+#[path = "../src/artifact/object_row.rs"]
+mod object_row;
 #[path = "../src/artifact/owned_read.rs"]
 mod owned_read;
 #[verus_verify]
@@ -206,9 +204,6 @@ mod response_walker;
 #[verus_verify]
 mod scratch_lease;
 mod std_child;
-mod linux_hook_abi;
-#[path = "../src/process/linux/child_hook.rs"]
-mod child_hook;
 mod std_command;
 mod std_os_str;
 mod std_path;
@@ -263,7 +258,6 @@ verified_modules! {
     nix_store => "../src/nix_store.rs",
     load => "../src/response/load.rs",
     metadata => "../src/artifact/metadata.rs",
-    metadata_cache => "../src/artifact/metadata_cache.rs",
     model => "../src/response/model.rs",
     chronology => "../src/response/chronology.rs",
     observations => "../src/response/observations.rs",
@@ -276,7 +270,6 @@ verified_modules! {
     producer => "../src/process/producer.rs",
     publication => "../src/output/publication.rs",
     quoting => "../src/quoting.rs",
-    range => "../src/artifact/range.rs",
     read_budget => "../src/files/read_budget.rs",
     reap => "../src/process/reap.rs",
     remap => "../src/path_prefix_map/remap.rs",
@@ -302,29 +295,34 @@ verified_modules! {
 use vstd::prelude::*;
 
 verus! {
-    spec fn owned_wait_status<M,E:child::WaitError>(stage: launch::Stage<M,E>, status:child::WaitStatus) -> bool {
-        &&& stage matches launch::Stage::Spawned(admitted, _, Some(launch::Finished {
-            completed: Ok(reaped), stop: None, chronology, schedule, ..
-        }))
-            && reaped == status && admitted.pid > 0 && admitted.pipes() == (false,false)
-            && supervision::returned_wait::<E>(admitted,chronology,schedule,native_wait::FLAGS,Ok(child::Child::Exited(status)))
+    spec fn owned_wait_status<S:signals::SignalIo<Error=E>,E:child::WaitError>(
+        stage:launch::Stage<S::Mask,E>, io:&S, report:launch::Report<E>, status:child::WaitStatus,
+    ) -> bool {
+        let end = signals::restore_start(io);
+        let history = io.chronology().take(end);
+        &&& report.outcome == launch::CommandResult::Exited(status)
+        &&& stage matches launch::Stage::Spawned(admitted, _) && admitted.pid > 0 && admitted.pipes() == (false,false)
+            && admitted.first < end <= io.chronology().len()
+            && supervision::returned_wait::<E>(admitted,history,signals::restore_schedule(io),native_wait::FLAGS,Ok(child::Child::Exited(status)))
     }
 
-    spec fn reaped_status<M,E:child::WaitError>(stage: launch::Stage<M,E>, report: launch::Report<E>, status:child::WaitStatus) -> bool {
-        &&& owned_wait_status(stage,status)
+    spec fn reaped_status<S:signals::SignalIo<Error=E>,E:child::WaitError>(
+        stage:launch::Stage<S::Mask,E>, io:&S, report:launch::Report<E>, status:child::WaitStatus,
+    ) -> bool {
+        &&& owned_wait_status(stage,io,report,status)
         &&& status.0 == 0 ==> (report.restoration matches signals::SignalRestoration::Attempted { disposition, mask } && disposition is Ok && mask is Ok)
     }
 
     /// A returning application that passes through run_then's result. The inputs
     /// are the postconditions of the actual launch, completion and entry drivers.
     proof fn supervised_process<P:launch::Parent<Error=E>,L,T,C,K,E:child::WaitError>(
-        stage: launch::Stage<P::Mask,E>, watched: P::Mask,
+        stage: launch::Stage<P::Mask,E>, watched: P::Mask, io:&P::Signals,
         report: launch::Report<E>, outcome: Result<child::Outcome<E>,E>,
         entry: Seq<entry::Event<L,T,C,E>>, callback: C, byte: u8,
         state: completion::CompletionState<K,E>, completed_callback: K, directive:Result<completion::ExitDirective,E>, forwarded: Result<i32,E>,
     )
         requires
-            launch::reported(stage,watched,P::pipe_diagnostic(),report), outcome == report.result(),
+            launch::reported(stage,watched,P::pipe_diagnostic(),report,io), outcome == report.result(),
             producer::finished(outcome,state,completed_callback,directive),
             forwarded == match directive {
                 Err(error) => Err(error),
@@ -348,53 +346,60 @@ verus! {
                     },
                 _ => 1,
             },
-            outcome matches Ok(child::Outcome::Exited(status)) ==> reaped_status(stage,report,status),
+            outcome matches Ok(child::Outcome::Exited(status)) ==> reaped_status(stage,io,report,status),
     {
         assert(child::WaitStatus(0).cause() == child::Termination::Code(0)) by(compute_only);
     }
 
-    /// Even an output lookup after preflight requires the direct child's exact zero wait word.
+    /// A refused report returns intact after the unused editor retires.
+    /// Only a restored zero exit permits another output lookup.
     proof fn edited_producer<L:launch::Parent<Error=E>,P,H,C,E: child::WaitError,Cmd,S>(
-        stage: launch::Stage<L::Mask,E>, watched:L::Mask,
-        report: launch::Report<E>, run: Option<(Cmd,S,producer::RunResult<E>)>, log: Seq<direct::Event<P,H,C,E>>,
-        path:P, command:Cmd, scratch:S, editor:C, result:Result<direct::DirectEditOutcome<producer::RunResult<E>>,direct::DirectEditCause<E>>,
+        stage: launch::Stage<L::Mask,E>, watched:L::Mask, io:&L::Signals,
+        report: launch::Report<E>, run: Option<(Cmd,S,producer::Report<E>)>, log: Seq<direct::Event<P,H,C,E>>,
+        path:P, command:Cmd, scratch:S, editor:C, result:Result<direct::DirectEditOutcome<producer::Report<E>>,direct::DirectEditCause<E>>,
     )
         requires direct::produced(log,path,editor,if run is Some { Some(report) } else { None },result),
             run matches Some(observed) ==> observed == (command,scratch,report)
-                && launch::reported(stage,watched,L::pipe_diagnostic(),report),
-        ensures log.len() > 1 ==> {
+                && launch::reported(stage,watched,L::pipe_diagnostic(),report,io),
+        ensures (log.len() > 1) == (run is Some),
+            log.len() > 1 ==> {
+                &&& run == Some((command,scratch,report))
+                &&& (log[1] is Lookup) == (report.result() == Ok(child::Outcome::Exited(child::WaitStatus(0))))
+                &&& !(log[1] is Lookup) ==> direct::unused_at(log,1,editor)
+                    && result == Ok(direct::DirectEditOutcome::ProducerReturned(report))
+            },
+            log.len() > 1 && log[1] is Lookup ==> {
             let selected = match (log[0], log[1]) {
                 (direct::Event::Lookup(_,before), direct::Event::Lookup(_,Ok(Some(after))))
                     if after.regular && after.links == 1 &&
                         (direct::initial(before) matches Ok(original) && Some(after.version) != original) => Some(after.version),
                 _ => None,
             };
-            let admitted = match log[2] {
+            let admitted = if log.len() <= 2 { None } else { match log[2] {
                 direct::Event::Open(p,Ok((file,entry))) if p == path && entry.regular && entry.links == 1 &&
                     selected == Some(entry.version) => Some((file,entry.version.size)),
                 _ => None,
-            };
-            &&& run == Some((command,scratch,report)) && report.result() == Ok(child::Outcome::Exited(child::WaitStatus(0)))
-            &&& reaped_status(stage,report,child::WaitStatus(0))
+            }};
+            &&& reaped_status(stage,io,report,child::WaitStatus(0))
             &&& log[1] matches direct::Event::Lookup(name,_) && name == path
-            &&& (log.len() > 2) == (selected is Some)
+            &&& (log.len() > 2 && log[2] is Open) == (selected is Some)
             &&& (log.len() > 3 && log[3] is Edit) == (log.len() > 2 && admitted is Some)
             &&& log.len() > 2 ==> (log[2] matches direct::Event::Open(_,Ok((owner,_))) ==>
-                match log.last() {
+                match log[direct::file_retirement(log)] {
                     direct::Event::Close(file,_) | direct::Event::Abandon(file,()) => file == owner,
                     _ => false,
                 })
             &&& (forall|i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
                 direct::Event::Edit(..) => i == 3,
                 direct::Event::Unlink(..) => i + 2 == log.len(),
-                direct::Event::Abandon(..) => i + 1 == log.len(),
+                direct::Event::Abandon(..) => i == direct::file_retirement(log),
                 _ => true,
             })
             &&& log.len() > 3 ==> (log[3] matches direct::Event::Edit(file,size,called,_) ==>
                 called == editor && admitted == Some((file,size)))
             &&& result == Ok(direct::DirectEditOutcome::Edited) ==> log.len() == 5 && (log[3] matches direct::Event::Edit(file,_,_,Ok(Ok(()))) &&
-                (log[4] matches direct::Event::Close(h, direct::Close::Released | direct::Close::Interrupted) && h == file))
-            &&& log.last() matches direct::Event::Close(file,direct::Close::Failed(error)) ==> {
+                (log[4] matches direct::Event::Close(h, Ok(())) && h == file))
+            &&& log.last() matches direct::Event::Close(file,Err(error)) ==> {
                 &&& log.len() == 5 && result == Err(direct::DirectEditCause::CloseFailed(error))
                 &&& log[3] matches direct::Event::Edit(h,_,_,Ok(Ok(()))) && file == h
             }
@@ -416,18 +421,18 @@ verus! {
     {}
 
     /// A rename attempt follows the caller's exact editor and sync on the opened staged file.
-    proof fn published_producer<L:launch::Parent<Error=E>,P:publication::PublicationPath,D,Cmd,S,C,H,E: child::WaitError,B:producer::Builder<P,Command=Cmd,Error=E>>(
-        stage: launch::Stage<L::Mask,E>, watched:L::Mask,
-        report: launch::Report<E>, target:reservation::ReservationResult<P,D,E>, build:B, scratch:S, editor:C,
-        run:Option<(Cmd,S,producer::RunResult<E>)>, state:completion::CompletionState<(reservation::Reserved<P,D>,C),E>,
-        log:Seq<publication::Event<P,H,C,E>>, result:Result<publication::PublishOutcome<producer::RunResult<E>>,publication::PublicationError<E>>,
+    proof fn published_producer<L:launch::Parent<Error=E>,P:publication::PublicationPath,D,Cmd,C,H,E:child::WaitError,B:FnOnce(&P)->Result<Cmd,E>>(
+        stage: launch::Stage<L::Mask,E>, watched:L::Mask, io:&L::Signals,
+        report: launch::Report<E>, target:reservation::ReservationResult<P,D,E>, build:B, editor:C,
+        run:Option<(Cmd,producer::Report<E>)>,
+        log:Seq<publication::Event<P,H,C,E>>, result:Result<publication::PublishOutcome<producer::Report<E>>,publication::PublicationError<E>>,
     )
-        requires reservation::performed(target,build,scratch,editor,run,state,log,result),
-            run matches Some((_,_,observed)) ==> observed == report && launch::reported(stage,watched,L::pipe_diagnostic(),report),
+        requires reservation::performed(target,build,editor,run,log,result),
+            run matches Some((_,observed)) ==> observed == report && launch::reported(stage,watched,L::pipe_diagnostic(),report,io),
         ensures log.len() > 0 ==> (target matches Ok(reserved) && {
-            &&& reaped_status(stage,report,child::WaitStatus(0))
-            &&& build.prepared(*reserved.staged.path_value()) matches Ok(command) &&
-                run == Some((command,scratch,report)) && report.result() == Ok(child::Outcome::Exited(child::WaitStatus(0)))
+            &&& reaped_status(stage,io,report,child::WaitStatus(0))
+            &&& run matches Some((command,observed)) && observed == report &&
+                build.ensures((reserved.staged.path_value(),),Ok(command)) && report.result() == Ok(child::Outcome::Exited(child::WaitStatus(0)))
             &&& log[0] matches publication::Event::Open(p,_) && p == *reserved.staged.path_value()
             &&& log.len() > 1 && (log[1] matches publication::Event::Stat(_,Ok(entry)) && entry.regular && entry.links == 1)
                 ==> log.len() > 2

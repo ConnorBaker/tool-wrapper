@@ -112,6 +112,7 @@ proof_trait! {
     trait Editing<H,C,R> {
         spec {
             spec fn ready(&self, file: &H, size: u64, checked: Self::Witness) -> bool;
+            #[verifier::prophetic]
             spec fn completed(&self, after: &Self, file: &H, editor: C, invocation: Option<(u64,R)>) -> bool;
         }
         type Witness;

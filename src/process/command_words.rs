@@ -48,13 +48,8 @@ pub enum Mode<N> {
 }
 
 impl<N> Mode<N> {
-    verus! {
-        pub(super) open spec fn explicit(&self) -> Option<N> {
-            match self { Self::Standalone(name) => *name, Self::Launcher => None }
-        }
-    }
-
-    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.explicit(),))]
+    #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(explicit), open))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(returns self.explicit()))]
     pub(super) fn name(self) -> Option<N> {
         match self {
             Self::Standalone(name) => name,
@@ -63,53 +58,41 @@ impl<N> Mode<N> {
     }
 }
 
-proof_trait! {
-    trait LaunchSource {
-        spec {
-            spec fn read_ready(&self) -> bool;
-            spec fn lookup_receipt(&self, after: &Self, observation: Result<PathBuf, Self::Error>) -> bool;
-        }
-        type Error;
-
-        fn executable(&mut self) -> (r: Result<PathBuf, Self::Error>) {
-            requires old(self).read_ready(),
-            ensures old(self).lookup_receipt(final(self), r),
-        }
-
-    }
-}
-
+// Only standalone startup consults procfs. A missing launcher operand
+// is distinct from an operating-system error resolving the executable.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires mode is Standalone ==> old(io).read_ready(),
-        mode is Launcher ==> invalid.requires(()),
+    requires mode is Standalone ==> executable.requires(()),
     ensures match mode {
-        Mode::Standalone(_) => match r {
-            Ok(launch) => old(io).lookup_receipt(final(io), Ok(launch.path))
-                && launch.options.len() == 0 && launch.arguments == args,
-            Err(error) => old(io).lookup_receipt(final(io), Err(error)),
-        },
-        Mode::Launcher => *final(io) == *old(io) && match r {
-            Ok(launch) => launcher_arguments(byte_words(args@),Some(launch)),
-            Err(error) => invalid.ensures((), error) && launcher_arguments(byte_words(args@),None),
-        },
+        Mode::Standalone(_) => final(lookup)@ matches Some(reply) && executable.ensures((),reply) &&
+            match reply {
+                Ok(path) => r matches Ok(Some(launch)) && launch.path == path &&
+                    launch.options.len() == 0 && launch.arguments == args,
+                Err(e) => r == Err(e),
+            },
+        Mode::Launcher => final(lookup)@ is None &&
+            (r matches Ok(launch) && launcher_arguments(byte_words(args@),launch)),
     },
 ))]
-pub(super) fn launch<N, S: LaunchSource>(
+pub(super) fn launch<N, E>(
     mode: Mode<N>,
     args: Vec<Vec<u8>>,
-    io: &mut S,
-    invalid: impl FnOnce() -> S::Error,
-) -> Result<LauncherArgs, S::Error> {
+    executable: impl FnOnce() -> Result<PathBuf, E>,
+    #[cfg(verus_keep_ghost)] lookup: &mut Ghost<Option<Result<PathBuf, E>>>,
+) -> Result<Option<LauncherArgs>, E> {
     match mode {
-        Mode::Standalone(_) => match io.executable() {
-            Ok(path) => Ok(LauncherArgs {
-                path,
+        Mode::Standalone(_) => {
+            let reply = executable();
+            proof! { *lookup = Ghost(Some(reply)); }
+            Ok(Some(LauncherArgs {
+                path: reply?,
                 options: Vec::new(),
                 arguments: args,
-            }),
-            Err(error) => Err(error),
-        },
-        Mode::Launcher => launcher(args).ok_or_else(invalid),
+            }))
+        }
+        Mode::Launcher => {
+            proof! { *lookup = Ghost(None); }
+            Ok(launcher(args))
+        }
     }
 }
 

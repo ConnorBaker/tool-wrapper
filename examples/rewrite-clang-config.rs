@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use tool_wrapper::process::{Argument, Arguments};
 use tool_wrapper::{
-    response::{Edit, Gnu, Group, Kind, Limits, Syntax, rewrite},
+    response::{Edit, Gnu, Group, Kind, Limits, Syntax, walk},
     wrap_tool,
 };
 
@@ -20,11 +20,7 @@ impl Syntax for ClangConfig {
     const STAGED_NAME: &'static CStr = c"clang-config";
     const FILE_RELATIVE: bool = true;
 
-    fn next<'a>(&self, words: &'a [Argument]) -> io::Result<Group<'a, Self::Word<'a>>> {
-        self.next_in(words, None)
-    }
-
-    fn next_in<'a>(
+    fn next<'a>(
         &self,
         words: &'a [Argument],
         source: Option<&Path>,
@@ -128,14 +124,14 @@ fn main() -> ExitCode {
         {
             return Ok(tool.forward());
         }
-        let rewritten = rewrite(&tool.args, ClangConfig, Limits::default(), |word, _| {
+        let result = walk(&tool.args, ClangConfig, Limits::default(), |word| {
             Ok(if word == Some(b"-DWRAPPER_DEMO=0") {
-                Edit::Replace(b"-DWRAPPER_DEMO=1".to_vec())
+                Edit::replace(b"-DWRAPPER_DEMO=1".to_vec())
             } else {
                 Edit::Keep
             })
         })
         .map_err(tool_wrapper::response::Error::into_io_error)?;
-        Ok(tool.exec(tool.command_prepared(rewritten)))
+        Ok(tool.exec(tool.command_prepared(result.continue_value().flatten())))
     })
 }

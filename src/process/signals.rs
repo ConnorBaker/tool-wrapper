@@ -167,6 +167,7 @@ macro_rules! one_call {
             &&& Self::mask_cut(event) == (before.child_observation().0,after.child_observation().0)
             &&& before.signal_schedule() == Some(Self::schedule_cut(event).0)
             &&& after.signal_schedule() == Some(Self::schedule_cut(event).1)
+            &&& placed(Self::start(event),before.chronology(),after.chronology())
             &&& Self::recorded(event,before.chronology(),after.chronology())
         })
     };
@@ -177,6 +178,7 @@ proof_trait! {
         spec {
             type Event;
             spec fn chronology(&self) -> Seq<Observation>;
+            spec fn start(event:Self::Event) -> nat;
             spec fn recorded(event:Self::Event,prior:Seq<Observation>,log:Seq<Observation>) -> bool;
             spec fn observations(&self) -> Seq<Self::Event>;
             spec fn starting_phase(&self) -> Phase<Self::Mask, Self::Child, Self::Error>;
@@ -266,12 +268,22 @@ proof_trait! {
 }
 
 verus! {
-    // Each pair of libc operations must explain consecutive native
-    // observations. There may be multiple raw requests in one operation.
+    // The receipt starts where the calling task entered libc. A disposition
+    // change can contribute an extra raw mask operation before its own reply.
+    pub(super) open spec fn placed(start:nat,prior:Seq<Observation>,log:Seq<Observation>) -> bool {
+        &&& start == prior.len() < log.len() && prior == log.take(start as int)
+        &&& forall|j:int| start<=j<log.len() ==> (#[trigger] log[j] is Mask || log[j] is Action)
+    }
+
+    pub(super) open spec fn call_at<S:SignalIo>(event:S::Event,prior:Seq<Observation>,log:Seq<Observation>) -> bool {
+        placed(S::start(event),prior,log) && S::recorded(event,prior,log)
+    }
+
     pub(super) open spec fn pair<S:SignalIo>(
         a:S::Event, b:S::Event, prior:Seq<Observation>, log:Seq<Observation>,
     ) -> bool {
-        exists|mid:Seq<Observation>| #[trigger] S::recorded(a,prior,mid) && S::recorded(b,mid,log)
+        let mid = log.take(S::start(b) as int);
+        call_at::<S>(a,prior,mid) && call_at::<S>(b,mid,log)
     }
 
     pub(super) open spec fn contiguous<S:SignalIo>(before:&S,after:&S) -> bool {
@@ -279,10 +291,12 @@ verus! {
         let calls=after.observations();
         let prior=before.chronology();
         let log=after.chronology();
-        if calls.len() == i+1 { S::recorded(calls[i],prior,log) }
+        if calls.len() == i+1 { call_at::<S>(calls[i],prior,log) }
         else if calls.len() == i+2 { pair::<S>(calls[i],calls[i+1],prior,log) }
-        else { calls.len() == i+3 && exists|mid:Seq<Observation>|
-            #[trigger] pair::<S>(calls[i],calls[i+1],prior,mid) && S::recorded(calls[i+2],mid,log) }
+        else {
+            let mid = log.take(S::start(calls[i+2]) as int);
+            calls.len() == i+3 && pair::<S>(calls[i],calls[i+1],prior,mid) && call_at::<S>(calls[i+2],mid,log)
+        }
     }
 
     pub(super) open spec fn phase_at<S: SignalIo>(io:&S, cut:int) -> Phase<S::Mask,S::Child,S::Error> {
@@ -329,6 +343,10 @@ verus! {
 
     pub(super) open spec fn restore_schedule<S:SignalIo>(io:&S) -> Schedule {
         S::schedule_cut(io.observations()[io.observations().len()-2]).0
+    }
+
+    pub(super) open spec fn restore_start<S:SignalIo>(io:&S) -> int {
+        S::start(io.observations()[io.observations().len()-2]) as int
     }
 
     pub(super) open spec fn restoring<S:SignalIo>(io:&S) -> bool {
@@ -463,16 +481,23 @@ pub(super) fn block<S: SignalIo>(
     }
 }
 
+verus! {
+    pub(super) open spec fn restored<S:SignalIo>(
+        before:&S, after:&S, mask:S::Mask, child:S::Child, report:SignalRestoration<S::Error>,
+    ) -> bool {
+        &&& contiguous(before,after) && extended(before,after,2)
+        &&& restored_from(after,before.child_observation().0.members())
+        &&& before.signal_schedule() == Some(restore_schedule(after))
+        &&& can_wait(before.child_observation()) ==> restoring(after)
+        &&& restore_action::<S>(before.child_observation().1,after.child_observation().1,child,report)
+        &&& mask_boundary(after,mask) && restoration(after.phase(),mask,child) == Some(report)
+        &&& phase_at(after,before.observations().len() as int) == before.phase()
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).phase() == Phase::Ready(*mask, *child),
-    ensures contiguous(old(io),final(io)),
-        restored_from(final(io),old(io).child_observation().0.members()),
-        old(io).signal_schedule() == Some(restore_schedule(final(io))),
-        can_wait(old(io).child_observation()) ==> restoring(final(io)),
-        restore_action::<S>(old(io).child_observation().1,final(io).child_observation().1,*child,result),
-        mask_boundary(final(io), *mask), restoration(final(io).phase(), *mask, *child) == Some(result),
-        extended(old(io),final(io),2),
-        phase_at(final(io),old(io).observations().len() as int) == old(io).phase(),
+    ensures restored(old(io),final(io),*mask,*child,result),
 ))]
 pub(super) fn restore<S: SignalIo>(
     io: &mut S,

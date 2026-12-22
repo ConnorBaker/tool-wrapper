@@ -1,14 +1,19 @@
 //! Native contracts for group selection and the command's group request.
 
 use crate::group::{self, Group, Stream, Terminal};
-use crate::native_commit::{self, Abi, Call, Reply, borrowed, current_slots, retains, unchanged_slots};
+use crate::native_commit::{
+    self, Abi, Call, Reply, borrowed, current_slots, retains, unchanged_slots,
+};
 use crate::native_directory::Slots;
 use crate::native_fcntl::Target;
 use crate::native_invocation::Running;
 use crate::native_pipes::{Command, Linux, device_opened};
 use crate::native_stdio_guard::{self, retired};
 use crate::native_task::Current;
-use crate::{installed_open::{convert, description, slot}, std_terminal};
+use crate::{
+    installed_open::{convert, description, slot},
+    std_terminal,
+};
 use std::{fs::File, io, os::fd::AsRawFd};
 use vstd::prelude::*;
 

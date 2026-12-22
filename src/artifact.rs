@@ -3,14 +3,12 @@
 mod admission;
 mod elf;
 mod metadata;
-mod metadata_cache;
 mod object_elf;
 mod object_header;
 mod object_layout;
 mod object_row;
 mod owned_read;
 pub(crate) mod positioned_file;
-mod range;
 mod rewrite;
 mod sections;
 pub(crate) mod storage;
@@ -21,7 +19,6 @@ mod table_driver;
 #[path = "../proof/elf_allocation.rs"]
 pub mod elf_allocation_proof;
 
-use crate::archive::header;
 use positioned_file::appends;
 use std::fs::File;
 use std::io;
@@ -29,7 +26,7 @@ use std::os::unix::fs::FileExt;
 pub use table_driver::ElfHeaderVersion;
 
 /// Bytes in a fixed-size memory buffer or an open, seekable file.
-pub type Artifact<'a> = storage::Storage<&'a mut [u8], &'a File>;
+pub type Artifact<'a> = storage::Storage<'a, &'a File>;
 
 /// A borrowed file and the length observed on its descriptor.
 pub type FileArtifact<'a> = storage::FileStorage<&'a File>;
@@ -73,27 +70,8 @@ impl<'a> Artifact<'a> {
     ///
     /// Returns an error for an out-of-bounds range, an unrepresentable read
     /// length, an allocation failure, or an I/O failure.
-    pub fn read(&self, offset: u64, count: u64) -> io::Result<Vec<u8>> {
-        self.with_reader(|mut reader| reader.read_range(&mut (), offset, count))
-    }
-
-    fn read_exact_at(&self, offset: u64, into: &mut [u8]) -> io::Result<()> {
-        self.with_reader(|mut reader| reader.read_exact(offset, into))
-    }
-
-    // Only the positioned-I/O receiver is borrowed mutably. The native
-    // receiver is a copy of the file reference and performs no seek.
-    pub(crate) fn with_reader<R>(
-        &self,
-        read: impl FnOnce(storage::Storage<&[u8], &mut &File>) -> R,
-    ) -> R {
-        match self {
-            Self::Bytes(bytes) => read(storage::Storage::Bytes(bytes)),
-            Self::File(open) => read(storage::Storage::File(storage::FileStorage {
-                file: &mut { open.file },
-                size: open.size,
-            })),
-        }
+    pub fn read(&mut self, offset: u64, count: u64) -> io::Result<Vec<u8>> {
+        self.read_range(&mut (), offset, count)
     }
 
     /// Write a byte range without moving an open file's seek position.
@@ -121,7 +99,7 @@ impl<'a> Artifact<'a> {
         &mut self,
         edit: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<()> {
-        self.rewrite_storage(edit)
+        self.rewrite_storage(edit, &mut (), &())
     }
 }
 
@@ -134,25 +112,16 @@ impl rewrite::FixedSizeError for io::Error {
     }
 }
 
-impl rewrite::Backing for &File {
+impl storage::Positioned for &File {
     type Error = io::Error;
-
-    fn snapshot(&mut self, size: u64) -> io::Result<Vec<u8>> {
-        read_file(self, 0, size)
-    }
+    type Allocator = ();
 
     fn resize(&mut self, size: u64) -> io::Result<()> {
         positioned(self)?.set_len(size)
     }
 
-    fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        storage::Positioned::write_range(self, offset, bytes)
-    }
-}
-
-impl storage::Positioned for &File {
     fn outside() -> io::Error {
-        outside()
+        io::Error::other("byte range exceeds the artifact")
     }
 
     fn check_mode(&mut self) -> io::Result<()> {
@@ -162,21 +131,9 @@ impl storage::Positioned for &File {
     fn write_range(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         positioned(self)?.write_all_at(bytes, offset)
     }
-}
-
-impl storage::ReadAt for &File {
-    type Error = io::Error;
 
     fn read_into(&mut self, offset: u64, into: &mut [u8]) -> io::Result<()> {
         positioned_file::read_at(self, offset, into)
-    }
-}
-
-impl storage::PositionedRead for &File {
-    type Allocator = ();
-
-    fn outside() -> io::Error {
-        outside()
     }
 
     fn reserve(_: &mut (), count: usize) -> io::Result<Vec<u8>> {
@@ -184,7 +141,15 @@ impl storage::PositionedRead for &File {
     }
 
     fn read_owned(&mut self, offset: u64, count: u64) -> io::Result<Vec<u8>> {
-        read_file(self, offset, count)
+        owned_read::read_owned!(
+            count,
+            io::Error::other("byte range exceeds the address space"),
+            |len| reserve_bytes(len),
+            |bytes| {
+                bytes.resize(len, 0);
+                self.read_into(offset, &mut bytes)
+            }
+        )
     }
 }
 
@@ -207,7 +172,7 @@ impl<C: FnOnce(&mut Artifact<'_>) -> R, R> admission::Editing<File, C, R> for Fi
     type Witness = ();
 
     fn invoke(&mut self, file: &File, size: u64, editor: C, _: ()) -> R {
-        editor(&mut Artifact::File(FileArtifact { file, size }))
+        Artifact::edit_file(file, size, editor)
     }
 
     fn discard(&mut self, _: &File, editor: C) {
@@ -237,22 +202,6 @@ fn positioned(file: &File) -> io::Result<&File> {
     Ok(file)
 }
 
-fn read_file(mut file: &File, offset: u64, count: u64) -> io::Result<Vec<u8>> {
-    owned_read::read_owned!(
-        count,
-        io::Error::other("byte range exceeds the address space"),
-        |len| reserve_bytes(len),
-        |bytes| {
-            bytes.resize(len, 0);
-            storage::ReadAt::read_into(&mut file, offset, &mut bytes)
-        }
-    )
-}
-
-fn outside() -> io::Error {
-    io::Error::other("byte range exceeds the artifact")
-}
-
 fn reserve_bytes(count: usize) -> io::Result<Vec<u8>> {
     owned_read::reserve_empty!(Vec::new(), |bytes| {
         bytes
@@ -266,12 +215,8 @@ fn reserve_bytes(count: usize) -> io::Result<Vec<u8>> {
 ///
 /// # Errors
 /// Returns an error if the magic bytes cannot be read from the artifact.
-pub fn is_elf(output: &Artifact<'_>) -> io::Result<bool> {
-    const {
-        let magic = object::elf::ELFMAG;
-        assert!(magic[0] == 0x7f && magic[1] == b'E' && magic[2] == b'L' && magic[3] == b'F');
-    }
-    output.with_reader(|mut reader| reader.starts_with(&object::elf::ELFMAG))
+pub fn is_elf(output: &mut Artifact<'_>) -> io::Result<bool> {
+    output.starts_with(b"\x7fELF")
 }
 
 /// Update every file-backed section with this name in a version-1 little-endian
@@ -311,8 +256,11 @@ pub fn edit_elf_sections(
 
 /// Edit named sections as in [`edit_elf_sections`], accepting additional
 /// object-file versions whose section layout the caller recognizes.
-/// The predicate receives only nonzero versions other than `EV_CURRENT`.
-/// The editor calls it before table validation, which may still reject the file.
+/// The predicate runs once for a nonzero version other than `EV_CURRENT`,
+/// before any table lookup. Table validation can still reject the file.
+/// A failed mode check drops the editor then the policy. Otherwise admission
+/// consumes or drops the policy before the first edit. Keep the image stable
+/// across both callbacks and the release of their captures.
 /// Every admitted file goes through the same table and edit-range checks.
 ///
 /// # Errors
@@ -321,35 +269,26 @@ pub fn edit_elf_sections(
 pub fn edit_elf_sections_with_versions(
     output: &mut Artifact<'_>,
     name: &[u8],
-    accept_additional_version: fn(ElfHeaderVersion) -> bool,
-    update: impl FnMut(&mut [u8]) -> bool,
+    accept_additional_version: impl FnOnce(ElfHeaderVersion) -> bool,
+    mut update: impl FnMut(&mut [u8]) -> bool,
 ) -> io::Result<bool> {
     output.check_edit_mode()?;
-    let mut editor = SectionEditor { output, update };
     let plan = {
-        let cache = object_elf::Cache::new();
-        let tables = object_elf::tables(editor.output, &cache, accept_additional_version);
-        elf::prepare(&editor, name, tables)?
+        let mut rows = Vec::new();
+        let mut names = Vec::new();
+        let tables = table_driver::admit(output, accept_additional_version, &mut rows, &mut names);
+        elf::prepare(output, name, tables)?
     };
-    sections::edit(&mut editor, plan)
+    sections::edit(output, &mut update, plan)
 }
 
-struct SectionEditor<'a, 'b, F> {
-    output: &'a mut Artifact<'b>,
-    update: F,
-}
-
-impl<F: FnMut(&mut [u8]) -> bool> sections::Edits for SectionEditor<'_, '_, F> {
+impl sections::Edits for Artifact<'_> {
     fn read(&mut self, offset: u64, size: u64) -> io::Result<Vec<u8>> {
-        self.output.read(offset, size)
-    }
-
-    fn update(&mut self, bytes: &mut [u8]) -> bool {
-        crate::invoke::one(&mut self.update, bytes)
+        Artifact::read(self, offset, size)
     }
 
     fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        self.output.write(offset, bytes)
+        Artifact::write(self, offset, bytes)
     }
 }
 
@@ -357,7 +296,7 @@ fn malformed_elf() -> io::Error {
     io::Error::other("the output is a malformed ELF file")
 }
 
-impl<F> elf::Source for SectionEditor<'_, '_, F> {
+impl elf::Source for Artifact<'_> {
     type Error = io::Error;
     fn error(&self, fault: elf::Fault) -> io::Error {
         match fault {
@@ -393,6 +332,8 @@ pub fn normalize_archive_metadata(output: &mut Artifact<'_>) -> io::Result<()> {
 }
 
 impl metadata::ArchiveEdit for Artifact<'_> {
+    type Error = io::Error;
+
     fn check_mode(&mut self) -> io::Result<()> {
         self.check_edit_mode()
     }
@@ -400,34 +341,14 @@ impl metadata::ArchiveEdit for Artifact<'_> {
     fn extent(&self) -> u64 {
         self.size()
     }
-}
 
-impl metadata::ArchiveInput for Artifact<'_> {
-    fn magic(&mut self) -> io::Result<[u8; 8]> {
-        let mut bytes = [0; 8];
-        self.read_exact_at(0, &mut bytes)?;
-        Ok(bytes)
-    }
-
-    fn read_header(&mut self, offset: u64) -> io::Result<header::Raw> {
-        let mut bytes = [0; header::LENGTH];
-        self.read_exact_at(offset, &mut bytes).map_err(|error| {
-            if error.kind() == io::ErrorKind::InvalidData {
-                metadata::ArchiveWrites::malformed(self)
-            } else {
-                error
-            }
-        })?;
-        Ok(bytes)
+    fn read(&mut self, offset: u64, into: &mut [u8]) -> io::Result<()> {
+        self.read_exact(offset, into)
     }
 
     fn reserve(&mut self, offsets: &mut Vec<u64>) -> io::Result<()> {
         offsets.try_reserve(1).map_err(io::Error::other)
     }
-}
-
-impl metadata::ArchiveWrites for Artifact<'_> {
-    type Error = io::Error;
 
     fn write(&mut self, offset: u64, value: &[u8]) -> io::Result<()> {
         Artifact::write(self, offset, value)
@@ -443,11 +364,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn public_reads_and_writes_use_the_same_fixed_bounds() -> io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+
+        for data in [&b""[..], b"\x7fEL", b"\x7fELF!", b"text"] {
+            let mut file = tempfile::tempfile()?;
+            file.write_all_at(data, 0)?;
+            file.seek(SeekFrom::Start(41))?;
+            let mut memory = data.to_vec();
+            for mut artifact in [Artifact::Bytes(&mut memory), Artifact::file(&file)?] {
+                assert_eq!(is_elf(&mut artifact)?, data.starts_with(b"\x7fELF"));
+                let limits = (0..=data.len() as u64 + 1).chain([u64::MAX]);
+                for offset in limits.clone() {
+                    for count in limits.clone() {
+                        let end = u128::from(offset) + u128::from(count);
+                        let read = artifact.read(offset, count);
+                        if end <= data.len() as u128 {
+                            assert_eq!(
+                                read?,
+                                data[usize::try_from(offset).unwrap()
+                                    ..usize::try_from(end).unwrap()]
+                            );
+                        } else {
+                            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::Other);
+                        }
+                    }
+                }
+                for offset in limits {
+                    for replacement in [&b""[..], b"!", b"xy", b"abcdef"] {
+                        let end = u128::from(offset) + replacement.len() as u128;
+                        let result = artifact.write(offset, replacement);
+                        let mut expected = data.to_vec();
+                        if end <= data.len() as u128 {
+                            result?;
+                            expected
+                                [usize::try_from(offset).unwrap()..usize::try_from(end).unwrap()]
+                                .copy_from_slice(replacement);
+                        } else {
+                            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+                        }
+                        assert_eq!(artifact.read(0, artifact.size())?, expected);
+                        artifact.write(0, data)?;
+                    }
+                }
+                assert_eq!(artifact.size(), data.len() as u64);
+            }
+            assert_eq!(memory, data);
+            assert_eq!(file.stream_position()?, 41);
+            assert_eq!(file.metadata()?.len(), data.len() as u64);
+            file.read_exact_at(&mut memory, 0)?;
+            assert_eq!(memory, data);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn exact_read_retains_the_prefix_after_eof() -> io::Result<()> {
         let file = tempfile::tempfile()?;
         file.write_all_at(b"x", 0)?;
         let mut bytes = [0; 2];
-        let error = storage::ReadAt::read_into(&mut &file, 0, &mut bytes).unwrap_err();
+        let error = storage::Positioned::read_into(&mut &file, 0, &mut bytes).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(bytes[0], b'x');
         Ok(())

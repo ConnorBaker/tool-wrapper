@@ -3,7 +3,7 @@
 use crate::path_coordinates::{name_bytes, parent_bytes, rooted, unix_components};
 use crate::std_os_str::{os_argument_bytes, os_bytes, os_owned_bytes, transparent_argument};
 use std::ffi::{OsStr, OsString};
-use std::path::{Iter, Path, PathBuf};
+use std::path::{Iter, Path, PathBuf, StripPrefixError};
 use vstd::prelude::*;
 use vstd::std_specs::iter::IteratorSpec;
 
@@ -47,8 +47,42 @@ verus! {
     ;
 
     #[verus::trusted]
+    #[verifier::external_type_specification]
+    #[verifier::external_body]
+    pub struct ExStripPrefixError(StripPrefixError);
+
+    // Only the borrowed identity AsRef implementation supplies this operand.
+    #[verus::trusted]
+    pub uninterp spec fn component_argument<P>(path: P) -> Option<Seq<Seq<u8>>>;
+
+    #[verus::trusted]
+    #[verifier::external_body]
+    pub proof fn borrowed_components(path: &Path)
+        ensures component_argument(path) == Some(components(path)),
+    {}
+
+    #[verus::trusted]
+    pub assume_specification<'a, P: AsRef<Path>>[Path::strip_prefix::<P>](path: &'a Path, prefix: P)
+        -> (r: Result<&'a Path, StripPrefixError>)
+        requires component_argument(prefix) is Some,
+        ensures ({
+            let base = component_argument(prefix).unwrap();
+            let parts = components(path);
+            match r {
+                Ok(suffix) => base.is_prefix_of(parts) && components(suffix) == parts.skip(base.len() as int),
+                Err(_) => !base.is_prefix_of(parts),
+            }
+        }),
+    ;
+
+    #[verus::trusted]
     pub assume_specification[<PathBuf as From<OsString>>::from](name: OsString) -> (r: PathBuf)
         ensures path_bytes(&r) == os_owned_bytes(&name),
+    ;
+
+    #[verus::trusted]
+    pub assume_specification[PathBuf::into_os_string](path: PathBuf) -> (r: OsString)
+        ensures os_owned_bytes(&r) == path_bytes(&path),
     ;
 
     #[verus::trusted]

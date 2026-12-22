@@ -6,7 +6,7 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(super) type WriteResult = (Result<(), Error>, Ghost<bool>);
+pub(super) type WriteResult = Result<(), Error>;
 
 // The cut records the kernel's accepted count or normalized EPIPE.
 // It has no returned libc result or errno read.

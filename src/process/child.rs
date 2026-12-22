@@ -10,13 +10,12 @@ pub(super) enum Child {
     Exited(WaitStatus),
 }
 
-/// The direct child terminated or launch failed before its terminal status could be observed.
-#[derive(Debug)]
-pub enum Outcome<Error> {
-    /// The complete wait status, including signal and core-dump bits.
-    Exited(WaitStatus),
-    /// Lease setup, spawn, or a child hook failed.
-    LaunchFailed(Error),
+verus! {
+    // Only the CLI projects the full command report into these two outcomes.
+    pub(super) enum Outcome<Error> {
+        Exited(WaitStatus),
+        LaunchFailed(Error),
+    }
 }
 
 /// The Linux wait word for a direct child, including signal and core-dump bits.

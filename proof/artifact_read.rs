@@ -1,6 +1,6 @@
 //! Public reads, writes and rewrites share the admitted artifact's live state.
 
-use crate::artifact_storage::{FileStorage, PositionedRead, ReadAt, Storage};
+use crate::artifact_storage::Positioned;
 use crate::elf_exact_read::Allocator;
 use crate::native_artifact::{self as artifact, Artifact, Error, Kernel};
 use vstd::prelude::*;
@@ -23,18 +23,14 @@ impl<K:Kernel,A:Allocator> Artifact<'_,K,A> {
                 &&& r matches Ok(bytes) ==> bytes@ == old(self).image().subrange(offset as int,offset+count)
                 &&& match (*old(self), *final(self)) {
                     (Self::Bytes(before), Self::Bytes(after)) => before == after &&
-                        <artifact::Backing<K,A> as PositionedRead>::memory_allocated(old(allocator),final(allocator),count,r),
+                        <artifact::Backing<K,A> as Positioned>::memory_allocated(old(allocator),final(allocator),count,r),
                     (Self::File(before), Self::File(after)) => *final(allocator) == *old(allocator) &&
                         before.size == after.size && before.file.range_read(&after.file,offset,count,r),
                     _ => false,
                 }
             },
     {
-        let mut reader = match self {
-            Self::Bytes(bytes) => Storage::Bytes(&**bytes),
-            Self::File(open) => Storage::File(FileStorage { file: &mut open.file, size: open.size }),
-        };
-        reader.read_range(allocator,offset,count)
+        self.read_range(allocator,offset,count)
     }
 }
 
@@ -52,7 +48,7 @@ fn is_elf<K:Kernel,A:Allocator>(output:&mut Artifact<'_,K,A>) -> (r:Result<bool,
             &&& r matches Err(e) ==> *old(output) is File && (e == Error::UnexpectedEof || e is Os)
             &&& match (*old(output),*final(output)) {
                 (Artifact::File(before),Artifact::File(after)) => {
-                    &&& before.file.allocator == after.file.allocator && before.file.operations == after.file.operations
+                    &&& before.file.allocator == after.file.allocator
                     &&& artifact::retains(&before.file.kernel,&after.file.kernel)
                     &&& artifact::readable(before.file.kernel,after.file.kernel) ==> r is Ok
                     &&& exists|prefix:Seq<u8>,status:Result<(),Error>| prefix.len() == 4 &&
@@ -68,21 +64,17 @@ fn is_elf<K:Kernel,A:Allocator>(output:&mut Artifact<'_,K,A>) -> (r:Result<bool,
 {
     let magic = [0x7f, b'E', b'L', b'F'];
     assert(magic@ =~= crate::artifact_read::magic());
-    let mut reader = match output {
-        Artifact::Bytes(bytes) => Storage::Bytes(&**bytes),
-        Artifact::File(open) => Storage::File(FileStorage { file: &mut open.file, size: open.size }),
-    };
-    let result = reader.starts_with(&magic);
+    let result = output.starts_with(&magic);
     proof {
         let bytes = old(output).image();
         if bytes.len() >= 4 {
             assert(bytes.take(4) =~= bytes.subrange(0,4));
         }
-        if let (Artifact::File(before),Storage::File(after)) = (&*old(output),&reader) {
+        if let (Artifact::File(before),Artifact::File(after)) = (&*old(output),&*output) {
             if before.size >= 4 {
                 let (prefix,status) = choose|prefix:Seq<u8>,status:Result<(),Error>|
                     prefix.len() == 4 &&
-                    #[trigger] before.file.exact_read(after.file,0,prefix,status) &&
+                    #[trigger] before.file.exact_read(&after.file,0,prefix,status) &&
                     match status {
                         Ok(()) => result == Ok(prefix == magic@),
                         Err(e) => result == Err(e),

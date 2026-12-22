@@ -1,19 +1,17 @@
 //! Namespace effects allowed by the public `std::fs::remove_dir_all` call.
 
-use crate::{native_commit, native_fcntl::Target, native_metadata::Stat, native_unlink, prepare};
+use crate::native_path_status::{self as status, Subject::NoFollowPath};
+use crate::{native_commit, native_unlink, prepare};
 use vstd::prelude::*;
 
 verus! {
+    #[verus::trusted]
     pub(crate) type Path = Seq<Seq<u8>>;
-    type Namespace = Set<Path>;
-    type Reply = Result<(), i32>;
-
+    #[verus::trusted]
     pub(in crate::scratch_lease) closed spec fn under(target:Path,path:Path)->bool {
         path.len()>=target.len() && path.take(target.len() as int)==target
     }
-    pub(in crate::scratch_lease) closed spec fn subtree(entries:Namespace,target:Path)->Option<crate::cleanup::Tree> {
-        if entries.contains(target) {Some(entries.filter(|p:Path| under(target,p) && p.len()>target.len()))} else {None}
-    }
+    #[verus::trusted]
     pub(crate) struct CoordinateScope {
         pub(crate) names:Map<native_unlink::Name,Path>,
         pub(crate) directories:Set<nat>,
@@ -33,7 +31,7 @@ verus! {
         }
     }
 
-    closed spec fn layout(scope:CoordinateScope,entries:native_unlink::Entries)->bool {
+    pub(crate) closed spec fn layout(scope:CoordinateScope,entries:native_unlink::Entries)->bool {
         &&& scope.names.contains_key(scope.root.1)
         &&& forall|key:native_unlink::Name, other:native_unlink::Name|
             #[trigger] scope.names.contains_key(key) && #[trigger] scope.names.contains_key(other) &&
@@ -46,99 +44,116 @@ verus! {
         }
     }
 
-    pub(crate) closed spec fn namespace_at(scope:CoordinateScope, entries:native_unlink::Entries)->Namespace {
-        entries.dom().filter(|key:native_unlink::Name| scope.names.contains_key(key))
-            .map(|key:native_unlink::Name| scope.names[key])
+    #[verus::trusted]
+    closed spec fn reached(entries:native_unlink::Entries, directories:Set<nat>,
+        at:native_unlink::Name, suffix:Path) -> Option<native_unlink::Name>
+        decreases suffix.len(),
+    {
+        if suffix.len() == 0 { Some(at) }
+        else if entries.contains_key(at) && directories.contains(entries[at]) && prepare::component(suffix[0]) {
+            reached(entries,directories,(entries[at],suffix[0]),suffix.drop_first())
+        } else { None }
     }
 
-    pub(crate) closed spec fn named_tree<B:native_unlink::Namespace<Scope=CoordinateScope>>(io:&B)->Option<crate::cleanup::Tree> {
-        let scope=io.frame().scope;
-        subtree(namespace_at(scope,io.frame().entries),scope.target())
+    #[verus::trusted]
+    pub(crate) closed spec fn inside(scope:CoordinateScope, entries:native_unlink::Entries,
+        root:native_unlink::Name, key:native_unlink::Name) -> bool {
+        let root_path=scope.names[root];
+        let path=scope.names[key];
+        &&& scope.names.contains_key(root) && scope.names.contains_key(key)
+        &&& entries.contains_key(key) && under(root_path,path)
+        &&& reached(entries,scope.directories,root,path.skip(root_path.len() as int)) == Some(key)
     }
 
-    pub(crate) closed spec fn named_outside<B:native_unlink::Namespace<Scope=CoordinateScope>>(io:&B)->crate::cleanup::Tree {
-        let scope=io.frame().scope;
-        namespace_at(scope,io.frame().entries).filter(|p:Path| !under(scope.target(),p))
+    proof fn reached_submap(small:native_unlink::Entries, initial:native_unlink::Entries,
+        directories:Set<nat>, at:native_unlink::Name, suffix:Path)
+        requires small.submap_of(initial), reached(small,directories,at,suffix) is Some,
+        ensures reached(initial,directories,at,suffix) == reached(small,directories,at,suffix),
+        decreases suffix.len(),
+    {
+        if suffix.len() > 0 {
+            assert(small.contains_key(at));
+            assert(initial[at] == small[at]);
+            reached_submap(small,initial,directories,(small[at],suffix[0]),suffix.drop_first());
+        }
     }
 
-    pub(crate) closed spec fn named_admitted<B:native_unlink::Namespace<Scope=CoordinateScope>>(io:&B,path:Seq<u8>)->bool {
+    pub(crate) proof fn inside_submap(scope:CoordinateScope, small:native_unlink::Entries,
+        initial:native_unlink::Entries, root:native_unlink::Name, key:native_unlink::Name)
+        requires small.submap_of(initial), inside(scope,small,root,key),
+        ensures inside(scope,initial,root,key),
+    {
+        reached_submap(small,initial,scope.directories,root,scope.names[key].skip(scope.names[root].len() as int));
+    }
+
+    #[verus::trusted]
+    pub(crate) open spec fn raw_outside(scope:CoordinateScope, entries:native_unlink::Entries,
+        root:native_unlink::Name) -> native_unlink::Entries {
+        entries.restrict(entries.dom().filter(|key:native_unlink::Name| !inside(scope,entries,root,key)))
+    }
+
+    pub(crate) open spec fn pruned<B:native_unlink::Namespace<Scope=CoordinateScope>,E>(
+        before:&B,after:&B,result:Result<(),E>,
+    )->bool {
+        let frame=before.frame();
+        &&& after.frame().scope==frame.scope
+        &&& prepare::confined(frame.scope,frame.scope.root.1,true,frame.entries,after.frame().entries,result)
+    }
+
+    proof fn dropping_unmapped_binding_changes_outside(scope:CoordinateScope, entries:native_unlink::Entries,
+        root:native_unlink::Name, binding:native_unlink::Name)
+        requires scope.names.contains_key(root), !scope.names.contains_key(binding), entries.contains_key(binding),
+        ensures raw_outside(scope,entries.remove(binding),root) != raw_outside(scope,entries,root),
+    {
+        assert(raw_outside(scope,entries,root).contains_key(binding));
+        assert(!raw_outside(scope,entries.remove(binding),root).contains_key(binding));
+    }
+
+    proof fn absent_ancestor_keeps_binding_outside(scope:CoordinateScope, entries:native_unlink::Entries,
+        root:native_unlink::Name, binding:native_unlink::Name, suffix:Path)
+        requires scope.names.contains_key(root), scope.names.contains_key(binding), entries.contains_key(binding),
+            under(scope.names[root],scope.names[binding]), suffix==scope.names[binding].skip(scope.names[root].len() as int),
+            suffix.len() >= 2, !entries.contains_key((entries[root],suffix[0])),
+        ensures raw_outside(scope,entries,root).contains_key(binding),
+    {
+        reveal_with_fuel(reached,2);
+    }
+
+    pub(crate) open spec fn named_admitted<B:native_unlink::Namespace<Scope=CoordinateScope>>(io:&B,path:Seq<u8>)->bool {
         let scope=io.frame().scope;
         &&& io.returning_context() && io.frame().stable
         &&& layout(scope,io.frame().entries) && scope.root.0==path
-        &&& named_tree(io) is Some
+        &&& io.frame().entries.contains_key(scope.root.1)
     }
 
-    pub(crate) closed spec fn traversal_scope<B:native_unlink::Namespace<Scope=CoordinateScope>>(io:&B) -> bool {
-        let scope = io.frame().scope;
-        &&& io.returning_context() && io.frame().stable
-        &&& layout(scope,io.frame().entries)
+    pub(crate) open spec fn named_directory<B:native_unlink::Namespace<Scope=CoordinateScope>>(
+        io:&B,path:Seq<u8>,slot:u32,
+    )->bool {
+        &&& named_admitted(io,path)
+        &&& io.slots().contains_key(slot)
+        &&& io.slots()[slot].directory == Some(io.frame().entries[io.frame().scope.root.1])
     }
 
-    pub(crate) proof fn admit_named_root<B:native_unlink::Namespace<Scope=CoordinateScope>>(io:&B,path:Seq<u8>,binding:native_unlink::Name)
-        requires traversal_scope(io),
-            crate::native_dirstream::DirectoryScope::root(io.frame().scope,path) == Some((path,binding)),
-            io.frame().entries.contains_key(binding),
-        ensures named_admitted(io,path),
-    {
-        let scope = io.frame().scope;
-        let entries = io.frame().entries;
-        assert(exists|key:native_unlink::Name| #[trigger] entries.contains_key(key)
-            && scope.names.contains_key(key) && scope.names[key] == scope.target()) by {
-            assert(binding == scope.root.1);
-            assert(entries.contains_key(binding) && scope.names.contains_key(binding)
-                && scope.names[binding] == scope.target());
-        }
-        let addressed_keys = entries.dom().filter(|key:native_unlink::Name| scope.names.contains_key(key));
-        assert(addressed_keys.contains(binding));
-        assert(namespace_at(scope,entries).contains(scope.target()));
-    }
-
-    pub(crate) proof fn same_named_scope<B:native_unlink::Namespace<Scope=CoordinateScope>>(before:&B,after:&B,path:Seq<u8>)
-        requires before.frame()==after.frame(), before.returning_context()==after.returning_context(),
-            named_admitted(before,path),
-        ensures named_admitted(after,path), named_tree(before)==named_tree(after), named_tree(after) is Some,
-            named_outside(before)==named_outside(after),
-    {
-        reveal(named_admitted);
-        reveal(named_tree);
-        reveal(named_outside);
-    }
-
-    pub(crate) trait Branch: native_unlink::Kernel<Scope = CoordinateScope> + Sized {
-        // The rest of the library call after its initial no-follow sample.
-        // Bindings stay stable. This boundary describes returning calls.
-        fn remove_dir_all(&mut self, libc:Target, path:&[u8], observed:Stat) -> (r:Reply)
-            requires !path@.contains(0u8), named_admitted(old(self),path@),
+    pub(crate) trait Branch: native_unlink::Namespace<Scope=CoordinateScope> + status::History + Sized {
+        // One returning std::fs::remove_dir_all call, including its initial no-follow sample.
+        fn remove_dir_all(&mut self,path:&[u8],slot:Ghost<u32>)->(r:Result<(),i32>)
+            requires !path@.contains(0u8), named_directory(old(self),path@,slot@),
             ensures native_commit::retains(old(self),final(self)),
                 final(self).slots()==old(self).slots(), final(self).allocations()==old(self).allocations(),
-                final(self).frame().scope==old(self).frame().scope,
                 final(self).frame().stable==old(self).frame().stable,
                 final(self).returning_context()==old(self).returning_context(),
-                final(self).frame().entries.submap_of(old(self).frame().entries),
-                old(self).frame().unlinks.is_prefix_of(final(self).frame().unlinks),
-                named_outside(final(self))==named_outside(old(self)),
-                crate::cleanup::pruned(named_tree(old(self)).unwrap(),named_tree(final(self)),r);
-    }
-
-    pub(crate) fn run_named<B:Branch>(mut kernel:B,libc:Target,path:&[u8],observed:Result<Stat,i32>)->(r:(B,Reply))
-        requires !path@.contains(0u8), named_admitted(&kernel,path@),
-        ensures native_commit::retains(&kernel,&r.0),
-            r.0.slots()==kernel.slots(), r.0.allocations()==kernel.allocations(),
-            r.0.frame().scope==kernel.frame().scope,
-            r.0.frame().stable==kernel.frame().stable,
-            r.0.returning_context()==kernel.returning_context(),
-            r.0.frame().entries.submap_of(kernel.frame().entries),
-            r.0.frame().unlinks.len()>=kernel.frame().unlinks.len(),
-            r.0.frame().unlinks.take(kernel.frame().unlinks.len() as int)==kernel.frame().unlinks,
-            named_outside(&r.0)==named_outside(&kernel),
-            crate::cleanup::pruned(named_tree(&kernel).unwrap(),named_tree(&r.0),r.1),
-    {
-        match observed {
-            Ok(info) => {
-                let reply = kernel.remove_dir_all(libc, path, info);
-                (kernel, reply)
-            },
-            Err(error) => (kernel, Err(error)),
-        }
+                old(self).status_history().is_prefix_of(final(self).status_history()),
+                final(self).status_history().len()>old(self).status_history().len(),
+                ({
+                    let sample=final(self).status_history()[old(self).status_history().len() as int];
+                    &&& sample.subject==NoFollowPath(path@)
+                    &&& match sample.report {
+                        Err(errno) => r==Err(errno) && status::preserved(old(self),final(self)) &&
+                            final(self).status_history().len()==old(self).status_history().len()+1,
+                        Ok(_) => final(self).history()==old(self).history().push((
+                            native_commit::Call::RemoveTree(path@),native_commit::unit_reply(r))),
+                    }
+                }),
+                pruned(old(self),final(self),r);
     }
 }

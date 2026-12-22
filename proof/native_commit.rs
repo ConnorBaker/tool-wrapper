@@ -75,7 +75,7 @@ pub(super) enum Call {
     Memfd(u32,Seq<u8>,u32),
     StatAt(u32, i32, Seq<u8>, u32),
     Unlink(u32, i32, Seq<u8>, u32),
-    UnlinkPath(u32, Seq<u8>),
+    RemoveTree(Seq<u8>),
     Close(u32, i32),
     ForegroundGroup(u32,i32,i32),
     Pipe(u32),
@@ -111,10 +111,6 @@ pub(super) open spec fn unit_reply(r: Result<(),i32>) -> Reply {
     match r { Ok(_) => Reply::Done, Err(e) => Reply::Error(e) }
 }
 
-pub(super) open spec fn fd_word(raw: i64) -> Reply {
-    if raw < 0 { Reply::Error((-(raw as int)) as i32) } else { Reply::Opened(raw as i32) }
-}
-
 pub(super) open spec fn unit_word(raw: i64) -> Reply {
     if raw < 0 { Reply::Error((-(raw as int)) as i32) } else { Reply::Done }
 }
@@ -139,8 +135,6 @@ pub(super) trait Observations {
     spec fn history(&self) -> Seq<(Call,Reply)>;
     // The Linux table at a prefix of this same observation history.
     spec fn slots_at(&self, cut:int) -> Slots;
-    // A finite bound on consecutive EINTR replies to this unchanged request.
-    spec fn interruptions_left(&self, call: Call) -> nat;
 }
 
 pub(super) open spec fn current_slots<I:Observations + ?Sized>(io:&I) -> Slots {
@@ -264,11 +258,6 @@ pub(super) proof fn frame_slots<I:Observations>(before:&I, during:&I, after:&I)
             assert(after.slots_at(i) == current_slots(during));
         }
     }
-}
-
-pub(super) open spec fn retry_attempt<I:Observations>(before:&I, after:&I, call:Call, reply:Reply) -> bool {
-    &&& after.history() == before.history().push((call,reply))
-    &&& reply == Reply::Error(4) ==> after.interruptions_left(call) < before.interruptions_left(call)
 }
 
 pub(super) open spec fn interrupted(call: Call, start: Seq<(Call,Reply)>, seen: Seq<(Call,Reply)>) -> bool {

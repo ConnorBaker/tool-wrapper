@@ -14,8 +14,7 @@ pub use stable_id::StableId;
 
 use crate::diagnostic;
 use crate::file_identity::FileIdentity;
-use crate::files::{file_identity, quoted_path};
-use crate::staged::{OpenFile, slot_path};
+use crate::files::file_identity;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::retry_on_intr;
 use std::ffi::OsStr;
@@ -23,8 +22,8 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf, absolute};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 /// Acquisition failure with the attempted path and the original cause.
 #[derive(Debug)]
@@ -37,7 +36,7 @@ pub struct ScratchAcquireError {
 
 impl std::fmt::Display for ScratchAcquireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "scratch directory {}: ", quoted_path(&self.path))?;
+        write!(f, "scratch directory {:?}: ", self.path)?;
         match self.reason.presentation() {
             Ok(message) => f.write_str(message),
             Err(error) => std::fmt::Display::fmt(error, f),
@@ -208,7 +207,7 @@ impl acquire::Acquire for ScratchPath {
     fn anchor(&mut self) -> Result<(), ScratchFailure> {
         let entry = acquire::directory_entry(self.0.as_os_str().as_bytes())
             .ok_or(ScratchFailure::InvalidDirectoryPath)?;
-        self.0 = absolute(OsStr::from_bytes(entry))?;
+        self.0 = crate::unix_path::absolute(entry)?;
         Ok(())
     }
 
@@ -221,12 +220,7 @@ impl acquire::Acquire for ScratchPath {
     }
 
     fn metadata(&mut self, dir: &File) -> io::Result<acquire::Directory> {
-        let info = dir.metadata()?;
-        Ok(acquire::Directory {
-            identity: file_identity(&info),
-            uid: info.uid(),
-            mode: info.mode(),
-        })
+        cursor::directory_status(dir)
     }
 
     fn lock(&mut self, dir: &File) -> io::Result<()> {
@@ -243,7 +237,7 @@ impl acquire::Acquire for ScratchPath {
         owner: u32,
         marker: &[u8],
     ) -> Result<(), ScratchFailure> {
-        let (entries, directory) = cursor::open(slot_path(lease.raw_slot()))?;
+        let (entries, directory) = cursor::open(lease)?;
         prepare::prepare(&mut DirectoryEntries { entries, directory }, marker, owner)
     }
 }
@@ -292,6 +286,7 @@ impl cleanup::Release for ScratchLease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 

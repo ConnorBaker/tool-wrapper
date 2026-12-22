@@ -12,7 +12,7 @@ macro_rules! proof {
 macro_rules! proof_decl {
     ($($tokens:tt)*) => {};
 }
-#[cfg(not(verus_keep_ghost))]
+#[cfg(all(not(verus_keep_ghost), feature = "wrapper"))]
 macro_rules! proof_with {
     ($($tokens:tt)*) => {};
 }
@@ -27,6 +27,15 @@ macro_rules! verus_exec_expr {
     };
 }
 
+// Pass the observer through a shared driver. Erasure removes only that
+// first argument. The callee and all runtime operands stay in the call.
+#[cfg(any(verus_keep_ghost, feature = "wrapper"))]
+macro_rules! with_actor {
+    ($actor:ident, $($callee:ident)::+($($arg:expr),+ $(,)?)) => {
+        $($callee)::+(#[cfg(verus_keep_ghost)] $actor, $($arg),+)
+    };
+}
+
 // Share the Rust effect declarations with the verifier. Only the contracts
 // and their logical state are erased from the normal build.
 macro_rules! proof_trait {
@@ -35,6 +44,7 @@ macro_rules! proof_trait {
         $visibility:vis trait $name:ident $(<$($parameter:tt $(: $parameter_bound:path)?),+>)? $(: $parent:path)? {
             spec { $($spec:tt)* }
             $(type $assoc:ident $(<$life:lifetime>)? $(: $bound:path)?;)*
+            $(const $constant:ident : $constant_type:ty;)*
             $(
                 fn $method:ident $(<$generic:tt>)? ($($args:tt)*) -> ($result:ident: $ret:ty) {
                     $($contract:tt)*
@@ -47,6 +57,7 @@ macro_rules! proof_trait {
             $visibility trait $name $(<$($parameter $(: $parameter_bound)?),+>)? $(: $parent)? {
                 $($spec)*
                 $(type $assoc $(<$life>)? $(: $bound)?;)*
+                $(const $constant: $constant_type;)*
                 $(
                     fn $method $(<$generic>)? ($($args)*) -> ($result: $ret)
                         $($contract)*
@@ -58,6 +69,7 @@ macro_rules! proof_trait {
         #[cfg(not(verus_keep_ghost))]
         $visibility trait $name $(<$($parameter $(: $parameter_bound)?),+>)? $(: $parent)? {
             $(type $assoc $(<$life>)? $(: $bound)?;)*
+            $(const $constant: $constant_type;)*
             $(fn $method $(<$generic>)? ($($args)*) -> $ret;)*
         }
     };
@@ -88,8 +100,8 @@ macro_rules! observed_trait {
                     $(type Scope;
                       spec fn scope(&self) -> Self::Scope;
                       $(#[$activity])? spec fn $active(&self) -> bool;
-                      $(spec fn $retired(&self) -> bool;
-                      spec fn releasing(&self) -> bool;
+                      $(#[verifier::prophetic] spec fn $retired(&self) -> bool;
+                      #[verifier::prophetic] spec fn releasing(&self) -> bool;
                       type OwnerKey;
                       spec fn owner_key(owner: &$owner) -> Self::OwnerKey;
                       spec fn releases(&self) -> Seq<Self::OwnerKey>;

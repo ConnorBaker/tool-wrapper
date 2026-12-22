@@ -71,10 +71,6 @@ impl Call {
     }
 }
 
-pub(super) open spec fn argv_words(words: &[Vec<u8>]) -> Words {
-    words@.map_values(|word: Vec<u8>| word@)
-}
-
 pub(super) open spec fn remaining_args(words: Words) -> Words {
     if words.len() > 0 { words.skip(1) } else { Seq::empty() }
 }

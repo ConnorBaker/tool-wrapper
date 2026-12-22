@@ -237,6 +237,7 @@ verus! {
 }
 
 use crate::path_coordinates as coordinates;
+use crate::public_files::{Cwd, CwdKernel, cwd_effect};
 verus! {
     pub(super) struct ScratchPath<K>(pub(super) Vec<u8>,pub(super) K);
     pub(super) open spec fn anchored<E>(input:Seq<u8>,reads:Seq<Result<Seq<u8>,E>>,after:Vec<u8>,r:Result<(),Reason<E>>)->bool {
@@ -253,10 +254,10 @@ verus! {
         }
     }
     impl<K> ScratchPath<K> {
-        pub(super) fn anchor<I:coordinates::WorkingDirectory>(&mut self,io:&mut I)->(r:Result<(),Reason<I::Error>>)
+        pub(super) fn anchor<D:CwdKernel>(&mut self,io:&mut Cwd<D>)->(r:Result<(),Reason<i32>>)
             requires old(io).observations().len()==0,
             ensures anchored(old(self).0@,final(io).observations(),final(self).0,r), final(self).1==old(self).1,
-                coordinates::cwd_effect(*old(io),*final(io)),
+                cwd_effect(*old(io),*final(io)),
         {
             let entry=acquire::directory_entry(self.0.as_slice()).ok_or(ScratchFailure::InvalidDirectoryPath)?;
             let ghost path=self.0@;

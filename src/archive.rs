@@ -14,15 +14,12 @@ mod object_cases;
 mod read;
 mod thin;
 
+#[cfg(test)]
 use header::{MAGIC, THIN_MAGIC};
-use object::archive::Header;
-use object::read::ReadRef;
-use object::read::archive::{ArchiveFile, ArchiveOffset};
 pub use read::Archive;
+#[cfg(test)]
 use read::MAGIC_SIZE;
-use std::collections::HashSet;
 use std::io;
-use std::mem::offset_of;
 use std::ops::ControlFlow;
 
 pub use header::MemberHeader;
@@ -35,7 +32,10 @@ impl MemberHeader<'_> {
     }
 }
 
+#[cfg(test)]
 const _: () = {
+    use object::archive::Header;
+    use std::mem::offset_of;
     assert!(u64::from_ne_bytes(MAGIC) == u64::from_ne_bytes(object::archive::MAGIC));
     assert!(u64::from_ne_bytes(THIN_MAGIC) == u64::from_ne_bytes(object::archive::THIN_MAGIC));
     assert!(MAGIC.len() as u64 == MAGIC_SIZE && THIN_MAGIC.len() as u64 == MAGIC_SIZE);
@@ -73,132 +73,32 @@ impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> Archive<R> {
         layout::visit_headers(self, &mut visit, malformed)
     }
 
-    /// Visit the external paths a GNU thin archive depends on. Relative names
-    /// are interpreted by the caller. Repeated name fields are coalesced.
-    /// Different fields can still resolve to the same path. A nested GNU
-    /// reference encodes two unsigned decimal offsets separated by a colon.
-    /// The first selects the containing archive's name in the GNU name table.
-    /// The second addresses a member inside that archive. Its decimal syntax
-    /// is checked here. The caller would need to open the archive to validate
-    /// the member's location.
+    /// Visit each external GNU thin member in physical order.
+    ///
+    /// The callback receives the header's byte offset and its borrowed path.
+    /// Repeats have separate visits. Nested members name their containing
+    /// archive. A regular archive has no external members. Each visit starts
+    /// at byte eight. Returning `Break` leaves later members unread.
     ///
     /// # Errors
     ///
-    /// Returns an error on read, layout, or name decoding failure. Physical
-    /// layout validation precedes callbacks. A later invalid name ends delivery
-    /// after the preceding selected paths. Each visit starts a fresh scan.
-    pub fn visit_thin_paths(&mut self, mut visit: impl FnMut(&[u8])) -> io::Result<()> {
-        thin::visit(self, MAGIC_SIZE, self.size, self.thin, &mut visit)
-    }
-}
-
-impl<R> index::Reader for Archive<R> {
-    type Error = io::Error;
-}
-
-impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> index::TableIo for Archive<R> {
-    fn read(&mut self, start: u64, size: u64) -> io::Result<Vec<u8>> {
-        let len = usize::try_from(size).map_err(|_| malformed())?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).map_err(io::Error::other)?;
-        bytes.resize(len, 0);
-        if len > 0 {
-            layout::fill_buffer(&mut self.read, (start, bytes.as_mut_slice()))?;
-        }
-        Ok(bytes)
-    }
-}
-
-impl<R: FnMut(u64, &mut [u8]) -> io::Result<()>> thin::Source for Archive<R> {
-    type Object<'a> = ArchiveFile<'a, Snapshot<'a>>;
-
-    fn parse<'a>(
-        &self,
-        size: u64,
-        headers: &'a [index::Indexed],
-        table: &'a index::Table,
-    ) -> Option<Self::Object<'a>> {
-        ArchiveFile::parse(Snapshot {
-            size,
-            headers,
-            table,
+    /// Stop at the first reader, allocation, format or visitor error. Earlier
+    /// visits can already have taken effect. A name table must precede any
+    /// reference and each reference must start a whole GNU name.
+    pub fn visit_thin_members(
+        &mut self,
+        mut visit: impl FnMut(u64, &[u8]) -> io::Result<ControlFlow<()>>,
+    ) -> io::Result<ControlFlow<()>> {
+        thin::visit(self, &mut visit, malformed, |len| {
+            thin::allocate(len, |bytes, n| {
+                bytes.try_reserve_exact(n).map_err(io::Error::other)
+            })
         })
-        .ok()
-    }
-
-    fn new_seen(&self) -> HashSet<[u8; 16]> {
-        HashSet::new()
-    }
-
-    fn remember(&mut self, seen: &mut HashSet<[u8; 16]>, key: [u8; 16]) -> io::Result<bool> {
-        seen.try_reserve(1).map_err(io::Error::other)?;
-        Ok(seen.insert(key))
-    }
-
-    fn read_header(&mut self, offset: u64) -> io::Result<header::Raw> {
-        layout::read_header(&mut self.read, offset)
-    }
-
-    fn reserve(&mut self, headers: &mut Vec<index::Indexed>) -> io::Result<()> {
-        headers.try_reserve(1).map_err(io::Error::other)
-    }
-
-    fn malformed(&self) -> io::Error {
-        malformed()
-    }
-}
-
-impl<'a> index::Members<'a> for ArchiveFile<'a, Snapshot<'a>> {
-    fn candidate(&self, offset: u64) -> Option<&'a [u8]> {
-        let member = self.member(ArchiveOffset(offset)).ok()?;
-        member.is_thin().then(|| member.name())
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Snapshot<'a> {
-    size: u64,
-    headers: &'a [index::Indexed],
-    table: &'a index::Table,
-}
-
-impl<'a> ReadRef<'a> for Snapshot<'a> {
-    fn len(self) -> Result<u64, ()> {
-        Ok(self.size)
-    }
-
-    fn read_bytes_at(self, offset: u64, size: u64) -> Result<&'a [u8], ()> {
-        index::read_snapshot(
-            self.size,
-            &THIN_MAGIC,
-            self.headers,
-            (self.table.start, &self.table.bytes),
-            offset,
-            size,
-        )
-        .ok_or(())
-    }
-
-    fn read_bytes_at_until(
-        self,
-        range: std::ops::Range<u64>,
-        delimiter: u8,
-    ) -> Result<&'a [u8], ()> {
-        index::read_until_snapshot(
-            self.size,
-            &THIN_MAGIC,
-            self.headers,
-            (self.table.start, &self.table.bytes),
-            range.start,
-            range.end,
-            delimiter,
-        )
-        .ok_or(())
     }
 }
 
 #[test]
-fn thin_paths_distinguish_raw_fields_and_validate_layout_before_callbacks() {
+fn thin_members_preserve_multiplicity_and_the_prefix_before_a_short_tail() {
     let mut image = THIN_MAGIC.to_vec();
     for raw in [
         b"abcdefghijklmno".as_slice(),
@@ -214,13 +114,7 @@ fn thin_paths_distinguish_raw_fields_and_validate_layout_before_callbacks() {
     }
     let complete = image.len();
     image.push(0);
-    for (size, expected) in [
-        (
-            complete,
-            &["abcdefghijklmno", "abcdefghijklmno", "later"][..],
-        ),
-        (image.len(), &[]),
-    ] {
+    for size in [complete, image.len()] {
         let mut archive = Archive::open(size as u64, |at, into: &mut [u8]| {
             let at = usize::try_from(at).unwrap();
             into.copy_from_slice(&image[at..at + into.len()]);
@@ -229,17 +123,33 @@ fn thin_paths_distinguish_raw_fields_and_validate_layout_before_callbacks() {
         .unwrap()
         .unwrap();
         let mut paths = Vec::new();
-        let result = archive.visit_thin_paths(|path| paths.push(path.to_vec()));
-        assert_eq!(result.is_ok(), size == complete);
+        let result = archive.visit_thin_members(|at, path| {
+            paths.push((at, path.to_vec()));
+            Ok(ControlFlow::Continue(()))
+        });
+        assert_eq!(
+            result.map_err(|e| e.kind()),
+            if size == complete {
+                Ok(ControlFlow::Continue(()))
+            } else {
+                Err(io::ErrorKind::InvalidData)
+            }
+        );
+        let repeated = b"abcdefghijklmno".to_vec();
         assert_eq!(
             paths,
-            expected.iter().map(|p| p.as_bytes()).collect::<Vec<_>>()
+            [
+                (8, repeated.clone()),
+                (68, repeated.clone()),
+                (128, repeated),
+                (188, b"later".to_vec())
+            ]
         );
     }
 }
 
 #[cfg(test)]
-mod sparse_tests {
+mod tests {
     use super::*;
 
     // Output of GNU ar crT thin.a first.a "other name.a". The first archive
@@ -256,8 +166,16 @@ mod sparse_tests {
         .unwrap();
         for _ in 0..2 {
             let mut paths = Vec::new();
-            let result = archive.visit_thin_paths(|path| paths.push(path.to_vec()));
-            assert_eq!(result.map_err(|e| e.kind()), reply);
+            let result = archive.visit_thin_members(|_, path| {
+                paths.push(path.to_vec());
+                Ok(std::ops::ControlFlow::Continue(()))
+            });
+            assert_eq!(
+                result
+                    .map(|v| assert!(v.is_continue()))
+                    .map_err(|e| e.kind()),
+                reply
+            );
             assert_eq!(paths, expected);
         }
     }
@@ -326,10 +244,8 @@ mod sparse_tests {
     }
 
     #[test]
-    fn fourth_format_probe_is_retained_without_rereading_headers() {
+    fn skip_stored_tables_without_rereading_headers() {
         let mut image = THIN_MAGIC.to_vec();
-        // Two linker members and a name table make object inspect the fourth
-        // header, even though that symbol header produces no callback.
         for field in [b"/".as_slice(), b"/", b"//", b"/", b"a"] {
             let mut raw = [b' '; header::LENGTH];
             raw[..field.len()].copy_from_slice(field);
@@ -347,11 +263,45 @@ mod sparse_tests {
         .unwrap()
         .unwrap();
         let mut paths = Vec::new();
-        archive
-            .visit_thin_paths(|p| paths.push(p.to_vec()))
+        let flow = archive
+            .visit_thin_members(|_, p| {
+                paths.push(p.to_vec());
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
             .unwrap();
+        assert!(flow.is_continue());
         assert_eq!(paths, [b"a"]);
         assert_eq!(reads, [0, 8, 68, 128, 188, 248]);
+    }
+
+    #[test]
+    fn a_name_table_can_follow_inline_members_but_must_precede_its_references() {
+        let mut data = THIN_MAGIC.to_vec();
+        let inline = b"first/                                          0         \x60\n";
+        let reference = b"/0                                              0         \x60\n";
+        let names = b"//                                              4         \x60\nxy/\n";
+        data.extend(inline);
+        data.extend(names);
+        data.extend(reference);
+        check_twice(&data, &[b"first", b"xy"], Ok(()));
+
+        data.truncate(THIN_MAGIC.len() + header::LENGTH);
+        data.extend(reference);
+        data.extend(names);
+        check_twice(&data, &[b"first"], Err(io::ErrorKind::InvalidData));
+    }
+
+    #[test]
+    fn a_bad_inline_name_stops_delivery_after_earlier_fields() {
+        let mut data = THIN_MAGIC.to_vec();
+        for field in [b"one/", b"x\0y/", b"two/"] {
+            let mut raw = [b' '; header::LENGTH];
+            raw[..field.len()].copy_from_slice(field);
+            raw[48] = b'0';
+            raw[58..].copy_from_slice(b"\x60\n");
+            data.extend(raw);
+        }
+        check_twice(&data, &[b"one"], Err(io::ErrorKind::InvalidData));
     }
 
     #[test]
@@ -359,15 +309,15 @@ mod sparse_tests {
         let mut data = NESTED.to_vec();
         data.extend_from_slice(&NESTED[NESTED.len() - header::LENGTH..]);
         let paths = [b"first.a".as_slice(), b"other name.a", b"other name.a"];
-        check_twice(&data, &paths, Ok(()));
+        check_twice(&data, &[paths[0], paths[1], paths[2], paths[2]], Ok(()));
 
         // A syntactically valid table index into a name's interior fails when
-        // that member is reached. Invalid numeric syntax fails during the scan.
+        // that member is reached, just like invalid decimal syntax.
         let last = data.len() - header::LENGTH;
         data[last + 1] = b'1';
         check_twice(&data, &paths, Err(io::ErrorKind::InvalidData));
         data[last + 3] = b'+';
-        check_twice(&data, &[], Err(io::ErrorKind::InvalidData));
+        check_twice(&data, &paths, Err(io::ErrorKind::InvalidData));
     }
 
     #[test]
@@ -385,8 +335,8 @@ mod sparse_tests {
         .unwrap()
         .unwrap();
         let mut offsets = Vec::new();
-        archive
-            .visit_thin_paths(|path| {
+        let flow = archive
+            .visit_thin_members(|_, path| {
                 let index = path
                     .as_ptr()
                     .addr()
@@ -395,9 +345,151 @@ mod sparse_tests {
                 let at = table_start + index;
                 assert_eq!(path, &NESTED[at..at + path.len()]);
                 offsets.push(at);
+                Ok(ControlFlow::Continue(()))
             })
             .unwrap();
+        assert!(flow.is_continue());
         assert_eq!(offsets, [68, 77, 77]);
+    }
+
+    #[test]
+    fn thin_visits_stop_at_each_read_or_callback() {
+        use std::cell::Cell;
+        // A zero length denotes a visit. The two occurrences at 152 and
+        // 212 name the same external file.
+        let events = [
+            (0, 8),
+            (8, 60),
+            (68, 24),
+            (92, 60),
+            (92, 0),
+            (152, 60),
+            (152, 0),
+            (212, 60),
+            (212, 0),
+        ];
+        for short in [false, true] {
+            for stop in 0..=events.len() {
+                let visit = events.get(stop).is_some_and(|e| e.1 == 0);
+                for interrupt in [false, true].into_iter().take(if visit { 2 } else { 1 }) {
+                    let seen = Cell::new(0);
+                    let event = |at, len| {
+                        let step = seen.get();
+                        assert_eq!((at, len), events[step]);
+                        seen.set(step + 1);
+                        if step != stop {
+                            Ok(ControlFlow::Continue(()))
+                        } else if interrupt {
+                            Ok(ControlFlow::Break(()))
+                        } else {
+                            Err(io::Error::from_raw_os_error(
+                                41 + i32::try_from(step).unwrap(),
+                            ))
+                        }
+                    };
+                    let opened = Archive::open(
+                        NESTED.len() as u64 + u64::from(short),
+                        |at, buf: &mut [u8]| {
+                            let _ = event(at, buf.len())?;
+                            assert!(buf.iter().all(|&b| b == 0));
+                            buf.copy_from_slice(&NESTED[at as usize..][..buf.len()]);
+                            Ok(())
+                        },
+                    );
+                    let reply = opened.and_then(|a| {
+                        a.unwrap().visit_thin_members(|at, name| {
+                            assert_eq!(
+                                name,
+                                if at == 92 {
+                                    b"first.a".as_slice()
+                                } else {
+                                    b"other name.a"
+                                }
+                            );
+                            event(at, 0)
+                        })
+                    });
+                    assert_eq!(seen.get(), (stop + 1).min(events.len()));
+                    if interrupt {
+                        assert_eq!(reply.unwrap(), ControlFlow::Break(()));
+                    } else if stop < events.len() {
+                        assert_eq!(
+                            reply.unwrap_err().raw_os_error(),
+                            Some(41 + i32::try_from(stop).unwrap())
+                        );
+                    } else if short {
+                        assert_eq!(reply.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                    } else {
+                        assert_eq!(reply.unwrap(), ControlFlow::Continue(()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regular_archives_have_no_thin_visits_or_reads() {
+        let mut archive = Archive::open(u64::MAX, |at, b: &mut [u8]| {
+            assert_eq!(at, 0);
+            b.copy_from_slice(&MAGIC);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        assert!(
+            archive
+                .visit_thin_members(|_, _| panic!("regular member"))
+                .unwrap()
+                .is_continue()
+        );
+    }
+
+    #[test]
+    fn duplicate_table_stops_at_its_header_after_an_inline_visit() {
+        let mut image = THIN_MAGIC.to_vec();
+        image.extend(b"//                                              3         `\na/\n\n");
+        image.extend(b"x/                                              9         `\n");
+        image.extend(b"//                                              3         `\nb/\n\n");
+        let mut reads = Vec::new();
+        let mut archive = Archive::open(image.len() as u64, |at, buf: &mut [u8]| {
+            reads.push((at, buf.len()));
+            buf.copy_from_slice(&image[at as usize..][..buf.len()]);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        let mut visits = Vec::new();
+        let err = archive
+            .visit_thin_members(|at, path| {
+                visits.push((at, path.to_vec()));
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reads, [(0, 8), (8, 60), (68, 3), (72, 60), (132, 60)]);
+        assert_eq!(visits, [(72, b"x".to_vec())]);
+    }
+
+    #[test]
+    fn table_allocation_refusal_prevents_reading_the_table() {
+        let mut archive = Archive::open(NESTED.len() as u64, |at, buf: &mut [u8]| {
+            assert!(at == 0 || at == 8);
+            buf.copy_from_slice(&NESTED[at as usize..][..buf.len()]);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        let error = thin::visit(
+            &mut archive,
+            &mut |_, _| panic!("unexpected member"),
+            malformed,
+            |len| {
+                assert_eq!(len, 24);
+                Err(io::ErrorKind::OutOfMemory.into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
     }
 
     #[test]
@@ -413,42 +505,8 @@ mod sparse_tests {
         .unwrap()
         .unwrap();
         let err = archive
-            .visit_thin_paths(|_| panic!("unexpected callback"))
+            .visit_thin_members(|_, _| panic!("unexpected callback"))
             .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(5));
-    }
-
-    #[test]
-    fn sparse_reads_serve_only_retained_single_regions() {
-        let mut raw = [0u8; header::LENGTH];
-        raw[5..9].copy_from_slice(b"abc/");
-        let headers = [index::Indexed {
-            offset: 28,
-            raw,
-            path: None,
-        }];
-        let table = index::Table {
-            start: 90,
-            bytes: b"long/\n".to_vec(),
-        };
-        let snapshot = Snapshot {
-            size: 96,
-            headers: &headers,
-            table: &table,
-        };
-        assert_eq!(snapshot.read_bytes_at(33, 3), Ok(b"abc".as_slice()));
-        assert_eq!(
-            snapshot.read_bytes_at_until(33..37, b'/'),
-            Ok(b"abc".as_slice())
-        );
-        assert!(snapshot.read_bytes_at_until(33..36, b'/').is_err());
-        assert!(snapshot.read_bytes_at(87, 2).is_err());
-        assert!(snapshot.read_bytes_at(27, 2).is_err());
-        assert_eq!(
-            snapshot.read_bytes_at_until(90..96, b'/'),
-            Ok(b"long".as_slice())
-        );
-        assert!(snapshot.read_bytes_at_until(90..97, b'/').is_err());
-        assert!(snapshot.read_bytes_at(u64::MAX, 1).is_err());
     }
 }

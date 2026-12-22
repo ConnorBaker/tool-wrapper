@@ -1,6 +1,6 @@
 //! The closure owned by std::process::Command and its last-owner cleanup.
 
-use super::inheritance::{DescriptorFlags, Hook};
+use crate::inheritance::{DescriptorFlags, Hook};
 
 struct Installed<D: DescriptorFlags> {
     hook: Hook<D::File>,
@@ -15,7 +15,7 @@ impl<D: DescriptorFlags> Installed<D> {
 
 impl<D: DescriptorFlags> Drop for Installed<D> {
     fn drop(&mut self) {
-        let _ = self.hook.restore(&mut self.flags);
+        self.hook.restore(&mut self.flags);
     }
 }
 

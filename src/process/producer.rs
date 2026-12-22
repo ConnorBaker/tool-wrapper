@@ -1,15 +1,13 @@
-//! Build a command for a prepared output and gate its editor on the producer's exact wait status.
+//! Supervise a producer and decide whether its output can be used.
 
 #[cfg(verus_keep_ghost)]
 use super::child::Outcome;
 use super::child::WaitStatus;
-use super::completion::{self, Completion, ExitDirective, Resources};
-use super::launch::{CommandResult, Report};
+use super::completion::{self, ExitDirective};
+use super::launch::CommandResult;
+pub(crate) use super::launch::Report;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-
-pub(crate) type RunResult<E> = Report<E>;
-pub(crate) type GateResult<C, E, D> = Result<C, (RunResult<E>, D)>;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires callback.requires(()),
@@ -22,11 +20,6 @@ pub(super) fn call_completion<E, C: FnOnce() -> Result<(), E>>(callback: C) -> R
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == Ok(()),))]
 pub(super) fn no_completion<E>() -> Result<(), E> {
     Ok(())
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures selected == if enabled { Some(name) } else { None },))]
-pub(super) fn launch_diagnostic<T>(name: T, enabled: bool) -> Option<T> {
-    if enabled { Some(name) } else { None }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -62,122 +55,25 @@ pub(super) fn retire_command<A, C, N, E, W, R>(
     (written, retire(actor, command))
 }
 
-#[cfg(any(feature = "publish", verus_keep_ghost))]
-proof_trait! {
-    pub(crate) trait Builder<Output>: Sized {
-        spec {
-            // An individual caller-supplied builder observes this prepared output.
-            spec fn prepared(&self, output: Output) -> Result<Self::Command, Self::Error>;
-        }
-        type Command;
-        type Error;
-        fn command(self, output: &Output) -> (r: Result<Self::Command, Self::Error>) {
-            ensures r == self.prepared(*output),
-        }
-    }
-}
-
-proof_trait! {
-    pub(crate) trait Runner {
-        spec {
-            spec fn run(&self) -> Option<(Self::Command, Self::Scratch, RunResult<Self::Error>)>;
-        }
-        type Command;
-        type Error;
-        type Scratch;
-        fn supervise(&mut self, command: Self::Command, scratch: &Self::Scratch, diagnose_launch: bool) -> (r: RunResult<Self::Error>) {
-            requires old(self).run() is None,
-            ensures final(self).run() == Some((command, *scratch, r)),
-        }
-    }
-}
-
+// Only an ordinary zero exit and a restored caller authorize editing.
+// On refusal the caller still owns its editor, output and complete report.
 verus! {
-    pub(crate) open spec fn primary<C,E,D>(r:GateResult<C,E,D>) -> Result<C,RunResult<E>> {
-        match r { Ok(c) => Ok(c), Err((report,_)) => Err(report) }
-    }
-
-    pub(crate) open spec fn gate_state<C,E>(outcome:Result<Outcome<E>,E>, callback:C) -> completion::CompletionState<C,E> {
-        use completion::CompletionState as State;
-        match outcome {
-            Err(_) => State::ReleasedOnError(callback),
-            Ok(Outcome::Exited(WaitStatus(0))) => State::ScratchReleased,
-            _ => State::Discarded(callback),
+    impl<E> Report<E> {
+        pub(crate) open spec fn authorized(self) -> bool {
+            self.outcome == CommandResult::Exited(WaitStatus(0)) && self.restoration.first() is Ok
         }
     }
+}
 
-    pub(crate) open spec fn gate_receipt<C,E>(report:RunResult<E>,callback:C)
-        -> (completion::CompletionState<C,E>,Result<C,RunResult<E>>)
-    {
-        let state = gate_state(report.result(),callback);
-        (state, if state is ScratchReleased { Ok(callback) } else { Err(report) })
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<E> Report<E> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == self.authorized(), r == (self.result() == Ok(Outcome::Exited(WaitStatus(0)))),
+    ))]
+    pub(crate) fn authorizes_edit(&self) -> bool {
+        matches!(self.outcome, CommandResult::Exited(WaitStatus(0)))
+            && self.restoration.error().is_none()
     }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).run() is None, old(effects).state() is Pending,
-    ensures final(io).run() matches Some((cmd,lease,report)) && cmd == command && lease == scratch &&
-        gate_receipt(report,callback) == (final(effects).state(),primary(r)),
-        r matches Err((_,discarded)) ==> G::discarded(callback,discarded),
-        final(effects).origin() == old(effects).origin(),
-))]
-/// Authorize the callback or return the original report, releasing the command before its lease.
-pub(crate) fn gate<R: Runner, G: Resources<C, Scratch = R::Scratch, Error = R::Error>, C>(
-    io: &mut R,
-    effects: &mut G,
-    command: R::Command,
-    scratch: R::Scratch,
-    callback: C,
-    diagnose_launch: bool,
-) -> GateResult<C, R::Error, G::Discarded> {
-    let report = io.supervise(command, &scratch, diagnose_launch);
-    finish_gate(effects, report, scratch, callback)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(effects).state() is Pending,
-    ensures gate_receipt(report,callback) == (final(effects).state(),primary(r)),
-        r matches Err((_,discarded)) ==> G::discarded(callback,discarded),
-        final(effects).origin() == old(effects).origin(),
-))]
-pub(crate) fn finish_gate<G: Resources<C, Error = E>, C, E>(
-    effects: &mut G,
-    report: RunResult<E>,
-    scratch: G::Scratch,
-    callback: C,
-) -> GateResult<C, E, G::Discarded> {
-    let zero = matches!(&report.outcome, CommandResult::Exited(WaitStatus(0)));
-    let pending = if matches!(
-        &report.outcome,
-        CommandResult::SetupFailed(_) | CommandResult::SupervisionFailed { .. }
-    ) || (zero && report.restoration_error().is_some())
-    {
-        Err(effects.discard(callback))
-    } else {
-        Ok(callback)
-    };
-    effects.release_scratch(scratch);
-    match pending {
-        Ok(callback) if zero => Ok(callback),
-        Ok(callback) => Err((report, effects.discard(callback))),
-        Err(discarded) => Err((report, discarded)),
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).run() is None, old(effects).state() is Pending, G::callable(callback),
-    ensures final(io).run() matches Some((cmd,lease,outcome)) && cmd == command && lease == scratch &&
-        finished(outcome.result(),final(effects).state(),callback,r),
-))]
-pub(super) fn run<R: Runner, G: Completion<C, Scratch = R::Scratch, Error = R::Error>, C>(
-    io: &mut R,
-    effects: &mut G,
-    command: R::Command,
-    scratch: R::Scratch,
-    callback: C,
-) -> Result<ExitDirective, R::Error> {
-    let report = io.supervise(command, &scratch, true);
-    finish(effects, report, scratch, callback)
 }
 
 verus! {
@@ -186,31 +82,57 @@ verus! {
         result:Result<ExitDirective,E>,
     )->bool {
         use completion::CompletionState as State;
-        if gate_state(primary,callback) is ScratchReleased {
-            state matches State::Completed(invoked,reply) && invoked==callback
-                && result==match reply { Ok(())=>Ok(ExitDirective::Code(0)),Err(error)=>Err(error) }
-        } else {
-            state==gate_state(primary,callback) && result==completion::directive_result(primary)
+        match primary {
+            Ok(Outcome::Exited(WaitStatus(0))) => state matches State::Completed(invoked,reply)
+                && invoked == callback && result == match reply {
+                    Ok(()) => Ok(ExitDirective::Code(0)), Err(error) => Err(error),
+                },
+            _ => state == State::Discarded(callback) && result == completion::directive_result(primary),
         }
     }
 }
 
+// Both callback continuations take the value returned by releasing scratch.
+// At the CLI this is (). The verification instantiation threads the caller's
+// process state through the same three calls.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(effects).state() is Pending, G::callable(callback),
-    ensures final(effects).origin() == old(effects).origin(),
-        finished(report.result(),final(effects).state(),callback,r),
+    requires release.requires((scratch,)),
+        forall|ready:A| #[trigger] release.ensures((scratch,),ready) ==>
+            if report.authorized() { invoke.requires((ready,callback)) }
+            else { discard.requires((ready,callback)) },
+    ensures exists|ready:A| #[trigger] release.ensures((scratch,),ready) &&
+        if report.authorized() {
+            exists|done:(B,Result<(),E>)| #[trigger] invoke.ensures((ready,callback),done) && done.0 == r.0
+                && finished(report.result(),completion::CompletionState::Completed(callback,done.1),callback,r.1)
+        } else {
+            discard.ensures((ready,callback),r.0)
+                && finished(report.result(),completion::CompletionState::Discarded(callback),callback,r.1)
+        },
 ))]
-pub(super) fn finish<G: Completion<C, Error = E>, C, E>(
-    effects: &mut G,
-    report: RunResult<E>,
-    scratch: G::Scratch,
+pub(super) fn finish<S, C, A, B, E>(
+    report: Report<E>,
+    scratch: S,
     callback: C,
-) -> Result<ExitDirective, E> {
-    match finish_gate(effects, report, scratch, callback) {
-        Ok(callback) => {
-            effects.complete(callback)?;
-            Ok(ExitDirective::Code(0))
+    release: impl FnOnce(S) -> A,
+    discard: impl FnOnce(A, C) -> B,
+    invoke: impl FnOnce(A, C) -> (B, Result<(), E>),
+) -> (B, Result<ExitDirective, E>) {
+    let ready = release(scratch);
+    if report.authorizes_edit() {
+        let (done, reply) = invoke(ready, callback);
+        let directive = match reply {
+            Ok(()) => Ok(ExitDirective::Code(0)),
+            Err(error) => Err(error),
+        };
+        proof! {
+            assert(invoke.ensures((ready,callback),(done,reply)));
+            assert(finished(report.result(),completion::CompletionState::Completed(callback,reply),callback,directive));
         }
-        Err((report, _)) => completion::directive(report, &mut (), |_, _| ()),
+        (done, directive)
+    } else {
+        let done = discard(ready, callback);
+        let directive = completion::directive(report, &mut (), |_, _| ());
+        proof! { assert(finished(report.result(),completion::CompletionState::Discarded(callback),callback,directive)); }
+        (done, directive)
     }
 }

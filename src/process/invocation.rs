@@ -1,6 +1,6 @@
 pub(super) use super::caller_hook::ignore_sigpipe;
 use super::{Arguments, CallerState, Tool, arguments, caller, command_words};
-use command_words::{LaunchSource, LauncherArgs};
+use command_words::LauncherArgs;
 use libc::SIGPIPE;
 use std::ffi::OsStr;
 use std::io;
@@ -101,16 +101,6 @@ struct Startup {
     launcher: Option<PathBuf>,
 }
 
-struct ProcessExecutable;
-
-impl LaunchSource for ProcessExecutable {
-    type Error = io::Error;
-
-    fn executable(&mut self) -> io::Result<PathBuf> {
-        super::entry::executable()
-    }
-}
-
 impl<C: FnOnce(Tool) -> io::Result<i32>> super::entry::Startup<C> for Startup {
     type Launch = (Option<Vec<u8>>, LauncherArgs);
     type Tool = Tool;
@@ -154,15 +144,14 @@ impl<C: FnOnce(Tool) -> io::Result<i32>> super::entry::Startup<C> for Startup {
 }
 
 fn resolve_launch(invocation: Invocation, args: Arguments) -> io::Result<LauncherArgs> {
-    command_words::launch(invocation, args, &mut ProcessExecutable, || {
-        io::Error::other("expected an absolute launcher path")
-    })
+    command_words::launch(invocation, args, super::entry::executable)?
+        .ok_or_else(|| io::Error::other("expected an absolute launcher path"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::files::InputFiles;
+    use crate::files::{InputFiles, same_file};
     use crate::process::PreparedArgs;
     use std::env;
     use std::ffi::OsString;
@@ -369,9 +358,14 @@ mod tests {
                 .map(OsStrExt::as_bytes)
                 .eq([word.as_slice()])
         );
-        assert_eq!(fs::read(path)?, b"first");
+        // Keep the inode alive while other test threads can reuse the slot.
+        let staged = fs::File::open(path)?;
+        assert_eq!(io::read_to_string(&staged)?, "first");
         drop(prepared);
-        assert!(!path.exists());
+        match fs::metadata(path) {
+            Ok(current) => assert!(!same_file(&staged.metadata()?, &current)),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+        }
         Ok(())
     }
 

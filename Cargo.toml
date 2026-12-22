@@ -23,15 +23,12 @@ publish = ["wrapper", "dep:tempfile"]
 
 [dependencies]
 libc = { version = "0.2", optional = true }
-object = { version = "=0.41.0", default-features = false, features = ["archive", "elf", "read_core", "std", "unaligned"] }
 rustix = { version = "1.1", features = ["fs"] }
 tempfile = { version = "3.27", default-features = false, optional = true }
 
-# The bounded object harness selects the pinned portable byte search.
-[target.'cfg(kani)'.dependencies]
-memchr = { version = "2", default-features = false }
-
 [dev-dependencies]
+# Independent ELF and ar oracle, also used to inspect the linked shim.
+object = { version = "=0.41.0", default-features = false, features = ["archive", "elf", "read_core", "std", "unaligned"] }
 tempfile = { version = "3.27", default-features = false }
 
 [[bin]]

@@ -20,6 +20,7 @@ cmp -- "$INSTALLED_HOOK" "$HOOK_SOURCE"
 python3 -E "$tests/supervision.py" "$PROBES"/bin/supervise "$RUNTIME_SHELL" "$wrapper" "$PROBES"/bin/contracts "$PROBES"/bin/launcher-entry
 python3 -E "$tests/process_lifecycle.py" "$PROBES"/bin/contracts "$MUSL_PROBES"/bin/contracts
 python3 -E "$tests/credential_setup.py" "$PROBES"/bin/contracts
+python3 -E "$tests/credential_setup.py" "$MUSL_PROBES"/bin/contracts
 python3 -E "$tests/descriptor_effects.py" "$PROBES"/bin/contracts
 python3 -E "$tests/startup_hooks.py" "$wrapper" "$PROBES"/bin/contracts
 python3 -E "$tests/inherited-environment.py" check "$wrapper" "$COREUTILS/bin/env" "$PROBES"/bin/contracts

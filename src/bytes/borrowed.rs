@@ -47,16 +47,10 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<'a> Slice<'a> {
-    #[cfg(verus_keep_ghost)]
-    #[verus_spec(r => ensures r == self@.len(),)]
-    pub(crate) fn len(self) -> usize {
-        self.bytes.len()
-    }
-
-    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@.len() == 0,))]
-    pub(crate) fn empty() -> Self {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == bytes@,))]
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self {
-            bytes: &[],
+            bytes,
             #[cfg(verus_keep_ghost)]
             start: verus_exec_expr!(Ghost(arbitrary())),
         }
@@ -73,31 +67,19 @@ impl<'a> Slice<'a> {
             displaced(r.pointer(),allocation(bytes),range.start as int),
     ))]
     pub(crate) fn from_vec_range(bytes: &'a Vec<u8>, range: Range<usize>) -> Self {
-        Self {
-            bytes: &bytes.as_slice()[range],
-            #[cfg(verus_keep_ghost)]
-            start: verus_exec_expr!(Ghost(arbitrary())),
-        }
+        Self::new(&bytes.as_slice()[range])
     }
 
-    #[cfg(verus_keep_ghost)]
-    #[verus::trusted]
-    #[verifier::external_body]
-    #[verus_spec(r => ensures r@ == old(*bytes)@, r.pointer() == destination(old(*bytes)),)]
-    pub(crate) fn from_mut(bytes: &'a &mut [u8]) -> Self {
-        Self { bytes: &**bytes, start: verus_exec_expr!(Ghost(arbitrary())) }
-    }
-
-    #[cfg(verus_keep_ghost)]
-    #[verus::trusted]
-    #[verifier::external_body]
-    #[verus_spec(r =>
-        requires range.start <= range.end <= self@.len(),
-        ensures r@ == self@.subrange(range.start as int,range.end as int),
-            displaced(r.pointer(),self.pointer(),range.start as int),
-    )]
-    pub(crate) fn subslice(self, range: Range<usize>) -> Self {
-        Self { bytes: &self.bytes[range], start: verus_exec_expr!(Ghost(arbitrary())) }
+    #[inline]
+    #[cfg_attr(verus_keep_ghost, verus::trusted)]
+    #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires range.start <= range.end <= old(*bytes).len(),
+        ensures r@ == old(*bytes)@.subrange(range.start as int,range.end as int),
+            displaced(r.pointer(),destination(old(*bytes)),range.start as int),
+    ))]
+    pub(crate) fn from_mut_range(bytes: &'a &mut [u8], range: Range<usize>) -> Self {
+        Self::new(&bytes[range])
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@, r.len() == self@.len()))]

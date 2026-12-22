@@ -326,15 +326,13 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
             assert bytes_after_edit() == image
         return ordinals, effects
 
-    # The section table subsumes any later section-zero request. In the alias
-    # layout it also contains the names. An extended section count is the only
-    # request for section zero before the full table.
+    # An extended count needs row zero first. The complete table and its
+    # strings are independently requested, even for overlapping ranges.
     reads = [("read", 0, 64)]
     if extended_count:
         reads.append(("read", base + section_table, 64))
     reads.append(("read", base + section_table, 192))
-    if not aliases:
-        reads.append(("read", base + names, 7))
+    reads.append(("read", base + names, 7))
     reads.append(("read", base + payload, 3))
     write = ("write", base + payload, 3)
     ordinals, observed = run()

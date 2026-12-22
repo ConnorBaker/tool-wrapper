@@ -1,7 +1,7 @@
 //! Keep Rust's internal spawn allocation above the standard descriptors.
 
 #[cfg(verus_keep_ghost)]
-use super::inheritance::{Descriptor, DescriptorTable, retains, transitive_retention};
+use super::inheritance::{Descriptor, DescriptorTable, after_exec, retains, transitive_retention};
 use super::signals::UnrestoredStop;
 #[cfg(verus_keep_ghost)]
 use super::{installed_open, native_pipes::ChildReceipt, std_child, std_wait::io_errno};
@@ -26,15 +26,13 @@ verus! {
         forall|slot: u32| slot < until ==> #[trigger] table.contains_key(slot)
     }
 
+    // Reservations fill missing slots without changing what exec inherits.
+    pub(super) open spec fn same_stdio(before: DescriptorTable, after: DescriptorTable) -> bool {
+        forall|fd:u32| fd < 3 ==> #[trigger] after_exec(fd,after) == after_exec(fd,before)
+    }
+
     pub(super) open spec fn prepared(before: DescriptorTable, at_spawn: DescriptorTable) -> bool {
-        &&& occupied(at_spawn, 3) && retains(before,at_spawn)
-        &&& forall|slot: u32| slot < 3 ==> {
-            if #[trigger] before.contains_key(slot) {
-                at_spawn[slot] == before[slot]
-            } else {
-                at_spawn[slot].close_on_exec
-            }
-        }
+        occupied(at_spawn,3) && retains(before,at_spawn) && same_stdio(before,at_spawn)
     }
 
     pub(super) open spec fn extended(before: DescriptorTable, peers: DescriptorTable, after: DescriptorTable) -> bool {
@@ -222,7 +220,7 @@ pub(super) fn protect<S: Slots>(
             }
         }
     }
-    proof_decl! { let ghost held = *io; let ghost reservation = owner; }
+    proof_decl! { let ghost held = *io; }
     let reply = protect(
         io,
         command,
@@ -253,19 +251,8 @@ pub(super) fn protect<S: Slots>(
             let before = old(io).table();
             let reserved = held.table();
             transitive_retention(before,reserved,at.table());
-            assert forall|fd:u32| fd < 3 implies
-                if #[trigger] before.contains_key(fd) {
-                    at.table()[fd] == before[fd]
-                } else { at.table()[fd].close_on_exec } by {
-                if reservation is Some {
-                    if fd == slot {
-                        assert(reserved[fd].close_on_exec);
-                        assert(at.table()[fd] == reserved[fd]);
-                    } else {
-                        assert(reserved.contains_key(fd) == before.contains_key(fd));
-                        assert(reserved.contains_key(fd) ==> at.table()[fd] == reserved[fd]);
-                    }
-                }
+            assert forall|fd:u32| fd < 3 implies #[trigger] after_exec(fd,at.table()) == after_exec(fd,before) by {
+                assert(after_exec(fd,at.table()) == after_exec(fd,reserved));
             }
         }
     }

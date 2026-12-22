@@ -1,4 +1,4 @@
-//! Check the shared producer gate and resource and exit order at wrapper entry.
+//! Check producer admission, resource retirement and exit order at wrapper entry.
 
 use super::{
     child::{self, Child, WaitStatus},
@@ -33,49 +33,6 @@ struct OnDrop<'a>(&'a Trace<'a>, Event);
 impl Drop for OnDrop<'_> {
     fn drop(&mut self) {
         (self.0)(self.1);
-    }
-}
-
-struct ObservedRun(Option<RunReport<u8>>);
-
-impl<'a> producer::Runner for &'a mut ObservedRun {
-    type Command = OnDrop<'a>;
-    type Error = u8;
-    type Scratch = OnDrop<'a>;
-
-    fn supervise(
-        &mut self,
-        command: Self::Command,
-        _scratch: &Self::Scratch,
-        diagnose_launch: bool,
-    ) -> producer::RunResult<u8> {
-        let report = self.0.take().unwrap();
-        if let (true, CommandResult::LaunchFailed(error)) = (diagnose_launch, &report.outcome) {
-            (command.0)(Event::LaunchError(*error));
-        }
-        drop(command);
-        report
-    }
-}
-
-type Callback<'a> = (OnDrop<'a>, Result<(), u8>);
-
-impl<'a> completion::Resources<Callback<'a>> for &Trace<'_> {
-    type Scratch = OnDrop<'a>;
-    type Error = u8;
-    type Discarded = ();
-    fn release_scratch(&mut self, _scratch: Self::Scratch) {
-        self(Event::ReleaseScratch);
-    }
-    fn discard(&mut self, _callback: Callback<'a>) {
-        self(Event::Discarded);
-    }
-}
-
-impl<'a> completion::Completion<Callback<'a>> for &Trace<'_> {
-    fn complete(&mut self, callback: Callback<'a>) -> Result<(), u8> {
-        self(Event::Called);
-        callback.1
     }
 }
 
@@ -140,23 +97,41 @@ fn observe(
         }
         count.set(count.get() + 1);
     };
-    let [mut startup, mut effects, mut exit] = [trace; 3];
-    let mut run = ObservedRun(Some(RunReport {
+    let [mut startup, mut exit] = [trace; 2];
+    let report = RunReport {
         outcome,
         restoration: SignalRestoration::Attempted {
             disposition: Ok(()),
             mask,
         },
-    }));
+    };
     let byte = entry::run_status(&mut startup, || {
-        let directive = producer::run(
-            &mut &mut run,
-            &mut effects,
+        producer::retire_command(
+            (),
             OnDrop(trace, CommandDropped),
+            Some(()),
+            &report,
+            |(), _, (), error| ((), trace(LaunchError(*error))),
+            |(), command| drop(command),
+        );
+        let ((), directive) = producer::finish(
+            report,
             OnDrop(trace, ScratchDropped),
             (OnDrop(trace, CallbackDropped), callback),
-        )?;
-        Ok(completion::returning(&mut exit, directive))
+            |scratch| {
+                trace(ReleaseScratch);
+                drop(scratch);
+            },
+            |(), unused| {
+                trace(Discarded);
+                drop(unused);
+            },
+            |(), call| {
+                trace(Called);
+                ((), call.1)
+            },
+        );
+        Ok(completion::returning(&mut exit, directive?))
     });
     (byte, count.get(), seen.get())
 }
@@ -171,10 +146,10 @@ fn failure(error: u8) -> [Event; 6] {
     use Event::*;
     [
         CommandDropped,
-        Discarded,
-        CallbackDropped,
         ReleaseScratch,
         ScratchDropped,
+        Discarded,
+        CallbackDropped,
         Report(error),
     ]
 }

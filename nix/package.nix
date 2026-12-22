@@ -53,13 +53,13 @@ pkgs.pkgsStatic.rustPlatform.buildRustPackage (
         tool-wrapper = finalAttrs.finalPackage;
       };
     allowedReferences = [ ];
-    # Keep the input to strip from this very link for the startup check.
+    # Both images need the same RPATH fixup before the release image is stripped.
     outputs = [
       "out"
       "symbols"
     ];
     preFixup = ''
-      install -Dm444 "$out/bin/tool-wrapper" "$symbols/tool-wrapper"
+      install -Dm644 "$out/bin/tool-wrapper" "$symbols/tool-wrapper"
     '';
     stripDebugFlags = [
       "--strip-all"

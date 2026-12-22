@@ -1,6 +1,6 @@
 //! File fields returned by one native metadata observation.
 
-use crate::file_identity::{Entry,FileIdentity,Version,inode};
+use crate::file_identity::{Entry, FileIdentity, Version, inode};
 use crate::native_commit::{Call, Observations, Reply, current_slots};
 use crate::native_directory::{Slots, has_slot};
 use vstd::prelude::*;
@@ -9,16 +9,16 @@ verus! {
 
 #[verus::trusted]
 #[derive(Clone, Copy)]
-pub(crate) struct Stat {
-    pub(crate) dev: u64,
-    pub(crate) ino: u64,
-    pub(crate) uid: u32,
-    pub(crate) mode: u32,
-    pub(crate) links: u64,
+pub struct Stat {
+    pub dev: u64,
+    pub ino: u64,
+    pub uid: u32,
+    pub mode: u32,
+    pub links: u64,
     // The LP64 signed st_size word as an unsigned length, preserving its bits.
-    pub(crate) size: u64,
-    pub(crate) modified: (i64, u64),
-    pub(crate) changed: (i64, u64),
+    pub size: u64,
+    pub modified: (i64, u64),
+    pub changed: (i64, u64),
 }
 
 #[verus::trusted]
@@ -30,13 +30,13 @@ pub(crate) open spec fn entry_value(info: Stat) -> Entry {
             modified: (info.modified.0,info.modified.1 as i64),
             changed: (info.changed.0,info.changed.1 as i64),
         },
-        regular: info.mode & 0xf000 == 0x8000,
+        regular: regular(&info),
         links: info.links,
     }
 }
 
 pub(crate) open spec fn marker_stat(info:Stat)->crate::prepare::MarkerFile {
-    crate::prepare::MarkerFile{regular:info.mode & 0o170000 == 0o100000,uid:info.uid,links:info.links,size:info.size}
+    crate::prepare::MarkerFile{regular:regular(&info),uid:info.uid,links:info.links,size:info.size}
 }
 
 pub(crate) open spec fn describes(
@@ -61,7 +61,8 @@ pub(crate) open spec fn matches<K:Observations+?Sized>(io:&K, fd:i32, info:Stat)
         (slots[fd as u32].stable_marker matches Some(file) ==> marker_stat(info)==file && info.links <= u32::MAX)
 }
 
-pub(crate) open spec fn regular(meta: &Stat) -> bool {
+#[verus::trusted(spec)]
+pub open spec fn regular(meta: &Stat) -> bool {
     meta.mode & 0xf000 == 0x8000
 }
 

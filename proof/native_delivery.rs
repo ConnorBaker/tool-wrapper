@@ -339,8 +339,8 @@ pub(super) fn receive_signal<I: Receiver>(io: &mut I, watched_set: &Mask) -> Rec
     receipt
 }
 
-use crate::inheritance::HookTarget;
-use crate::launch::{self, Parent, Report, Stage, State};
+use crate::inheritance::{HookTarget, Table};
+use crate::launch::{self, Parent, Report, Stage};
 use crate::signals::{self, SignalIo};
 
 verus! {
@@ -366,10 +366,10 @@ pub(super) fn run_command<P, S, K>(
         S: SignalIo<Mask = Mask, Child = P::Action, Error = P::Error>,
         K: ProcessId,
     requires target == old(kernel).target(),
-        old(parent).state() == (State { saved: None, stage: Stage::Initial }),
+        old(parent).stage() is Initial,
         old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
         S::members(watched_mask()).contains(17),
-        crate::inheritance::captured_bindings(command.captures(),old(parent).table()),
+        crate::inheritance::captured_bindings(command.captures(),old(parent).actor().table()),
     ensures launch::session(old(parent),final(parent),&command,&r.1,lease,
             old(signals),final(signals),old(kernel).caller(),watched_mask(),r.0),
         final(kernel).queries() == old(kernel).queries().push(getpid_opcode(target.abi())),

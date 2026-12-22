@@ -14,7 +14,7 @@ use rustix::{
     io::retry_on_intr,
     process::{Pid, WaitOptions, waitpid},
 };
-use std::io;
+use std::{io, process::Child as StdChild};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -50,18 +50,20 @@ fn retry_wait<T, F: Fn() -> rustix::io::Result<T>>(
 
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures std_wait::observed(std_child::number(child), request.bits(), request.retries(), final(attempts)@, r),
+    requires std_child::number(pid) == std_child::pid(child),
+    ensures std_wait::observed(std_child::pid(child), request.bits(), request.retries(), final(attempts)@, r),
 ))]
 pub(super) fn wait_native(
-    child: Pid,
+    pid: Pid,
     request: Request,
+    #[cfg(verus_keep_ghost)] child: &StdChild,
     #[cfg(verus_keep_ghost)] attempts: &mut Ghost<Seq<std_wait::Reply>>,
 ) -> io::Result<Option<(i32, i32)>> {
     let options = WaitOptions::from_bits_retain(request.flags());
     let call = verus_exec_expr!(
         move || -> (r: std_wait::Reply)
-            ensures std_wait::returned_wait(Some(std_child::number(child)), std_wait::bits(options), r),
-        { waitpid(Some(child), options) }
+            ensures std_wait::returned_wait(Some(std_child::number(pid)), std_wait::bits(options), r),
+        { waitpid(Some(pid), options) }
     );
     let reply = if request.retry() {
         retry_wait(
@@ -122,30 +124,31 @@ verus! {
     }
 }
 
+verus! {
+    pub(super) open spec fn bound(child:&StdChild,birth:(int,i32)) -> bool {
+        &&& std_child::pid(child) == birth.1 && birth.1 > 0
+        &&& std_child::fork_point(child) matches Some((owner,_)) && owner == birth
+    }
+}
+
 proof_trait! {
     trait WaitIo {
         spec {
             type Frame: Timeline;
             spec fn timeline(&self) -> Self::Frame;
-            spec fn pid(child: Self::Pid) -> i32;
         }
 
         type Error: WaitError;
-        type Pid: Copy;
-
-        fn raw(child: Self::Pid) -> (r: i32) {
-            ensures r == Self::pid(child),
-        }
-
-        fn wait(&mut self, child: Self::Pid, request: Request) -> (r: Result<Option<(i32, i32)>, Self::Error>) {
-            requires Self::pid(child) > 0, Self::pid(child) == old(self).timeline().owner().1,
+        fn wait(&mut self, pid:Pid, request:Request, #[cfg(verus_keep_ghost)] child:&StdChild)
+            -> (r: Result<Option<(i32, i32)>, Self::Error>) {
+            requires bound(child,old(self).timeline().owner()), std_child::number(pid) == std_child::pid(child),
             ensures observed(&old(self).timeline(),&final(self).timeline(),request,r),
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires S::pid(owned) > 0, S::pid(owned) == old(io).timeline().owner().1,
+    requires bound(owned,old(io).timeline().owner()),
     ensures ({
         let before = old(io).timeline();
         let after = final(io).timeline();
@@ -159,19 +162,28 @@ proof_trait! {
         &&& wait::timed(before.chronology().len(),log,before.schedule(),after.schedule())
         &&& last.owner == before.owner() && last.flags == SUPERVISE_FLAGS
         &&& wait::sample(before.schedule(),after.schedule(),last)
-        &&& r == child::interpreted(S::pid(owned),from_os(wait::receipt(last)))
+        &&& r == child::interpreted(std_child::pid(owned),from_os(wait::receipt(last)))
         &&& super::supervision::outside_stop(before.chronology(),log)
         &&& super::supervision::wait_timing(before.schedule(),after.schedule(),r)
         &&& r matches Ok(Child::Exited(status)) ==>
             wait::consumed(last,before.owner(),SUPERVISE_FLAGS,status) && wait::reaped_at(log,after.schedule(),status)
     }),
 ))]
-pub(super) fn poll<S: WaitIo>(io: &mut S, owned: S::Pid) -> Result<Child, S::Error> {
-    child::poll(S::raw(owned), io.wait(owned, Request::Events))
+pub(super) fn poll<S: WaitIo>(io: &mut S, owned: &StdChild) -> Result<Child, S::Error> {
+    let pid = Pid::from_child(owned);
+    child::poll(
+        pid.as_raw_pid(),
+        io.wait(
+            pid,
+            Request::Events,
+            #[cfg(verus_keep_ghost)]
+            owned,
+        ),
+    )
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires S::pid(owned) > 0, S::pid(owned) == old(io).timeline().owner().1,
+    requires bound(owned,old(io).timeline().owner()),
     ensures ({
         let before = old(io).timeline();
         let after = final(io).timeline();
@@ -186,19 +198,31 @@ pub(super) fn poll<S: WaitIo>(io: &mut S, owned: S::Pid) -> Result<Child, S::Err
         &&& r matches Err(error) ==> wait::failed_at(log,after.schedule(),error)
         &&& r matches Ok(Some(status)) ==> wait::reaped_at(log,after.schedule(),status)
             && wait::consumed(last,before.owner(),1,status)
-        &&& r == match child::interpreted(S::pid(owned),from_os(wait::receipt(last))) {
+        &&& r == match child::interpreted(std_child::pid(owned),from_os(wait::receipt(last))) {
             Ok(Child::Exited(status)) => Ok(Some(status)),
             Ok(_) => Ok(None),
             Err(error) => Err(error),
         }
     }),
 ))]
-pub(super) fn probe<S: WaitIo>(io: &mut S, owned: S::Pid) -> Result<Option<WaitStatus>, S::Error> {
-    reap::terminal(S::raw(owned), io.wait(owned, Request::Probe))
+pub(super) fn probe<S: WaitIo>(
+    io: &mut S,
+    owned: &StdChild,
+) -> Result<Option<WaitStatus>, S::Error> {
+    let pid = Pid::from_child(owned);
+    reap::terminal(
+        pid.as_raw_pid(),
+        io.wait(
+            pid,
+            Request::Probe,
+            #[cfg(verus_keep_ghost)]
+            owned,
+        ),
+    )
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires S::pid(child) > 0, S::pid(child) == old(io).timeline().owner().1,
+    requires bound(child,old(io).timeline().owner()),
     ensures ({
         let before = old(io).timeline();
         let after = final(io).timeline();
@@ -214,8 +238,9 @@ pub(super) fn probe<S: WaitIo>(io: &mut S, owned: S::Pid) -> Result<Option<WaitS
         &&& r matches Err(e) ==> wait::failed_at(log,after.schedule(),e)
     }),
 ))]
-pub(super) fn reap<S: WaitIo>(io: &mut S, child: S::Pid) -> Result<WaitStatus, S::Error> {
-    let pid = S::raw(child);
+pub(super) fn reap<S: WaitIo>(io: &mut S, child: &StdChild) -> Result<WaitStatus, S::Error> {
+    let target = Pid::from_child(child);
+    let pid = target.as_raw_pid();
     proof_decl! {
         let ghost initial = old(io).timeline();
         let ghost start = initial.chronology();
@@ -224,7 +249,8 @@ pub(super) fn reap<S: WaitIo>(io: &mut S, child: S::Pid) -> Result<WaitStatus, S
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             initial == old(io).timeline(), start == initial.chronology(), boot == initial.schedule(),
-            io.timeline().owner() == initial.owner(), pid == S::pid(child), pid == initial.owner().1, pid > 0,
+            io.timeline().owner() == initial.owner(), bound(child,initial.owner()),
+            pid == initial.owner().1, std_child::number(target) == pid,
             wait::timed(start.len(),io.timeline().chronology(),boot,io.timeline().schedule()),
             wait::retiring(start,io.timeline().chronology(),initial.owner(),io.timeline().chronology().len() as int),
             wake::undrained(boot,io.timeline().schedule()), wake::prefix(start,io.timeline().chronology()),
@@ -233,7 +259,12 @@ pub(super) fn reap<S: WaitIo>(io: &mut S, child: S::Pid) -> Result<WaitStatus, S
     ))]
     loop {
         proof_decl! { let ghost before = io.timeline(); }
-        let result = io.wait(child, Request::Reap);
+        let result = io.wait(
+            target,
+            Request::Reap,
+            #[cfg(verus_keep_ghost)]
+            child,
+        );
         proof! {
             let after = io.timeline();
             let log = after.chronology();

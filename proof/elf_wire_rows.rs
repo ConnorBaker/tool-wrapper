@@ -14,9 +14,6 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 #[allow(unused_macros)] // The second Verus pass erases its specification calls.
 macro_rules! wire_value {
-    ($raw:expr, $at:expr, u8) => {
-        verus_proof_expr!($raw[$at as int])
-    };
     ($raw:expr, $at:expr, u16) => {
         verus_proof_expr!(vstd::bytes::spec_u16_from_le_bytes(
             $raw.subrange($at as int, $at as int + 2)
@@ -43,12 +40,10 @@ pub(crate) open spec fn row_at(image: Seq<u8>, shoff: u64, i: int) -> Seq<u8> {
     image.subrange(shoff + 64 * i, shoff + 64 * i + 64)
 }
 
-#[verus::trusted]
 pub open spec fn name_index(raw: Seq<u8>) -> u32 {
     wire_value!(raw,layout::SH_NAME,u32)
 }
 
-#[verus::trusted]
 pub open spec fn row_kind(raw: Seq<u8>) -> RowKind {
     RowKind {
         kind: wire_value!(raw,layout::SH_TYPE,u32),
@@ -56,7 +51,6 @@ pub open spec fn row_kind(raw: Seq<u8>) -> RowKind {
     }
 }
 
-#[verus::trusted]
 pub open spec fn file_range(raw: Seq<u8>) -> Option<(u64, u64)> {
     if row_kind(raw).kind == 8 { None } else {
         Some((wire_value!(raw,layout::SH_OFFSET,u64),
@@ -64,7 +58,6 @@ pub open spec fn file_range(raw: Seq<u8>) -> Option<(u64, u64)> {
     }
 }
 
-#[verus::trusted]
 pub open spec fn name_in(table: Seq<u8>, start: int, end: int) -> Option<Seq<u8>> {
     let window = table.subrange(start, end);
     if 0 <= start <= end <= table.len() && window.contains(0) {

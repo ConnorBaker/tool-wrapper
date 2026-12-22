@@ -45,10 +45,6 @@ pub(super) proof fn binding_domain(slots:Slots, fd:i32)
     }
 }
 
-pub(super) open spec fn marked(slots: Slots, fd: i32, raw: i64) -> Slots {
-    with_cloexec(slots,fd,true,raw)
-}
-
 pub(super) open spec fn with_cloexec(slots: Slots, fd: i32, close: bool, raw: i64) -> Slots {
     let at = fd as u32;
     if raw == 0 {

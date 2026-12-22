@@ -103,18 +103,37 @@ pub(super) struct Directory {
     pub mode: u32,
 }
 
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(directory_fields), open))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == directory_fields(dev,ino,uid,mode),))]
+pub(super) fn directory(dev: u64, ino: u64, uid: u32, mode: u32) -> Directory {
+    Directory {
+        identity: (dev, ino),
+        uid,
+        mode,
+    }
+}
+
 verus! {
     pub(super) struct Preparation<E,K> {
         pub after: K,
-        pub initial: prepare::Listing<E>,
-        pub listing: prepare::Listing<E>,
+        pub marker: Option<prepare::Marker>,
+        pub removals: Seq<prepare::Removal<E>>,
         pub result: Result<(), ScratchFailure<E>>,
     }
 
-    pub(super) open spec fn prepared<E,K>(p: Preparation<E,K>, id: FileIdentity, name: Seq<u8>) -> bool {
-        &&& p.listing.context.directory == id && p.listing.context.marker_name == name
-        &&& p.initial.removals.len() == 0 && p.initial.selected is None
-        &&& prepare::prepared(p.initial, p.listing, p.result)
+    impl<E,K> Preparation<E,K> {
+        pub(super) open spec fn valid(self, place:prepare::DirectoryContext,
+            before:crate::native_unlink::Entries, after:crate::native_unlink::Entries,
+        ) -> bool {
+            prepare::prepared(place,before,after,self.marker,self.removals,self.result)
+        }
+    }
+
+    pub(super) open spec fn prepared<A:Acquire>(before:A::Actor, h:A::Handle, owner:u32, name:Seq<u8>,
+        p:Preparation<A::Error,A::Actor>,
+    ) -> bool {
+        p.valid(A::preparation_site(&before,h,owner,name),A::bindings(&before),A::bindings(&p.after))
     }
 
     pub(super) open spec fn retained<A:Acquire>(prior:DescriptorTable,after:DescriptorTable,handle:Option<A::Handle>)->bool {
@@ -194,7 +213,8 @@ proof_trait! {
             spec fn identity(h: Self::Handle) -> FileIdentity;
             spec fn locked(&self) -> Option<Self::Handle>;
             spec fn candidate(&self) -> Option<Self::Handle>;
-            spec fn listed(actor: &Self::Actor, directory: Self::Handle, listing: prepare::Listing<Self::Error>) -> bool;
+            spec fn bindings(actor:&Self::Actor) -> crate::native_unlink::Entries;
+            spec fn preparation_site(actor:&Self::Actor, h:Self::Handle, owner:u32, marker:Seq<u8>) -> prepare::DirectoryContext;
             // Count lost bindings, never successful acquisitions. An open can
             // race immediately. A later mismatch retries only after close.
             spec fn rebindings(actor:&Self::Actor, path:Seq<u8>) -> nat;
@@ -288,8 +308,8 @@ proof_trait! {
                 final(self).locked()==old(self).locked(),
                 match final(receipt)@ {
                     Some(p) => p.after==final(self).physical() && p.result==result &&
-                        p.listing.context.owner==owner && prepared(p,Self::identity(*h),marker@) &&
-                        Self::listed(&old(self).physical(),*h,p.initial) && Self::listed(&p.after,*h,p.listing),
+                        p.valid(Self::preparation_site(&old(self).physical(),*h,owner,marker@),
+                            Self::bindings(&old(self).physical()),Self::bindings(&p.after)),
                     None => result matches Err(ScratchFailure::Io(_)),
                 },
         }
@@ -378,7 +398,6 @@ verus! {
                 && native_commit::retains(&self.after,&after)
             &&& self.preparation matches Some(p) ==> self.matches_binding()
                 && native_commit::retains(&self.checked(),&p.after)
-                && A::listed(&self.checked(),h,p.initial) && A::listed(&p.after,h,p.listing)
             &&& match self.checks {
                 Checks::Initial(status)=>A::sampled(h,status,&self.before,&self.after)
                     && verdict(status,owner) is Err,
@@ -447,9 +466,8 @@ verus! {
         &&& retained::<A>(before.descriptors(),after.descriptors(),after.candidate())
         &&& result matches Ok(h) ==> receipt.len()>0 && last.handle==h && after.place().anchored && after.locked()==Some(h)
             && (check matches Ok(d) && last.matches_binding() && permitted(&d,owner)
-                && (prep matches Some(p) && p.after==after.physical() && p.result is Ok && prepared(p,d.identity,marker)))
-        &&& prep matches Some(p) ==> check matches Ok(d) && prepared(p,d.identity,marker)
-            && p.listing.context.owner==owner && match result {Ok(_)=>p.result is Ok,Err(e)=>p.result==Err(e)}
+                && (prep matches Some(p) && p.after==after.physical() && p.result is Ok && prepared::<A>(last.checked(),h,owner,marker,p)))
+        &&& prep matches Some(p) ==> check matches Ok(d) && prepared::<A>(last.checked(),last.handle,owner,marker,p) && match result {Ok(_)=>p.result is Ok,Err(e)=>p.result==Err(e)}
         &&& (result==Err(ScratchFailure::InvalidMarkerName)) == !prepare::component(marker)
         &&& !prepare::component(marker) ==> after==before
         &&& !after.place().anchored ==> receipt.len()==0 && after.place().spelling==before.place().spelling && prep is None
@@ -551,11 +569,11 @@ pub(super) fn acquire<A: Acquire>(
             && (r==Err(ScratchFailure::UnsafeDirectory) ==> seen.verdict(owner)==Err(ScratchFailure::UnsafeDirectory))
             && (r==Ok(true) ==> final(io).locked()==Some(*dir)
                 && (seen.verdict(owner) matches Ok(d) && seen.matches_binding() && permitted(&d,owner)
-                    && (seen.preparation matches Some(p) && p.result is Ok && prepared(p,d.identity,marker@))))
+                    && (seen.preparation matches Some(p) && p.result is Ok && prepared::<A>(seen.checked(),*dir,owner,marker@,p))))
             && (r==Ok(false) ==> seen.displaced() && seen.checked()==final(io).physical())
             && (seen.preparation is Some ==> seen.end()==final(io).physical())
             && (seen.preparation matches Some(p) ==> seen.verdict(owner) matches Ok(d) &&
-                p.listing.context.owner==owner && prepared(p,d.identity,marker@) &&
+                prepared::<A>(seen.checked(),*dir,owner,marker@,p) &&
                 match r { Ok(_) => p.result is Ok, Err(e) => p.result == Err(e) }),
         final(io).descriptors()==old(io).descriptors(),
         r != Err(ScratchFailure::InvalidMarkerName) && r != Err(ScratchFailure::InvalidDirectoryPath),

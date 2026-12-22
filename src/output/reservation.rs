@@ -7,12 +7,12 @@ use super::publication::{
     PublishOutcome, RenameMode, Staged, UnpublishedCause,
 };
 #[cfg(not(verus_keep_ghost))]
-use crate::process::{completion, producer};
+use crate::process::producer;
 use crate::unix_path::directory_prefix;
 #[cfg(verus_keep_ghost)]
 use crate::{
     child::{Outcome, WaitStatus},
-    completion, producer,
+    producer,
     trace::{end, event, start, then},
     unix_path::prefix,
 };
@@ -28,7 +28,8 @@ pub(super) struct Reserved<P: PublicationPath, D> {
 impl<P: PublicationPath, D> Reserved<P, D> {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires old(fs).active(), old(fs).events().len() == 0,
-        ensures publication::finished(final(fs).events(),*self.staged.path_value(),self.staged.destination(),self.mode,editor,r),
+        ensures publication::finished(final(fs).events(),*self.staged.path_value(),self.staged.destination(),self.mode,editor,r.0),
+            r.1 == publication::unused_editor(final(fs).events(),editor),
             publication::owner_operands(final(fs).events()),
             final(fs).releases() == publication::released(final(fs).events()).map_values(|owner:H| I::owner_key(&owner)),
             final(fs).retired(), final(fs).scope() == old(fs).scope(),
@@ -37,22 +38,8 @@ impl<P: PublicationPath, D> Reserved<P, D> {
         &self,
         fs: &mut I,
         editor: C,
-    ) -> Result<(), PublicationError<E>> {
+    ) -> (Result<(), PublicationError<E>>, Option<C>) {
         publication::publish(fs, &self.staged, self.mode, editor)
-    }
-}
-
-proof_trait! {
-    pub(super) trait Retire<P:PublicationPath,D,C,E>: completion::Resources<(Reserved<P,D>,C),Error=E,Discarded=Result<(),E>> {
-        spec {
-            spec fn closed(directory:D, result:Result<(),E>) -> bool;
-            proof fn discarded_stage(capture:(Reserved<P,D>,C), result:Result<(),E>)
-                requires Self::discarded(capture,result),
-                ensures Self::closed(capture.0._directory,result);
-        }
-        fn retire(&mut self, directory:D) -> (result:Result<(),E>) {
-            ensures final(self).state() == old(self).state(), Self::closed(directory,result),
-        }
     }
 }
 
@@ -256,49 +243,45 @@ pub(super) fn reserve<R: Reservation>(
 }
 
 verus! {
-    pub(super) open spec fn reports_cleanup<P:PublicationPath,D,C,E,G:Retire<P,D,C,E>>(
-        target:ReservationResult<P,D,E>, cleanup:StagingCleanup<E>,
+    #[verifier::prophetic]
+    pub(super) open spec fn reports_cleanup<P:PublicationPath,D,E,F:FnOnce(D)->Result<(),E>>(
+        target:ReservationResult<P,D,E>, close:F, cleanup:StagingCleanup<E>,
     ) -> bool {
         match target {
             Err(_) => cleanup is NoOwner,
-            Ok(reserved) => cleanup matches StagingCleanup::Attempted(reply) && G::closed(reserved._directory,reply),
+            Ok(reserved) => cleanup matches StagingCleanup::Attempted(reply) && close.ensures((reserved._directory,),reply),
         }
     }
 
     pub(super) open spec fn after_supervision<P:PublicationPath,D,C,H,E,W>(
-        reserved:Reserved<P,D>, editor:C, report:producer::RunResult<W>,
+        reserved:Reserved<P,D>, editor:C, report:producer::Report<W>,
         log:Seq<publication::Event<P,H,C,E>>,
-        outcome:Result<PublishOutcome<producer::RunResult<W>>,PublicationError<E>>,
+        outcome:Result<PublishOutcome<producer::Report<W>>,PublicationError<E>>,
     ) -> bool {
-        match producer::gate_receipt(report,(reserved,editor)).1 {
-            Ok((target,admitted)) => {
-                &&& !(outcome matches Ok(PublishOutcome::ProducerReturned(_)))
-                &&& publication::finished(log,*target.staged.path_value(),target.staged.destination(),
-                    target.mode,admitted,match outcome { Err(e) => Err(e), _ => Ok(()) })
-            },
-            Err(denied) => log.len() == 0 && outcome == Ok(PublishOutcome::ProducerReturned(denied)),
+        if report.authorized() {
+            &&& !(outcome matches Ok(PublishOutcome::ProducerReturned(_)))
+            &&& publication::finished(log,*reserved.staged.path_value(),reserved.staged.destination(),
+                reserved.mode,editor,match outcome { Err(e) => Err(e), _ => Ok(()) })
+        } else {
+            log.len() == 0 && outcome == Ok(PublishOutcome::ProducerReturned(report))
         }
     }
 
-    pub(super) open spec fn performed<P:PublicationPath,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
-        target: ReservationResult<P,D,E>, build: B, scratch: S, editor: C,
-        run: Option<(Cmd,S,producer::RunResult<E>)>, state: completion::CompletionState<(Reserved<P,D>,C),E>,
+    #[verifier::prophetic]
+    pub(super) open spec fn performed<P:PublicationPath,D,Cmd,C,H,E,B:FnOnce(&P)->Result<Cmd,E>>(
+        target: ReservationResult<P,D,E>, build: B, editor: C,
+        run: Option<(Cmd,producer::Report<E>)>,
         log: Seq<publication::Event<P,H,C,E>>,
-        result: Result<PublishOutcome<producer::RunResult<E>>,PublicationError<E>>,
+        result: Result<PublishOutcome<producer::Report<E>>,PublicationError<E>>,
     ) -> bool {
-        let idle = run is None && state is Pending && log.len() == 0;
+        let idle = run is None && log.len() == 0;
         match target {
             Err(e) => idle && e is NotPublished && result == Err(e),
-            Ok(reserved) => match build.prepared(*reserved.staged.path_value()) {
-                Err(e) => idle && result == Err(PublicationError::NotPublished(UnpublishedCause::Io(BuildProducerCommand,e))),
-                Ok(command) => match run {
-                    Some((c,lease,outcome)) => {
-                        &&& c == command && lease == scratch
-                        &&& after_supervision(reserved,editor,outcome,log,result)
-                        &&& state == producer::gate_receipt(outcome,(reserved,editor)).0
-                    },
-                    None => false,
-                },
+            Ok(reserved) => match run {
+                None => idle && (result matches Err(PublicationError::NotPublished(UnpublishedCause::Io(BuildProducerCommand,e)))
+                    && build.ensures((reserved.staged.path_value(),),Err(e))),
+                Some((command,report)) => build.ensures((reserved.staged.path_value(),),Ok(command))
+                    && after_supervision(reserved,editor,report,log,result),
             },
         }
     }
@@ -306,11 +289,11 @@ verus! {
 
 verus! {
     /// The knowledge carried by the public producer result includes failures before an editor is called.
-    pub(super) proof fn producer_knowledge<P:PublicationPath,D,Cmd,S,C,H,E,B:producer::Builder<P,Command=Cmd,Error=E>>(
-        target:ReservationResult<P,D,E>, build:B, scratch:S, editor:C, run:Option<(Cmd,S,producer::RunResult<E>)>,
-        state:completion::CompletionState<(Reserved<P,D>,C),E>, log:Seq<publication::Event<P,H,C,E>>,
-        result:Result<PublishOutcome<producer::RunResult<E>>,PublicationError<E>>, world:publication::ArtifactState)
-        requires performed(target,build,scratch,editor,run,state,log,result),
+    pub(super) proof fn producer_knowledge<P:PublicationPath,D,Cmd,C,H,E,B:FnOnce(&P)->Result<Cmd,E>>(
+        target:ReservationResult<P,D,E>, build:B, editor:C, run:Option<(Cmd,producer::Report<E>)>,
+        log:Seq<publication::Event<P,H,C,E>>,
+        result:Result<PublishOutcome<producer::Report<E>>,PublicationError<E>>, world:publication::ArtifactState)
+        requires performed(target,build,editor,run,log,result),
         ensures publication::observations(log,world) == match result {
             Ok(PublishOutcome::ProducerReturned(_)) => world is Uninstalled,
             Ok(PublishOutcome::PublishedDurably) => world is Durable,
@@ -326,82 +309,75 @@ verus! {
     }
 }
 
-// Keep the reserved directory owner with the editor across supervision, including
-// the branch that discards the editor before returning the producer report.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each mutable argument records a distinct ordered protocol"
-)]
+// The reservation owns the private directory throughout supervision.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(reservation).recorded(), old(reservation).events().len() == 0, old(fs).events().len() == 0, old(fs).active(),
-        old(runner).run() is None, old(resources).state() is Pending,
-    ensures exists|target: ReservationResult<A::Path, A::Directory, A::Error>|
+        forall|path:&A::Path| build.requires((path,)),
+        forall|cmd:Cmd| run.requires((cmd,None)),
+        forall|directory:A::Directory| close.requires((directory,)),
+    ensures exists|target: ReservationResult<A::Path, A::Directory, A::Error>, reply:Option<(Cmd,producer::Report<A::Error>)>|
         finished::<A>(final(reservation).events(), input@, target) &&
-        #[trigger] performed(target,build,scratch,editor,final(runner).run(),final(resources).state(),
-            final(fs).events(),r.outcome) &&
-        reports_cleanup::<A::Path,A::Directory,Editor,A::Error,G>(target,r.cleanup),
+        #[trigger] performed(target,build,editor,reply,final(fs).events(),r.outcome) &&
+        (reply matches Some((command,report)) ==> run.ensures((command,None),report)) &&
+        (final(fs).events().len() > 0 ==> (reply matches Some((_,report)) && report.result() == Ok(Outcome::Exited(WaitStatus(0))))) &&
+        reports_cleanup(target,close,r.cleanup),
         publication::owner_operands(final(fs).events()),
         final(fs).events().len() > 0 ==> final(fs).retired(),
         final(fs).events().len() > 0 ==> final(fs).releases() == publication::released(final(fs).events()).map_values(|owner:H| P::owner_key(&owner)),
-        final(fs).events().len() > 0 ==> (final(runner).run() matches Some((_,_,report)) && report.result() == Ok(Outcome::Exited(WaitStatus(0)))),
 ))]
-pub(super) fn produce<A, P, R, G, B, Editor, H>(
+pub(super) fn produce<A, P, Cmd, B, Editor, H, Lease>(
     reservation: &mut A,
     fs: &mut P,
-    runner: &mut R,
-    resources: &mut G,
+    run: impl FnOnce(Cmd, Option<&Lease>) -> producer::Report<A::Error> + Copy,
     input: &[u8],
     build: B,
-    scratch: R::Scratch,
     editor: Editor,
-) -> PublicationReport<PublishOutcome<producer::RunResult<A::Error>>, A::Error>
+    close: impl FnOnce(A::Directory) -> Result<(), A::Error>,
+) -> PublicationReport<PublishOutcome<producer::Report<A::Error>>, A::Error>
 where
     A: Reservation,
     P: publication::Publication<A::Path, H, Editor, A::Error>,
-    R: producer::Runner<Error = A::Error>,
-    G: Retire<A::Path, A::Directory, Editor, A::Error, Scratch = R::Scratch>,
-    B: producer::Builder<A::Path, Command = R::Command, Error = A::Error>,
+    B: FnOnce(&A::Path) -> Result<Cmd, A::Error>,
 {
     let target = reserve(reservation, input);
+    proof_decl! { let ghost mut reply: Option<(Cmd,producer::Report<A::Error>)> = None; }
     let report = match target {
         Err(e) => publication::unreserved(e),
-        Ok(reserved) => match build.command(reserved.staged.path()) {
+        Ok(reserved) => match build(reserved.staged.path()) {
             Err(e) => publication::remove_attempt(
                 Err(PublicationError::NotPublished(UnpublishedCause::Io(
                     BuildProducerCommand,
                     e,
                 ))),
-                resources.retire(reserved._directory),
+                close(reserved._directory),
             ),
             Ok(command) => {
-                proof_decl! { let ghost captured = (reserved,editor); }
-                match producer::gate(
-                    runner,
-                    resources,
-                    command,
-                    scratch,
-                    (reserved, editor),
-                    false,
-                ) {
-                    Err((report, reply)) => {
-                        proof! { G::discarded_stage(captured,reply); }
-                        publication::remove_attempt(
-                            Ok(PublishOutcome::ProducerReturned(report)),
-                            reply,
-                        )
-                    }
-                    Ok((reserved, editor)) => {
-                        let published = reserved.publish(fs, editor);
-                        let cleanup = resources.retire(reserved._directory);
-                        publication::remove_attempt(publication::reported(published), cleanup)
-                    }
+                let report = run(command, None);
+                proof! { reply = Some((command,report)); }
+                if report.authorizes_edit() {
+                    drop(report);
+                    let (published, unused) = reserved.publish(fs, editor);
+                    drop(unused);
+                    let cleanup = close(reserved._directory);
+                    publication::remove_attempt(publication::reported(published), cleanup)
+                } else {
+                    // Retire the editor before the staged path even if close unwinds.
+                    let staged = reserved.staged;
+                    let unused = editor;
+                    let cleanup = close(reserved._directory);
+                    drop(unused);
+                    drop(staged);
+                    publication::remove_attempt(
+                        Ok(PublishOutcome::ProducerReturned(report)),
+                        cleanup,
+                    )
                 }
             }
         },
     };
     proof! {
-        assert(performed(target,build,scratch,editor,runner.run(),resources.state(),fs.events(),report.outcome));
-        assert(reports_cleanup::<A::Path,A::Directory,Editor,A::Error,G>(target,report.cleanup));
+        assert(performed(target,build,editor,reply,fs.events(),report.outcome));
+        assert(reports_cleanup(target,close,report.cleanup));
     }
     report
 }

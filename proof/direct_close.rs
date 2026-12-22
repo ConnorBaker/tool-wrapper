@@ -27,8 +27,8 @@ pub fn check() {
         file,
     );
     match (failed, errno, reply) {
-        (false, _, direct::Close::Released) | (true, libc::EINTR, direct::Close::Interrupted) => (),
-        (true, _, direct::Close::Failed(error)) => {
+        (false, _, Ok(())) | (true, libc::EINTR, Ok(())) => (),
+        (true, _, Err(error)) => {
             assert_ne!(errno, libc::EINTR);
             assert_eq!(error.raw_os_error(), Some(errno));
         }

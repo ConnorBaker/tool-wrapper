@@ -1,7 +1,7 @@
 //! The library entry, interpreting Unix boundary values as their bytes.
 
 use crate::{
-    command_words::{self, LaunchSource, LauncherArgs},
+    command_words::{self, LauncherArgs},
     entry::{self, Startup as _},
 };
 use std::ffi::OsString;
@@ -76,8 +76,6 @@ pub(crate) open spec fn named_tool<E>(
     &&& result matches Err(error) ==> error == Error::InvalidName
 }
 
-fn bad_launcher<E>() -> (error: Error<E>) ensures error == Error::LauncherOperand { Error::LauncherOperand }
-
 pub(super) fn prepare<E>(
     executable: &PathBuf, name: Option<&'static [u8]>, argv0: Option<Vec<u8>>,
     options: Vec<Vec<u8>>, args: Vec<Vec<u8>>,
@@ -97,31 +95,6 @@ pub(crate) trait Runtime<E>: Sized {
     fn at_lock(&mut self) -> (actor:Self::Actor)
         ensures final(self).target() == old(self).target(),
             final(self).locks() == old(self).locks().push(actor);
-}
-
-// Each lookup samples the runtime through the named /proc/self/exe contract.
-struct LaunchLookup<E> {
-    log: Ghost<Seq<Lookup<i32>>>,
-    error_type: Ghost<Option<E>>,
-}
-
-impl<E> LaunchSource for LaunchLookup<E> {
-    type Error = Error<E>;
-
-    closed spec fn read_ready(&self) -> bool { true }
-
-    closed spec fn lookup_receipt(&self, after: &Self, reply: Result<PathBuf,Error<E>>) -> bool {
-        observed(after.log@, startup_path::target()) && match after.log@.last().2 {
-            Err(error) => reply == Err(Error::Executable(error)),
-            Ok(path) => reply matches Ok(word) && path_bytes(&word) == path,
-        }
-    }
-
-    fn executable(&mut self) -> (r: Result<PathBuf,Error<E>>) {
-        let (result,seen) = startup_path::read_installed();
-        self.log = seen;
-        match result { Ok(path) => Ok(path), Err(e) => Err(Error::Executable(e)) }
-    }
 }
 
 type Line<K,E> = (Seq<u8>,Error<E>,K,WriteResult);
@@ -166,12 +139,17 @@ impl<I> Startup<I> {
             let words = sampled_words();
             assert(byte_words(args@) =~= if words.len() == 0 { words } else { words.skip(1) });
         }
-        let mut lookup = LaunchLookup { log: *log, error_type: Ghost(None::<E>) };
-        let result = command_words::launch(self.invocation, args, &mut lookup, bad_launcher::<E>);
-        *log = lookup.log;
+        let mut lookup = Ghost(None);
+        let result = command_words::launch(self.invocation,args,entry::executable,&mut lookup);
+        proof {
+            if let Some(reply) = lookup@ {
+                *log = Ghost(startup_path::observation(reply));
+            }
+        }
         match result {
-            Ok(launch) => Ok((argv0, launch)),
-            Err(error) => Err(error),
+            Ok(Some(launch)) => Ok((argv0, launch)),
+            Ok(None) => Err(Error::LauncherOperand),
+            Err(e) => Err(Error::Executable(e.raw_os_error().unwrap())),
         }
     }
 

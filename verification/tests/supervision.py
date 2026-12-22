@@ -248,6 +248,16 @@ def launcher_entry(probe, directory):
     public_path = directory / "my-tool"
     failure = run(public_path, "error")
     assert (failure.returncode, failure.stderr) == (1, b"my-tool wrapper: error: injected adapter error\n"), failure
+    # Neither selecting a launcher path nor rejecting it may query the shim.
+    trace = directory / "launcher-lookups"
+    for args, expected in [(("relative",), bad_path), ((public_path, "error"), failure)]:
+        result = subprocess.run(
+            ["strace", "-qq", "--argv0=launcher-fixture", "-e", "trace=readlink,readlinkat",
+             "-o", trace, probe, "--private", *args],
+            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=TIMEOUT,
+        )
+        assert (result.returncode, result.stderr) == (expected.returncode, expected.stderr), result
+        assert '"/proc/self/exe"' not in trace.read_text(), trace.read_text()
     effect = run(public_path, "effect")
     assert (effect.returncode, effect.stderr) == (
         1, b"my-tool wrapper: error: adapter formatter effect\ninjected adapter error\n"

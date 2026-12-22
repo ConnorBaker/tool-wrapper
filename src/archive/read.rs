@@ -1,8 +1,8 @@
 //! Open an archive by classifying the bytes returned from the first positioned read.
 
-use super::{header, layout};
+use super::header;
 #[cfg(verus_keep_ghost)]
-use vstd::{assert_seqs_equal, prelude::*};
+use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const MAGIC_SIZE: u64 = 8;
@@ -15,56 +15,65 @@ pub struct Archive<R> {
 }
 
 verus! {
-pub(super) type MagicCall<R,E> = (R,R,Seq<u8>,Result<(),E>);
-
-#[verifier::prophetic]
-pub(super) closed spec fn called<R:FnMut(u64,&mut [u8])->Result<(),E>,E>(call: MagicCall<R,E>) -> bool {
-    let (before,after,bytes,reply) = call;
-    exists|cb:&mut R, buf:&mut [u8]| #[trigger] cb.ensures((0,buf),reply)
-        && *cb == before && *final(cb) == after
-        && buf@ == Seq::new(8,|_| 0u8) && final(buf)@ == bytes
+    // A successful positioned read returns exactly the bytes left by the caller.
+    // On error the caller still observes its own state change and retains its error.
+    #[verifier::prophetic]
+    pub(super) open spec fn read_call<const N:usize, E, R: FnMut(u64, &mut [u8]) -> Result<(), E>>(
+        before:R, after:R, offset:u64, result:Result<[u8;N],E>,
+    ) -> bool {
+        exists|cb:&mut R, buf:&mut [u8], reply:Result<(),E>|
+            #[trigger] cb.ensures((offset,buf),reply) && *cb == before && *final(cb) == after
+            && buf@ == Seq::<u8>::new(N as nat,|_| 0u8)
+            && match (reply,result) {
+                (Ok(()),Ok(raw)) => final(buf)@ == raw@,
+                (Err(e),Err(returned)) => returned == e,
+                _ => false,
+            }
+    }
 }
 
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires at == 0, old(observed)@ is None, old(buf)@ == Seq::new(8,|_| 0u8),
-        forall|cb:&mut R, slot:&mut [u8]| *cb == *old(read)
-            && slot@ == old(buf)@ ==> #[trigger] cb.requires((at,slot)),
-    ensures
-        final(observed)@ == Some((*old(read),*final(read),final(buf)@,r)),
-        called((*old(read),*final(read),final(buf)@,r)),
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires forall|cb:&mut R, buf:&mut [u8]| *cb == *old(read)
+        && buf@ == Seq::<u8>::new(N as nat,|_| 0u8) ==> #[trigger] cb.requires((offset,buf)),
+    ensures read_call(*old(read),*final(read),offset,result),
 ))]
-fn observe<R: FnMut(u64, &mut [u8]) -> Result<(), E>, E>(
+pub(super) fn read_block<const N: usize, E, R: FnMut(u64, &mut [u8]) -> Result<(), E>>(
     read: &mut R,
-    at: u64,
-    buf: &mut [u8],
-    #[cfg(verus_keep_ghost)] observed: &mut Ghost<Option<MagicCall<R, E>>>,
-) -> Result<(), E> {
+    offset: u64,
+) -> Result<[u8; N], E> {
+    let mut raw = [0; N];
+    let buffer: &mut [u8] = &mut raw;
+    proof_decl! { let ghost before = *read; }
+    proof! { assert(buffer@ =~= Seq::<u8>::new(N as nat,|_| 0u8)); }
     let actual = &mut *read;
-    let r = layout::fill_buffer(actual, (at, &mut *buf));
+    let reply = crate::invoke::two(actual, (offset, &mut *buffer));
+    proof_decl! { let ghost destination=buffer@; }
+    let r = match reply {
+        Ok(()) => Ok(raw),
+        Err(e) => Err(e),
+    };
     proof! {
-        let call = (*old(read),*read,buf@,r);
-        assert(called(call));
-        *observed = Ghost(Some(call));
+        let (cb,buf) = choose|cb:&mut R, buf:&mut [u8]| #[trigger] cb.ensures((offset,buf),reply)
+            && *cb == before && *final(cb) == *read && buf@ == Seq::<u8>::new(N as nat,|_| 0u8) && final(buf)@ == destination;
+        assert(r matches Ok(bytes) ==> bytes@ == destination);
+        assert(read_call(before,*read,offset,r));
     }
     r
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(observed)@ is None,
-        size >= 8 ==> forall|cb:&mut R, buf:&mut [u8]| *cb == read
-            && buf@ == Seq::new(8,|_| 0u8) ==> #[trigger] cb.requires((0,buf)),
+    requires old(observed)@ is None, size >= 8 ==> forall|cb:&mut R, buf:&mut [u8]| *cb == read
+        && buf@ == Seq::new(8,|_| 0u8) ==> #[trigger] cb.requires((0,buf)),
     ensures
         if size < 8 { final(observed)@ is None && result == Ok(None) }
         else {
-            final(observed)@ matches Some(call) && call.0 == read && called(call)
-                && match call.3 {
+            final(observed)@ matches Some((after,reply)) && read_call(read,after,0,reply)
+                && match reply {
                     Err(error) => result == Err(error),
-                    Ok(()) => match header::format(call.2) {
+                    Ok(bytes) => match header::format(bytes@) {
                         None => result == Ok(None),
                         Some(thin) => result matches Ok(Some(archive)) &&
-                            archive.size == size && archive.thin == thin && archive.read == call.1,
+                            archive.size == size && archive.thin == thin && archive.read == after,
                     },
                 }
         },
@@ -72,20 +81,14 @@ fn observe<R: FnMut(u64, &mut [u8]) -> Result<(), E>, E>(
 pub(super) fn open_read<R: FnMut(u64, &mut [u8]) -> Result<(), E>, E>(
     size: u64,
     mut read: R,
-    #[cfg(verus_keep_ghost)] observed: &mut Ghost<Option<MagicCall<R, E>>>,
+    #[cfg(verus_keep_ghost)] observed: &mut Ghost<Option<(R, Result<[u8; 8], E>)>>,
 ) -> Result<Option<Archive<R>>, E> {
     if size < MAGIC_SIZE {
         return Ok(None);
     }
-    let mut magic = [0; MAGIC_SIZE as usize];
-    proof! { assert_seqs_equal!(magic@ == Seq::new(8, |_| 0u8)); }
-    observe(
-        &mut read,
-        0,
-        &mut magic,
-        #[cfg(verus_keep_ghost)]
-        observed,
-    )?;
+    let reply = read_block(&mut read, 0);
+    proof! { *observed = Ghost(Some((read,reply))); }
+    let magic = reply?;
     let Some(thin) = header::format_of(&magic) else {
         return Ok(None);
     };

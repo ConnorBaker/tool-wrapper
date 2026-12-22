@@ -1,12 +1,13 @@
 use super::bounds::{
     GNU_QUOTING_ERROR, GNU_REPLACEMENT_ERROR, GNU_STAGED_NAME, gnu_file_relative, gnu_group,
-    gnu_include,
+    gnu_include, invalid_data,
 };
 use super::{Group, Syntax};
 use crate::process::{Argument, Arguments};
 use crate::quoting::{double_quoted_lines, split_gnu};
 use std::ffi::CStr;
 use std::io;
+use std::path::Path;
 
 /// GNU libiberty-style `@file` arguments as used by GNU ar and GCC.
 ///
@@ -17,19 +18,20 @@ pub struct Gnu;
 impl Syntax for Gnu {
     type Word<'a> = &'a [u8];
 
-    const STAGED_NAME: &'static CStr = match CStr::from_bytes_with_nul(GNU_STAGED_NAME) {
-        Ok(name) => name,
-        Err(_) => panic!("invalid staging name"),
-    };
+    const STAGED_NAME: &'static CStr = GNU_STAGED_NAME;
 
     const FILE_RELATIVE: bool = gnu_file_relative();
 
-    fn next<'a>(&self, words: &'a [Argument]) -> io::Result<Group<'a, Self::Word<'a>>> {
+    fn next<'a>(
+        &self,
+        words: &'a [Argument],
+        _: Option<&Path>,
+    ) -> io::Result<Group<'a, Self::Word<'a>>> {
         Ok(gnu_group(words))
     }
 
     fn decode(&self, contents: &[u8]) -> io::Result<Arguments> {
-        split_gnu(contents).ok_or_else(invalid_input)
+        split_gnu(contents).ok_or_else(|| invalid_data(GNU_QUOTING_ERROR))
     }
 
     fn encode(&self, words: &[Argument]) -> Vec<u8> {
@@ -38,15 +40,8 @@ impl Syntax for Gnu {
 
     fn validate_replacement(&self, word: &[u8]) -> io::Result<()> {
         if gnu_include(word).is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                GNU_REPLACEMENT_ERROR,
-            ));
+            return Err(invalid_data(GNU_REPLACEMENT_ERROR));
         }
         Ok(())
     }
-}
-
-fn invalid_input() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, GNU_QUOTING_ERROR)
 }

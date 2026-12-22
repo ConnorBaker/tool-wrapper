@@ -34,15 +34,15 @@ runtime initialization.
 | Task | API |
 | --- | --- |
 | Forward the original arguments | `tool.forward()`. [Shim](../src/bin/tool-wrapper.rs) |
-| Wait and relay status | `tool.supervise()`. Use `Tool::run_command` for a configured command, optional lease, and raw report. [Supervisor example](../examples/supervise.rs) |
+| Wait and relay status | `tool.supervise()`. Use `process::run_command` for a configured command, optional lease, and raw report. [Supervisor example](../examples/supervise.rs) |
 | Post-process on successful completion | `Tool::run_then` with a command, optional scratch directory, and callback. |
-| Inspect or rewrite response files | `response::visit` or `response::rewrite` with the tool's grammar. [GNU ar example](../examples/rewrite-ar.rs) |
+| Inspect or rewrite response files | `response::walk` with the tool's grammar. [GNU ar example](../examples/rewrite-ar.rs) |
 | Stage rewritten inputs | `InputFiles::stage` and `PreparedArgs` to retain their descriptors. [Staged input example](../examples/stage-input.rs) |
 | Reserve an input for later filling | `InputFiles::reserve` returns the path and a handle. Fill it before launch. |
 | Capture seekable output | Pass a clone of the [anonymous file](../src/files.rs) to `Command::stdout`. Rewind the original after exit. |
 | Rewrite a regular input or generated output | `InputFiles::stage_rewrite` or `GeneratedFile::rewrite_text`. [Output error cleanup](../src/files/generated.rs) |
-| Edit a producer's file in place | `Tool::edit_output` with the command, output path, and editor. [Archive example](../examples/normalize-ar.rs) |
-| Publish a fresh file atomically | Enable `publish` and call `Tool::publish_output`. [Atomic copy example](../examples/publish-output.rs) |
+| Edit a producer's file in place | `files::edit_output` with the command, output path, and editor. [Archive example](../examples/normalize-ar.rs) |
+| Publish a fresh file atomically | Enable `publish` and call `output::publish`. [Atomic copy example](../examples/publish-output.rs) |
 | Edit bytes returned by another API | Wrap the buffer in `Artifact::Bytes`. [Artifact API](../src/artifact.rs) |
 
 `stage_rewrite` and `rewrite_text` editors return `Ok(None)` to keep bytes,
@@ -82,17 +82,39 @@ For fixed flags and environment settings in a Nix package, `makeBinaryWrapper`
 can generate the executable wrapper during packaging.
 [Nixpkgs wrapper hooks](https://github.com/NixOS/nixpkgs/blob/master/doc/stdenv/stdenv.chapter.md)
 
+## Migrating existing adapters
+
+| Previous interface | Change |
+| --- | --- |
+| `Tool::run_command`, `tool.edit_output`, `tool.publish_output` | Call `process::run_command`, `files::edit_output` or `output::publish` with the same explicit arguments. `Tool::run_then` now releases scratch before either invoking or dropping the callback, including on wrapper errors. |
+| `response::visit`, `response::rewrite` | Use [`response::walk`](#response-files). Return `Ok(Edit::Keep)` to observe a word. Return the files needed for a replacement with that edit. Handle `Break(())` separately from unchanged completion. |
+| `ReadError`, `StoreError`, `RewriteError`, `LoadError`, `StageError` and `GrammarError` | Remove the error type argument. These errors retain the original `io::Error`. `FileError` still takes the type of its cause. |
+| `Syntax::next` and `next_in` | Implement `next(words, source)`. The source is `None` for argv and the including file's path for its contents. File-relative grammars may be asked to encode a reference even when no edit is ultimately staged. |
+| `Archive::visit_thin_paths` | Use [`visit_thin_members`](../src/archive.rs) with a callback taking `(offset, path)` and returning `Ok(ControlFlow::Continue(()))`. Each physical member now produces a call, including repeats. Earlier calls survive an invalid tail. Collect paths locally before acting if the entire archive must be valid. |
+| `Artifact::read` and `is_elf` | Borrow the artifact mutably. Reads preserve its bytes and seek position. [ELF admission](design.md#elf-sections) makes separate requests for overlapping ranges. A later request can fail independently. |
+| `edit_elf_sections_with_versions` | Existing version functions still work. The predicate can now capture and consume local state. The editor calls it only for an identified header whose file version exceeds one. |
+
 ## Response files
 
-Use `visit` for expansion order and pass prepared arguments from `rewrite`
-to `Tool::command_prepared`. Rewriting stages changed files and their
-ancestors. An unchanged invocation keeps its original arguments. The default
-limits are 15 levels and 64 MiB. Use regular files whose lengths agree with EOF.
+Call `response::walk` to inspect or edit arguments in expansion order.
+Return `Ok(Edit::Keep)` to keep a word, `Ok(Edit::replace(bytes))` to
+change it or `Ok(Edit::Stop)` to stop. For a replacement that needs
+descriptor paths, stage inputs in your own `InputFiles` and return
+`Ok(Edit::Replace(bytes, files))`. Only a replacement transfers files.
 
-Return `ControlFlow::Break(())` from a visitor to stop. From an editor,
-return `Edit::Keep`, `Edit::Replace` or `Edit::Stop`. Stopping a rewrite
-discards its pending edits. Decoding and preparation cover the whole current
-file before its first callback. Malformed syntax there can prevent the break.
+| Successful result | Meaning |
+| --- | --- |
+| `Continue(Some(args))` | The walk staged changed files and their ancestors. Pass `Some(args)` to `Tool::command_prepared`. |
+| `Continue(None)` | The walk finished with the original arguments. |
+| `Break(())` | The callback stopped the walk. The walker discarded any pending edits. |
+
+The [GNU ar wrapper](../examples/rewrite-ar.rs) passes the completed
+option to `command_prepared`. Its callback never asks to stop. A wrapper
+that uses `Stop` can match `Break(())` before deciding whether to launch.
+
+The limits default to 15 levels and 64 MiB. Use regular files whose
+lengths agree with EOF. Decoding and preparation cover the whole current
+file before its first callback. Malformed syntax there can prevent a stop.
 
 Each prepared command keeps its inputs across launches and releases them when
 the command drops.
@@ -110,12 +132,16 @@ Match [response::Error](../src/response/issue.rs) before formatting it.
 | `Callback` | The editor returned its own I/O error |
 | `Stage` | The encoder refused a word at a zero-based position or storage failed |
 
-Use `path()` for the filename and `io_error()` for the cause and errno when
-available. `into_io_error` boxes the typed error. Phases can share diagnostics.
+Use `path()` for the filename and `io_error()` for the original cause and
+errno when available. `response::Error::into_io_error` boxes the complete
+response error. Recover it with `downcast::<response::Error>()`. The outer
+error retains the category. Any OS code belongs to the inner cause.
 
 For standalone reads keep the supplied path. Match `RewriteError` on `Read`,
-`Edit`, or `Store` before converting it. `StoreError` retains the operation
-(`Create`, `Write`, or `Duplicate`) and cause. `reserve` has only create and
+`Edit` or `Store` before converting it. `ReadError::into_io_error` and
+`RewriteError::into_io_error` return the original I/O error when present
+and box a structural read failure. `StoreError` retains the operation
+(`Create`, `Write` or `Duplicate`) and cause. `reserve` has only create and
 duplicate operations.
 [Storage failures](io-model.md#anonymous-input-failures)
 
@@ -165,7 +191,7 @@ It rejects backslash-newline continuation. [Clang comparison](../verification/te
 
 ## Atomic output publishing
 
-Use `Tool::publish_output` when the producer can write to the same basename
+Use `output::publish` when the producer can write to the same basename
 in a private sibling directory and the destination inode may change. Finish
 all writes, including descendant writes, before returning. Keep the stage
 and destination parent stable. Use `PendingOutput` without a subprocess.
@@ -197,7 +223,7 @@ its 127 immediately**. Hooks may already have changed the process.
 Close-on-exec restoration for staged inputs is attempted. Standard slots
 closed at startup close on ordinary exec, including after redirection.
 
-`Tool::run_command` returns the raw `RunReport`. Inspect `restoration` even
+`process::run_command` returns the raw `RunReport`. Inspect `restoration` even
 on failure. The report records restoration before the command drops.
 Capture destructors may change process state afterward. `into_cli_status` and
 `supervise` apply the following CLI rules.
@@ -231,12 +257,12 @@ error attempts a diagnostic and returns 1. `RunReport` distinguishes exit
 
 ### Completion and output
 
-`Tool::run_then` releases its scratch handle before completion. It calls
-the callback only for a zero wait word with successful restoration.
-A skipped callback drops before signal propagation. A child can retain
-its lease.
+`Tool::run_then` releases its scratch handle before invoking or dropping
+the callback, including on setup and supervision errors. It invokes the
+callback only for a zero wait word with successful restoration. Signal
+propagation follows callback retirement. A child can retain its lease.
 
-For `Tool::edit_output`, relative paths use the command's working directory.
+For `files::edit_output`, relative paths use the command's working directory.
 Start with an absent path or a singly linked regular file. Give concurrent
 invocations separate paths and keep the file and ancestors stable through
 cleanup. `ProducerReturned` retains the report for a skipped edit.

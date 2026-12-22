@@ -417,7 +417,7 @@ pub(super) fn check_staged<E>(
 }
 
 observed_trait! {
-    trait Publication<P,H,C,E> observes Event scope active retired seal (H) {
+    trait Publication<P,H,C,E> observes Event scope #[verifier::prophetic] active retired seal (H) {
         fn open(path: borrowed P) -> Result<H,E> => Open;
         fn stat(file: borrowed H) -> Result<Entry,E> => Stat;
         fn edit(file: borrowed H, size: owned u64, editor: owned C) -> Result<Result<(),E>,E> => Edit;
@@ -443,9 +443,16 @@ pub(super) fn io<T, E>(
     }
 }
 
+verus! {
+    pub(super) open spec fn unused_editor<P,H,C,E>(log:Seq<Event<P,H,C,E>>, editor:C) -> Option<C> {
+        if log.len() < 3 { Some(editor) } else { None }
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(fs).active(), old(fs).events().len() == 0,
-    ensures finished(final(fs).events(),*stage.path_value(),stage.destination(),mode,editor,r),
+    ensures finished(final(fs).events(),*stage.path_value(),stage.destination(),mode,editor,r.0),
+        r.1 == unused_editor(final(fs).events(),editor),
         owner_operands(final(fs).events()),
         final(fs).retired(), final(fs).scope() == old(fs).scope(),
         final(fs).releases() == released(final(fs).events()).map_values(|owner:H| I::owner_key(&owner)),
@@ -455,51 +462,54 @@ pub(super) fn publish<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
     stage: &Staged<P>,
     mode: RenameMode,
     editor: C,
-) -> Result<(), PublicationError<E>> {
+) -> (Result<(), PublicationError<E>>, Option<C>) {
     let staged = stage.path();
     let (directory, name) = stage.parts();
     let report = 'open: {
         let file = match io(OpenStagedFile, fs.open(staged)) {
             Ok(file) => file,
-            Err(error) => break 'open Err(error),
+            Err(error) => break 'open (Err(error), Some(editor)),
         };
         let report = 'staged: {
             let entry = match io(InspectStagedFile, fs.stat(&file)) {
                 Ok(entry) if entry.regular && entry.links == 1 => entry,
-                Ok(_) => break 'staged Err(NotPublished(InvalidStaged)),
-                Err(error) => break 'staged Err(error),
+                Ok(_) => break 'staged (Err(NotPublished(InvalidStaged)), Some(editor)),
+                Err(error) => break 'staged (Err(error), Some(editor)),
             };
-            match fs.edit(&file, entry.version.size, editor) {
-                Err(error) => break 'staged Err(NotPublished(Io(PrepareArtifact, error))),
-                Ok(Err(error)) => break 'staged Err(NotPublished(Io(EditArtifact, error))),
-                Ok(Ok(())) => (),
-            }
-            if let Err(error) = io(SyncStagedFile, fs.sync(&file)) {
-                break 'staged Err(error);
-            }
-            if let Err(error) = check_staged(entry, fs.lookup(staged)) {
-                break 'staged Err(error);
-            }
-            let parent = match io(OpenDestinationDirectory, fs.parent(directory)) {
-                Ok(parent) => parent,
-                Err(error) => break 'staged Err(error),
+            let outcome = 'edited: {
+                match fs.edit(&file, entry.version.size, editor) {
+                    Err(error) => break 'edited Err(NotPublished(Io(PrepareArtifact, error))),
+                    Ok(Err(error)) => break 'edited Err(NotPublished(Io(EditArtifact, error))),
+                    Ok(Ok(())) => (),
+                }
+                if let Err(error) = io(SyncStagedFile, fs.sync(&file)) {
+                    break 'edited Err(error);
+                }
+                if let Err(error) = check_staged(entry, fs.lookup(staged)) {
+                    break 'edited Err(error);
+                }
+                let parent = match io(OpenDestinationDirectory, fs.parent(directory)) {
+                    Ok(parent) => parent,
+                    Err(error) => break 'edited Err(error),
+                };
+                let report = 'commit: {
+                    if let Err(error) = authorize_destination(mode, fs.destination(&parent, name)) {
+                        break 'commit Err(error);
+                    }
+                    if let Err(error) =
+                        fs.rename(staged, &parent, name, matches!(mode, RenameMode::Create))
+                    {
+                        break 'commit Err(PublicationUnknown(error));
+                    }
+                    match fs.sync(&parent) {
+                        Ok(()) => Ok(()),
+                        Err(error) => Err(PublishedDurabilityUnknown(error)),
+                    }
+                };
+                fs.retire(parent);
+                report
             };
-            let report = 'commit: {
-                if let Err(error) = authorize_destination(mode, fs.destination(&parent, name)) {
-                    break 'commit Err(error);
-                }
-                if let Err(error) =
-                    fs.rename(staged, &parent, name, matches!(mode, RenameMode::Create))
-                {
-                    break 'commit Err(PublicationUnknown(error));
-                }
-                match fs.sync(&parent) {
-                    Ok(()) => Ok(()),
-                    Err(error) => Err(PublishedDurabilityUnknown(error)),
-                }
-            };
-            fs.retire(parent);
-            report
+            (outcome, None)
         };
         fs.retire(file);
         report

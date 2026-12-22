@@ -5,8 +5,8 @@ use vstd::prelude::*;
 
 use crate::caller::CallerState;
 use crate::exec_runtime::copy_word;
-use crate::supervised_command::safe_string;
 use crate::std_command as words;
+use crate::supervised_command::safe_string;
 use std::os::unix::ffi::OsStrExt;
 pub(crate) use words::stored as native_word;
 

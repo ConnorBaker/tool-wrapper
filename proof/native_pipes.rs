@@ -17,7 +17,7 @@ use super::native_stdio_guard::{self as low, Channel, LaunchError, PipeHistory};
 use super::signals::UnrestoredStop;
 use super::stdio_guard::{
     Cut, Slots, Supervised, admit, child_pid, extended, has_output, no_peers, occupied,
-    prepared as guarded, protect,
+    prepared as guarded, protect, same_stdio,
 };
 use crate::inheritance::{Hook, HookTarget};
 use crate::launch::ChildSetup;
@@ -364,6 +364,28 @@ pub(super) struct ChildReceipt {
 }
 
 impl ChildReceipt {
+    pub(crate) closed spec fn input_bound(&self,table:DescriptorTable) -> bool {
+        bound_owner(table,self.pipes.stdin)
+    }
+
+    pub(crate) closed spec fn input_retired<K:Linux>(&self,before:&K,after:&K) -> bool {
+        let input=self.pipes.stdin;
+        &&& after.table()==release(before.table(),input)
+        &&& native_commit::retains(before,after)
+        &&& current_slots(after)==release(current_slots(before),input)
+        &&& match input {
+            Some(end) => low::retired(before,after,end.slot),
+            None => native_commit::unchanged_history(before,after),
+        }
+        &&& after.pipe_history()==before.pipe_history()
+    }
+
+    pub(crate) closed spec fn peers(&self) -> (Peer,Peer) {
+        (peer(self.pipes.stdout),peer(self.pipes.stderr))
+    }
+
+    pub(crate) closed spec fn closed_input(&self) -> bool { self.pipes.stdin is None }
+
     pub(super) closed spec fn owns(&self, child: &Child) -> bool {
         &&& launch_channel::channel_endpoints(self.process.channel().begin,self.process.channel().end)
             matches Some(ends) && std_child::fork_point(child) == Some((self.process.key(),ends))
@@ -385,7 +407,7 @@ impl ChildReceipt {
     {}
 }
 
-struct Spawned {
+pub(crate) struct Spawned {
     handle: Child,
     receipt: Ghost<ChildReceipt>,
 }
@@ -681,7 +703,7 @@ spec fn prepared(command: &Command, default: Stdio, needs_stdin: bool, ours: Std
     &&& parent_pipe(error,false,theirs.stderr,ours.stderr)
 }
 
-spec fn peers_above_stdio(theirs: ChildPipes) -> bool {
+pub(super) closed spec fn peers_above_stdio(theirs: ChildPipes) -> bool {
     forall|i:int| 0 <= i < 3 ==> ((#[trigger] theirs.sources()[i]) matches Some(fd) ==> fd >= 3)
 }
 
@@ -698,43 +720,57 @@ impl FileDesc {
     spec fn live_fd(&self) -> bool { self.slot >= 0 }
 }
 
+// The raw duplicate reply owns the new description. Musl repeats the
+// close-on-exec mark on success. Only its plain F_DUPFD fallback depends
+// on that second syscall to set the flag.
+spec fn duplicate_end(target:OpenTarget, trace:Seq<(Call,Reply)>, call:Call, reply:Reply,
+    atomic:bool, marked:bool) -> bool {
+    &&& trace[0] == (call,reply)
+    &&& trace.len() == if repeated_cloexec_call(target,reply) is Some { 2nat } else { 1nat }
+    &&& repeated_cloexec_recorded(target,trace,reply)
+    &&& marked == (reply is Opened && (atomic || trace.last().1 is Done))
+}
+
+spec fn duplicate_history(target:OpenTarget, trace:Seq<(Call,Reply)>, source:i32, reply:Reply, marked:bool) -> bool {
+    let call = duplicate_call(target,source,F_DUPFD_CLOEXEC,3);
+    if target is Musl && trace[0] == (call,Reply::Error(22)) {
+        &&& trace[1].0 == duplicate_call(target,source,F_DUPFD_CLOEXEC,0)
+        &&& match trace[1].1 {
+            Reply::Error(22) => duplicate_end(target,trace.skip(2),duplicate_call(target,source,0,3),reply,false,marked)
+                && trace.len() >= 3,
+            Reply::Opened(fd) => reply == Reply::Error(22) && !marked && trace.len() == 3
+                && trace[2].0 == super::native_direct_output::close_call(target.abi(),fd),
+            Reply::Error(_) => reply == Reply::Error(22) && !marked && trace.len() == 2,
+            _ => false,
+        }
+    } else { duplicate_end(target,trace,call,reply,true,marked) }
+}
+
+#[verifier::spinoff_prover]
+proof fn musl_duplicate_after_failed_mark()
+    ensures ({
+        let target = OpenTarget::Musl(Abi::Arm);
+        let trace = seq![(duplicate_call(target,0,F_DUPFD_CLOEXEC,3),Reply::Error(22)),
+            (duplicate_call(target,0,F_DUPFD_CLOEXEC,0),Reply::Error(22)),
+            (duplicate_call(target,0,0,3),Reply::Opened(3)),(pipe_setfd(target,3),Reply::Error(5))];
+        duplicate_history(target,trace,0,Reply::Opened(3),false)
+            && !duplicate_history(target,trace,0,Reply::Opened(3),true)
+    }),
+{}
+
 spec fn duplicate_effect<K:Linux>(before:&K, after:&K, source:FileDesc, r:Result<FileDesc,K::Error>) -> bool {
-    let call = duplicate_call(before.target(),source.slot,F_DUPFD_CLOEXEC,3);
-    let cut = before.history().len() as int;
+    let marked = r matches Ok(copy) && current_slots(after)[copy.slot as u32].descriptor.close_on_exec;
     &&& native_commit::retains(before,after)
     &&& after.pipe_history() == before.pipe_history()
+    &&& duplicate_history(before.target(),after.history().skip(before.history().len() as int),source.slot,open_reply::<K>(r),marked)
     &&& match r {
         Ok(copy) => {
             &&& same_description(source,copy) && fresh(before.table(),Some(copy))
             &&& first_vacancy(before.table(),3,copy.slot as u32)
-            &&& after.table() == adopt_marked(before.table(),copy)
-            &&& native_commit::duplicate_slots(current_slots(before),current_slots(after),source.slot,3,true,copy.slot as i64)
-            &&& after.history()[cut] == (call,Reply::Opened(copy.slot))
-            &&& if before.target() is Musl {
-                after.history().len() == cut + 2
-                && repeated_cloexec_recorded(before.target(),after.history(),Reply::Opened(copy.slot))
-            } else { after.history().len() == cut + 1 }
+            &&& after.table() == before.table().insert(copy.slot as u32,Descriptor { description:copy.description@,close_on_exec:marked })
+            &&& native_commit::duplicate_slots(current_slots(before),current_slots(after),source.slot,3,marked,copy.slot as i64)
         },
-        Err(error) => {
-            let errno = error.os_errno()->Some_0;
-            &&& error.os_errno() is Some
-            &&& after.table() == before.table() && current_slots(after) == current_slots(before)
-            &&& if before.target() is Musl && after.history()[cut] == (call,Reply::Error(22)) {
-                let (probe,reply) = after.history()[cut+1];
-                &&& probe == duplicate_call(before.target(),source.slot,F_DUPFD_CLOEXEC,0)
-                &&& match reply {
-                    Reply::Opened(fd) => after.history().len() == cut + 3 && errno == 22
-                        && after.history()[cut+2].0 == super::native_direct_output::close_call(before.target().abi(),fd),
-                    Reply::Error(22) => after.history().len() == cut + 3
-                        && after.history()[cut+2] ==
-                            (duplicate_call(before.target(),source.slot,0,3),Reply::Error(errno)),
-                    Reply::Error(_) => after.history().len() == cut + 2 && errno == 22,
-                    _ => false,
-                }
-            } else {
-                after.history().len() == cut + 1 && after.history()[cut] == (call,Reply::Error(errno))
-            }
-        },
+        Err(error) => error.os_errno() is Some && after.table() == before.table() && current_slots(after) == current_slots(before),
     }
 }
 
@@ -1006,7 +1042,7 @@ impl<K:Linux> Guarded<K> {
 
 // The Rust boundary supplies just one fork and descriptor observation. The
 // reservation scope adds a prefix and suffix on the same actor to this cut.
-spec fn command_returned<K:Linux>(command:&Command,before:&K,after:&K,entry:Mask,
+pub(crate) closed spec fn command_returned<K:Linux>(command:&Command,before:&K,after:&K,entry:Mask,
     issued:Option<launch_channel::ParentFork>,r:Result<Spawned,K::Error>) -> bool {
     &&& native_commit::retains(before,after)
     &&& spawn_order(command.stdio(),command.rejects_input(),before,after,r)
@@ -1119,6 +1155,8 @@ pub(super) closed spec fn stream_setup<K:Linux>(before:&K,after:&K,choices:Strea
         && native_commit::retains(&at,after) && at.pipe_history() == after.pipe_history()
         && match r {
             Ok(c) => result == Ok((process(&c).key(),(peer(parent_pipes(&c).stdout),peer(parent_pipes(&c).stderr))))
+                && (low::last_origin(after) matches Some(origin)
+                    && same_stdio(before.table(),origin.2) && peers_above_stdio(origin.5))
                 && match parent_pipes(&c).stdin {
                     Some(fd) => low::retired(&at,after,fd.slot),
                     None => native_commit::unchanged_history(&at,after),
@@ -1127,6 +1165,24 @@ pub(super) closed spec fn stream_setup<K:Linux>(before:&K,after:&K,choices:Strea
         }
 }
 
+
+// A successful launch carries the actual fork table through reservation,
+// stream creation, the parent-side release and supervision.
+pub(super) proof fn admitted_streams<K:Linux,M>(
+    before:&K,after:&K,command:&Command,stage:crate::launch::Stage<M,K::Error>,origin:launch_channel::ForkOrigin,
+)
+    requires crate::launch::stream_report(before,after,command.stdio(),command.rejects_input(),stage),
+        stage is Spawned, low::last_origin(after) == Some(origin),
+    ensures peers_above_stdio(origin.5), same_stdio(before.table(),origin.2),
+{
+    reveal(crate::launch::stream_report);
+    let reply = crate::launch::spawn_reply(stage)->Some_0;
+    let (entry,returned) = choose|entry:K,returned:K|
+        #[trigger] stream_setup(&entry,&returned,command.stdio(),command.rejects_input(),reply)
+        && same_stdio(before.table(),entry.table())
+        && low::same_launches(&returned,after);
+    assert(same_stdio(entry.table(),origin.2));
+}
 
 fn assign_start<K:Linux>(io:&mut Guarded<K>,entry:Ghost<Mask>)
     ensures final(io).kernel == old(io).kernel, final(io).entry == entry, final(io).issued@ is None,
@@ -1144,7 +1200,7 @@ verus! {
 // Command::spawn owns validation, private stream preparation and the fork
 // protocol. The contract relates its reply to the descriptor and fork receipts
 // consumed by the wrapper, including the failure before any launch.
-trait LaunchKernel: Linux {
+pub(crate) trait LaunchKernel: Linux {
     fn command_spawn(&mut self, command: &mut Command, entry: Ghost<Mask>)
         -> (returned: (Result<Spawned,Self::Error>,Tracked<Option<launch_channel::ParentFork>>))
         requires occupied(old(self).table(),3), old(command).hooks@.len() > 0,
@@ -1156,23 +1212,15 @@ trait LaunchKernel: Linux {
     // Frame the physical retirement performed by the shared stdio leaf.
     fn retired_input(&mut self, before: Ghost<ChildReceipt>, after: &Child, receipt: Ghost<ChildReceipt>)
         requires receipt@ == before@.without_input(), receipt@.owns(after),
-            bound_owner(old(self).table(),before@.pipes.stdin),
-        ensures final(self).table() == release(old(self).table(),before@.pipes.stdin),
-            native_commit::retains(old(self),final(self)),
-            current_slots(final(self)) == release(current_slots(old(self)),before@.pipes.stdin),
-            if let Some(end) = before@.pipes.stdin {
-                low::retired(old(self),final(self),end.slot)
-            } else {
-                native_commit::unchanged_history(old(self),final(self))
-            },
-            final(self).pipe_history() == old(self).pipe_history();
+            before@.input_bound(old(self).table()),
+        ensures before@.input_retired(old(self),final(self));
 
     // The parent has already consumed stdin. Dropping Child releases its output peers.
     fn drop_child_handle(&mut self, child: Child, receipt: Ghost<ChildReceipt>)
-        requires receipt@.owns(&child), receipt@.pipes.stdin is None,
-            has_output_peers(old(self).table(),(peer(receipt@.pipes.stdout),peer(receipt@.pipes.stderr))),
+        requires receipt@.owns(&child), receipt@.closed_input(),
+            has_output_peers(old(self).table(),receipt@.peers()),
         ensures final(self).table() == crate::launch::parent_without_peers(old(self).table(),
-                (peer(receipt@.pipes.stdout),peer(receipt@.pipes.stderr))),
+                receipt@.peers()),
             native_commit::retains(old(self),final(self)),
             final(self).pipe_history() == old(self).pipe_history();
 
@@ -1253,6 +1301,11 @@ fn launch_adapter<K: LaunchKernel, M: Copy>(
         let owners = parent_pipes(&handle).owners();
         each_suffix_owner(process(&handle).fork_table(),process(&handle).streams().owners(),owners);
         transitive_retention(initial,at,process(&handle).fork_table());
+        let fork = process(&handle).fork_table();
+        assert forall|fd:u32| fd < 3 implies #[trigger] after_exec(fd,fork) == after_exec(fd,initial) by {
+            assert(at.contains_key(fd));
+            assert(after_exec(fd,at) == after_exec(fd,initial));
+        }
         close_input_frame(initial,io.table(),process(&handle).fork_table(),parent_pipes(&handle));
     }
     let before_close = handle.receipt;
@@ -1288,10 +1341,10 @@ pub(super) closed spec fn has_output_peers(table: DescriptorTable, peers: (Peer,
 
 impl<M> LinuxChild<M> {
     pub(super) closed spec fn peers(&self) -> (Peer, Peer) {
-        (peer(self.receipt@.pipes.stdout),peer(self.receipt@.pipes.stderr))
+        self.receipt@.peers()
     }
 
-    pub(super) closed spec fn closed_input(&self) -> bool { self.receipt@.pipes.stdin is None }
+    pub(super) closed spec fn closed_input(&self) -> bool { self.receipt@.closed_input() }
 
     pub(super) closed spec fn owns_handle(&self) -> bool { self.receipt@.owns(&self.handle) }
 
@@ -1311,6 +1364,11 @@ impl<M> LinuxChild<M> {
     }
 
     pub(super) closed spec fn process(&self) -> Process { self.receipt@.process }
+
+    pub(super) proof fn waiting_on(&self)
+        requires self.owns_handle(), self.pid() > 0,
+        ensures crate::waiting::bound(&self.handle,(self.identity(),self.pid())),
+    { reveal(ChildReceipt::owns); }
 
     pub(super) closed spec fn identity(&self) -> int { self.process().key().0 }
 
@@ -1523,5 +1581,41 @@ pub(super) closed spec fn prepared_fork(command: &Command, ours: StdioPipes, chi
 pub(super) open spec fn same_high(before: DescriptorTable, after: DescriptorTable) -> bool {
     forall|fd:u32| 3 <= fd ==> (#[trigger] after.contains_key(fd)) == before.contains_key(fd)
         && (before.contains_key(fd) ==> after[fd] == before[fd])
+}
+
+// Each move writes only its standard slot. A redirected source is above
+// all three targets, so earlier moves cannot change what that source names.
+pub(super) proof fn routed_streams<C:ChildState>(
+    child:ChildPipes, before:&C, after:&C, r:Result<(),i32>,
+)
+    requires peers_above_stdio(child),
+        routes(child.sources(),recorded(before),recorded(after),r),
+    ensures same_high(before.table(),after.table()),
+        r is Ok ==> forall|fd:u32| fd < 3 ==> assigned(child.sources(),fd,before.table(),
+            before.table(),#[trigger] after_exec(fd,after.table())),
+{
+    let sources = child.sources();
+    let (cuts,replies) = choose|cuts:Seq<Snapshot>,replies:Seq<Result<(),i32>>|
+        route_prefix(sources,recorded(before),recorded(after),r,cuts,replies);
+    assert forall|fd:u32| 3 <= fd implies
+        (#[trigger] after.table().contains_key(fd)) == before.table().contains_key(fd)
+        && (before.table().contains_key(fd) ==> after.table()[fd] == before.table()[fd]) by {
+        preserved(sources,cuts,replies,0,replies.len() as int,fd);
+    }
+    if r is Ok {
+        assert forall|fd:u32| fd < 3 implies assigned(sources,fd,before.table(),
+            before.table(),#[trigger] after_exec(fd,after.table())) by {
+            let i = fd as int;
+            assert(bound(sources[i],fd as i32,cuts[i],cuts[i+1],replies[i]));
+            assert(replies[i] is Ok);
+            if let Some(source) = sources[i] {
+                assert(source >= 3);
+                preserved(sources,cuts,replies,0,i,source as u32);
+            } else {
+                preserved(sources,cuts,replies,0,i,fd);
+            }
+            preserved(sources,cuts,replies,i+1,3,fd);
+        }
+    }
 }
 }

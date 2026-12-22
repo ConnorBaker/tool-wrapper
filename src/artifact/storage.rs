@@ -1,16 +1,16 @@
 //! Share byte-range selection and effect sequencing across artifact backings.
 
-use super::rewrite::{self, Backing};
+use super::rewrite;
 #[cfg(verus_keep_ghost)]
 use crate::file_bytes::positioned_write;
-use crate::file_bytes::{range_end, write_at};
+use crate::file_bytes::range_end;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 /// Bytes in a fixed-size memory buffer or an open, seekable file.
-pub enum Storage<B, F> {
+pub enum Storage<'a, F> {
     /// A borrowed buffer whose length is fixed for the duration of an edit.
-    Bytes(B),
+    Bytes(&'a mut [u8]),
     /// A file and the length observed on its descriptor.
     File(FileStorage<F>),
 }
@@ -21,13 +21,27 @@ pub struct FileStorage<F> {
     pub(crate) size: u64,
 }
 
-impl<F> Storage<&mut [u8], F> {
+#[cfg(any(verus_keep_ghost, feature = "wrapper"))]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<F> Storage<'_, F> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires forall|arg:&mut Self| *arg == Self::File(FileStorage {file,size})
+            ==> #[trigger] edit.requires((arg,)),
+        ensures exists|arg:&mut Self| *arg == Self::File(FileStorage {file,size})
+            && #[trigger] edit.ensures((arg,),r),
+    ))]
+    pub(super) fn edit_file<R, C: FnOnce(&mut Self) -> R>(file: F, size: u64, edit: C) -> R {
+        crate::invoke::one(edit, &mut Self::File(FileStorage { file, size }))
+    }
+}
+
+impl<F> Storage<'_, F> {
     /// Return the buffer length or the recorded file length in bytes. File
     /// construction records the descriptor's size and a successful resize updates it.
     #[must_use]
     #[cfg_attr(verus_keep_ghost, verus_spec(len =>
         ensures len as nat == match self {
-            Self::Bytes(bytes) => bytes@.len(), Self::File(open) => open.stored_size(),
+            Self::Bytes(bytes) => bytes.len() as nat, Self::File(open) => open.stored_size(),
         },
     ))]
     pub const fn size(&self) -> u64 {
@@ -40,14 +54,10 @@ impl<F> Storage<&mut [u8], F> {
 
 verus! {
     impl<F> FileStorage<F> {
-        pub closed spec fn stored_size(&self) -> nat { self.size as nat }
-
-        pub(crate) proof fn stored_size_field(&self)
-            ensures self.stored_size() == self.size,
-        {}
+        pub open(crate) spec fn stored_size(&self) -> nat { self.size as nat }
     }
 
-    impl<B, F> Storage<B, F> {
+    impl<F> Storage<'_, F> {
         pub(crate) open spec fn file_case(self) -> FileStorage<F>
             recommends self is File,
         {
@@ -60,12 +70,58 @@ verus! {
 }
 
 proof_trait! {
-    trait Positioned: Backing {
+    trait Positioned: Sized {
         spec {
+            open spec fn ready(&self) -> bool { true }
+            open spec fn descriptor(&self) -> Option<(u32,int,int,bool)> { None }
+            spec fn image(&self) -> Seq<u8>;
+            spec fn buffered(&self) -> bool;
+            spec fn retained(&self, end: &Self) -> bool;
+            spec fn resize_observed(&self, end: &Self, size: u64, r: Result<(),Self::Error>) -> bool;
+            proof fn retained_through(&self, middle: &Self, end: &Self)
+                requires self.retained(middle), middle.retained(end),
+                ensures self.retained(end);
+            spec fn exact_read(&self, end: &Self, offset: u64,
+                into: Seq<u8>, r: Result<(), Self::Error>) -> bool;
+            spec fn memory_allocator_ready(allocator: &Self::Allocator) -> bool;
+            spec fn memory_allocated(before: &Self::Allocator, after: &Self::Allocator, count: u64,
+                r: Result<Vec<u8>, Self::Error>) -> bool;
+            spec fn range_read(&self, end: &Self, offset: u64, count: u64,
+                r: Result<Vec<u8>, Self::Error>) -> bool;
             spec fn outside_error() -> Self::Error;
             spec fn mode_checked(&self, end: &Self, r: Result<(), Self::Error>) -> bool;
             spec fn range_written(&self, end: &Self, at: u64, bytes: Seq<u8>,
                 r: Result<(), Self::Error>) -> bool;
+        }
+        type Error;
+        type Allocator;
+        fn read_into(&mut self, offset: u64, into: &mut [u8]) -> (r: Result<(), Self::Error>) {
+            requires offset + old(into).len() <= old(self).image().len(),
+                offset + old(into).len() <= u64::MAX,
+            ensures final(into).len() == old(into).len(),
+                final(self).image() == old(self).image(),
+                old(self).exact_read(final(self), offset, final(into)@, r),
+                r is Ok ==> final(into)@ == old(self).image().subrange(offset as int, offset+old(into).len()),
+        }
+        fn read_owned(&mut self,offset:u64,count:u64) -> (r:Result<Vec<u8>,Self::Error>) {
+            requires old(self).ready(),offset + count <= old(self).image().len(),offset + count <= u64::MAX,
+            ensures old(self).range_read(final(self),offset,count,r),
+                old(self).retained(final(self)), final(self).ready(),
+                final(self).descriptor()==old(self).descriptor(), final(self).image()==old(self).image(),
+                final(self).buffered()==old(self).buffered(),
+                r matches Ok(bytes) ==> bytes@==old(self).image().subrange(offset as int,offset+count),
+        }
+        fn reserve(allocator: &mut Self::Allocator, count: usize) -> (r: Result<Vec<u8>, Self::Error>) {
+            requires Self::memory_allocator_ready(old(allocator)),
+            ensures Self::memory_allocated(old(allocator), final(allocator), count as u64, r),
+                r matches Ok(bytes) ==> bytes.len() == 0,
+        }
+        fn resize(&mut self, size: u64) -> (r: Result<(), Self::Error>) {
+            requires old(self).ready(),
+            ensures old(self).retained(final(self)), final(self).ready(),
+                final(self).descriptor() == old(self).descriptor(), final(self).buffered() == old(self).buffered(),
+                old(self).resize_observed(final(self),size,r),
+                final(self).image() == if r is Ok { rewrite::resized(old(self).image(), size) } else { old(self).image() },
         }
         fn outside() -> (e: Self::Error) {
             ensures e == Self::outside_error(),
@@ -75,11 +131,11 @@ proof_trait! {
                 final(self).image() == old(self).image(), final(self).ready() == old(self).ready(),
                 final(self).descriptor() == old(self).descriptor(),
                 final(self).buffered() == old(self).buffered(),
-                final(self).operations() == old(self).operations(),
+                old(self).retained(final(self)),
         }
         fn write_range(&mut self, offset: u64, bytes: &[u8]) -> (r: Result<(), Self::Error>) {
             requires offset + bytes.len() <= old(self).image().len(), offset + bytes.len() <= u64::MAX,
-            ensures old(self).range_written(final(self), offset, bytes@, r),
+            ensures old(self).range_written(final(self), offset, bytes@, r), old(self).retained(final(self)),
                 final(self).ready() == old(self).ready(),
                 final(self).descriptor() == old(self).descriptor(),
                 final(self).buffered() == old(self).buffered(),
@@ -90,7 +146,7 @@ proof_trait! {
 }
 
 verus! {
-    impl<F: Positioned> Storage<&mut [u8], F> {
+    impl<F: Positioned> Storage<'_, F> {
         pub(super) open spec fn storage_ready(&self) -> bool {
             match self {
                 Self::Bytes(_) => true,
@@ -101,14 +157,14 @@ verus! {
 }
 
 #[allow(private_bounds)]
-impl<F: Positioned> Storage<&mut [u8], F> {
+impl<F: Positioned> Storage<'_, F> {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures match (&*old(self), &*final(self)) {
             (Self::Bytes(a), Self::Bytes(b)) => *final(self) == *old(self) && a@ == b@ && r == Ok(()),
             (Self::File(a), Self::File(b)) => a.size == b.size &&
                 a.file.mode_checked(&b.file, r) && a.file.image() == b.file.image() &&
                 a.file.ready() == b.file.ready() && a.file.descriptor() == b.file.descriptor() &&
-                a.file.buffered() == b.file.buffered() && a.file.operations() == b.file.operations(),
+                a.file.buffered() == b.file.buffered() && a.file.retained(&b.file),
             _ => false,
         },
     ))]
@@ -140,70 +196,46 @@ impl<F: Positioned> Storage<&mut [u8], F> {
             },
     ))]
     pub(super) fn write_storage(&mut self, offset: u64, bytes: &[u8]) -> Result<(), F::Error> {
+        let end = range_end(offset, bytes.len() as u64, self.size()).ok_or_else(F::outside)?;
         match self {
             Self::Bytes(output) => {
-                if write_at(output, offset, bytes) {
-                    Ok(())
-                } else {
-                    Err(F::outside())
+                proof_decl! { let ghost before = output@; }
+                output[offset as usize..end as usize].copy_from_slice(bytes);
+                proof! {
+                    assert(output@ =~= crate::file_bytes::overwrite(before, offset as int, bytes@));
                 }
+                Ok(())
             }
-            Self::File(open) => {
-                range_end(offset, bytes.len() as u64, open.size).ok_or_else(F::outside)?;
-                open.file.write_range(offset, bytes)
-            }
+            Self::File(open) => open.file.write_range(offset, bytes),
         }
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires old(self).storage_ready(), old(actual)@ is None, match &*old(self) {
             Self::Bytes(bytes) => rewrite::callable(edit, bytes@),
-            Self::File(open) => rewrite::callable(edit, open.file.image()),
+            Self::File(open) => rewrite::callable(edit, open.file.image()) && old(on).ready(loan,open.file.descriptor()),
         },
         ensures final(self).storage_ready(),
             match (&*old(self), &*final(self)) {
                 (Self::Bytes(a), Self::Bytes(b)) => rewrite::fixed(edit, final(actual)@, a@, b@, r),
-                (Self::File(a), Self::File(b)) => {
-                    &&& a.file.descriptor() == b.file.descriptor()
-                    &&& a.file.buffered() == b.file.buffered()
-                    &&& exists|checked: F, gate: Result<(), F::Error>|
-                        #[trigger] a.file.mode_checked(&checked, gate) &&
-                        match gate {
-                            Err(e) => r == Err(e) && b.file == checked && b.size == a.size &&
-                                final(actual)@ is None,
-                            Ok(()) => checked.witnessed(&b.file) &&
-                                a.file.operations().is_prefix_of(b.file.operations()) &&
-                                rewrite::finished(edit, final(actual)@, a.size, b.size,
-                                    a.file.image(), b.file.image(), a.file.buffered(),
-                                    b.file.operations().skip(a.file.operations().len() as int), r),
-                        }
-                },
+                (Self::File(a), Self::File(b)) => rewrite::file_finished(a,b,edit,final(actual)@,r) &&
+                    old(on).completed(final(on),loan,&b.file,if final(actual)@ is None { Some(edit) } else { None }),
                 _ => false,
             },
     ))]
-    pub(super) fn rewrite_storage<C: FnOnce(&[u8]) -> rewrite::Decision<F::Error>>(
+    pub(super) fn rewrite_storage<
+        C: FnOnce(&[u8]) -> rewrite::Decision<F::Error>,
+        R: rewrite::RetireEditor<F, C>,
+    >(
         &mut self,
         edit: C,
+        on: &mut R,
+        loan: &R::Loan,
         #[cfg(verus_keep_ghost)] actual: &mut Ghost<rewrite::Actual<F::Error>>,
     ) -> Result<(), F::Error>
     where
         F::Error: rewrite::FixedSizeError,
     {
-        let gate = self.check_storage_mode();
-        proof! {
-            match (&*old(self), &*self) {
-                (Self::File(a), Self::File(b)) => {
-                    assert(a.file.mode_checked(&b.file, gate));
-                    if gate is Err {
-                        assert(exists|checked: F, result: Result<(), F::Error>|
-                            #[trigger] a.file.mode_checked(&checked, result) && result == gate &&
-                            checked == b.file);
-                    }
-                },
-                _ => (),
-            }
-        }
-        gate?;
         match self {
             Self::Bytes(output) => rewrite::borrowed(
                 output,
@@ -211,79 +243,17 @@ impl<F: Positioned> Storage<&mut [u8], F> {
                 #[cfg(verus_keep_ghost)]
                 actual,
             ),
-            Self::File(open) => {
-                proof_decl! { let ghost checked = open.file; }
-                proof! { assert(checked.image().take(open.size as int) =~= checked.image()); }
-                let r = rewrite::file(
-                    &mut open.file,
-                    &mut open.size,
-                    edit,
-                    #[cfg(verus_keep_ghost)]
-                    actual,
-                );
-                proof! {
-                    if let Self::File(before) = &*old(self) {
-                        assert(before.file.mode_checked(&checked, gate));
-                    }
-                }
-                r
-            }
+            Self::File(open) => rewrite::file(
+                open,
+                edit,
+                on,
+                loan,
+                #[cfg(verus_keep_ghost)]
+                actual,
+            ),
         }
     }
-}
 
-// Both exact reads and block scans consume this same positioned effect.
-proof_trait! {
-    pub(crate) trait ReadAt: Sized {
-        spec {
-            spec fn image(&self) -> Seq<u8>;
-            spec fn frames(&self, end: &Self) -> bool;
-            spec fn exact_read(&self, end: &Self, offset: u64,
-                into: Seq<u8>, r: Result<(), Self::Error>) -> bool;
-            proof fn keep(&self, middle: &Self, end: &Self)
-                requires self.frames(middle), middle.frames(end),
-                ensures self.frames(end);
-        }
-        type Error;
-        fn read_into(&mut self, offset: u64, into: &mut [u8]) -> (r: Result<(), Self::Error>) {
-            requires offset + old(into).len() <= old(self).image().len(),
-                offset + old(into).len() <= u64::MAX,
-            ensures final(into).len() == old(into).len(),
-                old(self).frames(final(self)), final(self).image() == old(self).image(),
-                old(self).exact_read(final(self), offset, final(into)@, r),
-                r is Ok ==> final(into)@ == old(self).image().subrange(offset as int, offset+old(into).len()),
-        }
-    }
-}
-
-proof_trait! {
-    trait PositionedRead: ReadAt {
-        spec {
-            spec fn snapshot_ready(&self) -> bool;
-            spec fn outside_error() -> Self::Error;
-            spec fn memory_allocator_ready(allocator: &Self::Allocator) -> bool;
-            spec fn memory_allocated(before: &Self::Allocator, after: &Self::Allocator, count: u64,
-                r: Result<Vec<u8>, Self::Error>) -> bool;
-            spec fn range_read(&self, end: &Self, offset: u64, count: u64,
-                r: Result<Vec<u8>, Self::Error>) -> bool;
-        }
-        type Allocator;
-        fn outside() -> (e: Self::Error) { ensures e == Self::outside_error(), }
-        fn reserve(allocator: &mut Self::Allocator, count: usize) -> (r: Result<Vec<u8>, Self::Error>) {
-            requires Self::memory_allocator_ready(old(allocator)),
-            ensures Self::memory_allocated(old(allocator), final(allocator), count as u64, r),
-                r matches Ok(bytes) ==> bytes.len() == 0,
-        }
-        fn read_owned(&mut self, offset: u64, count: u64) -> (r: Result<Vec<u8>, Self::Error>) {
-            requires offset + count <= old(self).image().len(), offset + count <= u64::MAX,
-                old(self).snapshot_ready(),
-            ensures old(self).range_read(final(self), offset, count, r),
-        }
-    }
-}
-
-#[allow(private_bounds)]
-impl<F: PositionedRead> Storage<&[u8], &mut F> {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires match &*old(self) {
             Self::Bytes(bytes) => offset + old(into).len() <= bytes.len(),
@@ -293,8 +263,8 @@ impl<F: PositionedRead> Storage<&[u8], &mut F> {
             match (&*old(self), &*final(self)) {
                 (Self::Bytes(a), Self::Bytes(b)) => a == b && r == Ok(()) &&
                     final(into)@ == a@.subrange(offset as int, offset + old(into).len()),
-                (Self::File(a), Self::File(b)) => a.size == b.size && *final(a.file) == *final(b.file) &&
-                    a.file.exact_read(b.file, offset, final(into)@, r),
+                (Self::File(a), Self::File(b)) => a.size == b.size &&
+                    a.file.exact_read(&b.file, offset, final(into)@, r),
                 _ => false,
             },
     ))]
@@ -312,7 +282,7 @@ impl<F: PositionedRead> Storage<&[u8], &mut F> {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires match &*old(self) {
             Self::Bytes(_) => F::memory_allocator_ready(old(allocator)),
-            Self::File(open) => open.size <= open.file.image().len() && open.file.snapshot_ready(),
+            Self::File(open) => open.size <= open.file.image().len() && open.file.ready(),
         },
         ensures match (&*old(self), &*final(self)) {
             (Self::Bytes(a), Self::Bytes(b)) => a == b &&
@@ -326,12 +296,12 @@ impl<F: PositionedRead> Storage<&[u8], &mut F> {
                 } else {
                     *final(allocator) == *old(allocator) && r == Err(F::outside_error())
                 },
-            (Self::File(a), Self::File(b)) => a.size == b.size && *final(a.file) == *final(b.file) &&
+            (Self::File(a), Self::File(b)) => a.size == b.size &&
                 *final(allocator) == *old(allocator) &&
                 if offset + count <= a.size {
-                    a.file.range_read(b.file, offset, count, r)
+                    a.file.range_read(&b.file, offset, count, r)
                 } else {
-                    *b.file == *a.file && r == Err(F::outside_error())
+                    b.file == a.file && r == Err(F::outside_error())
                 },
             _ => false,
         },
@@ -342,10 +312,10 @@ impl<F: PositionedRead> Storage<&[u8], &mut F> {
         offset: u64,
         count: u64,
     ) -> Result<Vec<u8>, F::Error> {
+        let end = range_end(offset, count, self.size()).ok_or_else(F::outside)?;
         match self {
             Self::Bytes(bytes) => {
-                let selected =
-                    crate::file_bytes::within(bytes, 0, offset, count).ok_or_else(F::outside)?;
+                let selected = &bytes[offset as usize..end as usize];
                 let reserved = F::reserve(allocator, selected.len());
                 proof! {
                     assert(selected.len() == count);
@@ -361,10 +331,7 @@ impl<F: PositionedRead> Storage<&[u8], &mut F> {
                 }
                 Ok(owned)
             }
-            Self::File(open) => {
-                range_end(offset, count, open.size).ok_or_else(F::outside)?;
-                open.file.read_owned(offset, count)
-            }
+            Self::File(open) => open.file.read_owned(offset, count),
         }
     }
 
@@ -376,13 +343,13 @@ impl<F: PositionedRead> Storage<&[u8], &mut F> {
         ensures match (&*old(self), &*final(self)) {
             (Self::Bytes(a), Self::Bytes(b)) => a == b &&
                 r == Ok(N <= a.len() && a@.take(N as int) == magic@),
-            (Self::File(a), Self::File(b)) => a.size == b.size && *final(a.file) == *final(b.file) &&
+            (Self::File(a), Self::File(b)) => a.size == b.size &&
                 if N <= a.size {
                     exists|prefix: Seq<u8>, status: Result<(), F::Error>|
-                        prefix.len() == N && #[trigger] a.file.exact_read(b.file, 0, prefix, status) &&
+                        prefix.len() == N && #[trigger] a.file.exact_read(&b.file, 0, prefix, status) &&
                         match status { Ok(()) => r == Ok(prefix == magic@), Err(e) => r == Err(e) }
                 } else {
-                    *a.file == *b.file && r == Ok(false)
+                    a.file == b.file && r == Ok(false)
                 },
             _ => false,
         },
@@ -391,11 +358,7 @@ impl<F: PositionedRead> Storage<&[u8], &mut F> {
         &mut self,
         magic: &[u8; N],
     ) -> Result<bool, F::Error> {
-        let size = match self {
-            Self::Bytes(bytes) => bytes.len() as u64,
-            Self::File(open) => open.size,
-        };
-        if size < N as u64 {
+        if self.size() < N as u64 {
             return Ok(false);
         }
         let mut prefix = [0; N];

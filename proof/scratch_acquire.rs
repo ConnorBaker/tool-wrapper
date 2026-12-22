@@ -74,7 +74,7 @@ verus! {
         }
     }
 
-    trait CandidateStatus:Linux + native_fd_status::Kernel + Blocking {}
+    trait CandidateStatus:Linux + PathKernel + Blocking {}
 
     spec fn binding_observed<K:native_path_status::Kernel>(
         before:&K,after:&K,target:Target,path:Seq<u8>,r:Result<Option<FileIdentity>,Error>,
@@ -125,11 +125,6 @@ verus! {
 }
 
 verus! {
-    // The cursor holds the actor while ReadDir owns the transient slot. Its
-    // Entries operations are the Rust ReadDir/DirEntry and metadata contracts
-    // in the production scratch adapter.
-    type ListingKey<K> = (Target, K);
-
     // The listed names are projected from the actor's namespace at the live
     // descriptor's directory object, independent of the reusable slot number.
     spec fn directory_listing<K: Linux + Branch>(
@@ -139,35 +134,25 @@ verus! {
         &&& actor.slots().contains_key(owner.slot())
         &&& actor.slots()[owner.slot()].descriptor.description == owner.description()
         &&& actor.slots()[owner.slot()].directory matches Some(parent)
-        &&& (listing.marker is Missing) == !entries.contains_key((parent, listing.context.marker_name))
-        &&& listing.contents.dom() == entries.dom()
-            .filter(|key:crate::native_unlink::Name| key.0 == parent && key.1 != listing.context.marker_name)
-            .map(|key:crate::native_unlink::Name| key.1)
-        &&& forall|name:Seq<u8>| #[trigger] listing.contents.contains_key(name) ==> {
-            let key = (parent,name);
-            let scope = actor.frame().scope;
-            let node = listing.contents[name];
-            &&& node.directory == scope.directories.contains(entries[key])
-            &&& node.directory ==> scope.names.contains_key(key) &&
-                traversal::subtree(traversal::namespace_at(scope,entries),scope.names[key]) == Some(node.descendants)
-        }
+        &&& listing.context.parent == parent && listing.context.coordinates == actor.frame().scope
+        &&& listing.frame == entries
     }
 
     trait ReadDirectory: Linux + Branch {
-        type Listing: prepare::Entries<Error = Error, Cursor = ListingKey<Self>>;
+        type Listing: prepare::Entries<Error = Error, Cursor = Self>;
 
-        fn read_directory(self, target:Target, dir:&Owner, path:&[u8], owner:u32, marker:&[u8])
+        fn read_directory(self, target:Target, dir:&Owner, owner:u32, marker:&[u8])
             -> (r:Result<Self::Listing,(Self,Error)>)
             requires
-                live(descriptor_view(&self), *dir), crate::staged::names_slot(path@, dir.slot()),
+                live(descriptor_view(&self), *dir),
                 self.returning_context(),
                 prepare::component(marker@),
             ensures match r {
                 Ok(list) => list.connected() && list.failed() is None &&
                     list@.context.directory == crate::file_identity::inode(dir.description()) &&
                     list@.context.owner == owner && list@.context.marker_name == marker@ &&
-                    list@.selected is None && list@.removals.len() == 0 &&
-                    list.cursor() == (target, self) && directory_listing(&self, *dir, list@),
+                    list@.selected is None && list@.marker is None && list@.removals.len() == 0 &&
+                    list.cursor() == self && directory_listing(&self, *dir, list@),
                 Err((after,_)) =>
                     native_commit::retains(&self, &after) &&
                     after.slots() == self.slots() && after.allocations() == self.allocations() &&
@@ -175,16 +160,15 @@ verus! {
             };
 
         fn close_read_directory(list:Self::Listing, directory:Ghost<Owner>) -> (after:Self)
-            requires list.connected(), live(descriptor_view(&list.cursor().1), directory@),
-            ensures native_commit::retains(&list.cursor().1, &after),
-                after.slots() == list.cursor().1.slots(), after.allocations() == list.cursor().1.allocations(),
+            requires list.connected(), live(descriptor_view(&list.cursor()), directory@),
+            ensures native_commit::retains(&list.cursor(), &after),
+                after.slots() == list.cursor().slots(), after.allocations() == list.cursor().allocations(),
                 after.returning_context(), directory_listing(&after, directory@, list@);
     }
 
     use super::public::{self,Credentials,Reason,ScratchAcquireError,ScratchDirectory};
     use acquire::Acquire;
     use prepare::Entries;
-    use crate::path_coordinates::WorkingDirectory;
     use crate::public_files::{Cwd,CwdKernel};
 
     const ARM_FLOCK:u32=32;
@@ -193,12 +177,12 @@ verus! {
         match target.abi() {Abi::Arm=>ARM_FLOCK,Abi::X86=>X86_FLOCK}
     }
 
-    pub(super) open spec fn same_status<K:status::History>(before:&K,after:&K)->bool {
+    pub(crate) open spec fn same_status<K:status::History>(before:&K,after:&K)->bool {
         &&& status::unchanged(before,after)
         &&& before.status_history()==after.status_history()
     }
 
-    pub(super) trait Blocking:status::History {
+    pub(crate) trait Blocking:status::History {
         spec fn flock_request(&self)->(u32,i32,u32,i64);
         // A conflicting holder at the returned lock observation.
         spec fn blocker(&self)->Option<int>;
@@ -260,11 +244,11 @@ verus! {
     }
 
     spec fn status_for<K:CandidateStatus>(
-        before:&K,after:&K,target:Target,h:Owner,result:Result<acquire::Directory,Error>,
+        before:&K,after:&K,h:Owner,result:Result<acquire::Directory,Error>,
     )->bool {
-        exists|raw:Result<Stat,i32>| #[trigger] descriptor_sample(before,after,target,h,raw) &&
+        exists|raw:Result<Stat,i32>| #[trigger] descriptor_sample(before,after,h,raw) &&
             result==match raw {
-                Ok(info)=>Ok(acquire::Directory{identity:(info.dev,info.ino),uid:info.uid,mode:info.mode}),
+                Ok(info)=>Ok(acquire::directory_fields(info.dev,info.ino,info.uid,info.mode)),
                 Err(e)=>Err(Error::Os(e)),
             }
     }
@@ -316,7 +300,7 @@ verus! {
             attempted(before,after,C::libc(),path,Ok(Some(h)))
         }
         closed spec fn sampled(h:Owner,result:Result<acquire::Directory,Error>,before:&K,after:&K)->bool {
-            status_for(before,after,C::libc(),h,result)
+            status_for(before,after,h,result)
         }
         closed spec fn flocked(h:Owner,result:Result<(),Error>,before:&K,after:&K)->bool {
             locked_slot(before,after,C::libc(),h,result)
@@ -334,8 +318,10 @@ verus! {
         closed spec fn candidate(&self)->Option<Owner> {
             match self.candidate@ {Candidate::Open(h)|Candidate::Locked(h)=>Some(h),Candidate::Vacant=>None}
         }
-        closed spec fn listed(actor:&K,dir:Owner,listing:prepare::Listing<Error>)->bool {
-            directory_listing(actor,dir,listing)
+        closed spec fn bindings(actor:&K)->crate::native_unlink::Entries { actor.frame().entries }
+        closed spec fn preparation_site(actor:&K,dir:Owner,owner:u32,marker:Seq<u8>) -> prepare::DirectoryContext {
+            prepare::DirectoryContext { directory:Self::identity(dir), parent:actor.slots()[dir.slot()].directory.unwrap(),
+                coordinates:actor.frame().scope, owner, marker_name:marker }
         }
         closed spec fn rebindings(actor:&K,path:Seq<u8>)->nat {actor.left(C::libc(),path)}
 
@@ -375,8 +361,8 @@ verus! {
         }
 
         fn metadata(&mut self,dir:&Owner)->Result<acquire::Directory,Error> {
-            match descriptor_status(self.path.1.as_mut().unwrap(),self.target,dir) {
-                Ok(info)=>Ok(acquire::Directory{identity:file_identity(&info),uid:info.uid,mode:info.mode}),
+            match descriptor_status(self.path.1.as_mut().unwrap(),dir) {
+                Ok(info)=>Ok(acquire::directory(info.dev,info.ino,info.uid,info.mode)),
                 Err(e)=>Err(Error::Os(e)),
             }
         }
@@ -398,20 +384,20 @@ verus! {
             receipt:&mut Ghost<Option<acquire::Preparation<Error,K>>>,
         )->Result<(),Reason<Error>> {
             let actor = self.path.1.take().unwrap();
-            let path=crate::staged::slot_path(dir.raw_slot());
-            match actor.read_directory(self.target, dir, &path, owner, marker) {
+            match actor.read_directory(self.target, dir, owner, marker) {
                 Err((after,error)) => {
                     self.path.1=Some(after);
                     proof { *receipt=Ghost(None); }
                     Err(Reason::Io(error))
                 }
                 Ok(mut list) => {
-                    let ghost initial=list@;
                     let result=prepare::prepare(&mut list,marker,owner);
                     let ghost listing=list@;
                     let after=K::close_read_directory(list,Ghost(*dir));
                     self.path.1=Some(after);
-                    proof { *receipt=Ghost(Some(acquire::Preparation{initial,listing,result,after})); }
+                    proof { *receipt=Ghost(Some(acquire::Preparation{
+                        marker:listing.marker,removals:listing.removals,result,after,
+                    })); }
                     result
                 }
             }

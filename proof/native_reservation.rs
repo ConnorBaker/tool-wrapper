@@ -1,24 +1,22 @@
 //! Compose the reservation law with returning directory operations.
 
 use crate::unix_path::{file_name, parent};
-use std::os::unix::ffi::OsStrExt;
-pub(super) use tempfile::TempDir;
 use crate::{
+    installed_tempdir::{Removal, cleanup_enabled, owner_path},
     native_artifact::Error,
     native_commit::{self, Abi, Call as StatCall, Reply as StatReply},
     native_direct_output::PathIo,
     native_dirstream::DirectoryScope,
     native_fcntl::Target,
-    native_mkdir,
-    native_named_entry,
+    native_mkdir, native_named_entry,
     native_path_status::{self, History},
-    native_unlink::Namespace,
-    installed_tempdir::{Removal, cleanup_enabled, owner_path},
     native_publication_io::{initial, initial_observation, initially_examined},
+    native_unlink::Namespace,
     path_coordinates::{
-        ResolveError, WorkingDirectory, coordinates, cwd_effect, name_bytes, parent_bytes,
-        resolve_output, resolved_bytes, same_name, spelled_parts,
+        ResolveError, coordinates, name_bytes, parent_bytes, resolve_output, resolved_bytes,
+        same_name, spelled_parts,
     },
+    public_files::{Cwd, CwdKernel, cwd_effect},
     publication::{
         self, Lookup, PublicationError, PublicationOperation::*, PublicationPath, UnpublishedCause,
     },
@@ -26,9 +24,11 @@ use crate::{
         self, DOUBLE_DOT_PREFIX, Event, Reservation, Reserved, child_named, chosen,
         directory_spelling,
     },
-    scratch_lease::{CoordinateScope, named_admitted, named_outside, named_tree},
-    unix_path::{directory_prefix, prefix},
+    scratch_lease::{CoordinateScope, named_admitted, traversal::pruned},
+    unix_path::prefix,
 };
+use std::os::unix::ffi::OsStrExt;
+pub(super) use tempfile::TempDir;
 use vstd::prelude::*;
 
 verus! {
@@ -101,13 +101,6 @@ verus! {
 
 }
 
-#[verus_spec(r => requires !name@.contains(b'/'), ensures r@ == prefix(base@) + name@,)]
-pub(super) fn join(base: &[u8], name: &[u8]) -> Vec<u8> {
-    let mut path = directory_prefix(base);
-    path.extend_from_slice(name);
-    path
-}
-
 verus! {
 
 // The pinned removal implementation first checks the final pathname component.
@@ -137,7 +130,6 @@ pub(super) closed spec fn cleaned<K:CleanupScope>(
     &&& native_commit::unchanged_history(before,observed)
     &&& observed.slots() == before.slots() && observed.allocations() == before.allocations()
     &&& before.frame().entries == observed.frame().entries
-    &&& before.frame().unlinks == observed.frame().unlinks
     &&& observed.status_history() == status.push(native_path_status::Observation {
         subject: native_path_status::Subject::NoFollowPath(path), report: lookup,
     })
@@ -149,7 +141,6 @@ pub(super) closed spec fn cleaned<K:CleanupScope>(
     &&& after.frame().scope == observed.frame().scope
     &&& after.frame().stable == observed.frame().stable
     &&& after.frame().entries.submap_of(before.frame().entries)
-    &&& before.frame().unlinks.is_prefix_of(after.frame().unlinks)
     &&& match lookup {
         Err(errno) => {
             &&& attempt.removal.raw == Err(errno)
@@ -159,8 +150,7 @@ pub(super) closed spec fn cleaned<K:CleanupScope>(
         Ok(info) => {
             &&& native_named_entry::current_binding(observed,path,info)
             &&& named_admitted(observed,path)
-            &&& named_outside(after) == named_outside(observed)
-            &&& crate::cleanup::pruned(named_tree(observed).unwrap(),named_tree(after),attempt.removal.raw)
+            &&& pruned(observed,after,attempt.removal.raw)
         },
     }
 }
@@ -215,7 +205,7 @@ spec fn resolution_error(error:ResolveError<i32>) -> Error {
     }
 }
 
-fn resolve<W:WorkingDirectory<Error=i32>>(io:&mut W,input:&[u8]) -> (r:Result<Vec<u8>,Error>)
+fn resolve<K:CwdKernel>(io:&mut Cwd<K>,input:&[u8]) -> (r:Result<Vec<u8>,Error>)
     requires old(io).observations().len() == 0, !directory_spelling(input@),
     ensures resolved_bytes(input@,final(io).observations()) matches Some(answer) &&
         match answer {
@@ -321,13 +311,13 @@ impl PublicationPath for Vec<u8> {
     }
 }
 
-struct Adapter<W,S,M> {
-    cwd: W,
+struct Adapter<K,S,M> {
+    cwd: Cwd<K>,
     stat: S,
     mkdir: M,
     abi: Abi,
     log: Ghost<Seq<Event<Vec<u8>,TempDir,Error>>>,
-    origin: Ghost<(W,M)>,
+    origin: Ghost<(Cwd<K>,M)>,
 }
 
 spec fn resolution_matches(input:Seq<u8>,samples:Seq<Result<Seq<u8>,i32>>,reply:Result<Vec<u8>,Error>) -> bool {
@@ -338,13 +328,13 @@ spec fn resolution_matches(input:Seq<u8>,samples:Seq<Result<Seq<u8>,i32>>,reply:
     }
 }
 
-impl<W:WorkingDirectory<Error=i32>,S:PathIo,M:Create> Reservation for Adapter<W,S,M> {
+impl<K:CwdKernel,S:PathIo,M:Create> Reservation for Adapter<K,S,M> {
     type Path = Vec<u8>;
     type Directory = TempDir;
     type Error = Error;
-    type Origin = (W,M);
+    type Origin = (Cwd<K>,M);
 
-    closed spec fn origin(&self) -> (W,M) { self.origin@ }
+    closed spec fn origin(&self) -> (Cwd<K>,M) { self.origin@ }
     closed spec fn events(&self) -> Seq<Event<Vec<u8>,TempDir,Error>> { self.log@ }
     closed spec fn owned(directory:TempDir) -> Seq<u8> { owner_path(&directory) }
 
@@ -424,9 +414,9 @@ impl<W:WorkingDirectory<Error=i32>,S:PathIo,M:Create> Reservation for Adapter<W,
     fn from_bytes(bytes:Vec<u8>) -> Vec<u8> { bytes }
 }
 
-pub(super) fn reserve_native<W:WorkingDirectory<Error=i32>,S:PathIo,M:Create>(
-    cwd:W,stat:S,mkdir:M,abi:Abi,input:&[u8],
-) -> (r:(W,S,M,ReservedOutput))
+pub(super) fn reserve_native<K:CwdKernel,S:PathIo,M:Create>(
+    cwd:Cwd<K>,stat:S,mkdir:M,abi:Abi,input:&[u8],
+) -> (r:(Cwd<K>,S,M,ReservedOutput))
     requires cwd.observations().len() == 0, stat.history().len() == 0, mkdir.mkdirs().len() == 0,
         abi == mkdir.native_target().abi(), abi == crate::installed_open::abi(),
     ensures reserved(input@,mkdir.native_target(),r.0.observations(),r.1.history(),r.2.mkdirs(),r.3),

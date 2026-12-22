@@ -1,6 +1,5 @@
 //! Public Tool overlay with arbitrary caller hooks and a whole Rust error.
 
-use std::os::unix::ffi::OsStrExt;
 use crate::caller;
 use crate::command_drop::{self, Receipt};
 use crate::command_runtime::{materialization, native_word};
@@ -24,6 +23,7 @@ use crate::quoting::word_bytes;
 use crate::response_stage::SetFd;
 use crate::staged::{OpenFile, Owners};
 use crate::supervised_command::{self as native, ChildState, End, Failure, InPlace};
+use std::os::unix::ffi::OsStrExt;
 use vstd::{
     atomic::{PAtomicU8, PermissionU8},
     prelude::*,
@@ -392,7 +392,7 @@ impl Tool {
             r.2@.line.restores(state), r.2@.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
     {
         let image = materialization::assemble_slice(
-            self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,Owners(Vec::new()),&self.args,
+            self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,Owners::default(),&self.args,
         );
         self.exec(kernel,self.finish_command(identity,capture,Ghost(Seq::empty()),&self.args,image))
     }

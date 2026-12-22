@@ -76,19 +76,6 @@ pub(super) open spec fn observed(
     visit==seq![Observation{subject:Subject::NoFollowPath(path),report:r}]
 }
 
-pub(super) open spec fn successful_named(target:Target,path:Seq<u8>,event:Observation,info:Stat)->bool {
-    event==Observation{subject:Subject::NoFollowPath(path),report:Ok(info)}
-}
-
-pub(super) proof fn named_source(
-    target:Target,path:Seq<u8>,visit:Seq<Observation>,info:Stat,
-) -> (index:int)
-    requires observed(target,path,visit,Ok(info)),
-    ensures 0<=index<visit.len(), successful_named(target,path,visit[index],info),
-{
-    0
-}
-
 pub(super) fn lstat<K:Kernel>(io:&mut K,target:Target,path:&[u8])->(r:Result<Stat,i32>)
     requires !path@.contains(0u8),
     ensures frame(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
@@ -98,27 +85,6 @@ pub(super) fn lstat<K:Kernel>(io:&mut K,target:Target,path:&[u8])->(r:Result<Sta
     assert(io.status_history().skip(old(io).status_history().len() as int)
         =~= seq![Observation{subject:Subject::NoFollowPath(path@),report:r}]);
     r
-}
-
-pub(super) fn joined(root:&[u8],name:&[u8])->(path:Vec<u8>)
-    requires !root@.contains(0u8), crate::native_reservation::component(name@), !name@.contains(0u8),
-    ensures path@==prefix(root@)+name@, !path@.contains(0u8),
-{
-    let path=crate::native_reservation::join(root,name);
-    proof {
-        let base=prefix(root@);
-        if path@.contains(0u8) {
-            let i=choose|i:int| 0<=i<path@.len() && path@[i]==0u8;
-            if i>=base.len() {
-                assert(name@.contains(0u8));
-            } else if i>=root@.len() {
-                assert(base[i]==b'/');
-            } else {
-                assert(root@.contains(0u8));
-            }
-        }
-    }
-    path
 }
 
 pub(super) open spec fn entry_subject(target:Target,slot:i32,root:Seq<u8>,name:Seq<u8>)->Subject {

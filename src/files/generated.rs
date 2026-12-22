@@ -1,18 +1,16 @@
 //! Track and edit the fresh output of a producer.
 
 use super::generated_state::{Error, Tracked};
-use super::open::{close_output, unlink_file};
-use super::{
-    DirectCleanup, DirectEditCause, DirectEditOutcome, OpenMode, RejectedEntry, direct, open_file,
-    quoted_path,
-};
+use super::{DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry, direct};
 use crate::artifact::Artifact;
 use crate::file_identity::{Entry, StatusSource, status};
-use crate::process::{RunCompletion, RunReport, Tool};
+use crate::installed_open::{close_output, open_generated, retire_file, unlink_file};
+use crate::process::{RunReport, run_command};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -41,21 +39,23 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, Fil
     }
 
     fn open(&mut self, path: &PathBuf) -> io::Result<(File, Entry)> {
-        let file = open_file(path, OpenMode::Generated)?;
-        let entry = status(StatusSource::Descriptor(&file))?;
-        Ok((file, entry))
+        open_generated(path)
     }
 
     fn update(&mut self, file: &File, size: u64, editor: C) -> io::Result<io::Result<()>> {
         Artifact::edit_checked(file, size, editor)
     }
 
-    fn close(&mut self, file: File) -> direct::Close<io::Error> {
+    fn close(&mut self, file: File) -> io::Result<()> {
         close_output(file)
     }
 
     fn abandon(&mut self, file: File) {
-        super::retire_file(file);
+        retire_file(file);
+    }
+
+    fn discard_unused(&mut self, editor: C) {
+        drop(editor);
     }
 
     fn unlink(&mut self, path: &PathBuf, _open_file: &File) -> io::Result<()> {
@@ -70,7 +70,7 @@ pub type DirectEditError = Error<PathBuf, io::Error>;
 impl fmt::Display for DirectEditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use DirectEditCause::*;
-        write!(f, "{}: ", quoted_path(&self.path))?;
+        write!(f, "{:?}: ", self.path)?;
         match &self.cause {
             BeforeEdit(e) => write!(f, "cannot prepare direct output: {e}"),
             Rejected(RejectedEntry::Nonregular) => f.write_str("output is not a regular file"),
@@ -101,22 +101,30 @@ impl std::error::Error for DirectEditError {
     }
 }
 
-pub(crate) fn edit_after(
-    tool: &Tool,
+/// Edit a freshly generated output after a successful run. Relative
+/// paths are interpreted in the command's working directory.
+///
+/// # Errors
+///
+/// The output must satisfy [`GeneratedFile`]'s path and file requirements.
+/// A filesystem or editor failure returns [`DirectEditError`].
+/// If the command or signal restoration prevents editing, [`DirectEditOutcome::ProducerReturned`]
+/// retains the complete [`RunReport`]. A CLI can call `report.into_cli_status()`.
+/// Any output written by a skipped producer remains at its path.
+pub fn edit_output(
     command: Command,
-    path: PathBuf,
-    editor: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
+    output: PathBuf,
+    edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
 ) -> Result<DirectEditOutcome<RunReport>, DirectEditError> {
-    let mut runner = tool;
-    direct::produce(
-        &mut DirectOutput,
-        &mut runner,
-        &mut RunCompletion,
-        (command, None),
-        &path,
-        editor,
-    )
-    .map_err(|cause| DirectEditError { path, cause })
+    let cwd = command
+        .get_current_dir()
+        .map(|dir| dir.as_os_str().as_bytes());
+    let path = PathBuf::from(OsString::from_vec(crate::unix_path::output_path(
+        cwd,
+        output.into_os_string().into_vec(),
+    )));
+    direct::produce(&mut DirectOutput, run_command, command, &path, edit)
+        .map_err(|cause| DirectEditError { path, cause })
 }
 
 impl GeneratedFile {
@@ -420,7 +428,7 @@ mod tests {
                 direct::Output::update(&mut DirectOutput, file, size, editor)
             }
 
-            fn close(&mut self, _: File) -> direct::Close<io::Error> {
+            fn close(&mut self, _: File) -> io::Result<()> {
                 panic!("close after a successful edit")
             }
 
@@ -433,6 +441,10 @@ mod tests {
                     &mut DirectOutput,
                     file,
                 );
+            }
+
+            fn discard_unused(&mut self, editor: Editor) {
+                direct::Output::discard_unused(&mut DirectOutput, editor);
             }
 
             fn unlink(&mut self, path: &PathBuf, _open_file: &File) -> io::Result<()> {

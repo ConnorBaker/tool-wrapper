@@ -2,15 +2,16 @@
 
 use crate::artifact::Artifact;
 use crate::file_identity::{Entry, StatusSource, status};
-use crate::files::{OpenMode, open_file, rename_file, retire_file, sync_file};
-use crate::process::{RunReport, Tool, completion};
-use crate::scratch::ScratchDirectory;
+use crate::installed_open::{
+    OPEN_DIRECTORY, OPEN_GENERATED, open_file, rename_file, retire_file, sync_file,
+};
+use crate::process::{RunReport, run_command};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf, absolute};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::{Builder, TempDir};
 
@@ -88,15 +89,29 @@ impl PendingOutput {
         self,
         edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
     ) -> PublishReport<()> {
-        let outcome = self.0.publish(&mut Filesystem, edit);
+        let (outcome, unused) = self.0.publish(&mut Filesystem, edit);
+        drop(unused);
         publication::remove_attempt(outcome, close_stage(self.0._directory))
     }
 }
 
 struct Filesystem;
 
-pub(crate) fn produce(
-    mut tool: &Tool,
+/// Run a producer against a private output path, then publish its edited file.
+///
+/// Command preparation receives a path in a private sibling directory.
+/// A producer that did not authorize editing returns its complete [`RunReport`]
+/// in `PublishOutcome::ProducerReturned`.
+/// The caller can inspect the child and restoration results directly or
+/// opt into CLI signal and exit handling with `RunReport::into_cli_status`.
+///
+/// Returns staging, command preparation, or publication errors with the known
+/// publication state. The cleanup field reports whether removal of the
+/// staging directory was attempted and preserves the returned error if it failed.
+/// Publication requires read access to the destination directory. See
+/// [`PendingOutput::publish`](crate::output::PendingOutput::publish) for
+/// concurrent creation and errors reported after a successful rename.
+pub fn publish(
     destination: &Path,
     command: impl FnOnce(&Path) -> io::Result<Command>,
     edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
@@ -104,40 +119,12 @@ pub(crate) fn produce(
     reservation::produce(
         &mut Filesystem,
         &mut Filesystem,
-        &mut tool,
-        &mut OutputCompletion,
+        run_command,
         destination.as_os_str().as_bytes(),
         |staged: &PathBuf| command(staged),
-        None,
         edit,
+        close_stage,
     )
-}
-
-struct OutputCompletion;
-
-impl<C> completion::Resources<(reservation::Reserved<PathBuf, TempDir>, C)> for OutputCompletion {
-    type Scratch = Option<ScratchDirectory>;
-    type Error = io::Error;
-    type Discarded = io::Result<()>;
-
-    fn release_scratch(&mut self, scratch: Self::Scratch) {
-        drop(scratch);
-    }
-
-    fn discard(
-        &mut self,
-        (reserved, editor): (reservation::Reserved<PathBuf, TempDir>, C),
-    ) -> Self::Discarded {
-        let reply = close_stage(reserved._directory);
-        drop(editor);
-        reply
-    }
-}
-
-impl<C> reservation::Retire<PathBuf, TempDir, C, io::Error> for OutputCompletion {
-    fn retire(&mut self, directory: TempDir) -> io::Result<()> {
-        close_stage(directory)
-    }
 }
 
 fn lookup<T>(result: io::Result<T>) -> Lookup<T, io::Error> {
@@ -221,7 +208,7 @@ impl reservation::Reservation for Filesystem {
     type Error = io::Error;
 
     fn resolve(&mut self, input: &[u8]) -> io::Result<PathBuf> {
-        absolute(OsStr::from_bytes(input))
+        crate::unix_path::absolute(input)
     }
 
     fn lookup(&mut self, path: &PathBuf) -> Lookup<bool, io::Error> {
@@ -251,7 +238,7 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
     publication::Publication<PathBuf, File, Editor, io::Error> for Filesystem
 {
     fn open(&mut self, path: &PathBuf) -> io::Result<File> {
-        open_file(path, OpenMode::Generated)
+        open_file(path, OPEN_GENERATED)
     }
 
     fn retire(&mut self, file: File) {
@@ -279,7 +266,7 @@ impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
     }
 
     fn parent(&mut self, directory: &[u8]) -> io::Result<File> {
-        open_file(Path::new(OsStr::from_bytes(directory)), OpenMode::Directory)
+        open_file(Path::new(OsStr::from_bytes(directory)), OPEN_DIRECTORY)
     }
 
     fn destination(&mut self, parent: &File, name: &[u8]) -> Lookup<bool, io::Error> {

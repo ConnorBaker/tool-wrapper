@@ -1,8 +1,7 @@
 //! Connect the library producer wrappers to their checked operations.
 
-use std::os::unix::ffi::OsStrExt;
 use crate::completion;
-use crate::producer::{self, RunResult};
+use crate::producer;
 use crate::unix_path;
 use crate::{
     caller,
@@ -23,9 +22,7 @@ use crate::{
     native_wait::Error,
     public_exec::Tool,
     scratch_lease::{
-        completion::{
-            self as physical, CallbackEffects, EmptyCompletion, Invoke, Native, ResourceCut,
-        },
+        completion::{self as physical, CallbackEffects, EmptyCompletion, Invoke, ResourceCut},
         public::{
             ProducerScratch, holds_owner, no_scratch, no_scratch_cut, owner_retained, owner_slot,
             release_spelling,
@@ -35,20 +32,21 @@ use crate::{
     staged::OpenFile,
     supervision::Admission,
 };
+use std::os::unix::ffi::OsStrExt;
 use vstd::atomic::{PAtomicU8, PermissionU8};
 use vstd::prelude::*;
 
 verus! {
     type Scratch = ProducerScratch;
     type NativeRun<K,S,C> = (
-        CliResult<Error>,Ghost<K>,Ghost<(RunResult<Error>,ParentRelease<S,K>,ResourceCut<K,C>)>,
+        CliResult<Error>,Ghost<K>,Ghost<(launch::Report<Error>,ParentRelease<S,K>,ResourceCut<K,C>)>,
     );
     pub(crate) open spec fn selected_lease(scratch:Scratch) -> Option<Lease> {
         match scratch { Some(dir) => dir.held_file(), None => None }
     }
     pub(crate) closed spec fn supervised<K:StderrActor,S:signals::SignalIo<Mask=delivery::Mask,Child=native_signals::Action,Error=Error>>(
         before:&K, prior:&S, command:NativeCommand, scratch:Scratch, name:Option<&[u8]>,
-        report:RunResult<Error>, release:ParentRelease<S,K>, after:&K,
+        report:launch::Report<Error>, release:ParentRelease<S,K>, after:&K,
     ) -> bool {
         &&& release.returned(before,&command,selected_lease(scratch),prior,report,after)
         &&& release.diagnosed::<StderrWriter>(native_parent::launch_message(name,release.command.line.program(),report))
@@ -63,18 +61,18 @@ verus! {
         signals:&Signals<S,MUSL>, exit:ExitReceipt<S>, r:NativeRun<K,Signals<S,MUSL>,C>,
     ) -> bool {
         let (report,release,resources) = r.2@;
-        &&& supervised(before,prior,command,scratch,Some(name),report,release,&resources.command_retired)
-        &&& holds_owner(&resources.command_retired,scratch)
-        &&& physical::ordered(resources.command_retired,scratch,r.1@,resources.state,Some(resources.scratch))
+        &&& supervised(before,prior,command,scratch,Some(name),report,release,&resources.scratch.before)
+        &&& holds_owner(&resources.scratch.before,scratch)
+        &&& physical::ordered(scratch,r.1@,resources)
         &&& native_commit::retains(before,&r.1@)
         &&& exists|directive:Result<completion::ExitDirective,Error>|
             #[trigger] producer::finished(report.result(),resources.state,callback,directive)
             && native_exit_signal::resolved(directive,&release.restored,signals,exit,r.0)
-        &&& report.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(release.stage,status)
+        &&& report.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(release.stage,&release.restored,report,status)
         &&& r.0 == Ok(None) ==> (report.result() matches Ok(Outcome::Exited(status))
             && status.cause() is Signal && signals.signal_actor() is None)
         &&& report.result() matches Ok(Outcome::Exited(status))
-            ==> crate::reaped_status(release.stage,report,status)
+            ==> crate::reaped_status(release.stage,&release.restored,report,status)
     }
 
     // Cleanup can reap a zero too. Only an ordinary consuming wait in
@@ -101,7 +99,7 @@ verus! {
                     && r.1@.completed(&resources.scratch.after,callback,reply)
                     && r.0==match reply { Ok(()) => Ok(Some(0)), Err(e) => Err(e) }
             &&& forall|error:Error| #[trigger] report.cli_error(error) ==
-                (r.0==Err(error) && resources.state==completion::CompletionState::ReleasedOnError(callback)
+                (r.0==Err(error) && resources.state==completion::CompletionState::Discarded(callback)
                     && *signals==release.restored && exit is None)
             &&& (release.diagnostic is Some) == (report.outcome is LaunchFailed)
             &&& report.outcome matches launch::CommandResult::LaunchFailed(error) ==>
@@ -121,9 +119,7 @@ verus! {
         assert(completion::returning_code(WaitStatus(0))==0) by(compute);
         if report.outcome==launch::CommandResult::Exited(WaitStatus(0)) {
             crate::primary::caller(before,&command,leased,prior,&release,report,0,WaitStatus(0));
-            if let Stage::Spawned(_,_,Some(done))=release.stage {
-                assert(primary_zero(start,log,done.chronology.len()-1));
-            }
+            assert(primary_zero(start,log,signals::restore_start(&release.restored)-1));
         } else {
             assert forall|i:int| !#[trigger] primary_zero(start,log,i) by {
                 crate::primary::caller(before,&command,leased,prior,&release,report,i,WaitStatus(0));
@@ -133,7 +129,7 @@ verus! {
     fn finish_retired<K,S,C:Invoke,const MUSL:bool>(
         actor:K, original:Ghost<(K,NativeCommand,Signals<S,MUSL>)>, release:Ghost<ParentRelease<Signals<S,MUSL>,K>>,
         name:&[u8], target:Target, signals:&mut Signals<S,MUSL>, exit:&mut Ghost<ExitReceipt<S>>,
-        report:RunResult<Error>, scratch:Scratch, callback:C,
+        report:launch::Report<Error>, scratch:Scratch, callback:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
         where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+Boundary,
         requires callback.callable(), holds_owner(&original@.0,scratch), separate::<K>(&original@.1,scratch), release_spelling(scratch),
@@ -147,13 +143,11 @@ verus! {
             owner_slot(&original@.0,scratch);
             owner_retained(&original@.0,&actor,scratch);
         }
-        let mut resources = Native::from_retired(actor,target,scratch);
-        let directive = producer::finish(&mut resources,report,(),callback);
+        let ((after,observed), directive) = physical::finish(actor,target,report,scratch,callback);
         let result = native_exit_signal::apply(directive,signals,exit);
-        let (after,observed) = resources.finish();
         proof {
-            native_commit::retain(&original@.0,&release@.retiring,&observed@.command_retired);
-            native_commit::retain(&original@.0,&observed@.command_retired,&after);
+            native_commit::retain(&original@.0,&release@.retiring,&observed@.scratch.before);
+            native_commit::retain(&original@.0,&observed@.scratch.before,&after);
         }
         (result,Ghost(after),Ghost((report,release@,observed@)))
     }
@@ -167,7 +161,7 @@ verus! {
             files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
             separate::<K>(&command,scratch), release_spelling(scratch), complete.callable(),
         ensures settled(&pipes,old(signals),command,scratch,name,complete,final(signals),final(exit)@,r),
-            r.2@.1.stage matches Stage::Spawned(admission,_,_) ==>
+            r.2@.1.stage matches Stage::Spawned(admission,_) ==>
                 native_parent::launched(&pipes,&command,selected_lease(scratch),&r.2@.1,admission),
     {
         let original = Ghost((pipes,command,*signals));
@@ -309,10 +303,10 @@ verus! {
                     && #[trigger] settled(&pipes,old(signals),r.1@,None,name,EmptyCompletion,final(signals),final(exit)@,r.0),
                 !(r.0.2@.1.stage is LeaseFailed),
                 r.0.2@.1.stage is Spawned ==> native_parent::original_image(&r.0.2@.1.retiring,r.1@.image()),
-                r.0.2@.1.stage matches Stage::Spawned(admission,_,_) ==>
+                r.0.2@.1.stage matches Stage::Spawned(admission,_) ==>
                     crate::native_stdio_guard::last_origin(&r.0.2@.1.retiring) matches Some(origin)
                     && submitted(self,Seq::empty(),self.args@.map_values(|w:Vec<u8>|w@),old(permission)@.value(),identity@,admission,origin,None),
-                r.0.1@ == r.0.2@.2.command_retired,
+                r.0.1@ == r.0.2@.2.scratch.before,
                 match r.0.2@.0.result() {
                     Err(error) => r.0.0 == Err(error),
                     Ok(Outcome::LaunchFailed(_)) => r.0.0 == Ok(Some(LAUNCH_FAILED)),
@@ -330,12 +324,12 @@ verus! {
                 assert(WaitStatus(0).cause() == super::child::Termination::Code(0)) by(compute_only);
                 assert(settled(&pipes,old(signals),result.1@,None,name,EmptyCompletion,signals,exit@,result.0));
                 let (report,release,cut) = result.0.2@;
-                if let Stage::Spawned(admission,_,_) = release.stage {
+                if let Stage::Spawned(admission,_) = release.stage {
                     submit_tool(self,Seq::empty(),self.args@.map_values(|w:Vec<u8>| w@),
                         old(permission)@.value(),identity@,&result.1@,&pipes,None,&release,admission);
                 }
                 no_scratch_cut(cut.scratch);
-                assert(physical::ordered(cut.command_retired,None,result.0.1@,cut.state,Some(cut.scratch)));
+                assert(physical::ordered(None,result.0.1@,cut));
                 let directive = choose|directive:Result<completion::ExitDirective,Error>|
                     producer::finished(report.result(),cut.state,EmptyCompletion,directive)
                     && native_exit_signal::resolved(directive,&release.restored,signals,exit@,result.0.0);

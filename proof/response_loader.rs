@@ -1,10 +1,9 @@
-//! Relate a public visit to the data returned by its completed regular read.
+//! Relate a public walk to the data returned by its completed regular read.
 
 use super::{
-    Arguments, CStr, ControlFlow, Group, IncludeField, InputFiles, Kind, Limits, OsStrExt, Path,
-    Syntax, io, visit,
+    Arguments, CStr, ControlFlow, Edit, Group, IncludeField, InputFiles, Kind, Limits, OsStrExt,
+    Path, Syntax, io, walk,
 };
-use crate::read_budget::RegularFiles;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 const PARENT: &[u8] = b"/\xff/p";
@@ -14,11 +13,7 @@ static OBSERVED: AtomicU8 = AtomicU8::new(0);
 static STEP: AtomicU8 = AtomicU8::new(0);
 
 // Supply the successful read-and-debit observation of each reached file.
-fn regular<I: RegularFiles>(
-    _files: &mut I,
-    path: &[u8],
-    remaining: &mut usize,
-) -> Result<Vec<u8>, crate::read_budget::ReadError<I::Error>> {
+fn regular(path: &[u8], remaining: &mut usize) -> Result<Vec<u8>, crate::read_budget::ReadError> {
     let byte = match STEP.fetch_add(1, Relaxed) {
         2 => {
             assert!(path == PARENT && *remaining == 2);
@@ -41,25 +36,21 @@ impl Syntax for Grammar {
     const STAGED_NAME: &'static CStr = c"visitor";
     const FILE_RELATIVE: bool = true;
 
-    fn next<'a>(&self, words: &'a [Vec<u8>]) -> io::Result<Group<'a, Self::Word<'a>>> {
-        assert!(STEP.fetch_add(1, Relaxed) == 0 && words.len() == 1);
-        Ok(Group {
-            words: 1,
-            prefix: b"",
-            kind: Kind::Files {
-                paths: &words[0],
-                separator: Some(b','),
-            },
-        })
-    }
-
-    fn next_in<'a>(
+    fn next<'a>(
         &self,
         words: &'a [Vec<u8>],
         source: Option<&Path>,
     ) -> io::Result<Group<'a, Self::Word<'a>>> {
         let Some(source) = source else {
-            return self.next(words);
+            assert!(STEP.fetch_add(1, Relaxed) == 0 && words.len() == 1);
+            return Ok(Group {
+                words: 1,
+                prefix: b"",
+                kind: Kind::Files {
+                    paths: &words[0],
+                    separator: Some(b','),
+                },
+            });
         };
         assert!(words.len() == 1);
         let kind = match STEP.fetch_add(1, Relaxed) {
@@ -145,7 +136,7 @@ fn staging_during_visit<A, E>(
     _: &[Vec<u8>],
     _: A,
     _: E,
-) -> Result<Vec<u8>, crate::staged::StageError<io::Error>> {
+) -> Result<Vec<u8>, crate::staged::StageError> {
     unreachable!("inspection cannot stage a response file")
 }
 
@@ -153,18 +144,18 @@ fn staging_during_visit<A, E>(
 #[kani::solver(cadical)]
 #[kani::unwind(4)]
 #[kani::stub(crate::read_budget::regular, regular)]
-#[kani::stub(crate::staged::Owners::stage_encoded, staging_during_visit)]
+#[kani::stub(crate::staged::stage_encoded, staging_during_visit)]
 fn public_visit_uses_observed_include_and_stops_before_next_field() {
     let observed = kani::any();
     OBSERVED.store(observed, Relaxed);
-    let result = visit(
+    let result = walk(
         &[OPERAND.to_vec()],
         Grammar,
         Limits { depth: 2, bytes: 2 },
         |word| {
             assert!(STEP.fetch_add(1, Relaxed) == 11);
             assert!(word == [!observed]);
-            ControlFlow::Break(())
+            Ok(Edit::Stop)
         },
     );
     assert!(matches!(result, Ok(ControlFlow::Break(()))));

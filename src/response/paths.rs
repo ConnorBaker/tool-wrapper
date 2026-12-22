@@ -4,7 +4,7 @@
 use super::replay::prefix;
 use super::{
     include,
-    replay::{Rejection, Traversal},
+    replay::{Failure, Frame, Rejection, Traversal},
 };
 use crate::byte_edits::ByteEdits;
 #[cfg(verus_keep_ghost)]
@@ -18,34 +18,17 @@ use {
     vstd::prelude::*,
 };
 
-pub(super) enum PathEdit<P = Vec<u8>, S = P> {
+pub(super) enum PathEdit<P = Vec<u8>> {
     Keep,
     Rebase(P),
-    Stage(S),
-}
-
-// A branch selection supplies the path to preserve or requests staging a child.
-#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(use_child), open))]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == use_child(changed, replay, rebased),
-        (r is Stage) == (changed is Some),
-        (r is Rebase) == (changed is None && replay && rebased is Some),
-        r matches PathEdit::Rebase(path) ==> rebased == Some(path),
-        r matches PathEdit::Stage(child) ==> changed == Some(child),
-))]
-pub(super) fn child_use<P, S>(
-    changed: Option<S>,
-    replay: bool,
-    rebased: Option<P>,
-) -> PathEdit<P, S> {
-    match (changed, replay, rebased) {
-        (Some(child), _, _) => PathEdit::Stage(child),
-        (None, true, Some(path)) => PathEdit::Rebase(path),
-        _ => PathEdit::Keep,
-    }
+    Stage(P),
 }
 
 verus! {
+    pub(super) open spec fn unchanged(rebased:Option<Seq<u8>>) -> PathEdit<Seq<u8>> {
+        match rebased {Some(path) => PathEdit::Rebase(path), None => PathEdit::Keep}
+    }
+
     pub(super) open spec fn meaning(edit: PathEdit) -> PathEdit<Seq<u8>> {
         match edit { PathEdit::Keep => PathEdit::Keep, PathEdit::Rebase(v) => PathEdit::Rebase(v@), PathEdit::Stage(v) => PathEdit::Stage(v@) }
     }
@@ -105,31 +88,30 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(io).progress().ready(), old(io).progress().input_origin is Some,
         obs::keys(old(io).progress().history).no_duplicates(),
-        operand(old(io).progress().history,I::address(frame),group as int) == Some((input@,sep)),
-        I::source_path(frame) == obs::origin(old(io).progress().history,I::address(frame)),
-        I::file_relative() ==> (I::source_path(frame) matches Some(path) ==> super::load::absolute_path(path)),
-        obs::source(old(io).progress().history,old(io).progress().root_words,I::address(frame)) is Some,
-        obs::fresh(old(io).progress().history,obs::field_suffix(I::address(frame),group as int,0)),
-        I::gnu() ==> (obs::original(old(io).progress().history,old(io).progress().root_words,I::address(frame),group as int)
+        operand(old(io).progress().history,Frame::address(frame),group as int) == Some((input@,sep)),
+        Frame::path(frame) == obs::origin(old(io).progress().history,Frame::address(frame)),
+        I::file_relative() ==> (Frame::path(frame) matches Some(path) ==> super::load::absolute_path(path)),
+        obs::source(old(io).progress().history,old(io).progress().root_words,Frame::address(frame)) is Some,
+        obs::fresh(old(io).progress().history,obs::field_suffix(Frame::address(frame),group as int,0)),
+        I::gnu() ==> (obs::original(old(io).progress().history,old(io).progress().root_words,Frame::address(frame),group as int)
             matches Some(raw) && obs::gnu_include(raw) && raw.skip(1) == input@ && sep is None),
     ensures {
         let before=old(io).progress().history;
         let log=final(io).progress().history;
-        let here=Occurrence { at:I::address(frame), source:I::source_path(frame), depth:depth as nat,
-            relative:I::file_relative(), replay:I::replay_mode(frame) };
+        let here=super::replay::occurrence::<I>(frame,depth as nat);
         &&& super::replay::traversal_result(old(io).progress(), final(io).progress(), result)
         &&& I::gnu() ==> gnu_visit::visit_group(final(io).progress().history.skip(old(io).progress().history.len() as int),
-            I::address(frame),group as int,seq![b'@']+input@,result is Ok)
+            Frame::address(frame),group as int,seq![b'@']+input@,result is Ok)
         &&& order::fields_prefix(before,log.skip(before.len() as int),here,group as int,input@,
             if result is Ok { End::Done } else { End::Cut })
         &&& obs::keys(final(io).progress().history).no_duplicates()
         &&& obs::grows(old(io).progress().history, final(io).progress().history,
-            obs::field_suffix(I::address(frame),group as int,0))
+            obs::field_suffix(Frame::address(frame),group as int,0))
         &&& result matches Ok((value, invalid_rebase)) ==> {
             let log=final(io).progress().history;
-            let at=I::address(frame);
+            let at=Frame::address(frame);
             let edit=render::ledger_file_edits(log,at,group as int,input@);
-            &&& super::replay::gnu_rewrite::<F,I>() && I::replay_mode(frame) ==> gnu_visit::rewrite_group(
+            &&& super::replay::gnu_rewrite::<I>() ==> gnu_visit::rewrite_group(
                 log.skip(old(io).progress().history.len() as int),at,group as int,
                 seq![b'@']+edit.replacement().unwrap_or(input@),depth as nat)
             &&& super::replay::group_end(log,at)
@@ -144,24 +126,23 @@ verus! {
     decreases depth, 1int,
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::rlimit(80))]
-#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
-pub(super) fn walk<F, I: Traversal<F>>(
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+pub(super) fn walk<I: Traversal>(
     io: &mut I,
-    frame: &F,
+    frame: &Frame<'_>,
     group: usize,
     input: &[u8],
     sep: Option<u8>,
     depth: u8,
-) -> Result<(PathEdit, bool), I::Error> {
+) -> Result<(PathEdit, bool), Failure> {
     proof_decl! {
-        let ghost at = I::address(frame);
-        let ghost base = io.progress().history.len() as int;
-        let ghost lane = obs::field_suffix(at,group as int,0);
+        let ghost at = Frame::address(frame);
         let ghost initial = io.progress();
+        let ghost base = initial.history.len() as int;
+        let ghost lane = obs::field_suffix(at,group as int,0);
         let ghost raw = obs::original(initial.history,initial.root_words,at,group as int);
         let ghost original_word=seq![b'@']+input@;
-        let ghost here=Occurrence { at, source:I::source_path(frame), depth:depth as nat,
-            relative:I::file_relative(), replay:I::replay_mode(frame) };
+        let ghost here=super::replay::occurrence::<I>(frame,depth as nat);
     }
     let mut cursor = 0;
     let mut changed = false;
@@ -184,21 +165,30 @@ pub(super) fn walk<F, I: Traversal<F>>(
         if I::gnu() { assert(raw->Some_0 =~= original_word); }
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant old(io).progress().registrations().subset_of(io.progress().registrations()),
-            super::replay::keeps_owners(old(io).progress(),io.progress()),
-            io.progress().bytes_left <= old(io).progress().bytes_left, io.progress().fault is None,
+        invariant initial == old(io).progress(), at == Frame::address(frame),
+            base == initial.history.len(), lane == obs::field_suffix(at,group as int,0),
+            here == super::replay::occurrence::<I>(frame,depth as nat),
+            original_word == seq![b'@']+input@,
+            raw == obs::original(initial.history,initial.root_words,at,group as int),
+            I::gnu() ==> (raw matches Some(word) && obs::gnu_include(word) && word.skip(1)==input@ && sep is None),
+            operand(initial.history,at,group as int) == Some((input@,sep)),
+            obs::source(initial.history,initial.root_words,at) is Some,
+            Frame::path(frame) == obs::origin(initial.history,at),
+            I::file_relative() ==> (Frame::path(frame) matches Some(path) ==> super::load::absolute_path(path)),
+            initial.input_origin is Some, io.progress().input_origin == initial.input_origin,
+            io.progress().bytes_left <= initial.bytes_left, io.progress().fault is None,
             io.progress().root_words == initial.root_words,
             I::gnu() ==> obs::original(io.progress().history,initial.root_words,at,group as int) == raw,
             obs::admissible(io.progress().history,base,|word:Seq<u8>| I::ordinary(word)),
             order::fields_prefix(initial.history,io.progress().history.skip(base),here,group as int,input@,End::At(cursor as int)),
             obs::keys(io.progress().history).no_duplicates(),
-            obs::grows(old(io).progress().history,io.progress().history,lane),
+            obs::grows(initial.history,io.progress().history,lane),
             obs::fresh(io.progress().history,obs::field_suffix(at,group as int,cursor as int)),
             cursor <= input.len(), edits.original() == input@, edits.cursor().unwrap_or(0) <= cursor,
             edits.cursor() is None ==> !changed && edits.value() == input@,
             !I::file_relative() && !changed ==> edits.cursor() is None,
             I::gnu() ==> !invalid_rebase,
-            super::replay::gnu_rewrite::<F,I>() && I::replay_mode(frame) && cursor==input@.len() ==> {
+            super::replay::gnu_rewrite::<I>() && cursor==input@.len() ==> {
                 let log=io.progress().history;
                 let edit=render::ledger_file_edits(log,at,group as int,input@);
                 gnu_visit::rewrite_group(log.skip(base),at,group as int,seq![b'@']+edit.replacement().unwrap_or(input@),depth as nat)
@@ -230,7 +220,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
             render::preserve_missed(prior.history,log,at,base,|k:obs::Key| k == key);
             if I::gnu() { obs::preserve_source(prior.history,log,initial.root_words,at); }
             obs::join_admissible(prior.history,log,base,|word:Seq<u8>| I::ordinary(word));
-            obs::combine(old(io).progress().history,prior.history,log,lane,|k:obs::Key| k == key);
+            obs::combine(initial.history,prior.history,log,lane,|k:obs::Key| k == key);
             obs::settles(initial.history,log,lane,(at,obs::Site::Group(group as int)));
             obs::settles(initial.history,log,lane,(at,obs::Site::Read));
             let single = log.skip(prior.history.len() as int);
@@ -250,14 +240,14 @@ pub(super) fn walk<F, I: Traversal<F>>(
                     assert(log.skip(base) =~= body+single);
                     gnu_visit::carry(body,log.last(),false,at,group as int,original_word,None,
                         cursor==input@.len(),next is Ok);
-                    if super::replay::gnu_rewrite::<F,I>() && I::replay_mode(frame) && next == Ok(None) {
+                    if super::replay::gnu_rewrite::<I>() && next == Ok(None) {
                         let actual=seq![b'@']+render::ledger_file_edits(prior.history,at,group as int,input@).replacement().unwrap_or(input@);
                         gnu_visit::carry(body,log.last(),false,at,group as int,actual,Some(depth as nat),true,true);
                     }
                 }
             }
             if returned is Err || (returned matches Ok(Some(field)) && !field.valid(cursor as int,input@.len())) {
-                append_observed_fields(initial.history,prior.history,log,here,group as int,input@,cursor as int,End::Cut);
+                append_observed_fields(initial.history,prior.history,log,log,here,group as int,input@,cursor as int,End::Cut);
             }
         }
         let Some(field) = next? else {
@@ -266,7 +256,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
                 assert(log.last() == Reply::Field(at,group as int,cursor as int,Ok(None)));
                 obs::edited_reply(log.last());
                 order::step_suffix(prior.history,prior.history,log,base);
-                append_observed_fields(initial.history,prior.history,log,here,group as int,input@,cursor as int,End::Done);
+                append_observed_fields(initial.history,prior.history,log,log,here,group as int,input@,cursor as int,End::Done);
             }
             let value = match edits.finish() {
                 None => PathEdit::Keep,
@@ -282,7 +272,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
         let end_byte = field.span.end;
         proof_decl! {
             let ghost scanned = io.progress().history;
-            let ghost scan = io.history().last();
+            let ghost scan = io.progress().history.last();
             let ghost prior_cursor = cursor as int;
             let ghost child_at = at.push((group as int,start_byte as int));
             let ghost child_region = obs::subtree(child_at);
@@ -314,12 +304,11 @@ pub(super) fn walk<F, I: Traversal<F>>(
                 if I::gnu() { obs::preserve_source(scanned,current,initial.root_words,at); }
                 obs::join_admissible(scanned,current,base,|word:Seq<u8>| I::ordinary(word));
             }
-            obs::combine(old(io).progress().history,scanned,current,lane,child_region);
+            obs::combine(initial.history,scanned,current,lane,child_region);
             obs::preserve_fresh(prior.history,scanned,past_field,pending,future);
             obs::preserve_fresh(scanned,current,child_region,future,future);
             obs::preserve_fresh(prior.history,scanned,past_field,pending,|k:obs::Key| k == encode_key);
             obs::preserve_fresh(scanned,current,child_region,|k:obs::Key| k == encode_key,|k:obs::Key| k == encode_key);
-            assert(old(io).progress().registrations().subset_of(io.progress().registrations()));
             let body = current.skip(scanned.len() as int);
             let complete = decision is Ok;
             if body.len() > 0 { assert(child_region(current.last().key())); }
@@ -328,7 +317,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
                 assert(prior.history == initial.history);
                 assert(current.skip(base) =~= seq![scan]+body);
                 gnu_visit::carry(body,scan,true,at,group as int,original_word,None,complete,complete);
-                if super::replay::gnu_rewrite::<F,I>() && I::replay_mode(frame) {
+                if super::replay::gnu_rewrite::<I>() {
                     if let Ok(edit) = &decision {
                         let actual=match meaning(*edit) {
                             PathEdit::Keep => original_word,
@@ -340,14 +329,13 @@ pub(super) fn walk<F, I: Traversal<F>>(
             }
             if !complete || decision matches Ok(PathEdit::Keep) {
                 let end=if complete { End::At(field.next as int) } else { End::Cut };
-                assert(order::field_tail(scanned,body,here,group as int,prior_cursor,start_byte as int,field.filename(input@),!complete)) by {
+                assert(order::scan_tail(prior.history,seq![scan]+body,here,group as int,input@,prior_cursor,end)) by {
+                    reveal_with_fuel(order::scan_tail,2);
+                    assert((seq![scan]+body).skip(1) =~= body);
                     reveal(order::field_tail);
                     if body.len()>0 { assert(child_at.len()<=body.last().key().0.len()); }
                 }
-                let item=current.skip(prior.history.len() as int);
-                assert(item =~= seq![scan]+body);
-                assert(item.skip(1) =~= body);
-                append_observed_fields(initial.history,prior.history,current,here,group as int,input@,prior_cursor,end);
+                append_observed_fields(initial.history,prior.history,scanned,current,here,group as int,input@,prior_cursor,end);
             }
         }
         let decision = decision?;
@@ -384,7 +372,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
             assert(render::missed(current,at,before_encode.len() as int) == (encoded is None));
             if I::gnu() { obs::preserve_source(before_encode,current,initial.root_words,at); }
             obs::join_admissible(before_encode,current,base,|word:Seq<u8>| I::ordinary(word));
-            obs::combine(old(io).progress().history,before_encode,current,lane,only);
+            obs::combine(initial.history,before_encode,current,lane,only);
             obs::preserve_fresh(before_encode,current,only,future,future);
             let body = current.skip(scanned.len() as int);
             assert(body.drop_last() =~= before_encode.skip(scanned.len() as int));
@@ -398,7 +386,7 @@ pub(super) fn walk<F, I: Traversal<F>>(
                 assert(current.skip(base) =~= before_encode.skip(base)+seq![current.last()]);
                 gnu_visit::carry(before_encode.skip(base),current.last(),false,
                     at,group as int,original_word,None,true,complete);
-                if super::replay::gnu_rewrite::<F,I>() && I::replay_mode(frame) {
+                if super::replay::gnu_rewrite::<I>() {
                     let before=render::ledger_file_edits(before_encode,at,group as int,input@);
                     let after=render::ledger_file_edits(current,at,group as int,input@);
                     assert(value==Some(path) && staged);
@@ -412,13 +400,12 @@ pub(super) fn walk<F, I: Traversal<F>>(
             assert(body.drop_last().len()>0 && body.drop_last().last()==before_encode.last());
             assert(render::staged_at(body.drop_last(),child_at,path)==staged);
             assert(child_edit == if staged { PathEdit::Stage(path) } else { PathEdit::Rebase(path) });
-            assert(order::field_tail(scanned,body,here,group as int,prior_cursor,start_byte as int,field.filename(input@),!complete)) by {
+            assert(order::scan_tail(prior.history,seq![scan]+body,here,group as int,input@,prior_cursor,end)) by {
+                reveal_with_fuel(order::scan_tail,2);
+                assert((seq![scan]+body).skip(1) =~= body);
                 reveal(order::field_tail);
             }
-            let item=current.skip(prior.history.len() as int);
-            assert(item =~= seq![scan]+body);
-            assert(item.skip(1) =~= body);
-            append_observed_fields(initial.history,prior.history,current,here,group as int,input@,prior_cursor,end);
+            append_observed_fields(initial.history,prior.history,scanned,current,here,group as int,input@,prior_cursor,end);
         }
         let Some(value) = encoded else {
             if staged {
@@ -433,17 +420,19 @@ pub(super) fn walk<F, I: Traversal<F>>(
 }
 
 verus! {
-    proof fn append_observed_fields(initial:History,before:History,after:History,here:Occurrence,
-        group:int,input:Seq<u8>,cursor:int,end:End)
-        requires prefix(initial,before), prefix(before,after),
+    proof fn append_observed_fields(initial:History,before:History,scanned:History,after:History,
+        here:Occurrence,group:int,input:Seq<u8>,cursor:int,end:End)
+        requires prefix(initial,before), prefix(scanned,after), scanned == before.push(scanned.last()),
             order::fields_prefix(initial,before.skip(initial.len() as int),here,group,input,End::At(cursor)),
-            order::scan_tail(before,after.skip(before.len() as int),here,group,input,cursor,end),
+            order::scan_tail(before,seq![scanned.last()]+after.skip(scanned.len() as int),here,group,input,cursor,end),
         ensures order::fields_prefix(initial,after.skip(initial.len() as int),here,group,input,end),
     {
-        let previous=before.skip(initial.len() as int);
+        let previous = before.skip(initial.len() as int);
+        let item = after.skip(before.len() as int);
         assert(initial+previous =~= before);
-        order::step_suffix(before,before,after,initial.len() as int);
-        order::append_fields(initial,previous,after.skip(before.len() as int),here,group,input,cursor,end);
+        assert(scanned.skip(before.len() as int) =~= seq![scanned.last()]);
+        order::step_suffix(before,scanned,after,initial.len() as int);
+        order::append_fields(initial,previous,item,here,group,input,cursor,end);
     }
 
     proof fn rewrite_full_field(before:PathEdit<Seq<u8>>,input:Seq<u8>,path:Seq<u8>)
@@ -460,13 +449,13 @@ verus! {
 
 // The plain-argv owner harness must establish that it never asks to traverse a path.
 #[cfg(kani)]
-fn no_includes<F, I: Traversal<F>>(
+fn no_includes<I: Traversal>(
     _: &mut I,
-    _: &F,
+    _: &Frame<'_>,
     _: usize,
     _: &[u8],
     _: Option<u8>,
     _: u8,
-) -> Result<(PathEdit, bool), I::Error> {
+) -> Result<(PathEdit, bool), Failure> {
     unreachable!("the model supplies ordinary argv words")
 }

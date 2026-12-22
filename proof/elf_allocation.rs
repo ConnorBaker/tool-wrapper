@@ -17,7 +17,7 @@ pub fn check() {
     kani::assume(fd >= 0 && offset < limit && count > 0 && count <= limit - offset);
     // SAFETY: The ABI model supplies the borrowed slot and models no close.
     let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let artifact = Artifact::File(FileArtifact {
+    let mut artifact = Artifact::File(FileArtifact {
         file: &file,
         size: offset + count,
     });

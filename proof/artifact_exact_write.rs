@@ -11,6 +11,7 @@ use vstd::prelude::*;
 
 verus! {
 
+#[verus::trusted]
 #[derive(Copy, Clone)]
 pub(crate) enum Error {
     Os(i32),
@@ -53,6 +54,7 @@ spec fn unknown(calls: Seq<RawCall>, buffered: bool, r:Result<(),Error>) -> nat 
 
 // The acknowledged prefix and the physical extent of a failed direct-I/O
 // attempt determine all bytes observable outside that attempt.
+#[verus::trusted(spec)]
 pub(crate) closed spec fn write_receipt(images:(Seq<u8>,Seq<u8>),start:u64,bytes:Seq<u8>,trace:(nat,Seq<RawCall>),
     buffered:bool,r:Result<(),Error>) -> bool {
     &&& r == Err(Error::WriteZero) ==> trace.1.last().raw == 0
@@ -62,14 +64,14 @@ pub(crate) closed spec fn write_receipt(images:(Seq<u8>,Seq<u8>),start:u64,bytes
     &&& written(images.0,images.1,start,bytes,done,unknown(trace.1,buffered,r))
 }
 
-pub(crate) closed spec fn completed<K: Kernel>(before: &K, after: &K, start: u64, bytes: Seq<u8>, r: Result<(), Error>) -> bool {
+pub(crate) open spec fn completed<K: Kernel>(before: &K, after: &K, start: u64, bytes: Seq<u8>, r: Result<(), Error>) -> bool {
     &&& observed(before,after)
     &&& before.write_frame() == after.write_frame()
     &&& after.buffered() == before.buffered() && same_descriptor(before, after)
     &&& write_receipt((before.bytes(),after.bytes()),start,bytes,(before.calls().len(),after.calls()),before.buffered(),r)
 }
 
-pub(crate) fn all<K: Kernel>(writer: &mut K, bytes: &[u8], start: u64) -> (r: Result<(), Error>)
+pub(crate) fn all<K: pwrite::Write>(writer: &mut K, bytes: &[u8], start: u64) -> (r: Result<(), Error>)
     requires start + bytes.len() <= u64::MAX, start + bytes.len() <= old(writer).bytes().len(),
     ensures completed(old(writer), final(writer), start, bytes@, r),
         observed(old(writer),final(writer)),
@@ -96,21 +98,17 @@ pub(crate) fn all<K: Kernel>(writer: &mut K, bytes: &[u8], start: u64) -> (r: Re
     r
 }
 
-pub(crate) fn fill<K: Kernel>(writer: &mut K, bytes: &[u8]) -> (r: Result<(), Error>)
-    requires old(writer).bytes().len() == 0, old(writer).buffered(),
-    ensures completed(old(writer), final(writer), 0, bytes@, r),
-        same_descriptor(old(writer),final(writer)), r matches Err(e) ==> !(e is Other),
-        r is Ok ==> final(writer).bytes() == bytes@,
-        r is Err ==> final(writer).bytes() == bytes@.take(final(writer).bytes().len() as int),
+// A fresh buffered file reveals exactly the prefix the physical calls
+// acknowledged. The installed FileExt adapter supplies the receipt.
+pub(crate) proof fn fill<K: Kernel>(before:&K, after:&K, bytes:Seq<u8>, r:Result<(),Error>)
+    requires before.bytes().len()==0, before.buffered(), completed(before,after,0,bytes,r),
+    ensures same_descriptor(before,after), r matches Err(e) ==> !(e is Other),
+        r is Ok ==> after.bytes()==bytes,
+        r is Err ==> after.bytes()==bytes.take(after.bytes().len() as int),
 {
-    let ghost before = *writer;
-    let r = writer.write_all_at(bytes,0);
-    proof {
-        let done = stop(&before, writer, 0, bytes@, r)->Some_0;
-        assert(writer.bytes() =~= bytes@.take(done));
-        if r is Ok { assert(bytes@.take(done) =~= bytes@); }
-    }
-    r
+    let done=stop(before,after,0,bytes,r)->Some_0;
+    assert(after.bytes() =~= bytes.take(done));
+    if r is Ok { assert(bytes.take(done) =~= bytes); }
 }
 
 }

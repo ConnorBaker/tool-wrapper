@@ -1,26 +1,37 @@
 //! Read one open file using a seek measurement and a capped stream read.
 
+use crate::{
+    file_identity::{StatusSource, Version, status},
+    installed_open::{OPEN_INPUT, open_file, retire_file},
+    regular_file::read_bounded,
+};
+use std::{ffi::OsStr, fs::File, io, os::unix::ffi::OsStrExt, path::Path};
+
 #[cfg(verus_keep_ghost)]
 use {
+    crate::file_identity::Entry,
+    crate::native_direct_output::PathIo,
+    crate::regular_file::Stream,
+    crate::response_open::{self, RegularInput},
     crate::trace::{Trace, consume, end, event, start, then},
     vstd::prelude::*,
 };
 
 verus! {
-    pub(super) enum ReadState<E> {
+    pub(super) enum ReadState {
         Open,
         AtEnd(u64),
         Rewound(u64),
         Observed(u64, Seq<u8>),
-        Failed(ReadOperation,E),
+        Failed(ReadOperation,io::Error),
     }
 
     pub(super) open spec fn read_cap(length: u64) -> int {
         if length == u64::MAX { u64::MAX as int } else { length as int + 1 }
     }
 
-    pub(super) open spec fn settled<E>(state: ReadState<E>, before: usize, after: usize,
-        result: Result<Seq<u8>,ReadError<E>>) -> bool {
+    pub(super) open spec fn settled(state: ReadState, before: usize, after: usize,
+        result: Result<Seq<u8>,ReadError>) -> bool {
         &&& result is Err ==> before == after
         &&& match state {
             ReadState::Failed(at,e) => result == Err(ReadError::Io(at,e)) && match at {
@@ -42,6 +53,7 @@ verus! {
 /// The operation that returned an I/O error on a regular input.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(verus_keep_ghost), derive(Eq, PartialEq))]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
 pub enum ReadOperation {
     /// Inspect the path before opening it.
     Lookup,
@@ -59,9 +71,10 @@ pub enum ReadOperation {
 
 /// Why opening or reading a regular input failed.
 #[derive(Debug)]
-pub enum ReadError<E = std::io::Error> {
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+pub enum ReadError {
     /// The indicated operation returned its original error.
-    Io(ReadOperation, E),
+    Io(ReadOperation, io::Error),
     /// The path did not name a regular file at the initial lookup.
     PathNotRegular,
     /// The opened descriptor failed the regular-file check.
@@ -87,213 +100,138 @@ include!("read_error.rs");
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r == match reply { Ok(value) => Ok(value), Err(e) => Err(ReadError::Io(at,e)) },
 ))]
-fn io<T, E>(at: ReadOperation, reply: Result<T, E>) -> Result<T, ReadError<E>> {
+pub(super) fn observe_io<T>(at: ReadOperation, reply: io::Result<T>) -> Result<T, ReadError> {
     match reply {
         Ok(value) => Ok(value),
         Err(error) => Err(ReadError::Io(at, error)),
     }
 }
 
-proof_trait! {
-    trait ReadSource {
-        spec {
-            spec fn state(&self) -> ReadState<Self::Error>;
-            spec fn handle(&self) -> int;
-            type Initial;
-            spec fn initial(&self) -> Self::Initial;
-            spec fn witnessed(&self) -> bool;
-        }
-
-        type Error;
-
-        fn seek_end(&mut self) -> (result: Result<u64, Self::Error>) {
-            requires old(self).witnessed(), old(self).state() is Open,
-            ensures final(self).initial()==old(self).initial(), final(self).handle()==old(self).handle(),
-                final(self).witnessed(), final(self).state() == match result {
-                Ok(length) => ReadState::AtEnd(length),
-                Err(error) => ReadState::Failed(ReadOperation::Measure,error),
-            },
-        }
-
-        fn rewind(&mut self) -> (result: Result<(), Self::Error>) {
-            requires old(self).witnessed(), old(self).state() is AtEnd,
-            ensures final(self).initial()==old(self).initial(), final(self).handle()==old(self).handle(),
-                final(self).witnessed(), final(self).state() == match result {
-                Ok(()) => ReadState::Rewound(old(self).state()->AtEnd_0),
-                Err(error) => ReadState::Failed(ReadOperation::Rewind(old(self).state()->AtEnd_0),error),
-            },
-        }
-
-        fn read_capped(&mut self, limit: u64) -> (result: Result<Vec<u8>, Self::Error>) {
-            requires
-                old(self).witnessed(), old(self).state() is Rewound,
-                limit as int == read_cap(old(self).state()->Rewound_0),
-            ensures final(self).initial()==old(self).initial(), final(self).handle()==old(self).handle(),
-                final(self).witnessed(), match result {
-                Ok(bytes) => bytes@.len() <= limit
-                    && final(self).state() == ReadState::Observed(old(self).state()->Rewound_0, bytes@),
-                Err(error) => final(self).state() == ReadState::Failed(ReadOperation::Read(old(self).state()->Rewound_0),error),
-            },
-        }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(reader).witnessed(), old(reader).state() is Open,
-    ensures final(reader).initial()==old(reader).initial(), final(reader).handle()==old(reader).handle(),
-        final(reader).witnessed(),
-        settled(final(reader).state(),*old(remaining),*final(remaining),
-            match result { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),
-))]
-pub(super) fn read_bounded<R: ReadSource>(
-    reader: &mut R,
-    remaining: &mut usize,
-) -> Result<Vec<u8>, ReadError<R::Error>> {
-    let length = io(ReadOperation::Measure, reader.seek_end())?;
-    if length > *remaining as u64 {
-        return Err(ReadError::TooLarge {
-            measured: length,
-            remaining: *remaining,
-        });
-    }
-    io(ReadOperation::Rewind(length), reader.rewind())?;
-    let bytes = io(
-        ReadOperation::Read(length),
-        reader.read_capped(length.saturating_add(1)),
-    )?;
-    if bytes.len() as u64 != length {
-        return Err(ReadError::LengthMismatch {
-            measured: length,
-            collected: bytes.len(),
-        });
-    }
-    *remaining -= bytes.len();
-    Ok(bytes)
-}
-
 verus! {
-    pub(super) enum FileEvent<M,E> {
-        Path(Seq<u8>, Result<bool,E>),
-        Open(Seq<u8>, Result<int,E>),
-        Stat(int, Result<(M,bool),E>),
-        Closed(int, ReadState<E>),
+    // Retain each actual reply. The descriptor, file version, read state and
+    // public error are views of these observations.
+    pub(super) enum FileEvent {
+        Path(Seq<u8>, io::Result<Entry>),
+        Open(Seq<u8>, io::Result<File>),
+        Stat(File, io::Result<Entry>),
+        Closed(Stream),
+    }
+
+    type FileTrace<R> = Trace<FileEvent,ReadError,R>;
+
+    // An initial regular lookup authorizes open. Only the opened owner's
+    // metadata determines the version and whether that owner may be used.
+    pub(super) open spec fn opening<R>(t:FileTrace<R>,path:Seq<u8>,
+        ready:spec_fn(FileTrace<R>,File,Version)->bool) -> bool {
+        event(t) matches FileEvent::Path(p,reply) && p==path && then(t,match reply {
+            Err(e) => Err(ReadError::Io(ReadOperation::Lookup,e)),
+            Ok(entry) => if entry.regular { Ok(()) } else { Err(ReadError::PathNotRegular) },
+        },|t,_| event(t) matches FileEvent::Open(p,reply) && p==path && then(t,match reply {
+            Err(e) => Err(ReadError::Io(ReadOperation::Open,e)),
+            Ok(file) => Ok(file),
+        },|t,file| event(t) matches FileEvent::Stat(target,meta) && target==file && consume(t,|t|
+            match meta {
+                Ok(info) if info.regular => ready(t,file,info.version),
+                outcome => {
+                    let cause = match outcome {
+                        Err(e) => ReadError::Io(ReadOperation::Metadata,e),
+                        _ => ReadError::OpenedNotRegular,
+                    };
+                    event(t)==FileEvent::Closed(Stream::unread(file)) && consume(t,|t| end(t,Err(cause)))
+                },
+            })))
+    }
+
+    pub(super) open spec fn opened(log:Seq<FileEvent>,path:Seq<u8>,result:OpenResult) -> bool {
+        opening(start(log,result),path,|t,file,version| end(t,Ok((file,version))))
+    }
+
+    pub(super) open spec fn read_result(log:Seq<FileEvent>,path:Seq<u8>,
+        before:usize,after:usize,r:Result<Seq<u8>,ReadError>) -> bool {
+        &&& r is Err ==> after==before
+        &&& opening(start(log,r),path,|t,file,_|
+            event(t) matches FileEvent::Closed(stream) && stream.initial==file && consume(t,|t|
+                end(t,r) && settled(stream.state(),before,after,r)))
     }
 }
 
-proof_trait! {
-    trait RegularFiles {
-        spec {
-            // One origin ties all events to the same native descriptor history.
-            type Origin;
-            spec fn origin(&self) -> Self::Origin;
-            spec fn recorded(&self) -> bool;
-            spec fn events(&self) -> Seq<FileEvent<Self::Metadata,Self::Error>>;
-        }
-        type Error;
-        type Metadata;
-        type File: ReadSource<Error = Self::Error>;
+pub(super) type OpenResult = Result<(File, Version), ReadError>;
 
-        fn path_regular(&mut self, path: &[u8]) -> (r: Result<bool, Self::Error>) {
-            requires old(self).events().len()==0,
-            ensures final(self).origin()==old(self).origin(), final(self).recorded(),
-                final(self).events() == old(self).events().push(FileEvent::Path(path@,r)),
+// Borrow the walker's descriptor history for exactly one installed operation.
+// Keep its original operands and reply in the receipt.
+macro_rules! observe {
+    ($files:ident, $operation:ident($($arg:expr),+) => $record:ident($($data:tt)*)) => {{
+        proof_decl! { let ghost before = *$files; }
+        #[cfg(verus_keep_ghost)]
+        let trace = $files.storage.file_trace();
+        proof_decl! { let ghost first = trace@; }
+        let reply = $operation(
+            $($arg,)+
+            #[cfg(verus_keep_ghost)]
+            trace,
+        );
+        proof_decl! { let ghost last = trace@; }
+        proof_decl! {
+            let ghost observed = response_open::$record(
+                &before.storage,&$files.storage,first,last,reply,$($data)*
+            );
         }
-        fn open(&mut self, path: &[u8]) -> (r: Result<Self::File, Self::Error>) {
-            requires old(self).recorded(), old(self).events().len()>0, old(self).events().last() == FileEvent::Path(path@,Ok(true)),
-            ensures final(self).origin()==old(self).origin(), final(self).recorded(),
-                final(self).events() == old(self).events().push(FileEvent::Open(path@, match r {
-                Err(e) => Err(e), Ok(h) => Ok(h.handle()),
-            })), r matches Ok(h) ==> h.state() is Open && h.witnessed(),
-        }
-        fn stat(&mut self, file: &Self::File) -> (r: Result<(Self::Metadata, bool), Self::Error>) {
-            requires old(self).recorded(), old(self).events().len()>0, old(self).events().last() matches FileEvent::Open(_, Ok(handle)) && handle == file.handle(),
-            ensures final(self).origin()==old(self).origin(), final(self).recorded(),
-                final(self).events() == old(self).events().push(FileEvent::Stat(file.handle(), r)),
-        }
-        fn close(&mut self, file: Self::File) -> (r: ()) {
-            requires file.witnessed(), old(self).recorded(), old(self).events().len()>0, old(self).events().last() matches FileEvent::Stat(h, _) && h == file.handle(),
-            ensures final(self).origin()==old(self).origin(), final(self).recorded(),
-                final(self).events() == old(self).events().push(FileEvent::Closed(file.handle(),file.state())),
-        }
-    }
+        #[cfg(verus_keep_ghost)]
+        $files.append(verus_exec_expr!(Ghost(before)),verus_exec_expr!(Ghost(observed)));
+        reply
+    }};
 }
-
-verus! {
-    type FileTrace<I,R> = Trace<FileEvent<<I as RegularFiles>::Metadata,<I as RegularFiles>::Error>,
-        ReadError<<I as RegularFiles>::Error>,R>;
-
-    // Continue on the same descriptor only after checking both the path and the opened file.
-    pub(super) open spec fn opening<I: RegularFiles,R>(t: FileTrace<I,R>, path: Seq<u8>,
-        ready: spec_fn(FileTrace<I,R>,int,I::Metadata)->bool) -> bool {
-        event(t) matches FileEvent::Path(p,reply) && p == path && then(t, match reply {
-            Err(e) => Err(ReadError::Io(ReadOperation::Lookup,e)), Ok(false) => Err(ReadError::PathNotRegular), Ok(true) => Ok(()),
-        }, |t,_| event(t) matches FileEvent::Open(p,reply) && p == path && then(t,match reply {
-            Err(e) => Err(ReadError::Io(ReadOperation::Open,e)), Ok(h) => Ok(h),
-        },|t,h|
-            event(t) matches FileEvent::Stat(target,meta) && target == h && consume(t, |t|
-                match meta {
-                    Ok((m,true)) => ready(t,h,m),
-                    outcome => {
-                        let cause = match outcome { Err(e) => ReadError::Io(ReadOperation::Metadata,e), _ => ReadError::OpenedNotRegular };
-                        event(t) == FileEvent::Closed(h,ReadState::Open)
-                            && consume(t, |t| end(t,Err(cause)))
-                    },
-                })))
-    }
-
-    pub(super) open spec fn opened<I: RegularFiles>(log: Seq<FileEvent<I::Metadata,I::Error>>, path: Seq<u8>,
-        result: Result<(int,I::Metadata),ReadError<I::Error>>) -> bool {
-        opening::<I,_>(start(log,result),path, |t,h,m| end(t,Ok((h,m))))
-    }
-
-    pub(super) open spec fn read_result<I: RegularFiles>(log: Seq<FileEvent<I::Metadata,I::Error>>,
-        path: Seq<u8>, before: usize, after: usize, r: Result<Seq<u8>,ReadError<I::Error>>) -> bool {
-        &&& r is Err ==> after == before
-        &&& opening::<I,_>(start(log,r),path, |t,h,_|
-            event(t) matches FileEvent::Closed(target,state) && target == h && consume(t, |t|
-                end(t,r) && settled(state,before,after,r)))
-    }
-}
-
-pub(super) type OpenResult<I> = Result<
-    (<I as RegularFiles>::File, <I as RegularFiles>::Metadata),
-    ReadError<<I as RegularFiles>::Error>,
->;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(files).events().len() == 0,
     ensures final(files).origin()==old(files).origin(), final(files).recorded(),
-        opened::<I>(final(files).events(),path@,match r { Ok((h,m)) => Ok((h.handle(),m)), Err(e) => Err(e) }),
-        r matches Ok((h,_)) ==> h.state() is Open && h.witnessed(),
+        opened(final(files).events(),path@,r),
+        r matches Ok((h,_)) ==> response_open::bound(&final(files).actor(),&h),
 ))]
-pub(super) fn open<I: RegularFiles>(files: &mut I, path: &[u8]) -> OpenResult<I> {
+pub(super) fn open<#[cfg(verus_keep_ghost)] N: PathIo>(
+    #[cfg(verus_keep_ghost)] files: &mut RegularInput<N>,
+    path: &[u8],
+) -> OpenResult {
     // Check before opening special devices, then check the descriptor to handle rebinding.
-    if !io(ReadOperation::Lookup, files.path_regular(path))? {
+    let entry = observe!(files, status(StatusSource::Path(None, path, true)) => looked_up(path));
+    if !observe_io(ReadOperation::Lookup, entry)?.regular {
         return Err(ReadError::PathNotRegular);
     }
-    let file = io(ReadOperation::Open, files.open(path))?;
-    let error = match files.stat(&file) {
-        Ok((metadata, true)) => return Ok((file, metadata)),
-        Ok((_, false)) => ReadError::OpenedNotRegular,
-        Err(error) => ReadError::Io(ReadOperation::Metadata, error),
+    let word = OsStr::from_bytes(path);
+    proof! { crate::std_os_str::borrowed_argument(word); }
+    let opened = observe!(files, open_file(Path::new(word), OPEN_INPUT) => acquired(path@));
+    let file = observe_io(ReadOperation::Open, opened)?;
+    let entry = observe!(files, status(StatusSource::Descriptor(&file)) => inspected(&file));
+    let error = match observe_io(ReadOperation::Metadata, entry) {
+        Ok(info) if info.regular => return Ok((file, info.version)),
+        Ok(_) => ReadError::OpenedNotRegular,
+        Err(error) => error,
     };
-    files.close(file);
+    observe!(files, retire_file(file) => closed(Stream::unread(file)));
     Err(error)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(files).events().len() == 0,
     ensures final(files).origin()==old(files).origin(), final(files).recorded(),
-        read_result::<I>(final(files).events(),path@,*old(remaining),*final(remaining),
+        read_result(final(files).events(),path@,*old(remaining),*final(remaining),
         match r { Ok(data) => Ok(data@), Err(e) => Err(e) }),
 ))]
-pub(super) fn regular<I: RegularFiles>(
-    files: &mut I,
+pub(super) fn regular<#[cfg(verus_keep_ghost)] N: PathIo>(
+    #[cfg(verus_keep_ghost)] files: &mut RegularInput<N>,
     path: &[u8],
     remaining: &mut usize,
-) -> Result<Vec<u8>, ReadError<I::Error>> {
-    let (mut file, _) = open(files, path)?;
-    let result = read_bounded(&mut file, remaining);
-    files.close(file);
+) -> Result<Vec<u8>, ReadError> {
+    let (mut file, _) = with_actor!(files, open(path))?;
+    proof_decl! { let ghost initial = file; }
+    #[cfg(verus_keep_ghost)]
+    let mut collection = verus_exec_expr!(Ghost(None));
+    let result = read_bounded(
+        &mut file,
+        remaining,
+        #[cfg(verus_keep_ghost)]
+        &mut collection,
+    );
+    observe!(files, retire_file(file) => closed(Stream { initial, owner:file, stream:collection@ }));
     result
 }

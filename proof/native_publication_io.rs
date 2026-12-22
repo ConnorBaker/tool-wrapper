@@ -1,19 +1,17 @@
 //! Relate each staged publication operation to its native Linux observations.
 
 use crate::artifact_admission::{self as admission, Inspection};
+use crate::artifact_positioned_file::{appended, flag_call};
 use crate::file_identity::{Entry, StatusSource, Version};
 use crate::installed_open as installed;
-use std::{ffi::OsStr, fs::File as StdFile, io, os::{fd::AsRawFd,unix::ffi::OsStrExt},path::Path};
 use crate::native_artifact::{APPEND, Error, admission_error, rejected};
-use crate::artifact_positioned_file::{appended, flag_call};
 use crate::native_commit::{
     Abi, Call, DescriptorKey, File, Observations, Reply, allocated, borrowed, carries_slots,
-    carry_slots, current_slots, directory, finished, released, rename_call,
-    sync_call, unchanged_slots,
+    carry_slots, current_slots, directory, finished, released, rename_call, sync_call,
+    unchanged_slots,
 };
 use crate::native_direct_output::{
-    PathIo, close_call, direct_open, entry_reply, entry_value,
-    stat_at, stat_fd,
+    PathIo, close_call, direct_open, entry_reply, entry_value, stat_at, stat_fd,
 };
 use crate::native_directory::{Physical, Slots, has_slot};
 use crate::native_fcntl::Target;
@@ -22,26 +20,33 @@ use crate::native_task::HOST;
 use crate::publication::{
     self, Destination, Event, Lookup, Publication, PublicationPath, RenameMode, Staged,
 };
+use std::{
+    ffi::OsStr,
+    fs::File as StdFile,
+    io,
+    os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    path::Path,
+};
 use vstd::prelude::*;
 
 verus! {
 pub(super) type History = Seq<(Call,Reply)>;
 
-spec fn looked_up<T>(result:Result<T,i32>) -> Lookup<T,i32> {
+spec fn looked_up<T>(result:Result<T,i32>) -> Lookup<T,Error> {
     match result {
         Ok(value) => Lookup::Present(value),
-        Err(2) => Lookup::Missing(2),
-        Err(e) => Lookup::Failed(e),
+        Err(2) => Lookup::Missing(Error::Os(2)),
+        Err(e) => Lookup::Failed(Error::Os(e)),
     }
 }
 
-fn lookup<T>(result:Result<T,i32>) -> (r:Lookup<T,i32>)
+fn lookup<T>(result:Result<T,i32>) -> (r:Lookup<T,Error>)
     ensures r == looked_up(result),
 {
     match result {
         Ok(value) => Lookup::Present(value),
-        Err(2) => Lookup::Missing(2),
-        Err(error) => Lookup::Failed(error),
+        Err(2) => Lookup::Missing(Error::Os(2)),
+        Err(error) => Lookup::Failed(Error::Os(error)),
     }
 }
 
@@ -62,7 +67,7 @@ pub(super) closed spec fn initially_examined(abi:Abi,path:Seq<u8>,before:History
 
 pub(super) closed spec fn initial_observation(path:Seq<u8>,after:History) -> Lookup<bool,Error> {
     if path.contains(0) { Lookup::Failed(Error::Os(22)) }
-    else { os_lookup(looked_up(regular(after.last().1))) }
+    else { looked_up(regular(after.last().1)) }
 }
 
 pub(super) proof fn invalid_initial_path(path:Seq<u8>,after:History)
@@ -74,18 +79,25 @@ pub(super) fn initial<I:PathIo>(io:&mut I,path:&[u8]) -> (r:Lookup<bool,Error>)
     ensures initially_examined(installed::abi(),path@,old(io).history(),final(io).history()),
         r == initial_observation(path@,final(io).history()), path@.contains(0) ==> r == Lookup::Failed(Error::Os(22)),
 {
-    lookup_os(lookup(installed_files::status_installed(io,StatusSource::Path(None,path,false)).map(Entry::is_regular)))
+    lookup(installed_files::status_installed(io,StatusSource::Path(None,path,false)).map(Entry::is_regular))
 }
 
 }
 
 macro_rules! observe_call {
-    ($io:ident, $answer:ident = $body:expr, $event:expr, $editor:expr) => {{
+    ($io:ident, $answer:ident = $body:expr, $event:expr) => {{
         proof_decl! { let ghost previous = *$io; }
         let $answer = $body;
         proof! {
-            let receipt = Receipt { end: $io.io.history().len() as int, event: $event, editor: $editor };
-            assert(observed(HOST,previous.io.history(),$io.io.history(),receipt)) by {};
+            let receipt = Receipt { end: $io.io.history().len() as int, event: $event };
+            assert(observed(HOST,&$io.io,previous.io.history().len() as int,receipt)) by {
+                assert($io.io.history().take(previous.io.history().len() as int) =~= previous.io.history());
+                assert($io.io.history().take(receipt.end) =~= $io.io.history());
+                if let Event::Edit(file,size,editor,reply) = receipt.event {
+                    assert($io.io.slots_at(previous.io.history().len() as int) == current_slots(&previous.io));
+                    assert(edit_observed(HOST,previous.io.history(),current_slots(&previous.io),&$io.io,key(&file),size,editor,reply));
+                }
+            };
             $io.receipts = Ghost(previous.receipts@.push(receipt));
             assert(slot_step(&$io.io,previous.io.history().len() as int,receipt)) by {
                 reveal(slot_step);
@@ -96,18 +108,7 @@ macro_rules! observe_call {
     }};
 }
 
-// Each returning operation borrows the actor's original descriptor timeline.
-macro_rules! stable_file_trace {
-    ($actor:ident, $operation:path, $($arg:expr),+) => {{
-        proof_decl! { let ghost input = *$actor; }
-        let trace = $actor.file_trace();
-        proof_decl! { let ghost before = trace@; }
-        let reply = $operation($($arg,)+ trace);
-        proof_decl! { let ghost after = trace@; }
-        proof! { stable(&input,$actor,before,after); }
-        reply
-    }};
-}
+use crate::installed_open::file_trace;
 
 verus! {
 
@@ -147,29 +148,43 @@ pub(super) open spec fn admitted<K:PathIo>(before:&K,after:&K,abi:Abi,file:File,
 pub(super) trait Editor: Sized {
     type Io: PathIo;
 
-    spec fn performed(self, before:&Self::Io, after:History, file:File, size:u64, reply:Result<(),Error>) -> bool;
-    spec fn retired(self, before:&Self::Io, after:History, file:File) -> bool;
+    #[verifier::prophetic]
+    spec fn performed(self,before:&Self::Io,after:&Self::Io,file:File,size:u64,reply:Result<(),Error>) -> bool;
+    spec fn retired(self,before:&Self::Io,after:&Self::Io,file:Option<File>) -> bool;
 
     fn invoke(self, io:&mut Self::Io, file:&File, size:u64, checked:Ghost<(Abi,Self::Io)>) -> (r:Result<(),Error>)
         requires admitted(&checked@.1,old(io),checked@.0,*file,size,Ok(size)),
-        ensures old(io).history().is_prefix_of(final(io).history()),
-            self.performed(old(io),final(io).history(),*file,size,r),
+        ensures crate::native_commit::retains(old(io),final(io)),
+            self.performed(old(io),final(io),*file,size,r),
             retains(old(io),final(io),file.descriptor);
 
-    fn discard(self, io:&mut Self::Io, file:&File)
-        ensures old(io).history().is_prefix_of(final(io).history()),
-            self.retired(old(io),final(io).history(),*file),
-            retains(old(io),final(io),file.descriptor);
+    fn discard(self,io:&mut Self::Io,file:Option<&File>)
+        ensures crate::native_commit::retains(old(io),final(io)),
+            self.retired(old(io),final(io),match file { Some(file) => Some(*file), None => None }),
+            file matches Some(file) ==> retains(old(io),final(io),file.descriptor);
 }
 
 // Keep the actor at callback entry. Its actual history and every earlier
 // slot table survive the retirement of the descriptor and directory.
+#[verifier::prophetic]
 pub(super) open spec fn invocation<C:Editor>(archive:&C::Io,editor:C,file:File,version:Version,r:Result<(),Error>)->bool {
-    exists|abi:Abi,start:History,end:History,at:C::Io|
-        #[trigger] edit_observed(abi,start,end,file,version.size,editor,Some(at),Ok(r))
-        && start.is_prefix_of(end) && end.is_prefix_of(archive.history())
+    exists|abi:Abi,start:History,end:C::Io,at:C::Io|
+        #[trigger] edit_at(abi,start,&end,file,version.size,editor,&at,Ok(r))
+        && crate::native_commit::retains(&end,archive)
         && crate::native_commit::retains(&at,archive)
         && describes(current_slots(&at),file.descriptor,version.identity)
+}
+
+pub(super) proof fn report_invocation<C:Editor>(
+    abi:Abi,before:History,slots:Slots,end:&C::Io,archive:&C::Io,editor:C,file:File,version:Version,r:Result<(),Error>,
+)
+    requires edit_observed(abi,before,slots,end,file,version.size,editor,Ok(r)),
+        crate::native_commit::retains(end,archive), describes(slots,file.descriptor,version.identity),
+    ensures invocation(archive,editor,file,version,r),
+{
+    let at = choose|at:C::Io| #[trigger] edit_at(abi,before,end,file,version.size,editor,&at,Ok(r))
+        && current_slots(&at)==slots;
+    crate::native_commit::retain(&at,end,archive);
 }
 
 spec fn metadata(reply:Reply) -> Result<(bool,u64),Error> {
@@ -261,27 +276,25 @@ impl<I:PathIo> admission::Inspection<StdFile,Error> for I {
     }
 }
 
-pub(super) fn admit_native<I:PathIo>(io:&mut I,abi:Abi,file:&StdFile,expected:u64)
-    -> (r:Result<u64,admission::Rejection<Error>>)
-    requires abi == installed::abi(),
-    ensures old(io).history().is_prefix_of(final(io).history()),
-        admitted(old(io),final(io),abi,key(file),expected,r),
-        r is Ok ==> r == Ok(expected),
-{
-    admission::admit(io,file,Some(expected))
+#[verifier::prophetic]
+pub(super) open spec fn edit_observed<C:Editor>(
+    abi:Abi,before:History,slots:Slots,after:&C::Io,file:File,size:u64,editor:C,r:EditResult,
+) -> bool {
+    exists|at:C::Io| #[trigger] edit_at(abi,before,after,file,size,editor,&at,r)
+        && current_slots(&at) == slots
 }
 
-pub(super) open spec fn edit_observed<C:Editor>(
-    abi:Abi,before:History,after:History,file:File,size:u64,editor:C,cut:Option<C::Io>,r:EditResult,
+#[verifier::prophetic]
+pub(super) open spec fn edit_at<C:Editor>(
+    abi:Abi,before:History,after:&C::Io,file:File,size:u64,editor:C,at:&C::Io,r:EditResult,
 ) -> bool {
-    &&& cut matches Some(at)
-    &&& before.is_prefix_of(at.history()) && at.history().is_prefix_of(after)
+    &&& before.is_prefix_of(at.history()) && crate::native_commit::retains(at,after)
     &&& match r {
-        Err(error) => editor.retired(&at,after,file) && exists|cause:admission::Rejection<Error>|
+        Err(error) => editor.retired(at,after,Some(file)) && exists|cause:admission::Rejection<Error>|
             #[trigger] admission::admitted(preparation(abi,before,at.history()),file,Some(size),Err(cause))
                 && rejected(cause) == error,
         Ok(reply) => admission::admitted(preparation(abi,before,at.history()),file,Some(size),Ok(size))
-            && editor.performed(&at,after,file,size,reply),
+            && editor.performed(at,after,file,size,reply),
     }
 }
 
@@ -292,12 +305,13 @@ impl<I:PathIo,C:Editor<Io=I>> admission::Editing<File,C,Result<(),Error>> for I 
         admitted(&checked@.1,self,checked@.0,*file,size,Ok(size))
     }
 
+    #[verifier::prophetic]
     closed spec fn completed(&self,after:&Self,file:&File,editor:C,invocation:Option<(u64,Result<(),Error>)>) -> bool {
         &&& crate::native_commit::retains(self,after)
         &&& retains(self,after,file.descriptor)
         &&& match invocation {
-            Some((size,reply)) => editor.performed(self,after.history(),*file,size,reply),
-            None => editor.retired(self,after.history(),*file),
+            Some((size,reply)) => editor.performed(self,after,*file,size,reply),
+            None => editor.retired(self,after,Some(*file)),
         }
     }
 
@@ -306,28 +320,32 @@ impl<I:PathIo,C:Editor<Io=I>> admission::Editing<File,C,Result<(),Error>> for I 
     }
 
     fn discard(&mut self,file:&File,editor:C) {
-        editor.discard(self,file);
+        editor.discard(self,Some(file));
     }
 }
 
 pub(super) fn checked_edit<I:PathIo,C:Editor<Io=I>>(
-    io:&mut I, abi:Abi, file:&StdFile, expected:u64, editor:C, cut:&mut Ghost<Option<I>>,
+    io:&mut I, abi:Abi, file:&StdFile, expected:u64, editor:C,
 ) -> (r:EditResult)
     requires abi == installed::abi(),
     ensures crate::native_commit::retains(old(io),final(io)),
-        edit_observed(abi,old(io).history(),final(io).history(),key(file),expected,editor,final(cut)@,r),
-        final(cut)@ matches Some(at) ==> current_slots(&at)==current_slots(old(io))
-            && crate::native_commit::retains(&at,final(io)),
+        edit_observed(abi,old(io).history(),current_slots(old(io)),final(io),key(file),expected,editor,r),
         retains(old(io),final(io),installed::slot(file)),
 {
     let ghost baseline = *io;
     let verified = Ghost((abi,baseline));
-    let observed = admit_native(io,abi,file,expected);
+    let observed = admission::admit(io,file,Some(expected));
     let ghost prepared = *io;
-    *cut = Ghost(Some(prepared));
+    let ghost outcome = observed;
     let reply = admission::complete_edit(io,&descriptor(file),observed,editor,verified);
-    proof { retain_loan(&baseline,&prepared,io,installed::slot(file)); }
-    reply.map_err(admission_error)
+    let result = match reply { Ok(value) => Ok(value), Err(cause) => Err(admission_error(cause)) };
+    proof {
+        retain_loan(&baseline,&prepared,io,installed::slot(file));
+        assert(admitted(&baseline,&prepared,abi,key(file),expected,outcome));
+        assert(outcome is Ok ==> outcome==Ok(expected));
+        assert(edit_at(abi,baseline.history(),io,key(file),expected,editor,&prepared,result));
+    }
+    result
 }
 
 pub(super) open spec fn os_result<T>(r:Result<T,i32>) -> Result<T,Error> {
@@ -338,24 +356,6 @@ pub(super) fn os<T>(r:Result<T,i32>) -> (out:Result<T,Error>)
     ensures out == os_result(r),
 {
     match r { Ok(value) => Ok(value), Err(e) => Err(Error::Os(e)) }
-}
-
-spec fn os_lookup<T>(r:Lookup<T,i32>) -> Lookup<T,Error> {
-    match r {
-        Lookup::Present(value) => Lookup::Present(value),
-        Lookup::Missing(e) => Lookup::Missing(Error::Os(e)),
-        Lookup::Failed(e) => Lookup::Failed(Error::Os(e)),
-    }
-}
-
-fn lookup_os<T>(r:Lookup<T,i32>) -> (out:Lookup<T,Error>)
-    ensures out == os_lookup(r),
-{
-    match r {
-        Lookup::Present(value) => Lookup::Present(value),
-        Lookup::Missing(e) => Lookup::Missing(Error::Os(e)),
-        Lookup::Failed(e) => Lookup::Failed(Error::Os(e)),
-    }
 }
 
 pub(super) open spec fn key(file:&StdFile) -> DescriptorKey {
@@ -395,11 +395,9 @@ spec fn unit(reply:Reply) -> Result<(),i32> {
 // A cut stores only the type marker and information erased by the syscall ABI.
 // The driver event carries the publication result and its operands. Its cut
 // locates the Linux evidence, including retries and the edit's caller effects.
-// The editor cut ends admission before invocation or destruction begins.
 struct Receipt<P,C:Editor> {
     end: int,
     event: Report<P,C>,
-    editor: Option<C::Io>,
 }
 
 spec fn receipt_events<P,C:Editor>(receipts:Seq<Receipt<P,C>>) -> Seq<Report<P,C>> {
@@ -416,13 +414,17 @@ spec fn invalid<P:PublicationPath,C>(event:Report<P,C>) -> bool {
     }
 }
 
+#[verifier::prophetic]
 spec fn observed<P:PublicationPath,C:Editor>(
-    abi:Abi, before:History, after:History, receipt:Receipt<P,C>,
+    abi:Abi, archive:&C::Io, from:int, receipt:Receipt<P,C>,
 ) -> bool {
+    let before = archive.history().take(from);
+    let after = archive.history().take(receipt.end);
     let (_,reply) = after.last();
     &&& before.is_prefix_of(after)
     &&& if let Event::Edit(file,size,editor,r) = receipt.event {
-        edit_observed(abi,before,after,key(&file),size,editor,receipt.editor,r)
+        exists|end:C::Io| end.history()==after && crate::native_commit::retains(&end,archive)
+            && #[trigger] edit_observed(abi,before,archive.slots_at(from),&end,key(&file),size,editor,r)
     } else if let Event::Rename(path,file,name,exclusive,r) = receipt.event {
         exists|raw:Result<(),i32>| #[trigger] os_result(raw) == r
             && installed::changed_entry(abi,path.bytes(),Some((installed::slot(&file),name,exclusive)),before,after,raw)
@@ -439,13 +441,13 @@ spec fn observed<P:PublicationPath,C:Editor>(
                 && (reply is Done || reply is Error) && r == os_result(unit(reply)),
             Event::Lookup(path,r) => !path.bytes().contains(0u8)
                 && after == before.push((stat_at(abi,-100i32,path.bytes(),256),reply))
-                && (reply is Metadata || reply is Error) && r == os_lookup(looked_up(entry(reply))),
+                && (reply is Metadata || reply is Error) && r == looked_up(entry(reply)),
             Event::Parent(path,r) => !path.contains(0u8)
                 && finished(directory(abi,path),before,after,reply)
                 && opened_file(reply,r),
             Event::Destination(file,name,r) => !name.contains(0u8)
                 && after == before.push((stat_at(abi,installed::slot(&file),name,256),reply))
-                && (reply is Metadata || reply is Error) && r == os_lookup(looked_up(regular(reply))),
+                && (reply is Metadata || reply is Error) && r == looked_up(regular(reply)),
             Event::Edit(..) | Event::Rename(..) => false,
         }
     }
@@ -459,7 +461,7 @@ pub(crate) mod installed_files {
     use super::*;
     use crate::{direct, installed_open as native, std_path::spelling};
 
-    pub(crate) closed spec fn trace_agrees<K:Observations>(actor:&K,state:native::State) -> bool {
+    pub(crate) open spec fn trace_agrees<K:Observations>(actor:&K,state:native::State) -> bool {
         &&& native::well_formed(state)
         &&& state.0 == actor.history()
         &&& forall|i:int| 0 <= i < state.1.len() ==> state.1[i] == #[trigger] actor.slots_at(i)
@@ -467,11 +469,29 @@ pub(crate) mod installed_files {
 
     pub(crate) proof fn follows<K:Observations>(before:&K,after:&K,first:native::State,last:native::State)
         requires trace_agrees(before,first), trace_agrees(after,last), native::preserves(first,last)
-        ensures crate::native_commit::retains(before,after)
+        ensures crate::native_commit::retains(before,after),
+            first.1.last()==current_slots(before), last.1.last()==current_slots(after),
     {
         assert forall|i:int| 0 <= i <= before.history().len()
             implies #[trigger] after.slots_at(i) == before.slots_at(i) by {
             assert(first.1[i] == last.1[i]);
+        }
+    }
+
+    // Failed attempts and interruptions cannot allocate a slot. Only
+    // the last reply can change the descriptor map.
+    pub(crate) proof fn allocating<K:Observations>(before:&K,after:&K,first:native::State,last:native::State)
+        requires trace_agrees(before,first), trace_agrees(after,last), native::preserves(first,last),
+            forall|i:int| first.0.len() <= i < last.0.len() ==> #[trigger] last.1[i]==first.1.last(),
+        ensures crate::native_commit::retains(before,after),
+            first.1.last()==current_slots(before), last.1.last()==current_slots(after),
+            forall|i:int| before.history().len() <= i < after.history().len() ==>
+                #[trigger] after.slots_at(i)==current_slots(before),
+    {
+        follows(before,after,first,last);
+        assert forall|i:int| before.history().len() <= i < after.history().len()
+            implies #[trigger] after.slots_at(i)==current_slots(before) by {
+            assert(last.1[i]==first.1.last());
         }
     }
 
@@ -492,7 +512,7 @@ pub(crate) mod installed_files {
             finished(sync_call(native::abi(),native::slot(file)),old(actor).history(),final(actor).history(),
                 crate::native_commit::unit_reply(native::convert(r)))
     {
-        stable_file_trace!(actor,native::sync_file,file)
+        file_trace!(actor,stable,native::sync_file,file)
     }
 
     pub(super) fn appends_installed<K:PathIo>(actor:&mut K,file:&StdFile) -> (r:Result<bool,Error>)
@@ -501,15 +521,16 @@ pub(crate) mod installed_files {
             final(actor).history() == old(actor).history().push((flag_call(native::abi(),native::slot(file)),final(actor).history().last().1)),
             r == os_result(appended(final(actor).history().last().1)),
     {
-        project(stable_file_trace!(actor,crate::artifact_positioned_file::appends,file))
+        project(file_trace!(actor,stable,crate::artifact_positioned_file::appends,file))
     }
 
-    pub(crate) fn open_installed<K:PathIo>(actor:&mut K,bytes:&[u8],mode:native::OpenMode) -> (r:Result<StdFile,Error>)
+    pub(crate) fn open_installed<K:PathIo>(actor:&mut K,bytes:&[u8],flags:rustix::fs::OFlags) -> (r:Result<StdFile,Error>)
+        requires native::close_on_exec(flags),
         ensures crate::native_commit::retains(old(actor),final(actor)),
             bytes@.contains(0u8) ==> r == Err(Error::Os(22)) && unchanged_slots(old(actor),final(actor))
                 && old(actor).history() == final(actor).history(),
             !bytes@.contains(0u8) ==> {
-                let request = mode.request(bytes@);
+                let request = native::request(flags,bytes@);
                 let reply = final(actor).history().last().1;
                 &&& finished(request,old(actor).history(),final(actor).history(),reply)
                 &&& opened_file(reply,r)
@@ -517,34 +538,26 @@ pub(crate) mod installed_files {
             },
             r matches Ok(file) ==> borrowed(current_slots(final(actor)),native::slot(&file),native::description(&file))
     {
-        let ghost input = *actor;
         let word = OsStr::from_bytes(bytes);
         proof { crate::std_os_str::borrowed_argument(word); }
-        let path = Path::new(word);
-        let trace = actor.file_trace();
-        let ghost before = trace@;
-        let reply = native::open_file(path,mode,trace);
-        let ghost after = trace@;
-        proof {
-            follows(&input,actor,before,after);
-            let call = mode.request(bytes@);
-            assert(native::opened(bytes@,call,before,after,native::convert(reply)));
-            let ghost end = actor.history().len() as int;
-            assert(after.1[end] == actor.slots_at(end));
-            assert forall|i:int| input.history().len() <= i < actor.history().len()
-                implies #[trigger] actor.slots_at(i) == current_slots(&input) by {
-                assert(after.1[i] == before.1.last());
-            }
-            if let Ok(file) = &reply { assert(native::owns(after,file)); }
-        }
-        project(reply)
+        project(file_trace!(actor,allocating,native::open_file,Path::new(word),flags))
+    }
+
+    pub(crate) fn open_generated<I:PathIo>(io:&mut I,target:Target,path:&[u8]) -> (r:Result<(StdFile,Entry),Error>)
+        requires target.abi() == native::abi(),
+        ensures crate::native_direct_output::opened(target.abi(),path@,old(io),final(io),r),
+            crate::native_commit::retains(old(io),final(io)),
+    {
+        let word = OsStr::from_bytes(path);
+        proof { crate::std_os_str::borrowed_argument(word); }
+        project(file_trace!(io,follows,native::open_generated,Path::new(word)))
     }
 
     pub(crate) fn status_installed<K:PathIo>(actor:&mut K,source:StatusSource<'_>) -> (r:Result<Entry,i32>)
         ensures unchanged_slots(old(actor),final(actor)),
             source.recorded(current_slots(old(actor)),old(actor).history(),final(actor).history(),r),
     {
-        raw(stable_file_trace!(actor,crate::file_identity::status,source))
+        raw(file_trace!(actor,stable,crate::file_identity::status,source))
     }
 
     pub(super) fn rename_installed<K:PathIo>(actor:&mut K,path:&[u8],parent:&StdFile,name:&[u8],exclusive:bool)
@@ -552,14 +565,14 @@ pub(crate) mod installed_files {
         ensures unchanged_slots(old(actor),final(actor)),
             native::changed_entry(native::abi(),path@,Some((native::slot(parent),name@,exclusive)),old(actor).history(),final(actor).history(),r),
     {
-        raw(stable_file_trace!(actor,native::rename_file,path,parent,name,exclusive))
+        raw(file_trace!(actor,stable,native::rename_file,path,parent,name,exclusive))
     }
 
     pub(crate) fn unlink_installed<K:PathIo>(actor:&mut K,path:&[u8]) -> (r:Result<(),i32>)
         ensures unchanged_slots(old(actor),final(actor)),
             native::changed_entry(native::abi(),path@,None,old(actor).history(),final(actor).history(),r),
     {
-        raw(stable_file_trace!(actor,native::unlink_file,path))
+        raw(file_trace!(actor,stable,native::unlink_file,path))
     }
 
     fn raw<T>(r: io::Result<T>) -> (answer:Result<T,i32>)
@@ -576,42 +589,20 @@ pub(crate) mod installed_files {
         os(raw(r))
     }
 
-    pub(crate) fn close_installed<I:PathIo>(io:&mut I,target:Target,file:StdFile) -> (r:direct::Close<Error>)
+    pub(crate) fn close_installed<I:PathIo>(io:&mut I,target:Target,file:StdFile) -> (r:Result<(),Error>)
         requires target.abi() == native::abi(),
         ensures crate::native_commit::retains(old(io),final(io)), crate::native_direct_output::closed(old(io),final(io),target,native::slot(&file),r),
     {
-        let ghost original = *io;
-        let trace = io.file_trace();
-        let ghost before = trace@;
-        let reply = native::close_output(file,Ghost(target),trace);
-        let ghost after = trace@;
-        proof {
-            follows(&original,io,before,after);
-            assert(before.1.last() == current_slots(&original));
-            assert(after.1.last() == current_slots(io));
-        }
-        match reply {
-            direct::Close::Released => direct::Close::Released,
-            direct::Close::Interrupted => direct::Close::Interrupted,
-            direct::Close::Failed(error) => direct::Close::Failed(Error::Os(error.raw_os_error().unwrap())),
-        }
+        project(file_trace!(io,follows,native::close_output,file,verus_exec_expr!(Ghost(target))))
     }
 
     pub(crate) fn retire_installed<K:PathIo>(actor:&mut K,file:StdFile)
         ensures crate::native_commit::retains(old(actor),final(actor)),
             final(actor).history() == old(actor).history().push((close_call(native::abi(),native::slot(&file)),final(actor).history().last().1)),
-            released(current_slots(old(actor)),current_slots(final(actor)),native::slot(&file),final(actor).history().last().1)
+            released(current_slots(old(actor)),current_slots(final(actor)),native::slot(&file),final(actor).history().last().1),
+            final(actor).history().last().1 == Reply::Done || (final(actor).history().last().1 matches Reply::Error(code) && 1<=code<=4095)
     {
-        let ghost original = *actor;
-        let trace = actor.file_trace();
-        let ghost before = trace@;
-        native::retire_file(file,trace);
-        let ghost after = trace@;
-        proof {
-            follows(&original,actor,before,after);
-            assert(before.1[original.history().len() as int] == current_slots(&original));
-            assert(after.1[actor.history().len() as int] == current_slots(actor));
-        }
+        file_trace!(actor,follows,native::retire_file,file)
     }
 
 }
@@ -631,8 +622,6 @@ spec fn slot_step<I:Observations,P,C:Editor>(io:&I, from:int, receipt:Receipt<P,
         })
         &&& forall|i:int| from <= i < to ==> #[trigger] io.slots_at(i) == first
     } else if let Event::Edit(file,..) = receipt.event {
-        &&& receipt.editor matches Some(at) ==> current_slots(&at)==first && at.history().len()<=to
-            && forall|i:int| 0<=i<=at.history().len() ==> #[trigger] io.slots_at(i)==at.slots_at(i)
         &&& has_slot(first,installed::slot(&file)) ==>
             forall|i:int| from <= i <= to ==> borrowed(#[trigger] io.slots_at(i),
                 installed::slot(&file),first[installed::slot(&file) as u32].descriptor.description)
@@ -641,12 +630,14 @@ spec fn slot_step<I:Observations,P,C:Editor>(io:&I, from:int, receipt:Receipt<P,
     }
 }
 
-spec fn evidenced<I:Observations,P:PublicationPath,C:Editor>(io:&I,abi:Abi,from:int,receipt:Receipt<P,C>) -> bool {
-    observed(abi,io.history().take(from),io.history().take(receipt.end),receipt)
+#[verifier::prophetic]
+spec fn evidenced<I:PathIo,P:PublicationPath,C:Editor<Io=I>>(io:&I,abi:Abi,from:int,receipt:Receipt<P,C>) -> bool {
+    observed(abi,io,from,receipt)
         && slot_step(io,from,receipt)
 }
 
-spec fn journal<I:Observations,P:PublicationPath,C:Editor>(io:&I,abi:Abi,start:int,receipts:Seq<Receipt<P,C>>) -> bool {
+#[verifier::prophetic]
+spec fn journal<I:PathIo,P:PublicationPath,C:Editor<Io=I>>(io:&I,abi:Abi,start:int,receipts:Seq<Receipt<P,C>>) -> bool {
     let end = cursor(start,receipts,receipts.len() as int);
     &&& 0 <= start <= end <= io.history().len()
     &&& forall|i:int| 0 <= i < receipts.len() ==> {
@@ -657,7 +648,7 @@ spec fn journal<I:Observations,P:PublicationPath,C:Editor>(io:&I,abi:Abi,start:i
     }
 }
 
-proof fn carry_receipt<I:Observations,P:PublicationPath,C:Editor>(old:&I,new:&I,abi:Abi,from:int,receipt:Receipt<P,C>)
+proof fn carry_receipt<I:PathIo,P:PublicationPath,C:Editor<Io=I>>(old:&I,new:&I,abi:Abi,from:int,receipt:Receipt<P,C>)
     requires 0 <= from <= receipt.end <= old.history().len(),
         crate::native_commit::retains(old,new), evidenced(old,abi,from,receipt),
     ensures evidenced(new,abi,from,receipt),
@@ -666,7 +657,13 @@ proof fn carry_receipt<I:Observations,P:PublicationPath,C:Editor>(old:&I,new:&I,
     let to = receipt.end;
     assert(old.history().take(from) =~= new.history().take(from));
     assert(old.history().take(to) =~= new.history().take(to));
-    if from < to && (receipt.event is Open || receipt.event is Parent || receipt.event is Stat) {
+    assert(old.slots_at(from) == new.slots_at(from));
+    if let Event::Edit(file,size,editor,r) = receipt.event {
+        let end = choose|end:I| end.history()==old.history().take(to)
+            && crate::native_commit::retains(&end,old)
+            && #[trigger] edit_observed(abi,old.history().take(from),old.slots_at(from),&end,key(&file),size,editor,r);
+        crate::native_commit::retain(&end,old,new);
+    } else if from < to && (receipt.event is Open || receipt.event is Parent || receipt.event is Stat) {
         assert(old.history()[to-1] == new.history()[to-1]);
     }
 }
@@ -688,7 +685,7 @@ proof fn keeps_original<I:Observations,P,C:Editor>(
     }
 }
 
-proof fn advance_receipts<I:Observations,P:PublicationPath,C:Editor>(old:&I,new:&I,abi:Abi,start:int,prior:Seq<Receipt<P,C>>,added:Option<Receipt<P,C>>)
+proof fn advance_receipts<I:PathIo,P:PublicationPath,C:Editor<Io=I>>(old:&I,new:&I,abi:Abi,start:int,prior:Seq<Receipt<P,C>>,added:Option<Receipt<P,C>>)
     requires journal(old,abi,start,prior), crate::native_commit::retains(old,new),
         added matches Some(r) ==> cursor(start,prior,prior.len() as int) == old.history().len()
             && r.end == new.history().len() && evidenced(new,abi,old.history().len() as int,r),
@@ -736,6 +733,7 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
 
     spec fn start_retained(&self) -> bool { crate::native_commit::retains(&self.start@,&self.io) }
 
+    #[verifier::prophetic]
     pub(super) closed spec fn native_receipts(&self) -> bool {
         journal(&self.io,HOST,self.begin(),self.receipts@)
     }
@@ -744,10 +742,12 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
         self.io.history().len() as int
     }
 
+    #[verifier::prophetic]
     spec fn body_recorded(&self) -> bool {
         self.native_receipts() && self.start_retained() && self.target.abi() == HOST
     }
 
+    #[verifier::prophetic]
     spec fn returned_calls(&self) -> bool {
         self.body_recorded() && self.end() <= self.io.history().len()
             && close_from(&self.io,HOST,self.end())
@@ -782,7 +782,7 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
     #[verifier::rlimit(30)]
     proof fn observed_at(&self, i:int)
         requires self.native_receipts(), 0 <= i < self.receipts@.len(),
-        ensures observed::<P,C>(HOST,self.prefix(i),self.prefix(i+1),self.receipts@[i]),
+        ensures observed::<P,C>(HOST,&self.io,cursor(self.begin(),self.receipts@,i),self.receipts@[i]),
             slot_step(&self.io,cursor(self.begin(),self.receipts@,i),self.receipts@[i]),
             self.events()[i] == self.receipts@[i].event,
             self.begin() <= cursor(self.begin(),self.receipts@,i) <= self.receipts@[i].end <= self.end(),
@@ -797,23 +797,20 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
     {
         self.observed_at(1);
         self.observed_at(2);
-        if let Event::Edit(file,size,editor,Ok(r))=self.events()[2] {
-            let cut = self.receipts@[2];
+        if let (Event::Stat(f,Ok(entry)),Event::Edit(file,size,editor,Ok(r))) = (self.events()[1],self.events()[2]) {
+            if f!=file || entry.version.size!=size { return; }
             let from = cursor(self.begin(),self.receipts@,2);
             let prior = cursor(self.begin(),self.receipts@,1);
-            assert(slot_step(&self.io,prior,self.receipts@[1]));
             assert(self.io.history()[from-1]==self.last(1));
-            let at=cut.editor->Some_0;
-            assert(edit_observed(HOST,self.prefix(2),self.prefix(3),key(&file),size,editor,Some(at),Ok(r)));
-            assert(slot_step(&self.io,from,cut));
+            let end = choose|end:C::Io| end.history()==self.prefix(3)
+                && crate::native_commit::retains(&end,&self.io)
+                && #[trigger] edit_observed(HOST,self.prefix(2),self.io.slots_at(from),&end,key(&file),size,editor,Ok(r));
             reveal(slot_step);
             assert(self.acquired(0) == Some(file));
             self.live_at(0,1,file,from);
             assert(has_slot(self.io.slots_at(from),installed::slot(&file)));
-            assert(self.prefix(3).is_prefix_of(self.actor().history()));
-            assert(self.actor().history().take(at.history().len() as int) =~= at.history());
-            crate::native_commit::retain(&at,&self.actor(),archive);
-            assert(archive.history().take(cut.end) =~= self.prefix(3));
+            crate::native_commit::retain(&end,&self.actor(),archive);
+            report_invocation(HOST,self.prefix(2),self.io.slots_at(from),&end,archive,editor,key(&file),entry.version,r);
         }
     }
 
@@ -878,7 +875,6 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
     // An acquisition establishes identity at its closing cut. Each subsequent
     // receipt preserves that owner across all its cuts, including editor calls.
     #[verifier::spinoff_prover]
-    #[verifier::rlimit(50)]
     proof fn live_at(&self, opening:int, through:int, file:StdFile, cut:int)
         requires self.native_receipts(), publication::owner_operands(self.events()),
             0 <= opening <= through < self.events().len(), opening == 0 || opening == 5,
@@ -888,6 +884,7 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
                 borrowed(self.io.slots_at(cut),installed::slot(&file),installed::description(&file)),
         decreases through - opening,
     {
+        hide(observed);
         if opening == through {
             self.opened_at(opening,file);
         } else {
@@ -918,6 +915,7 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
         }
     }
 
+    #[verifier::prophetic]
     pub(super) closed spec fn publication_descriptors(&self) -> bool {
         let log = self.events();
         let slots_at_return = self.io.slots_at(self.retirement_cut());
@@ -943,12 +941,12 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
     }
 
     #[verifier::spinoff_prover]
-    #[verifier::rlimit(100)]
     pub(super) proof fn prove_publication_descriptors(&self)
         requires self.retired(), publication::owner_operands(self.events()),
             self.releases() == publication::released(self.events()).map_values(|owner:StdFile| Self::owner_key(&owner)),
         ensures self.publication_descriptors(),
     {
+        hide(evidenced);
         let log = self.events();
         let raw = &self.io;
         let last = self.retirement_cut();
@@ -1001,8 +999,8 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
         requires before.active(), self.target == before.target,
             self.start == before.start, self.sealed == before.sealed,
             self.receipts@ == before.receipts@.push(receipt), receipt.end == self.io.history().len(),
-            observed(HOST,before.io.history(),self.io.history(),receipt),
-            carries_slots(&before.io,&self.io),
+            observed(HOST,&self.io,before.io.history().len() as int,receipt),
+            crate::native_commit::retains(&before.io,&self.io),
             slot_step(&self.io,before.io.history().len() as int,receipt),
         ensures self.active(), self.scope() == before.scope(),
             self.events() == before.events().push(receipt.event), self.releases().len() == 0,
@@ -1016,6 +1014,7 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
         assert(self.events() =~= before.events().push(event));
     }
 
+    #[verifier::prophetic]
     pub(super) closed spec fn archived_on(&self,actor:&I) -> bool {
         self.publication_descriptors() && crate::native_commit::retains(&self.actor(),actor)
     }
@@ -1071,14 +1070,17 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Publication<P,StdFile,C,Error> f
         receipt_events(self.receipts@)
     }
 
+    #[verifier::prophetic]
     closed spec fn active(&self) -> bool {
         self.body_recorded() && !self.sealed@ && self.end() == self.io.history().len()
     }
 
+    #[verifier::prophetic]
     closed spec fn releasing(&self) -> bool {
         self.returned_calls() && !self.sealed@
     }
 
+    #[verifier::prophetic]
     closed spec fn retired(&self) -> bool {
         self.returned_calls() && self.sealed@
     }
@@ -1129,49 +1131,48 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Publication<P,StdFile,C,Error> f
     #[verifier::spinoff_prover]
     fn open(&mut self, path:&P) -> (r:Result<StdFile,Error>) {
         let bytes = path.as_bytes();
-        observe_call!(self, answer = installed_files::open_installed(&mut self.io,bytes,installed::OpenMode::Generated),
-            Event::Open(*path,answer), None)
+        observe_call!(self, answer = installed_files::open_installed(&mut self.io,bytes,installed::OPEN_GENERATED),
+            Event::Open(*path,answer))
     }
 
     fn stat(&mut self, file:&StdFile) -> (r:Result<Entry,Error>) {
         observe_call!(self, answer = os(installed_files::status_installed(&mut self.io,StatusSource::Descriptor(file))),
-            Event::Stat(*file,answer), None)
+            Event::Stat(*file,answer))
     }
 
     fn edit(&mut self, file:&StdFile, size:u64, edit:C) -> (r:EditResult) {
-        let mut cut = Ghost(None);
-        observe_call!(self, answer = checked_edit(&mut self.io,HOST,file,size,edit,&mut cut), Event::Edit(*file,size,edit,answer), cut.view())
+        observe_call!(self, answer = checked_edit(&mut self.io,HOST,file,size,edit), Event::Edit(*file,size,edit,answer))
     }
 
     fn sync(&mut self, file:&StdFile) -> (r:Result<(),Error>) {
         observe_call!(self, answer = installed_files::project(installed_files::sync_installed(&mut self.io,file)),
-            Event::Sync(*file,answer), None)
+            Event::Sync(*file,answer))
     }
 
     fn lookup(&mut self, path:&P) -> (r:Lookup<Entry,Error>) {
         let bytes = path.as_bytes();
-        observe_call!(self, answer = lookup_os(lookup(installed_files::status_installed(&mut self.io,StatusSource::Path(None,bytes,false)))),
-            Event::Lookup(*path,answer), None)
+        observe_call!(self, answer = lookup(installed_files::status_installed(&mut self.io,StatusSource::Path(None,bytes,false))),
+            Event::Lookup(*path,answer))
     }
 
     #[verifier::spinoff_prover]
     fn parent(&mut self, path:&[u8]) -> (r:Result<StdFile,Error>) {
         let ghost asked = path@;
-        observe_call!(self, answer = installed_files::open_installed(&mut self.io,path,installed::OpenMode::Directory),
-            Event::Parent(asked,answer), None)
+        observe_call!(self, answer = installed_files::open_installed(&mut self.io,path,installed::OPEN_DIRECTORY),
+            Event::Parent(asked,answer))
     }
 
     fn destination(&mut self, parent:&StdFile, name:&[u8]) -> (r:Lookup<bool,Error>) {
         let ghost asked = name@;
-        observe_call!(self, answer = lookup_os(lookup(installed_files::status_installed(&mut self.io,StatusSource::Path(Some(parent),name,false)).map(Entry::is_regular))),
-            Event::Destination(*parent,asked,answer), None)
+        observe_call!(self, answer = lookup(installed_files::status_installed(&mut self.io,StatusSource::Path(Some(parent),name,false)).map(Entry::is_regular)),
+            Event::Destination(*parent,asked,answer))
     }
 
     fn rename(&mut self, from:&P, parent:&StdFile, name:&[u8], exclusive:bool) -> (r:Result<(),Error>) {
         let path = from.as_bytes();
         let ghost asked = name@;
         observe_call!(self, answer = os(installed_files::rename_installed(&mut self.io,path,parent,name,exclusive)),
-            Event::Rename(*from,*parent,asked,exclusive,answer), None)
+            Event::Rename(*from,*parent,asked,exclusive,answer))
     }
 }
 }

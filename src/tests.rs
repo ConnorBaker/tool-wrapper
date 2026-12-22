@@ -580,7 +580,7 @@ fn thin_archive_members_are_normalized_without_their_contents() {
 }
 
 #[test]
-fn thin_paths_resolve_inline_names_and_coalesce_repeated_references() {
+fn thin_members_resolve_inline_names_and_repeat_references() {
     use crate::archive::Archive;
 
     let long = b"dir/long_object_name.o/\n";
@@ -605,12 +605,21 @@ fn thin_paths_resolve_inline_names_and_coalesce_repeated_references() {
     .unwrap()
     .unwrap();
     let mut paths = Vec::new();
-    archive
-        .visit_thin_paths(|name| paths.push(name.to_vec()))
+    let flow = archive
+        .visit_thin_members(|_, name| {
+            paths.push(name.to_vec());
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
         .unwrap();
+    assert!(flow.is_continue());
     assert_eq!(
         paths,
-        [b"a".as_slice(), b"two words", b"dir/long_object_name.o"]
+        [
+            b"a".as_slice(),
+            b"two words",
+            b"dir/long_object_name.o",
+            b"dir/long_object_name.o"
+        ]
     );
 
     // The object reader can decode a suffix here, but a GNU archive reference
@@ -625,14 +634,17 @@ fn thin_paths_resolve_inline_names_and_coalesce_repeated_references() {
     .unwrap();
     let mut prefix = Vec::new();
     let error = archive
-        .visit_thin_paths(|name| prefix.push(name.to_vec()))
+        .visit_thin_members(|_, name| {
+            prefix.push(name.to_vec());
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
     assert_eq!(prefix, paths);
 }
 
 #[test]
-fn elf_extended_numbering_selects_the_object_readers_original_file_ranges() -> io::Result<()> {
+fn elf_numbering_selects_the_object_readers_original_file_ranges() -> io::Result<()> {
     use object::{
         LittleEndian,
         elf::FileHeader64,
@@ -642,43 +654,55 @@ fn elf_extended_numbering_selects_the_object_readers_original_file_ranges() -> i
         },
     };
 
-    const TABLE: usize = 144;
+    // Exercise unaligned file coordinates and all eight encodings.
+    const TABLE: usize = 145;
     const NAMES: usize = TABLE + 4 * 64;
-    let mut image = vec![0; 512];
-    elf_header(&mut image, TABLE, 0, 0xffff);
-    image[32..40].copy_from_slice(&64u64.to_le_bytes());
-    image[54..56].copy_from_slice(&56u16.to_le_bytes());
-    image[56..58].copy_from_slice(&0xffffu16.to_le_bytes());
-    // All three extended fields are in section zero.
-    image[TABLE + 32..TABLE + 40].copy_from_slice(&4u64.to_le_bytes());
-    image[TABLE + 40..TABLE + 44].copy_from_slice(&1u32.to_le_bytes());
-    image[TABLE + 44..TABLE + 48].copy_from_slice(&1u32.to_le_bytes());
-    let names = b"\0prefix.tag\0.other\0";
-    image[NAMES..NAMES + names.len()].copy_from_slice(names);
-    let table = &mut image[TABLE..];
-    section(table, 1, 0, 3, 0, NAMES, names.len());
-    section(table, 2, 7, 1, 0, 480, 2);
-    section(table, 3, 12, 1, 0, 448, 2);
-    image[448..450].copy_from_slice(b"aa");
-    image[480..482].copy_from_slice(b"aa");
-    let data = image.as_slice();
-    let header = data.read_at::<FileHeader64<LittleEndian>>(0).unwrap();
-    let sections = header.sections(LittleEndian, data).unwrap();
-    let mut expected = image.clone();
-    let mut hits = 0;
-    for section in sections.iter() {
-        if sections.section_name(LittleEndian, section).unwrap() == b".tag" {
-            let (offset, size) = section.file_range(LittleEndian).unwrap();
-            expected[offset as usize..(offset + size) as usize].fill(b'x');
-            hits += 1;
+    for mask in 0u8..8 {
+        let mut image = vec![0; 512];
+        let count = if mask & 1 == 0 { 4 } else { 0 };
+        let names_index = if mask & 2 == 0 { 1 } else { u16::MAX };
+        let programs = if mask & 4 == 0 { 1 } else { u16::MAX };
+        elf_header(&mut image, TABLE, count, names_index);
+        image[32..40].copy_from_slice(&64u64.to_le_bytes());
+        image[54..56].copy_from_slice(&56u16.to_le_bytes());
+        image[56..58].copy_from_slice(&programs.to_le_bytes());
+        if count == 0 {
+            image[TABLE + 32] = 4;
         }
+        if names_index == u16::MAX {
+            image[TABLE + 40] = 1;
+        }
+        if programs == u16::MAX {
+            image[TABLE + 44] = 1;
+        }
+        let names = b"\0prefix.tag\0.other\0";
+        image[NAMES..NAMES + names.len()].copy_from_slice(names);
+        let table = &mut image[TABLE..];
+        section(table, 1, 0, 3, 0, NAMES, names.len());
+        section(table, 2, 7, 1, 0, 480, 2);
+        section(table, 3, 12, 1, 0, 448, 2);
+        image[448..450].copy_from_slice(b"aa");
+        image[480..482].copy_from_slice(b"aa");
+        let data = image.as_slice();
+        let header = data.read_at::<FileHeader64<LittleEndian>>(0).unwrap();
+        let sections = header.sections(LittleEndian, data).unwrap();
+        let mut expected = image.clone();
+        let mut hits = 0;
+        for section in sections.iter() {
+            if sections.section_name(LittleEndian, section).unwrap() == b".tag" {
+                let (offset, size) = section.file_range(LittleEndian).unwrap();
+                expected[offset as usize..(offset + size) as usize].fill(b'x');
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 1);
+        assert_elf_edit(image, b".tag", &expected, |bytes| {
+            assert_eq!(bytes, b"aa");
+            bytes.fill(b'x');
+            true
+        })?;
     }
-    assert_eq!(hits, 1);
-    assert_elf_edit(image, b".tag", &expected, |bytes| {
-        assert_eq!(bytes, b"aa");
-        bytes.fill(b'x');
-        true
-    })
+    Ok(())
 }
 
 #[cfg(feature = "wrapper")]

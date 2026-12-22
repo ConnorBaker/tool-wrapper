@@ -235,14 +235,44 @@ def pipe_admission(probe):
         assert int(fd) >= 3 and any(line.startswith(f"close({fd}) ") for line in trace[failed + 1:]), trace
 
 
+def nofollow_sample(line, path):
+    # On x86-64 musl can use lstat directly. The *at calls need the flag.
+    return (line.startswith(f'lstat("{path}",') or
+            (line.startswith(("statx(", "newfstatat(")) and
+             f'"{path}"' in line and "AT_SYMLINK_NOFOLLOW" in line))
+
+
 def scratch_release(probe):
     with TemporaryDirectory() as directory:
         outside = Path(directory) / "keep"
         outside.write_bytes(b"untouched")
         root = Path(directory) / "scratch"
         command = [probe, "scratch-release", root]
-        success = subprocess.run(command, check=True, capture_output=True, text=True, timeout=TIMEOUT)
+        trace = ["strace", "--kill-on-exit", "-qq", "-s", "256",
+                 "-e", "trace=statx,newfstatat,?lstat,unlink,unlinkat"]
+        success = subprocess.run([*trace, *command], check=True, capture_output=True,
+                                 text=True, timeout=TIMEOUT)
         assert success.stdout == "removed\n" and not root.exists(), success
+
+        ordinals = {}
+        samples = []
+        for line in success.stderr.splitlines():
+            syscall = line.split("(", 1)[0]
+            ordinals[syscall] = ordinals.get(syscall, 0) + 1
+            if nofollow_sample(line, root):
+                samples.append((syscall, ordinals[syscall]))
+        assert len(samples) >= 2, success.stderr
+        for report, (syscall, ordinal) in zip(("unexamined", "removal failed"), samples[-2:], strict=True):
+            attempt = root.with_name(report.replace(" ", "-"))
+            failed_status = subprocess.run(
+                [*trace, "-e", f"inject={syscall}:error=EACCES:when={ordinal}", *command[:-1], attempt],
+                check=True, capture_output=True, text=True, timeout=TIMEOUT,
+            )
+            assert failed_status.stdout == f"{report} {errno.EACCES}\n", failed_status
+            assert "(INJECTED)" in failed_status.stderr, failed_status
+            assert not any(line.startswith(("unlink(", "unlinkat("))
+                           for line in failed_status.stderr.splitlines()), failed_status
+            assert (attempt / "marker").is_file() and (attempt / "middle/leaf/link").is_symlink(), failed_status
 
         # The first unlink removes either the marker or the nested symlink.
         failed = subprocess.run(
@@ -272,7 +302,7 @@ def scratch_preparation_failure(probe):
 
         run = subprocess.run(
             ["strace", "--kill-on-exit", "-qq", "-yy", "-s", "256",
-             "-e", "trace=openat,flock,close,getdents64,statx,newfstatat,unlink,unlinkat",
+             "-e", "trace=open,openat,flock,close,getdents64,statx,newfstatat,?lstat,unlink,unlinkat",
              "-e", "inject=unlinkat:error=EACCES:when=2", probe, "scratch-prepare-failure", root],
             check=True, capture_output=True, text=True, timeout=TIMEOUT,
         )
@@ -284,10 +314,10 @@ def scratch_preparation_failure(probe):
         locked = next(i for i, line in enumerate(trace) if line.startswith(f"flock({lease}<{root}>, LOCK_EX)"))
         proc = f"/proc/self/fd/{lease}"
         reading = next(i for i, line in enumerate(trace)
-                       if line.startswith("openat(") and f'"{proc}"' in line and "O_DIRECTORY" in line)
+                       if line.startswith(("open(", "openat(")) and f'"{proc}"' in line and "O_DIRECTORY" in line)
         stream = re.search(r"= (\d+)<", trace[reading])[1]
         marker = next(i for i, line in enumerate(trace)
-                      if f'"{proc}/marker"' in line and "AT_SYMLINK_NOFOLLOW" in line)
+                      if nofollow_sample(line, f"{proc}/marker"))
         visit = next(i for i, line in enumerate(trace) if line.startswith(f"getdents64({stream}<{root}>,"))
         clears = [i for i, line in enumerate(trace) if line.startswith(("unlink(", "unlinkat("))]
         retired = next(i for i, line in enumerate(trace) if line.startswith(f"close({stream}<{root}>)"))
@@ -302,18 +332,39 @@ def scratch_preparation_failure(probe):
 
 def scratch_callback_order(probe):
     with TemporaryDirectory() as directory:
-        for mode, expected in (("scratch-earlier-callback", 0), ("scratch-later-callback", 43)):
+        for mode, expected in (("scratch-wrapper-error", 0), ("scratch-child-error", 43)):
             root = Path(directory) / mode
             run = subprocess.run([probe, mode, str(root), sys.executable], capture_output=True,
                                  timeout=TIMEOUT)
             assert run.returncode == expected, run
             assert (root / "replacement").read_bytes() == b"untouched", run
             assert not (root / "original").exists(), run
-            moved = root.with_suffix(".moved")
-            if expected == 0:
-                assert (moved / "original").read_bytes() == b"owned", run
-            else:
-                assert not moved.exists(), run
+            # The callback capture renames a surviving directory on drop.
+            assert not root.with_suffix(".moved").exists(), run
+
+
+def single_fork(directory):
+    """Split the parent's trace at the birth of the one traced child."""
+    logs = {path.suffix[1:]: path.read_text() for path in directory.glob("trace.*")}
+    fork = re.compile(r"(?:clone3?\(|v?fork\(|<\.\.\. (?:clone3?|v?fork) resumed>).* = ([1-9]\d*)$")
+    (parent, index, child), = [(pid, i, match[1]) for pid, log in logs.items()
+                               for i, line in enumerate(log.splitlines()) if (match := fork.match(line))]
+    assert set(logs) == {parent, child}, logs
+    calls = logs[parent].splitlines()
+    return parent, child, calls[:index], calls[index + 1:], logs[child]
+
+
+def channel_endpoints(lines):
+    (i, call), = [(i, line) for i, line in enumerate(lines) if line.startswith("socketpair(")]
+    pair = re.fullmatch(r"socketpair\(AF_UNIX, SOCK_SEQPACKET\|SOCK_CLOEXEC, 0, \[(\d+), (\d+)\]\)\s+= 0", call)
+    assert pair is not None, lines
+    reader, writer = pair.groups()
+    assert reader != writer and min(int(reader), int(writer)) >= 3, lines
+    return i, reader, writer
+
+
+def failure_packet(code):
+    return "".join(f"\\x{byte:02x}" for byte in code.to_bytes(4, "big") + b"NOEX")
 
 
 def launch_channel(probe):
@@ -323,9 +374,12 @@ def launch_channel(probe):
 
     def run(injections, expected):
         checks = [item for value in injections for item in ("-e", "inject=" + value)]
-        trial = subprocess.run(trace + checks + command, check=True, capture_output=True,
+        trial = subprocess.run(trace + checks + command, capture_output=True,
                                text=True, timeout=TIMEOUT)
-        assert trial.stdout.strip() == f"launch {expected}", trial
+        if expected is None:
+            assert trial.returncode == 101 and trial.stdout == "", trial
+        else:
+            assert trial.returncode == 0 and trial.stdout.strip() == f"launch {expected}", trial
         return trial.stderr.splitlines()
 
     failed_pair = run(("socketpair:error=EMFILE:when=1",), errno.EMFILE)
@@ -333,27 +387,18 @@ def launch_channel(probe):
     assert not any(line.startswith(("clone", "fork", "vfork", "recvfrom(", "wait4("))
                    for line in failed_pair), failed_pair
 
-    def endpoints(lines):
-        prefix = r"socketpair\(AF_UNIX, SOCK_SEQPACKET\|SOCK_CLOEXEC, 0, \[(\d+), (\d+)\]\) = 0"
-        (i, pair), = [(i, re.fullmatch(prefix, line)) for i, line in enumerate(lines)
-                      if line.startswith("socketpair(")]
-        assert pair is not None, lines
-        incoming, outgoing = pair.groups()
-        assert incoming != outgoing and int(incoming) > 2 and int(outgoing) > 2, lines
-        return i, incoming, outgoing
-
     def closed(lines, start, fd):
         return next(i for i, line in enumerate(lines) if i > start and line.startswith(f"close({fd}) "))
 
     failed_fork = run(("clone,clone3,fork,vfork:error=EAGAIN:when=1",), errno.EAGAIN)
-    start, incoming, outgoing = endpoints(failed_fork)
+    start, incoming, outgoing = channel_endpoints(failed_fork)
     fork_failed, = [i for i, line in enumerate(failed_fork) if i > start
                     and line.startswith(("clone", "fork", "vfork")) and "= -1 EAGAIN" in line]
     assert fork_failed < closed(failed_fork, start, outgoing) < closed(failed_fork, start, incoming)
     assert not any(line.startswith(("recvfrom(", "wait4(")) for line in failed_fork), failed_fork
 
     report = run(("recvfrom:error=EINTR:when=1", "wait4:error=EINTR:when=1"), errno.EACCES)
-    start, incoming, outgoing = endpoints(report)
+    start, incoming, outgoing = channel_endpoints(report)
     forked, = [(i, line.rsplit(" = ", 1)[-1]) for i, line in enumerate(report) if i > start
                and line.startswith(("clone", "fork", "vfork")) and line.rsplit(" = ", 1)[-1].isdigit()]
     fork_index, child = forked
@@ -361,7 +406,7 @@ def launch_channel(probe):
     waits = [(i, line) for i, line in enumerate(report) if line.startswith(f"wait4({child},")]
     (interrupted_recv, first_recv), (settled_recv, last_recv) = receives
     (interrupted_wait, first_wait), (settled_wait, last_wait) = waits
-    body = "".join(f"\\x{byte:02x}" for byte in errno.EACCES.to_bytes(4, "big") + b"NOEX")
+    body = failure_packet(errno.EACCES)
     assert "= -1 EINTR" in first_recv and f'"{body}", 8, 0, NULL, NULL) = 8' in last_recv, report
     assert "= -1 EINTR" in first_wait and last_wait.endswith(f" = {child}"), report
     assert ", 0, NULL)" in first_wait and ", 0, NULL)" in last_wait, report
@@ -369,6 +414,9 @@ def launch_channel(probe):
     receiver_closed = closed(report, start, incoming)
     assert settled_recv < interrupted_wait < settled_wait < receiver_closed, report
     assert receiver_closed < closed(report, start, "2") < closed(report, start, "0"), report
+
+    hard_read = run(("recvfrom:error=EIO:when=1",), None)
+    assert any(line.startswith("recvfrom(") and "= -1 EIO" in line for line in hard_read), hard_read
 
 
 def fork_masks(probe, *, musl):
@@ -571,12 +619,14 @@ def restoration(probe):
     ], both
 
 
-def parent_hook_abi(probe):
+def parent_hook_abi(probe, *, musl):
     # Follow the actual fork, preserving each PID's syscall order. Compare
     # only the library's operations before exec and ignore vendor startup.
-    trace = "trace=clone,clone3,fork,vfork,prctl,getppid,rt_sigaction,rt_sigprocmask,execve,exit,exit_group,wait4"
+    trace = ("trace=clone,clone3,fork,vfork,prctl,getppid,rt_sigaction,rt_sigprocmask,execve,"
+             "exit,exit_group,wait4,socketpair,pipe2,close,dup2,dup3")
     for mode, injection, action_errno, mask_errno, outcome in (
         ("report", None, 0, 0, f"wait {43 << 8}"),
+        ("both", None, 0, 0, None),
         ("report", "prctl:error=EPERM:when=1", 0, 0, f"launch {errno.EPERM}"),
         ("report", "getppid:retval=0:when=1", 0, 0, f"wait {127 << 8}"),
         ("child-restore-action", None, errno.EACCES, 0, f"launch {errno.EACCES}"),
@@ -591,27 +641,38 @@ def parent_hook_abi(probe):
                  "raise SystemExit(43)"],
                 check=True, capture_output=True, text=True, timeout=TIMEOUT,
             )
-            logs = {file.suffix[1:]: file.read_text() for file in Path(tmp).glob("trace.*")}
-        parent, = [pid for pid, log in logs.items() if log.startswith(f'execve("{probe}",')]
-        child_pid, = [pid for pid in logs if pid != parent]
-        parent_calls = logs[parent].splitlines()
-        fork = next(line for line in parent_calls
-                    if re.match(r"(?:clone3?\(|fork\(|vfork\(|<\.\.\. (?:clone3?|fork|vfork) resumed>)", line)
-                    and line.endswith(f"= {child_pid}"))
+            parent, child_pid, before, after, child = single_fork(Path(tmp))
+        assert before[0].startswith(f'execve("{probe}",'), before
         assert any(line.startswith(f"wait4({child_pid},") and line.endswith(f"= {child_pid}")
-                   for line in parent_calls[parent_calls.index(fork) + 1:]), parent_calls
-        child = logs[child_pid]
+                   for line in after), after
         prefix, execve, _ = child.partition("execve(")
         calls = [line for line in prefix.splitlines() if line.startswith((
             "prctl(", "getppid(", "rt_sigaction(SIGCHLD,", "rt_sigprocmask(SIG_SETMASK,",
             "exit(", "exit_group(",
         )) and not line.startswith(("prctl(PR_SET_NO_NEW_PRIVS,", "prctl(PR_SET_SECCOMP,"))]
-        # Rust may restore its own fork-time mask before entering pre_exec.
+        # musl restores the mask from its inner fork guard first. Rust then
+        # restores the mask saved at the outer fork.
+        if musl:
+            assert calls[0].startswith("rt_sigprocmask(SIG_SETMASK, ~[") and calls[0].endswith("= 0"), calls
+            calls = calls[1:]
         if calls and calls[0].startswith("rt_sigprocmask(SIG_SETMASK,"):
             calls = calls[1:]
         arm, *rest = calls
         assert arm.startswith("prctl(PR_SET_PDEATHSIG, SIGKILL)"), calls
-        assert run.stdout.splitlines() == ["restored 0 0", outcome], run
+        if mode == "both":
+            # The supervisor rejects implicit output peers after launch.
+            # Match the sources and channel on this exact fork.
+            index, reader, writer = channel_endpoints(before)
+            out, err = re.findall(r"^pipe2\(\[\d+, (\d+)\], O_CLOEXEC\)\s+= 0$", "\n".join(before[:index]), re.M)
+            assert len({out, err, reader, writer}) == 4 and min(map(int, (out, err, reader, writer))) >= 3
+            setup, _ = prefix.split(arm)
+            closed, stdout, stderr = [line for line in setup.splitlines() if line.startswith(("dup", "close("))]
+            assert re.fullmatch(rf"close\({reader}\)\s+= 0", closed), prefix
+            for call, source, target in ((stdout, out, 1), (stderr, err, 2)):
+                assert re.fullmatch(rf"(dup2\({source}, {target}\)|dup3\({source}, {target}, 0\))\s+= {target}", call), prefix
+            assert f"close({writer})" not in prefix, prefix
+        else:
+            assert run.stdout.splitlines() == ["restored 0 0", outcome], run
         if injection is None:
             parent_read, action, mask, *ending = rest
             assert arm.endswith("= 0") and parent_read.startswith("getppid()"), calls
@@ -627,7 +688,7 @@ def parent_hook_abi(probe):
                 exit_call, = ending
                 assert exit_call.startswith(("exit_group(", "exit(")), calls
                 assert not execve, child
-                assert "WNOHANG" not in logs[parent], logs[parent]
+                assert not any("WNOHANG" in line for line in after), after
             else:
                 assert execve and not ending, child
         else:
@@ -867,7 +928,8 @@ if __name__ == "__main__":
     scratch_preparation_failure(sys.argv[2])
     scratch_callback_order(sys.argv[1])
     restoration(sys.argv[1])
-    parent_hook_abi(sys.argv[1])
+    parent_hook_abi(sys.argv[1], musl=False)
+    parent_hook_abi(sys.argv[2], musl=True)
     parent_death(sys.argv[1], early=True)
     parent_death(sys.argv[1], early=False)
     forwarding(sys.argv[1], terminal=True)

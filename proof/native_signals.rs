@@ -18,6 +18,7 @@ verus! {
 enum Input { Mask(Mask), Action(Action) }
 
 pub(super) struct Call {
+    start: nat,
     input: Input,
     raw: Observation,
     previous: KernelAction,
@@ -87,10 +88,15 @@ pub(super) closed spec fn observed(target:Target,call:Call,prior:Seq<Observation
     }
 }
 
-pub(super) proof fn signal_suffix(target:Target,call:Call,prior:Seq<Observation>,log:Seq<Observation>,j:int)
+proof fn place(target:Target,call:Call,prior:Seq<Observation>,log:Seq<Observation>)
     requires observed(target,call,prior,log),
-    ensures crate::wake::prefix(prior,log), prior.len()<=j<log.len() ==> log[j] is Mask || log[j] is Action,
-{}
+    ensures signals::placed(prior.len(),prior,log),
+{
+    assert(prior =~= log.take(prior.len() as int));
+    assert forall|j:int| prior.len()<=j<log.len() implies (#[trigger] log[j] is Mask || log[j] is Action) by {
+        if j+1<log.len() { assert(log[j]==log[prior.len() as int]); }
+    }
+}
 
 type Stage = Phase<Mask, Action, Error>;
 
@@ -203,6 +209,7 @@ impl<K:Kernel,const MUSL:bool> SignalIo for LinuxSignalIo<K,MUSL> {
     type Event = Call;
 
     closed spec fn chronology(&self) -> Seq<Observation> { self.native->Some_0.chronology() }
+    closed spec fn start(event:Call) -> nat { event.start }
     open spec fn recorded(call:Call,prior:Seq<Observation>,log:Seq<Observation>) -> bool {
         observed(crate::native_task::linked(MUSL),call,prior,log)
     }
@@ -233,7 +240,9 @@ impl<K:Kernel,const MUSL:bool> SignalIo for LinuxSignalIo<K,MUSL> {
         let ghost start = *native;
         let (reply,_) = native.sigprocmask(target,0,*watched,true);
         proof { raw_signals::mask_members(target,start.blocked(),0,*watched,true); }
-        self.calls = Ghost(self.calls@.push(receipt(&start,native,Input::Mask(*watched))));
+        let ghost call = receipt(&start,native,Input::Mask(*watched));
+        proof { place(Self::linked(),call,start.chronology(),native.chronology()); }
+        self.calls = Ghost(self.calls@.push(call));
         proof { assert(self.calls@.drop_last() =~= old(self).calls@); }
         match reply { Ok(mask) => Ok(mask.unwrap()), Err(e) => Err(Error::Os(e)) }
     }
@@ -244,7 +253,9 @@ impl<K:Kernel,const MUSL:bool> SignalIo for LinuxSignalIo<K,MUSL> {
         let ghost start = *native;
         let action = default_action();
         let (reply,_) = native.sigaction(target,17,action,Some(action));
-        self.calls = Ghost(self.calls@.push(receipt(&start,native,Input::Action(action))));
+        let ghost call = receipt(&start,native,Input::Action(action));
+        proof { place(Self::linked(),call,start.chronology(),native.chronology()); }
+        self.calls = Ghost(self.calls@.push(call));
         proof {
             assert(self.calls@.drop_last() =~= old(self).calls@);
             assert(applied(false,raw_sigaction::default_input()).flags & 3u64 == 0) by(compute_only);
@@ -258,7 +269,9 @@ impl<K:Kernel,const MUSL:bool> SignalIo for LinuxSignalIo<K,MUSL> {
         let native = self.native.as_mut().unwrap();
         let ghost start = *native;
         let (reply,_) = native.sigaction(target,17,*child,None);
-        self.calls = Ghost(self.calls@.push(receipt(&start,native,Input::Action(*child))));
+        let ghost call = receipt(&start,native,Input::Action(*child));
+        proof { place(Self::linked(),call,start.chronology(),native.chronology()); }
+        self.calls = Ghost(self.calls@.push(call));
         proof { assert(self.calls@.drop_last() =~= old(self).calls@); }
         match reply { Ok(_) => Ok(()), Err(e) => Err(Error::Os(e)) }
     }
@@ -269,14 +282,16 @@ impl<K:Kernel,const MUSL:bool> SignalIo for LinuxSignalIo<K,MUSL> {
         let ghost start = *native;
         let (reply,_) = native.sigprocmask(target,2,*mask,false);
         proof { raw_signals::mask_members(target,start.blocked(),2,*mask,false); }
-        self.calls = Ghost(self.calls@.push(receipt(&start,native,Input::Mask(*mask))));
+        let ghost call = receipt(&start,native,Input::Mask(*mask));
+        proof { place(Self::linked(),call,start.chronology(),native.chronology()); }
+        self.calls = Ghost(self.calls@.push(call));
         proof { assert(self.calls@.drop_last() =~= old(self).calls@); }
         match reply { Ok(_) => Ok(()), Err(e) => Err(Error::Os(e)) }
     }
 }
 
 spec fn receipt<K:Kernel>(before:&K,after:&K,input:Input) -> Call {
-    Call { input,raw:after.chronology().last(),previous:before.disposition(17),
+    Call { start:before.chronology().len(),input,raw:after.chronology().last(),previous:before.disposition(17),
         masks:(before.blocked(),after.blocked()),schedules:(before.schedule(),after.schedule()) }
 }
 

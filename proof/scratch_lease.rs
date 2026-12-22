@@ -8,23 +8,19 @@ use crate::native_direct_output::close_call;
 use crate::native_directory::{self, Physical};
 use crate::native_dirstream::release::{FileClose, observed_close};
 use crate::native_fcntl::Target;
-use crate::native_fd_status;
 use crate::native_metadata::{Stat, file_identity};
 use crate::native_path_status::{self as status, Kernel as PathKernel};
 use crate::{native_pipes::Lease, staged::OpenFile};
 #[path = "scratch_tree.rs"]
-mod traversal;
-pub(crate) use traversal::{
-    Branch, CoordinateScope, admit_named_root, named_admitted, named_outside, named_tree,
-    run_named, same_named_scope, traversal_scope,
-};
+pub(crate) mod traversal;
+pub(crate) use traversal::{Branch, CoordinateScope, named_admitted, named_directory};
 use vstd::prelude::*;
 
 verus! {
-    const LOCK_EX:u32 = 2;
-    const LOCK_NB:u32 = 4;
-    const EINTR:i32 = 4;
-    const EWOULDBLOCK:i32 = 11;
+    pub(crate) const LOCK_EX:u32 = 2;
+    pub(crate) const LOCK_NB:u32 = 4;
+    pub(crate) const EINTR:i32 = 4;
+    pub(crate) const EWOULDBLOCK:i32 = 11;
 
     pub(crate) struct Owner { file:Lease }
 
@@ -49,10 +45,10 @@ verus! {
         &&& !table.contains_key(f.slot())
         &&& forall|slot:u32| #[trigger] table.contains_key(slot) ==> table[slot].description!=f.description()
     }
-    spec fn live(table:DescriptorTable, owner:Owner) -> bool {
+    pub(crate) closed spec fn live(table:DescriptorTable, owner:Owner) -> bool {
         table.contains_key(owner.slot()) && table[owner.slot()].description == owner.description()
     }
-    spec fn descriptor_view<K:Physical+?Sized>(io:&K) -> DescriptorTable {native_directory::descriptors(io.slots())}
+    pub(crate) closed spec fn descriptor_view<K:Physical+?Sized>(io:&K) -> DescriptorTable {native_directory::descriptors(io.slots())}
     spec fn sampled<K:PathKernel>(before:&K,after:&K,target:Target,path:Seq<u8>,answer:Result<Stat,i32>)->bool {
         let prefix=status::History::status_history(before);
         let history=status::History::status_history(after);
@@ -61,20 +57,20 @@ verus! {
 
     // Both users of open_directory call openat, including on x86-64.
     // A candidate starts at CWD. Reopening "." borrows the original slot.
-    spec fn directory_call(abi:Abi,base:Option<&Owner>,path:Seq<u8>)->Call {
+    pub(crate) closed spec fn directory_call(abi:Abi,base:Option<&Owner>,path:Seq<u8>)->Call {
         let (number,flags)=match abi {Abi::Arm=>(56,0o2540000),Abi::X86=>(257,0o2700000)};
         let dirfd=match base {None=>-100i32,Some(file)=>file.slot() as i32};
         Call::Open(number,Some(dirfd),path,flags,0)
     }
 
-    spec fn valid_base<K:Physical>(io:&K,base:Option<&Owner>,path:Seq<u8>)->bool {
+    pub(crate) closed spec fn valid_base<K:Physical>(io:&K,base:Option<&Owner>,path:Seq<u8>)->bool {
         match base {
             None=>!path.contains(0u8),
             Some(file)=>path==b"."@ && live(descriptor_view(io),*file),
         }
     }
 
-    spec fn directory_binding<K:Physical>(before:&K,after:&K,base:Option<&Owner>,fd:i32)->bool {
+    pub(crate) closed spec fn directory_binding<K:Physical>(before:&K,after:&K,base:Option<&Owner>,fd:i32)->bool {
         let slot=after.slots()[fd as u32];
         &&& slot.directory is Some
         &&& base matches Some(file) ==> slot.directory==before.slots()[file.slot()].directory &&
@@ -85,7 +81,7 @@ verus! {
         match r {Ok(file)=>Reply::Opened(file.slot() as i32),Err(errno)=>Reply::Error(errno)}
     }
 
-    spec fn descriptor_frame<K:Physical>(before:&K,after:&K)->bool {
+    pub(crate) closed spec fn descriptor_frame<K:Physical>(before:&K,after:&K)->bool {
         &&& after.frame()==before.frame() && after.allocations()==before.allocations()
         &&& after.returning_context()==before.returning_context()
     }
@@ -94,7 +90,7 @@ verus! {
         forall|slot:u32| #[trigger] io.slots().contains_key(slot) ==> slot<=i32::MAX
     }
 
-    trait Linux: FileClose + Sized {
+    pub(crate) trait Linux: FileClose + Sized {
         // Rustix openat with the production adapter's mode and flags. The
         // retry wrapper issues the same request until the first non-EINTR reply.
         fn open_directory(&mut self,target:Target,path:&[u8],base:Option<&Owner>)->(r:Result<i32,i32>)
@@ -107,20 +103,20 @@ verus! {
                 r matches Ok(fd) ==> directory_binding(old(self),final(self),base,fd);
     }
 
-    trait ReleaseKernel: Linux + Branch + PathKernel + acquisition::Blocking {
+    pub(crate) trait ReleaseKernel: Linux + Branch + PathKernel + acquisition::Blocking {
         // Observe the namespace only at cleanup, after returning opaque
         // destructors. Reframing the path performs no descriptor operation.
         fn cleanup_view(&mut self,path:&[u8],owner:&Owner)
             requires !path@.contains(0u8), live(descriptor_view(old(self)),*owner),
             ensures native_commit::unchanged_history(old(self),final(self)), native_ready(final(self),path@);
 
-        // The check admits the named traversal under the stable layout.
-        // Equal device/inode pairs do not identify a mount context.
+        // Stable local bindings resolve the matched path to the live reopened
+        // directory object, including its mount context.
         proof fn matched_root(&self,before:&Self,target:Target,path:Seq<u8>,file:Owner,result:Stat)
             requires native_ready(before,path), live(descriptor_view(before),file), file.slot()<=i32::MAX,
                 crate::native_named_entry::received(before,self,target,path,Ok(result)),
                 (result.dev,result.ino)==crate::file_identity::inode(file.description()),
-            ensures crate::native_named_entry::current_binding(self,path,result), traversal_scope(self);
+            ensures named_directory(self,path,file.slot());
     }
 
     spec fn directory_opened<K:Linux>(before:&K,after:&K,target:Target,base:Option<&Owner>,path:Seq<u8>,r:Result<Owner,i32>)->bool {
@@ -190,7 +186,7 @@ verus! {
         raw
     }
 
-    spec fn native_ready<K:Branch>(kernel:&K,path:Seq<u8>) -> bool {
+    pub(crate) closed spec fn native_ready<K:Branch>(kernel:&K,path:Seq<u8>) -> bool {
         &&& !path.contains(0u8) && kernel.returning_context() && kernel_slots(kernel)
         &&& kernel.frame().stable && kernel.frame().scope.root.0==path
     }
@@ -218,39 +214,39 @@ verus! {
 
     // Both admission and release use the live file description at these
     // cuts. The raw operations are the two exact deltas of the same actor.
-    spec fn descriptor_sample<K:native_fd_status::Kernel>(
-        before:&K,after:&K,target:Target,file:Owner,r:Result<Stat,i32>,
+    spec fn descriptor_sample<K:PathKernel>(
+        before:&K,after:&K,file:Owner,r:Result<Stat,i32>,
     )->bool {
         &&& live(descriptor_view(before),file) && status::unchanged(before,after)
         &&& r matches Ok(info) ==> (info.dev,info.ino)==crate::file_identity::inode(file.description())
-        &&& exists|receipt:native_fd_status::Receipt|
-            #[trigger] native_fd_status::recorded(before,after,receipt) &&
-            native_fd_status::observed(target,file.slot() as i32,receipt,r)
+        &&& after.status_history()==before.status_history().push(status::Observation {
+            subject:status::Subject::Descriptor(file.slot() as i32), report:r,
+        })
     }
 
-    fn descriptor_status<K:native_fd_status::Kernel>(kernel:&mut K,target:Target,file:&Owner)->(r:Result<Stat,i32>)
+    fn descriptor_status<K:PathKernel>(kernel:&mut K,file:&Owner)->(r:Result<Stat,i32>)
         requires live(descriptor_view(old(kernel)),*file),
-        ensures descriptor_sample(old(kernel),final(kernel),target,*file,r),
+        ensures descriptor_sample(old(kernel),final(kernel),*file,r),
     {
-        let (answer,_receipt)=native_fd_status::fstat(kernel,target,file.raw());
-        answer
+        proof { kernel.slots_at_current_cut(); }
+        kernel.descriptor_status(file.raw())
     }
 
     type Sample<K>=crate::cleanup::Sample<K,Target>;
     type Phase<K>=LeasePhase<Owner,i32,Sample<K>>;
 
-    spec fn inspected<K:native_fd_status::Kernel>(before:&K,after:&K,target:Target,file:Owner,r:Result<FileIdentity,i32>)->bool {
-        exists|raw:Result<Stat,i32>| #[trigger] descriptor_sample(before,after,target,file,raw) &&
+    spec fn inspected<K:PathKernel>(before:&K,after:&K,file:Owner,r:Result<FileIdentity,i32>)->bool {
+        exists|raw:Result<Stat,i32>| #[trigger] descriptor_sample(before,after,file,raw) &&
             r==match raw { Ok(info)=>Ok((info.dev,info.ino)),Err(e)=>Err(e) }
     }
 
-    fn descriptor_identity<K:ReleaseKernel>(kernel:&mut K,target:Target,file:&Owner)->(r:Result<FileIdentity,i32>)
+    fn descriptor_identity<K:ReleaseKernel>(kernel:&mut K,file:&Owner)->(r:Result<FileIdentity,i32>)
         requires live(descriptor_view(old(kernel)),*file), file.slot()<=i32::MAX,
         ensures status::preserved(old(kernel),final(kernel)),
-            inspected(old(kernel),final(kernel),target,*file,r),
+            inspected(old(kernel),final(kernel),*file,r),
             r matches Ok(id) ==> id==crate::file_identity::inode(file.description()),
     {
-        let stat = descriptor_status(kernel,target,file)?;
+        let stat = descriptor_status(kernel,file)?;
         Ok(file_identity(&stat))
     }
 
@@ -297,7 +293,7 @@ verus! {
         type Target=Target;
         closed spec fn target(&self)->Target {self.target}
         closed spec fn inspected(s:Sample<K>,file:Owner,r:Result<FileIdentity,i32>)->bool {
-            inspected(&s.before,&s.after,s.target,file,r)
+            inspected(&s.before,&s.after,file,r)
         }
         closed spec fn native(&self)->K {self.kernel}
 
@@ -310,11 +306,6 @@ verus! {
             native_ready(&self.kernel,self.path@) &&
                 match self.stage@ {
                     LeasePhase::Reopened(_,Ok(file)) | LeasePhase::Cleaning(_,file,_) => file.slot()<=i32::MAX,
-                    _=>true,
-                } &&
-                match self.stage@ {
-                    LeasePhase::Cleaning(_,file,Observation::Path(Ok(Some(id)),Some(tree),_)) if id==crate::file_identity::inode(file.description()) =>
-                        named_admitted(&self.kernel,self.path@) && named_tree(&self.kernel)==Some(tree),
                     _=>true,
                 }
         }
@@ -353,7 +344,7 @@ verus! {
         }
         fn opened_identity(&mut self,file:&Owner)->(r:Result<FileIdentity,i32>) {
             proof { assert(old(self).cleaning(*file)); }
-            let r=descriptor_identity(&mut self.kernel,self.target,file);
+            let r=descriptor_identity(&mut self.kernel,file);
             proof {
                 let sample=Sample{before:old(self).kernel,after:self.kernel,target:self.target};
                 self.stage=Ghost(LeasePhase::Cleaning(old(self).stage@->Cleaning_0,*file,Observation::Open(r,sample)));
@@ -369,24 +360,17 @@ verus! {
                 if r==Ok(Some(crate::file_identity::inode(file.description()))) {
                     let info=witness@->Ok_0;
                     self.kernel.matched_root(&checkpoint@,self.target,self.path@,*file,info);
-                    let root=crate::native_dirstream::DirectoryScope::root(self.kernel.frame().scope,self.path@);
-                    admit_named_root(&self.kernel,self.path@,root.unwrap().1);
-                    traversal::same_named_scope(&self.kernel,&self.kernel,self.path@);
                 }
                 self.stage=Ghost(LeasePhase::Cleaning(old(self).stage@->Cleaning_0,*file,
-                    Observation::Path(r,named_tree(&self.kernel),old(self).stage@->Cleaning_2->Open_1)));
+                    Observation::Path(r,old(self).stage@->Cleaning_2->Open_1)));
             }
             r
         }
         fn remove(self,file:&Owner)->(r:(Self,Result<(),i32>)) {
             proof { assert(self.cleaning(*file)); }
             let ScratchLease{mut kernel,path,target,stage}=self;
-            let ghost before=named_tree(&kernel).unwrap();
-            let observed=crate::native_named_entry::probe(&mut kernel,target,path);
-            proof {traversal::same_named_scope(&self.kernel,&kernel,path@);}
-            let (kernel,reply)=run_named(kernel,target,path,observed);
-            let ghost after=named_tree(&kernel);
-            let stage=Ghost(LeasePhase::Cleaning(stage@->Cleaning_0,*file,Observation::Remove(crate::file_identity::inode(file.description()),reply,before,after,stage@->Cleaning_2->Path_2)));
+            let reply=kernel.remove_dir_all(path,Ghost(file.slot()));
+            let stage=Ghost(LeasePhase::Cleaning(stage@->Cleaning_0,*file,Observation::Remove(reply,stage@->Cleaning_2->Path_1)));
             (ScratchLease{kernel,path,target,stage},reply)
         }
         fn retire(&mut self,file:Owner) {

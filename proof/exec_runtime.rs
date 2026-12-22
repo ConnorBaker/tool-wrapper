@@ -4,37 +4,35 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use vstd::prelude::*;
 
+use crate::arguments::{self, sampled_words};
 use crate::caller::{self, CallerState};
+use crate::child::WaitError;
 use crate::command_runtime::nul_free;
-use crate::command_words::{self, LaunchSource, LauncherArgs};
+use crate::command_words::{self, LauncherArgs};
 use crate::diagnostic::Line;
 use crate::diagnostic_exit::WriteResult;
 use crate::entry;
+use crate::entry::ExecFailure;
 use crate::execvp;
+use crate::execvp::Observed;
 use crate::inheritance::{DescriptorTable, after_exec};
 use crate::library_entry::{self, Error as StartupError};
 use crate::musl_startup::{WORD, runtime_ready, startup_stdio};
-use crate::arguments::{self, sampled_words};
 use crate::native_arguments::{self as raw, Memory, Saved, byte_words};
 use crate::native_commit::{self, Abi};
-use crate::native_diagnostic::{self as diag, Formatter};
+use crate::native_diagnostic::{self as diag, FormatError, WriteLine};
 use crate::native_fcntl::Target;
-use crate::native_invocation::{
-    self, Errno, Image, Linux, ProcessContext, controls, libc,
-};
-use crate::native_task;
-use crate::path_coordinates::{name_bytes, rooted};
+use crate::native_invocation::{self, Errno, Image, Linux, ProcessContext, controls, libc};
 use crate::native_pipes::Command;
 use crate::native_stdio_guard::LaunchError;
-use crate::child::WaitError;
+use crate::native_task;
+use crate::path_coordinates::{name_bytes, rooted};
 use crate::public_exec::{self, Overlay};
-use crate::tool::Tool;
-use crate::supervised_command::{self as native, ChildState, Effect, End, ImageState, InPlace};
-use crate::entry::ExecFailure;
-use crate::execvp::Observed;
 use crate::startup_path::{self, Lookup, vendor_at};
 use crate::static_exit;
 use crate::std_path::path_bytes;
+use crate::supervised_command::{self as native, ChildState, Effect, End, ImageState, InPlace};
+use crate::tool::Tool;
 
 #[verus_spec(copy => ensures copy@ == bytes@,)]
 pub(super) fn copy_word(bytes: &[u8]) -> Vec<u8> {
@@ -176,7 +174,7 @@ verus! {
 
     enum RunOutcome {
         Transferred,
-        StartupFailed(u8, Option<i32>, WriteResult),
+        StartupFailed(u8, Ghost<StartupError<()>>, WriteResult),
         ExecFailed(i32, Ghost<i32>, Ghost<Option<WriteResult>>),
     }
 
@@ -261,11 +259,12 @@ verus! {
             RunOutcome::StartupFailed(code,error,receipt) => {
                 &&& code == 1 && seen.caller is None && before.image() == seen.runtime.image()
                 &&& match links.last().2 {
-                    Err(e) => error == Some(e) && before.errno_state() == Errno::Read(e),
-                    Ok(bytes) => error is None && bytes == path && name_bytes(path) is None,
+                    Err(e) => error@ == StartupError::Executable(e) && before.errno_state() == Errno::Read(e),
+                    Ok(bytes) => error@ is InvalidName && bytes == path && name_bytes(path) is None,
                 }
                 &&& after.pipe_calls() == before.pipe_calls() && diag::stderr_after(&before,&after)
-                &&& diag::printed(&before,&after,diag::message(K::spelling(),(b"tool")@,None,error),receipt)
+                &&& startup_spelling::<K>(error@)
+                &&& diag::printed(&before,&after,startup_line::<K>(error@),receipt)
             },
             RunOutcome::ExecFailed(code,error,report) => {
                 &&& code == 127 && requested(entry,seen,argc,argv,Err(error@))
@@ -321,30 +320,17 @@ verus! {
     type InstalledPath = Result<PathBuf,i32>;
     type StartupLaunch = (Option<Vec<u8>>, LauncherArgs);
     type StartupEvent = entry::Event<StartupLaunch,Tool,(),StartupError<()>,Tool>;
-    type StartupReport = (Option<i32>, WriteResult);
-
-    impl LaunchSource for Option<InstalledPath> {
-        type Error = i32;
-
-        closed spec fn read_ready(&self) -> bool { self is Some }
-
-        closed spec fn lookup_receipt(&self, after:&Self, reply:InstalledPath) -> bool {
-            self == &Some(reply) && after is None
-        }
-
-        fn executable(&mut self) -> InstalledPath { self.take().unwrap() }
-    }
 
     struct PackagedStartup<K> {
         kernel: K,
         source: Option<(Arguments,InstalledPath)>,
         frame: Ghost<(K,Arguments,InstalledPath)>,
         events: Ghost<Seq<StartupEvent>>,
-        receipt: Option<StartupReport>,
+        receipt: Option<WriteResult>,
     }
 
-    spec fn startup_error(error:StartupError<()>) -> Option<i32> {
-        match error { StartupError::Executable(errno) => Some(errno), _ => None }
+    spec fn startup_line<K:WriteLine<StartupError<()>>>(error:StartupError<()>) -> Seq<u8> {
+        diag::line_text::<K,_>(Line::Startup(b"tool"@,error))
     }
 
     spec fn admitted_event(source:(Arguments,InstalledPath), event:StartupEvent) -> bool {
@@ -361,7 +347,7 @@ verus! {
         }
     }
 
-    impl<K:diag::Linux + Formatter> entry::Startup<()> for PackagedStartup<K> {
+    impl<K:WriteLine<StartupError<()>>> entry::Startup<()> for PackagedStartup<K> {
         type Frame = (K,Arguments,InstalledPath);
         type Launch = StartupLaunch;
         type Tool = Tool;
@@ -380,11 +366,11 @@ verus! {
             &&& forall|i:int| 0 <= i < self.events@.len() ==> admitted_event((words,path),#[trigger] self.events@[i])
             &&& match self.receipt {
                 None => self.kernel == before && !(self.events@.len() > 0 && self.events@.last() is Reported),
-                Some((error,receipt)) => self.events@.len() > 0 &&
-                    (self.events@.last() matches entry::Event::Reported(failure) && error == startup_error(failure))
+                Some(receipt) => self.events@.len() > 0 &&
+                    (self.events@.last() matches entry::Event::Reported(failure)
                     && self.kernel.pipe_calls() == before.pipe_calls()
                     && diag::stderr_after(&before,&self.kernel)
-                    && diag::printed(&before,&self.kernel,diag::message(K::spelling(),b"tool"@,None,error),receipt),
+                    && diag::printed(&before,&self.kernel,startup_line::<K>(failure),receipt)),
             }
         }
 
@@ -397,8 +383,11 @@ verus! {
 
         fn resolve(&mut self) -> (result:Result<StartupLaunch,StartupError<()>>) {
             let ((first,words),path) = self.source.take().unwrap();
-            let result = match command_words::launch::<(),_>(command_words::Mode::Standalone(None),words,&mut Some(path), || -> i32 requires false { 0 }) {
-                Ok(launch) => Ok((first,launch)),
+            let mut lookup = Ghost(None);
+            let result = match command_words::launch::<(),_>(command_words::Mode::Standalone(None),words,
+                move || -> (r:InstalledPath) ensures r == path { path }, &mut lookup) {
+                Ok(Some(launch)) => Ok((first,launch)),
+                Ok(None) => Err(StartupError::LauncherOperand),
                 Err(error) => Err(StartupError::Executable(error)),
             };
             self.events = Ghost(self.events@.push(entry::Event::Resolved(result)));
@@ -419,9 +408,7 @@ verus! {
         }
 
         fn report(&mut self, failure:StartupError<()>) {
-            let error = match failure { StartupError::Executable(errno) => Some(errno), _ => None };
-            let receipt = self.kernel.write_errno(Line::Startup(b"tool",error));
-            self.receipt = Some((error,receipt));
+            self.receipt = Some(self.kernel.write_line(Line::Startup(b"tool",&failure)));
             self.events = Ghost(self.events@.push(entry::Event::Reported(failure)));
         }
     }
@@ -462,8 +449,10 @@ verus! {
         let plan = match result {
             Ok(plan) => plan,
             Err(status) => {
-                let (error,receipt) = startup.receipt.unwrap();
-                return (kernel,RunOutcome::StartupFailed(status,error,receipt),Ghost(seen));
+                let receipt = startup.receipt.unwrap();
+                let ghost failure = events.last()->Reported_0;
+                proof { K::startup_error_spelling(failure); }
+                return (kernel,RunOutcome::StartupFailed(status,Ghost(failure),receipt),Ghost(seen));
             },
         };
         proof {
@@ -582,9 +571,30 @@ verus! {
         (final_state,result,Ghost(seen))
     }
 
+    trait OsSpelling {
+        spec fn os_error_string(errno:i32) -> Seq<u8>;
+        spec fn decimal(errno:i32) -> Seq<u8>;
+    }
+
+    spec fn startup_spelling<K:OsSpelling + FormatError<StartupError<()>>>(error:StartupError<()>) -> bool {
+        &&& K::lossy(b"tool"@) == b"tool"@
+        &&& match error {
+            StartupError::Executable(e) => K::display(error)
+                == K::os_error_string(e) + b" (os error "@ + K::decimal(e) + b")"@,
+            StartupError::InvalidName => K::display(error) == b"invalid installed wrapper name"@,
+            _ => false,
+        }
+    }
+
     // Native views of the selected command refer to the same task and cuts.
     // Neither observation supplies the command's argument or failure policy.
-    trait PackagedProcess: KernelExec + ReadLink + Formatter + static_exit::Linux + public_exec::Kernel {
+    trait PackagedProcess: KernelExec + ReadLink + WriteLine<StartupError<()>> + OsSpelling
+        + static_exit::Linux + public_exec::Kernel
+    {
+        proof fn startup_error_spelling(error:StartupError<()>)
+            requires error is Executable || error is InvalidName,
+            ensures startup_spelling::<Self>(error);
+
         proof fn observe_static_exec(&self,io:&Overlay<Self>,command:Command,
             result:Result<i32,End<Self::Error>>,effects:Seq<Effect>,state:CallerState)
             requires io.initial() == *self, !self.startup().broken_pipe_used,
@@ -721,8 +731,8 @@ verus! {
         &&& if calls == initial.native_calls() {
             &&& initial.self_links().len() < links.len()
             &&& match links.last().2 {
-                Err(error) => status(1) && (report matches RunOutcome::StartupFailed(1,e,_) && e == Some(error)),
-                Ok(path) if name_bytes(path) is None => status(1) && (report matches RunOutcome::StartupFailed(1,None,_)),
+                Err(error) => status(1) && (report matches RunOutcome::StartupFailed(1,e,_) && e@ == StartupError::Executable(error)),
+                Ok(path) if name_bytes(path) is None => status(1) && (report matches RunOutcome::StartupFailed(1,e,_) && e@ is InvalidName),
                 Ok(_) => status(127) && (report matches RunOutcome::ExecFailed(127,e,_)
                     && failure == Some(e@)),
             }

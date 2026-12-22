@@ -18,6 +18,12 @@ mod file_bytes;
 mod file_identity;
 #[cfg(feature = "wrapper")]
 pub mod files;
+#[cfg(feature = "wrapper")]
+#[path = "files/inheritance.rs"]
+mod inheritance;
+#[cfg(feature = "wrapper")]
+#[path = "files/open.rs"]
+mod installed_open;
 mod invoke;
 pub mod nix_store;
 #[cfg(feature = "publish")]
@@ -29,6 +35,9 @@ pub mod quoting;
 #[cfg(feature = "wrapper")]
 #[path = "files/read_budget.rs"]
 mod read_budget;
+#[cfg(feature = "wrapper")]
+#[path = "files/regular_file.rs"]
+mod regular_file;
 #[cfg(feature = "wrapper")]
 pub mod response;
 #[cfg(feature = "wrapper")]

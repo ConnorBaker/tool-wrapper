@@ -2,19 +2,17 @@
 
 #[cfg(verus_keep_ghost)]
 use crate::{
-    elf_exact_read::{Call, read_receipt},
+    elf_exact_read::{Call, Error as ReadFailure, read_receipt},
     installed_open::{State, abi, bits, convert, record, slot, stable_slots, well_formed},
-    metadata_cache::history::ReadFailure,
     native_artifact::{APPEND, F_GETFL},
     native_commit::{Abi, Call as NativeCall, Reply},
     native_fcntl,
     std_wait::{errno, io_errno},
     transfers,
 };
-use rustix::{
-    fs::{OFlags, fcntl_getfl},
-    io as rx,
-};
+use rustix::fs::{OFlags, fcntl_getfl};
+#[cfg(verus_keep_ghost)]
+use rustix::io as rx;
 use std::{fs::File, io, os::unix::fs::FileExt};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -52,17 +50,20 @@ verus! {
     }
 }
 
-// Linux Rustix samples F_GETFL once at the borrowed descriptor's slot.
-#[inline]
-#[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    with -> inspected: Ghost<i32>
-    ensures inspected@ == slot(file), r matches Err(e) ==> 1 <= errno(e) <= 4095,
-))]
-fn get_flags(file: &File) -> rx::Result<OFlags> {
-    proof_with! { |= Ghost(slot(file)) }
-    fcntl_getfl(file)
+verus! {
+    #[verifier::external_trait_specification]
+    #[verus::trusted]
+    pub trait ExternalAsFd {
+        type ExternalTraitSpecificationFor: std::os::fd::AsFd;
+    }
+
+    #[verus::trusted]
+    pub uninterp spec fn sampled_flags<Fd>(fd: Fd, result: rx::Result<OFlags>) -> bool;
+
+    // Rustix issues F_GETFL on the file borrowed by its operand.
+    #[verus::trusted]
+    pub assume_specification<Fd: std::os::fd::AsFd>[fcntl_getfl::<Fd>](fd: Fd) -> (r: rx::Result<OFlags>)
+        ensures sampled_flags(fd,r), r matches Err(e) ==> 1 <= errno(e) <= 4095;
 }
 
 #[inline]
@@ -73,18 +74,18 @@ fn get_flags(file: &File) -> rx::Result<OFlags> {
         final(state)@.0 == old(state)@.0.push((flag_call(abi(),slot(file)),final(state)@.0.last().1)),
         r matches Err(e) ==> io_errno(&e) is Some,
         convert(r) == appended(final(state)@.0.last().1),
+        exists|read: rx::Result<OFlags>| #[trigger] sampled_flags(file,read)
+            && final(state)@.0.last().1 == match read { Ok(flags) => Reply::Flags(bits(flags)), Err(e) => Reply::Error(errno(e)) },
 ))]
 pub(crate) fn appends(
     file: &File,
     #[cfg(verus_keep_ghost)] state: &mut Tracked<State>,
 ) -> io::Result<bool> {
-    proof_decl! { let ghost inspected: i32; }
-    proof_with! { => Ghost(inspected) }
-    let flags = get_flags(file);
+    let flags = fcntl_getfl(file);
     proof! {
         let reply = match flags { Ok(flags) => Reply::Flags(bits(flags)), Err(e) => Reply::Error(errno(e)) };
         let slots = state@.1.last();
-        record(state.borrow_mut(),flag_call(abi(),inspected),0,reply,slots);
+        record(state.borrow_mut(),flag_call(abi(),slot(file)),0,reply,slots);
     }
     match flags {
         Ok(flags) => {

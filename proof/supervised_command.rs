@@ -72,10 +72,6 @@ pub(super) open spec fn nul(bytes: Seq<u8>) -> bool { bytes.contains(0u8) }
 
 spec fn entry(row: Entry) -> Seq<u8> { row.0@ + seq![b'='] + row.1@ }
 
-spec fn bad(rows: Seq<Entry>) -> bool {
-    exists|i: int| 0 <= i < rows.len() && nul(entry(#[trigger] rows[i]))
-}
-
 spec fn serialized(env: Env, rows: Seq<Entry>) -> bool {
     &&& env@.len() == rows.len()
     &&& forall|i: int| 0 <= i < rows.len() ==> (#[trigger] env@[i])@ == entry(rows[i])

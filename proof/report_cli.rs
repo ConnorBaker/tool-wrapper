@@ -86,11 +86,11 @@ verus! {
             let (report,release,retired,diagnostic) = r.2@;
             &&& release.returned(&pipes,&command,native_parent::borrowed(lease),&io.signals,report,&retired)
             &&& release.diagnostic is None
-            &&& report.outcome matches CommandResult::Exited(status) ==> crate::owned_wait_status(release.stage,status)
+            &&& report.outcome matches CommandResult::Exited(status) ==> crate::owned_wait_status(release.stage,&release.restored,report,status)
             &&& projected(report,&release.restored,&r.1.signals,r.1.exit@,
                 &ReportLaunchFailure { writer:retired, attempt:Ghost(None) },&diagnostic,r.0)
             &&& r.1.exit@ is Some ==> (report.outcome matches CommandResult::Exited(status)
-                && crate::reaped_status(release.stage,report,status))
+                && crate::reaped_status(release.stage,&release.restored,report,status))
             &&& r.0 == Ok(None) ==> (report.outcome matches CommandResult::Exited(status)
                 && status.cause() is Signal && r.1.signals.signal_actor() is None)
         }),

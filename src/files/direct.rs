@@ -60,12 +60,6 @@ pub enum DirectEditOutcome<R> {
     ProducerReturned(R),
 }
 
-pub(super) enum Close<E> {
-    Released,
-    Interrupted,
-    Failed(E),
-}
-
 #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(checked), open))]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r == checked(entry),
@@ -108,22 +102,31 @@ pub(super) fn same_version(a: Version, b: Version) -> bool {
 }
 
 verus! {
+    pub(super) open spec fn unused_at<P,H,C,E>(log:Seq<Event<P,H,C,E>>, cut:int, editor:C) -> bool {
+        log.len() == cut + 1 && log[cut] == Event::Discard(editor,())
+    }
+
+    // On rejection the unused editor is discarded after any acquired file.
+    pub(super) open spec fn file_retirement<P,H,C,E>(log:Seq<Event<P,H,C,E>>) -> int {
+        log.len() - if log.last() is Discard { 2int } else { 1int }
+    }
+
     // The final owner retirement is always explicit. Error cleanup may first
     // inspect the name and unlink that name while still borrowing the owner.
     pub(super) open spec fn finished<P,H,C,E>(log: Seq<Event<P,H,C,E>>, path:P, before: Option<Version>, editor:C,
         result: Result<(),DirectEditCause<E>>) -> bool {
         &&& log.len() > 0
         &&& log[0] matches Event::Lookup(name,seen) && name == path && match initial(seen) {
-            Err(cause) => log.len() == 1 && result == Err(cause),
-            Ok(None) => log.len() == 1 && result == Err(DirectEditCause::MissingOrUnchanged),
+            Err(cause) => unused_at(log,1,editor) && result == Err(cause),
+            Ok(None) => unused_at(log,1,editor) && result == Err(DirectEditCause::MissingOrUnchanged),
             Ok(Some(after)) => if before == Some(after) {
-                log.len() == 1 && result == Err(DirectEditCause::MissingOrUnchanged)
+                unused_at(log,1,editor) && result == Err(DirectEditCause::MissingOrUnchanged)
             } else {
                 &&& log.len() > 1
                 &&& log[1] matches Event::Open(name,opening) && name == path && match opening {
-                    Err(error) => log.len() == 2 && result == Err(DirectEditCause::BeforeEdit(error)),
+                    Err(error) => unused_at(log,2,editor) && result == Err(DirectEditCause::BeforeEdit(error)),
                     Ok((file,opened)) => if checked(Some(opened)) != Ok(Some(after)) {
-                        log.len() == 3 && log[2] == Event::Abandon(file,())
+                        unused_at(log,3,editor) && log[2] == Event::Abandon(file,())
                             && result == Err(DirectEditCause::ChangedBeforeOpen)
                     } else {
                         &&& log.len() >= 4
@@ -136,8 +139,8 @@ verus! {
                                     &&& log.len() == 4
                                     &&& log[3] matches Event::Close(held,close) && held == file
                                         && result == match close {
-                                            Close::Released | Close::Interrupted => Ok(()),
-                                            Close::Failed(error) => Err(DirectEditCause::CloseFailed(error)),
+                                            Ok(()) => Ok(()),
+                                            Err(error) => Err(DirectEditCause::CloseFailed(error)),
                                         }
                                 },
                                 Ok(Err(error)) => result matches Err(DirectEditCause::EditFailed { error: primary, cleanup })
@@ -177,19 +180,19 @@ verus! {
         requires finished(log,path,before,editor,result),
         ensures forall|i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
             Event::Lookup(_,Err(e)) if i == 0 =>
-                log.len() == 1 && result == Err(DirectEditCause::BeforeEdit(e)),
-            Event::Open(_,Err(e)) => i + 1 == log.len() && result == Err(DirectEditCause::BeforeEdit(e)),
+                unused_at(log,1,editor) && result == Err(DirectEditCause::BeforeEdit(e)),
+            Event::Open(_,Err(e)) => unused_at(log,i+1,editor) && result == Err(DirectEditCause::BeforeEdit(e)),
             Event::Open(_,Ok((file,opened))) => {
                 &&& i == 1
                 &&& log[0] matches Event::Lookup(_,Ok(Some(seen)))
                     && (result == Err(DirectEditCause::ChangedBeforeOpen)) ==
                         (!opened.regular || opened.links != 1 || opened.version != seen.version)
                 &&& result == Err(DirectEditCause::ChangedBeforeOpen) ==>
-                    log.len() == 3 && log.last() == Event::Abandon(file,())
+                    unused_at(log,3,editor) && log[2] == Event::Abandon(file,())
             },
             Event::Edit(file,_,_,Err(e)) => i + 2 == log.len() && log.last() == Event::Abandon(file,())
                 && result == Err(DirectEditCause::BeforeEdit(e)),
-            Event::Close(_,Close::Failed(e)) =>
+            Event::Close(_,Err(e)) =>
                 i + 1 == log.len() && result == Err(DirectEditCause::CloseFailed(e)),
             Event::Edit(file,_,_,Ok(Err(primary))) => {
                 &&& 0 < i && i + 3 <= log.len() <= i + 4 && log.last() == Event::Abandon(file,())
@@ -216,8 +219,9 @@ observed_trait! {
         fn lookup(path: borrowed P) -> Result<Option<Entry>,E> => Lookup;
         fn open(path: borrowed P) -> Result<(H,Entry),E> => Open;
         fn update(file: borrowed H, size: owned u64, editor: owned C) -> Result<Result<(),E>,E> => Edit;
-        fn close(file: owned H) -> Close<E> => Close;
+        fn close(file: owned H) -> Result<(),E> => Close;
         fn abandon(file: owned H) -> () => Abandon;
+        fn discard_unused(editor: owned C) -> () => Discard;
         fn unlink(path: borrowed P, open_file: borrowed H) -> Result<(),E> => Unlink;
     }
 }
@@ -236,26 +240,41 @@ pub(super) fn edit<P, H, C, E, I: Output<P, H, C, E>>(
     before: Option<Version>,
     editor: C,
 ) -> Result<(), DirectEditCause<E>> {
-    let after = match observe(io.lookup(path))? {
-        Some(after) if !matches!(before, Some(before) if same_version(before, after)) => after,
-        _ => return Err(DirectEditCause::MissingOrUnchanged),
+    let prepared: Result<(H, Entry), DirectEditCause<E>> = match observe(io.lookup(path)) {
+        Ok(Some(after)) if !matches!(before, Some(before) if same_version(before, after)) => {
+            match io.open(path) {
+                Ok((file, opened))
+                    if opened.regular
+                        && opened.links == 1
+                        && same_version(after, opened.version) =>
+                {
+                    Ok((file, opened))
+                }
+                Ok((file, _)) => {
+                    io.abandon(file);
+                    Err(DirectEditCause::ChangedBeforeOpen)
+                }
+                Err(error) => Err(DirectEditCause::BeforeEdit(error)),
+            }
+        }
+        Ok(_) => Err(DirectEditCause::MissingOrUnchanged),
+        Err(cause) => Err(cause),
     };
-    let (file, opened) = match io.open(path) {
+    let (file, opened) = match prepared {
         Ok(opened) => opened,
-        Err(error) => return Err(DirectEditCause::BeforeEdit(error)),
+        Err(cause) => {
+            io.discard_unused(editor);
+            return Err(cause);
+        }
     };
-    if !opened.regular || opened.links != 1 || !same_version(after, opened.version) {
-        io.abandon(file);
-        return Err(DirectEditCause::ChangedBeforeOpen);
-    }
     match io.update(&file, opened.version.size, editor) {
         Err(error) => {
             io.abandon(file);
             Err(DirectEditCause::BeforeEdit(error))
         }
         Ok(Ok(())) => match io.close(file) {
-            Close::Released | Close::Interrupted => Ok(()),
-            Close::Failed(error) => Err(DirectEditCause::CloseFailed(error)),
+            Ok(()) => Ok(()),
+            Err(error) => Err(DirectEditCause::CloseFailed(error)),
         },
         Ok(Err(error)) => {
             let cleanup = match io.lookup(path) {
@@ -280,65 +299,68 @@ pub(super) fn edit<P, H, C, E, I: Output<P, H, C, E>>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-use crate::process::{completion, producer};
+use crate::process::producer;
 #[cfg(verus_keep_ghost)]
-use crate::{completion, producer};
+use crate::producer;
 
 verus! {
+    // After the producer returns, the only allowed effect on refusal is
+    // retiring the original editor. Admission uses the original snapshot.
+    pub(super) open spec fn after_producer<P,H,C,E,W>(events:Seq<Event<P,H,C,E>>, path:P,
+        before:Option<Version>, editor:C, report:producer::Report<W>,
+        result:Result<DirectEditOutcome<producer::Report<W>>,DirectEditCause<E>>) -> bool {
+        if report.authorized() {
+            match result {
+                Ok(DirectEditOutcome::Edited) => finished(events,path,before,editor,Ok(())),
+                Err(e) => finished(events,path,before,editor,Err(e)),
+                _ => false,
+            }
+        } else {
+            unused_at(events,0,editor) && result == Ok(DirectEditOutcome::ProducerReturned(report))
+        }
+    }
+
     pub(super) open spec fn produced<P,H,C,E,W>(log: Seq<Event<P,H,C,E>>, path:P,
-        editor:C, run:Option<producer::RunResult<W>>,
-        result:Result<DirectEditOutcome<producer::RunResult<W>>,DirectEditCause<E>>) -> bool {
+        editor:C, run:Option<producer::Report<W>>,
+        result:Result<DirectEditOutcome<producer::Report<W>>,DirectEditCause<E>>) -> bool {
         &&& log.len() > 0
         &&& log[0] matches Event::Lookup(p,seen) && p == path && match initial(seen) {
             Err(e) => run is None && log.len() == 1 && result == Err(e),
-            Ok(before) => run matches Some(report) &&
-                if producer::gate_state(report.result(),editor) is ScratchReleased {
-                    match result {
-                        Ok(DirectEditOutcome::Edited) => finished(log.skip(1),path,before,editor,Ok(())),
-                        Err(e) => finished(log.skip(1),path,before,editor,Err(e)),
-                        _ => false,
-                    }
-                } else { log.len() == 1 && result == Ok(DirectEditOutcome::ProducerReturned(report)) },
+            Ok(before) => run matches Some(report)
+                && after_producer(log.skip(1),path,before,editor,report,result),
         }
     }
 }
 
-/// Snapshot the output path before running the command. A successful producer
-/// returns the editor for use with that snapshot.
+/// Snapshot the output path before running the command. Keep the editor
+/// until the returned report authorizes the edit or requires its release.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(fs).events().len() == 0, old(fs).active(), old(io).run() is None,
-        old(resources).state() is Pending,
+    requires old(fs).events().len() == 0, old(fs).active(), run.requires((command,None)),
     ensures final(fs).active(), final(fs).scope() == old(fs).scope(),
-        match final(io).run() {
-            Some((command,scratch,report)) => command == launch.0 && scratch == launch.1
-                && produced(final(fs).events(),*path,editor,Some(report),r),
-            None => produced(final(fs).events(),*path,editor,None,r),
-        },
-        match final(io).run() {
-            None => *final(resources) == *old(resources),
-            Some((_,_,report)) => final(resources).state() == producer::gate_state(report.result(),editor),
-        },
+        exists|reply:Option<producer::Report<E>>| #[trigger] produced(final(fs).events(),*path,editor,reply,r)
+            && (reply matches Some(report) ==> run.ensures((command,None),report)),
 ))]
-pub(super) fn produce<P, H, C, F, R, G>(
+pub(super) fn produce<P, H, C, F, Cmd, Lease, E>(
     fs: &mut F,
-    io: &mut R,
-    resources: &mut G,
-    launch: (R::Command, R::Scratch),
+    run: impl FnOnce(Cmd, Option<&Lease>) -> producer::Report<E> + Copy,
+    command: Cmd,
     path: &P,
     editor: C,
-) -> Result<DirectEditOutcome<producer::RunResult<R::Error>>, DirectEditCause<R::Error>>
+) -> Result<DirectEditOutcome<producer::Report<E>>, DirectEditCause<E>>
 where
-    R: producer::Runner,
-    F: Output<P, H, C, R::Error>,
-    G: completion::Resources<C, Error = R::Error, Scratch = R::Scratch>,
+    F: Output<P, H, C, E>,
 {
     let seen = fs.lookup(path);
     proof! { assert(fs.events() =~= seq![Event::Lookup(*path, seen)]); }
+    proof! { if initial(seen) is Err {
+        assert(produced::<P,H,C,E,E>(fs.events(),*path,editor,None,Err(initial(seen).unwrap_err())));
+    } }
     let before = observe(seen)?;
-    let admitted = producer::gate(io, resources, launch.0, launch.1, editor, false);
-    let result = edit_admitted(fs, path, before, admitted);
+    let report = run(command, None);
+    let result = edit_produced(fs, path, before, report, editor);
     proof! {
         assert(fs.events().take(1)[0] == fs.events()[0]);
+        assert(produced(fs.events(),*path,editor,Some(report),result));
     }
     result
 }
@@ -348,38 +370,25 @@ where
     ensures final(fs).active(), final(fs).scope() == old(fs).scope(),
         final(fs).events().len() >= old(fs).events().len(),
         final(fs).events().take(old(fs).events().len() as int) == old(fs).events(),
-        match admitted {
-            Ok(editor) => {
-                let events = final(fs).events().skip(old(fs).events().len() as int);
-                match r {
-                    Ok(DirectEditOutcome::Edited) => finished(events, *path, before, editor, Ok(())),
-                    Err(error) => finished(events, *path, before, editor, Err(error)),
-                    _ => false,
-                }
-            },
-            Err((report, _)) => *final(fs) == *old(fs)
-                && r == Ok(DirectEditOutcome::ProducerReturned(report)),
-        },
+        after_producer(final(fs).events().skip(old(fs).events().len() as int),*path,before,editor,report,r),
 ))]
-pub(super) fn edit_admitted<P, H, C, F, E, W, D>(
+pub(super) fn edit_produced<P, H, C, F, E, W>(
     fs: &mut F,
     path: &P,
     before: Option<Version>,
-    admitted: producer::GateResult<C, W, D>,
-) -> Result<DirectEditOutcome<producer::RunResult<W>>, DirectEditCause<E>>
+    report: producer::Report<W>,
+    editor: C,
+) -> Result<DirectEditOutcome<producer::Report<W>>, DirectEditCause<E>>
 where
     F: Output<P, H, C, E>,
 {
-    match admitted {
-        Ok(editor) => {
-            let result = edit(fs, path, before, editor);
-            match result {
-                Ok(()) => Ok(DirectEditOutcome::Edited),
-                Err(e) => Err(e),
-            }
-        }
-        Err((report, _)) => Ok(DirectEditOutcome::ProducerReturned(report)),
+    if !report.authorizes_edit() {
+        fs.discard_unused(editor);
+        return Ok(DirectEditOutcome::ProducerReturned(report));
     }
+    drop(report);
+    edit(fs, path, before, editor)?;
+    Ok(DirectEditOutcome::Edited)
 }
 
 #[cfg(test)]

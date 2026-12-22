@@ -62,6 +62,7 @@ def check(probe, directory):
         (2, "ENOMEM", range(3), f"reserve Create {errno.ENOMEM}"),
         (2, "EMFILE", range(3), f"reserve Create {errno.EMFILE}"),
         (3, "EMFILE", range(4), f"reserve Duplicate {errno.EMFILE}"),
+        (3, "EINTR", range(4), f"reserve Duplicate {errno.EINTR}"),
         (7, "EACCES", [*range(8), 9, 10, 11], f"exec {errno.EACCES}"),
         (10, "EIO", range(12), f"exec {errno.ENOENT}"),
     ]:

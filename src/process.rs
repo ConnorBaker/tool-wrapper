@@ -19,7 +19,7 @@ mod reap;
 mod signals;
 mod stdio;
 mod supervision;
-mod tool;
+pub(crate) mod tool;
 mod waiting;
 mod wake;
 pub use caller::CallerState;
@@ -28,7 +28,6 @@ pub use caller::CallerState;
 pub use caller_hook::set_descriptor_flags;
 pub use invocation::{Invocation, caller_state, save_invocation, wrapper_main};
 
-use crate::artifact::Artifact;
 use crate::diagnostic;
 use crate::files::InputFiles;
 use crate::scratch::ScratchDirectory;
@@ -37,12 +36,10 @@ use linux::LinuxExit;
 #[cfg(kani)]
 #[doc(hidden)]
 pub use linux::check_signal_setup_and_restoration;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-#[cfg(feature = "publish")]
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -139,7 +136,7 @@ impl Tool {
                 (command, ())
             },
             |mut command| {
-                crate::files::inheritance::attach(&mut command, inputs.0);
+                crate::inheritance::attach(&mut command, inputs.0);
                 (command, ())
             },
         );
@@ -181,185 +178,92 @@ impl Tool {
     /// Run with the current arguments and propagate the tool's exit code or terminating signal.
     ///
     /// # Errors
-    /// Returns supervision errors from [`Self::run_command`]. Launch failure is reported as status 127.
+    /// Returns supervision errors from [`run_command`]. Launch failure is reported as status 127.
     pub fn supervise(&self) -> io::Result<i32> {
         self.run_then(self.command(&self.args), None, producer::no_completion)
     }
 
-    /// Run and reap a child while forwarding cancellation signals.
-    ///
-    /// Call this from a single-threaded wrapper with exclusive ownership of
-    /// direct-child reaping and consumption of blocked SIGCHLD. It
-    /// temporarily changes the process's SIGCHLD disposition and waits for
-    /// blocked signals on the calling thread, consuming notifications even
-    /// when they refer to another child. Setup can discard an already-pending
-    /// SIGCHLD, even on launch failure. Siblings that exit during supervision
-    /// may require an explicit wait despite the caller's usual automatic reaping.
-    /// The wrapped program may start
-    /// its own threads and subprocesses. This method waits for the direct child.
-    /// Keep the descriptor table free from concurrent mutation during spawn.
-    /// The launcher temporarily reserves closed standard slots with close-on-exec
-    /// path handles. The parent releases them before supervision or failure.
-    /// The supervisor sets the command's process group from the terminal job,
-    /// overriding any earlier process-group selection on the command.
-    /// An optional scratch lease is inherited by the child and its descendants.
-    /// An implicit stdin pipe is closed before waiting. For stdout and stderr,
-    /// redirect to a file or pass a pipe writer whose reader is drained
-    /// concurrently. Implicit output pipes are detected after spawn, at which
-    /// point the wrapper attempts to kill and reap the direct child.
-    ///
-    /// The report records setup or supervision errors, launch failure and the
-    /// child's terminal status independently of any failure restoring the
-    /// caller's signal state. The report records restoration before the
-    /// consumed command is dropped. Caller-supplied capture destructors can
-    /// change the process afterward. A destructor that does not return
-    /// prevents this call from delivering the report.
-    /// An implicit output pipe produces `InvalidInput`. After a fatal supervision
-    /// error the wrapper probes the child, sends SIGKILL if still owned, and
-    /// waits after success or ESRCH. ECHILD ends cleanup immediately.
-    #[must_use]
-    pub fn run_command(command: Command, lease: Option<&File>) -> RunReport {
-        Self::run_command_report(command, lease, None)
-    }
-
-    fn run_command_report(
-        mut command: Command,
-        lease: Option<&File>,
-        diagnostic_name: Option<&OsStr>,
-    ) -> RunReport {
-        let report = linux::supervise(&mut command, lease);
-        let _ = producer::retire_command(
-            (),
-            command,
-            diagnostic_name,
-            &report,
-            |(), command, name, error| {
-                launch_failed(name, command.get_program(), error);
-                ((), ())
-            },
-            |(), command| drop(command),
-        );
-        report
-    }
-
     /// Run a command and call `complete` after exact child success and successful
-    /// restoration of the parent's signal state. Release the
-    /// optional scratch directory before completion or propagation of the exit
-    /// status. On failure, drop the callback before propagating the status so
-    /// its captured resources can be released.
+    /// restoration of the parent's signal state. After command retirement,
+    /// release scratch before invoking or dropping the callback on every path.
+    /// Status propagation follows both releases.
     ///
     /// # Errors
-    /// Returns errors from [`Self::run_command`] or from the completion callback.
+    /// Returns errors from [`run_command`] or from the completion callback.
     pub fn run_then(
         &self,
         command: Command,
         scratch: Option<ScratchDirectory>,
         complete: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<i32> {
-        let mut tool = self;
-        producer::run(&mut tool, &mut RunCompletion, command, scratch, complete).map(apply_exit)
-    }
-
-    /// Run a producer against a private output path, then publish its edited file.
-    ///
-    /// Command preparation receives a path in a private sibling directory.
-    /// A producer that did not authorize editing returns its complete [`RunReport`]
-    /// in `PublishOutcome::ProducerReturned`.
-    /// The caller can inspect the child and restoration results directly or
-    /// opt into CLI signal and exit handling with `RunReport::into_cli_status`.
-    ///
-    /// Returns staging, command preparation, or publication errors with the known
-    /// publication state. The cleanup field reports whether removal of the
-    /// staging directory was attempted and preserves the returned error if it failed.
-    /// Publication requires read access to the destination directory. See
-    /// [`PendingOutput::publish`](crate::output::PendingOutput::publish) for
-    /// concurrent creation and errors reported after a successful rename.
-    #[cfg(feature = "publish")]
-    pub fn publish_output(
-        &self,
-        destination: &Path,
-        command: impl FnOnce(&Path) -> io::Result<Command>,
-        edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
-    ) -> crate::output::PublishReport<crate::output::PublishOutcome> {
-        crate::output::produce(self, destination, command, edit)
-    }
-
-    /// Edit a freshly generated output after a successful run. Relative
-    /// paths are interpreted in the command's working directory.
-    ///
-    /// # Errors
-    ///
-    /// The output must satisfy [`crate::files::GeneratedFile`]'s path and file requirements.
-    /// A filesystem or editor failure returns [`DirectEditError`](crate::files::DirectEditError).
-    /// If the command or signal restoration prevents editing, [`DirectEditOutcome::ProducerReturned`](crate::files::DirectEditOutcome::ProducerReturned)
-    /// retains the complete [`RunReport`]. A CLI can call `report.into_cli_status()`.
-    /// Any output written by a skipped producer remains at its path.
-    pub fn edit_output(
-        &self,
-        command: Command,
-        output: PathBuf,
-        edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
-    ) -> Result<crate::files::DirectEditOutcome<RunReport>, crate::files::DirectEditError> {
-        let cwd = command
-            .get_current_dir()
-            .map(|dir| dir.as_os_str().as_bytes());
-        let path = PathBuf::from(OsString::from_vec(crate::unix_path::output_path(
-            cwd,
-            output.into_os_string().into_vec(),
-        )));
-        crate::files::edit_after(self, command, path, edit)
+        let lease = scratch.as_ref().and_then(ScratchDirectory::lease);
+        let report = run_command_report(command, lease, Some(self.name()));
+        let ((), directive) = producer::finish(
+            report,
+            scratch,
+            complete,
+            drop,
+            |(), unused| drop(unused),
+            |(), callback| ((), producer::call_completion(callback)),
+        );
+        directive.map(apply_exit)
     }
 }
 
-#[cfg(feature = "publish")]
-impl<O, B: FnOnce(&O) -> io::Result<Command>> producer::Builder<O> for B {
-    type Command = Command;
-    type Error = io::Error;
-
-    fn command(self, output: &O) -> io::Result<Command> {
-        self(output)
-    }
+/// Run and reap a child while forwarding cancellation signals.
+///
+/// Call this from a single-threaded wrapper with exclusive ownership of
+/// direct-child reaping and consumption of blocked SIGCHLD. It
+/// temporarily changes the process's SIGCHLD disposition and waits for
+/// blocked signals on the calling thread, consuming notifications even
+/// when they refer to another child. Setup can discard an already-pending
+/// SIGCHLD, even on launch failure. Siblings that exit during supervision
+/// may require an explicit wait despite the caller's usual automatic reaping.
+/// The wrapped program may start
+/// its own threads and subprocesses. This function waits for the direct child.
+/// Keep the descriptor table free from concurrent mutation during spawn.
+/// The launcher temporarily reserves closed standard slots with close-on-exec
+/// path handles. The parent releases them before supervision or failure.
+/// The supervisor sets the command's process group from the terminal job,
+/// overriding any earlier process-group selection on the command.
+/// An optional scratch lease is inherited by the child and its descendants.
+/// An implicit stdin pipe is closed before waiting. For stdout and stderr,
+/// redirect to a file or pass a pipe writer whose reader is drained
+/// concurrently. Implicit output pipes are detected after spawn, at which
+/// point the wrapper attempts to kill and reap the direct child.
+///
+/// The report records setup or supervision errors, launch failure and the
+/// child's terminal status independently of any failure restoring the
+/// caller's signal state. The report records restoration before the
+/// consumed command is dropped. Caller-supplied capture destructors can
+/// change the process afterward. A destructor that does not return
+/// prevents this call from delivering the report.
+/// An implicit output pipe produces `InvalidInput`. After a fatal supervision
+/// error the wrapper probes the child, sends SIGKILL if still owned, and
+/// waits after success or ESRCH. ECHILD ends cleanup immediately.
+#[must_use]
+pub fn run_command(command: Command, lease: Option<&File>) -> RunReport {
+    run_command_report(command, lease, None)
 }
 
-impl producer::Runner for &Tool {
-    type Command = Command;
-    type Error = io::Error;
-    type Scratch = Option<ScratchDirectory>;
-
-    fn supervise(
-        &mut self,
-        command: Command,
-        scratch: &Self::Scratch,
-        diagnose_launch: bool,
-    ) -> RunReport {
-        Tool::run_command_report(
-            command,
-            scratch.as_ref().and_then(ScratchDirectory::lease),
-            producer::launch_diagnostic(self.name(), diagnose_launch),
-        )
-    }
-}
-
-pub(crate) struct RunCompletion;
-
-impl<C> completion::Resources<C> for RunCompletion {
-    type Scratch = Option<ScratchDirectory>;
-    type Error = io::Error;
-    type Discarded = ();
-
-    fn release_scratch(&mut self, scratch: Self::Scratch) {
-        drop(scratch);
-    }
-
-    fn discard(&mut self, callback: C) {
-        drop(callback);
-    }
-}
-
-impl<C: FnOnce() -> io::Result<()>> completion::Completion<C> for RunCompletion {
-    fn complete(&mut self, callback: C) -> io::Result<()> {
-        producer::call_completion(callback)
-    }
+fn run_command_report(
+    mut command: Command,
+    lease: Option<&File>,
+    diagnostic_name: Option<&OsStr>,
+) -> RunReport {
+    let report = linux::supervise(&mut command, lease);
+    let _ = producer::retire_command(
+        (),
+        command,
+        diagnostic_name,
+        &report,
+        |(), command, name, error| {
+            launch_failed(name, command.get_program(), error);
+            ((), ())
+        },
+        |(), command| drop(command),
+    );
+    report
 }
 
 /// Return the exit code or attempt to propagate the terminating signal on

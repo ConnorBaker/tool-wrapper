@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use tool_wrapper::{
     artifact::normalize_archive_metadata,
-    output::{PublishOutcome, StagingCleanup},
+    output::{PublishOutcome, StagingCleanup, publish},
     wrap_tool,
 };
 
@@ -18,7 +18,7 @@ fn main() -> ExitCode {
             && !output.starts_with(b"-")
         {
             let output = Path::new(OsStr::from_bytes(output));
-            let report = tool.publish_output(
+            let report = publish(
                 output,
                 |staged| Ok(tool.command_from([input.as_slice(), staged.as_os_str().as_bytes()])),
                 normalize_archive_metadata,

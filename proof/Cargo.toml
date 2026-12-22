@@ -9,7 +9,6 @@ path = "lib.rs"
 
 [dependencies]
 libc = "=0.2.191"
-object = { version = "=0.41.0", default-features = false, features = ["archive", "elf", "read_core", "std", "unaligned"] }
 rustix = { version = "=1.1.6", features = ["fs", "process", "termios"] }
 tempfile = { version = "=3.27.0", default-features = false }
 vstd = "=0.0.0-2026-11-29-0413"

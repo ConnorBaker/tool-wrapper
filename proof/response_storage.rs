@@ -1,5 +1,6 @@
 //! Check the native staging entry against exact descriptor and buffer observations.
 use super::InputFiles;
+use crate::staged::{StageError, StoreOperation};
 use rustix::fs::{MemfdFlags, memfd_create as create_memfd};
 use rustix::io::Errno;
 use std::ffi::CStr;
@@ -10,10 +11,10 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering::Relaxed};
 
-const CREATED: u8 = 1;
-const WROTE_PREFIX: u8 = 2;
-const WROTE_TAIL: u8 = 3;
-const DUPLICATED: u8 = 4;
+const CREATE: u8 = 1;
+const WRITE_PREFIX: u8 = 2;
+const WRITE_TAIL: u8 = 3;
+const DUPLICATE: u8 = 4;
 const SOURCE: i32 = 1;
 const NEW: i32 = 5;
 const PRIOR: i32 = 6;
@@ -22,7 +23,17 @@ static STEP: AtomicU8 = AtomicU8::new(0);
 static CLOSES: AtomicU8 = AtomicU8::new(0);
 static LABEL: AtomicU8 = AtomicU8::new(0);
 static BYTE: AtomicU8 = AtomicU8::new(0);
-static FAILURE: AtomicI32 = AtomicI32::new(0);
+static FAIL_AT: AtomicU8 = AtomicU8::new(0);
+static ERRNO: AtomicI32 = AtomicI32::new(0);
+
+fn attempt(previous: u8, step: u8) -> Result<(), Errno> {
+    assert_eq!(STEP.swap(step, Relaxed), previous);
+    if FAIL_AT.load(Relaxed) == step {
+        Err(Errno::from_raw_os_error(ERRNO.load(Relaxed)))
+    } else {
+        Ok(())
+    }
+}
 
 fn witness(slot: i32) -> OwnedFd {
     // SAFETY: the modeled kernel has transferred ownership of this open slot.
@@ -30,39 +41,35 @@ fn witness(slot: i32) -> OwnedFd {
 }
 
 fn create<P: rustix::path::Arg>(label: P, flags: MemfdFlags) -> Result<OwnedFd, Errno> {
-    assert!(STEP.swap(CREATED, Relaxed) == 0);
     assert!(label.as_cow_c_str().unwrap().to_bytes() == [LABEL.load(Relaxed)]);
     assert!(flags == MemfdFlags::CLOEXEC);
+    attempt(0, CREATE)?;
     Ok(witness(SOURCE))
 }
 
 fn write(file: &File, bytes: &[u8], offset: u64) -> io::Result<usize> {
     assert!(CLOSES.load(Relaxed) == 0 && file.as_raw_fd() == SOURCE);
     let byte = BYTE.load(Relaxed);
-    if STEP.load(Relaxed) == CREATED {
+    if STEP.load(Relaxed) == CREATE {
         assert!(offset == 0 && bytes == [byte, !byte]);
-        STEP.store(WROTE_PREFIX, Relaxed);
-        return Ok(1);
-    }
-    assert!(STEP.swap(WROTE_TAIL, Relaxed) == WROTE_PREFIX);
-    assert!(offset == 1 && bytes == [!byte]);
-    let errno = FAILURE.load(Relaxed);
-    if errno == 0 {
-        Ok(1)
+        attempt(CREATE, WRITE_PREFIX)?;
     } else {
-        Err(io::Error::from_raw_os_error(errno))
+        assert!(offset == 1 && bytes == [!byte]);
+        attempt(WRITE_PREFIX, WRITE_TAIL)?;
     }
+    Ok(1)
 }
 
 fn duplicate<F: AsFd>(file: F, minimum: i32) -> Result<OwnedFd, Errno> {
-    assert!(STEP.swap(DUPLICATED, Relaxed) == WROTE_TAIL);
-    assert!(CLOSES.load(Relaxed) == 0 && FAILURE.load(Relaxed) == 0);
+    assert_eq!(CLOSES.load(Relaxed), 0);
     assert!(file.as_fd().as_raw_fd() == SOURCE && minimum == 3);
+    attempt(WRITE_TAIL, DUPLICATE)?;
     Ok(witness(NEW))
 }
 
 fn close(file: &mut OwnedFd) {
     let slot = match CLOSES.fetch_add(1, Relaxed) {
+        0 if FAIL_AT.load(Relaxed) == CREATE => PRIOR,
         0 => SOURCE,
         1 => PRIOR,
         2 => NEW,
@@ -106,7 +113,7 @@ fn response_admission_visits_each_occurrence_once() {
     kani::cover!(accepted == 3, "all three equal words reach the encoder");
 }
 
-fn staged<const FAILS: bool>() -> bool {
+fn staged(failure: Option<StoreOperation>) -> bool {
     let encoded: u8 = kani::any();
     let word: u8 = kani::any();
     let name: u8 = kani::any();
@@ -117,12 +124,23 @@ fn staged<const FAILS: bool>() -> bool {
     inputs.0.push(File::from(witness(PRIOR)));
     LABEL.store(name, Relaxed);
     BYTE.store(encoded, Relaxed);
-    let errno: i32 = if FAILS { kani::any() } else { 0 };
-    kani::assume(!FAILS || ((1..=4095).contains(&errno) && errno != libc::EINTR));
-    FAILURE.store(errno, Relaxed);
+    let errno: i32 = kani::any();
+    kani::assume((1..=4095).contains(&errno));
+    let failed_step = match failure {
+        Some(StoreOperation::Create) => CREATE,
+        Some(StoreOperation::Write) => {
+            kani::assume(errno != libc::EINTR);
+            WRITE_TAIL
+        }
+        Some(StoreOperation::Duplicate) => DUPLICATE,
+        None => 0,
+    };
+    FAIL_AT.store(failed_step, Relaxed);
+    ERRNO.store(errno, Relaxed);
 
     let words = [vec![word]];
-    let result = inputs.stage_encoded(
+    let result = crate::staged::stage_encoded(
+        &mut inputs,
         label,
         &words,
         |candidate| candidate == &[word],
@@ -132,27 +150,38 @@ fn staged<const FAILS: bool>() -> bool {
         },
     );
     assert_eq!(inputs.0[0].as_raw_fd(), PRIOR);
-    assert!(CLOSES.load(Relaxed) == 1);
-    let covered = if FAILS {
-        assert!(
-            matches!(result, Err(crate::staged::StageError::Store(e)) if e.operation == crate::staged::StoreOperation::Write && e.source.raw_os_error() == Some(errno))
-        );
-        assert!(inputs.0.len() == 1 && STEP.load(Relaxed) == WROTE_TAIL);
-        errno == libc::EIO
+    let candidate = u8::from(failure != Some(StoreOperation::Create));
+    assert_eq!(CLOSES.load(Relaxed), candidate);
+    let covered = if let Some(operation) = failure {
+        let Err(StageError::Store(error)) = result else {
+            unreachable!()
+        };
+        assert!(error.operation == operation && error.source.raw_os_error() == Some(errno));
+        assert!(inputs.0.len() == 1);
+        assert_eq!(STEP.load(Relaxed), failed_step);
+        errno
+            == if operation == StoreOperation::Write {
+                libc::EIO
+            } else {
+                libc::EINTR
+            }
     } else {
         let path = result.unwrap();
         assert!(path.len() == 15 && &path[..8] == b"/proc/se" && &path[8..] == b"lf/fd/5");
-        assert!(inputs.0.len() == 2 && STEP.load(Relaxed) == DUPLICATED);
+        assert!(inputs.0.len() == 2 && STEP.load(Relaxed) == DUPLICATE);
         assert_eq!(inputs.0[1].as_raw_fd(), NEW);
         name == 255
     };
     drop(inputs);
-    assert_eq!(CLOSES.load(Relaxed), if FAILS { 2 } else { 3 });
+    assert_eq!(
+        CLOSES.load(Relaxed),
+        candidate + 1 + u8::from(failure.is_none())
+    );
     covered
 }
 
 macro_rules! check_stage {
-    ($name:ident, $fails:literal, $witness:literal) => {
+    ($name:ident, $failure:expr, $witness:literal) => {
         #[kani::proof]
         #[kani::unwind(5)]
         #[kani::stub(create_memfd, create)]
@@ -160,19 +189,29 @@ macro_rules! check_stage {
         #[kani::stub(rustix::io::fcntl_dupfd_cloexec, duplicate)]
         #[kani::stub(<OwnedFd as Drop>::drop, close)]
         fn $name() {
-            let covered = staged::<$fails>();
+            let covered = staged($failure);
             kani::cover!(covered, $witness);
         }
     };
 }
 
 check_stage!(
+    native_response_create_failure_preserves_earlier_owners,
+    Some(StoreOperation::Create),
+    "interrupted creation leaves the earlier owner alone without retrying"
+);
+check_stage!(
     native_response_registration_keeps_its_relocated_slot,
-    false,
+    None,
     "response image moves above stdio with the prior owner retained"
 );
 check_stage!(
     native_response_write_failure_closes_its_candidate,
-    true,
+    Some(StoreOperation::Write),
     "partial response write rolls back its unpublished slot"
+);
+check_stage!(
+    native_response_duplicate_failure_closes_its_candidate,
+    Some(StoreOperation::Duplicate),
+    "an interrupted duplication retires the filled low slot without a retry"
 );

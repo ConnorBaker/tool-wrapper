@@ -3,19 +3,24 @@
 use super::load::{FileError, LoadError};
 use super::replay::Failure;
 use crate::read_budget::ReadError;
+#[cfg(verus_keep_ghost)]
+use crate::response_diagnostic::{Details, carries};
 use crate::staged::{StageError, StoreError};
+use std::io;
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 /// What stopped argument grouping, traversal or validation.
 #[derive(Debug)]
-pub enum GrammarError<E> {
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+pub enum GrammarError {
     /// The syntax rejected the group.
-    Group(E),
+    Group(io::Error),
     /// The syntax rejected an include field.
-    Field(E),
+    Field(io::Error),
     /// The syntax rejected the complete replacement word.
-    Replacement(E),
+    Replacement(io::Error),
     /// The proposed group was empty or extended past the input.
     InvalidGroup,
     /// The replacement contained an embedded NUL.
@@ -34,41 +39,48 @@ pub enum GrammarError<E> {
 macro_rules! report {
     ($issue:ty, $variant:ident) => {
         verus! {
-            impl<C,L,I,W> vstd::std_specs::convert::FromSpecImpl<$issue> for Failure<Cause<C,L,I,W>> {
+            impl vstd::std_specs::convert::FromSpecImpl<$issue> for Failure {
                 open spec fn obeys_from_spec() -> bool { true }
                 open spec fn from_spec(e:$issue) -> Self { Self::Error(Cause::$variant(e)) }
             }
         }
 
         #[cfg_attr(verus_keep_ghost, verus_verify)]
-        impl<C,L,I,W> From<$issue> for Failure<Cause<C,L,I,W>> {
-            fn from(e:$issue) -> Self { Self::Error(Cause::$variant(e)) }
+        impl From<$issue> for Failure {
+            fn from(e: $issue) -> Self {
+                Self::Error(Cause::$variant(e))
+            }
         }
     };
 }
-report!(FileError<LoadError<L>>, Load);
-report!(FileError<StageError<W>>, Stage);
-report!(Contextual<I>, Grammar);
+report!(FileError<LoadError>, Load);
+report!(FileError<StageError>, Stage);
+report!(Contextual, Grammar);
 
 /// An optional source filename in Unix bytes and the grammar issue.
-pub type Contextual<I> = (Option<Vec<u8>>, GrammarError<I>);
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+pub type Contextual = (Option<Vec<u8>>, GrammarError);
 
-/// A failure from a response-file visit or rewrite.
+/// The operation and cause of a failed walk.
+///
+/// The same path and OS error can originate from different operations.
+/// Match this value before projecting it to a consumer's diagnostic.
 #[derive(Debug)]
-pub enum Cause<C, L, I, W> {
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+pub enum Cause {
     /// The editor returned an error.
-    Callback(C),
+    Callback(io::Error),
     /// An included file could not be loaded.
-    Load(FileError<LoadError<L>>),
+    Load(FileError<LoadError>),
     /// A changed file could not be encoded or stored.
-    Stage(FileError<StageError<W>>),
+    Stage(FileError<StageError>),
     /// The syntax or a structural check rejected the input.
-    Grammar(Contextual<I>),
+    Grammar(Contextual),
 }
 
-pub(super) enum Reason<'a, E> {
-    Read(&'a ReadError<E>),
-    Io(&'a E),
+pub(super) enum Reason<'a> {
+    Read(&'a ReadError),
+    Io(&'a io::Error),
     Message(&'static str),
     Limit(&'static str),
     Index(usize),
@@ -84,14 +96,14 @@ pub(super) const PATH_SUFFIX: &str = ": ";
         None => r.0 is None,
     },
 ))]
-pub(super) fn contextual<E>(source: Option<&[u8]>, error: GrammarError<E>) -> Contextual<E> {
+pub(super) fn contextual(source: Option<&[u8]>, error: GrammarError) -> Contextual {
     let path = source.map(super::load::path_bytes);
     (path, error)
 }
 
 verus! {
-impl<E> Cause<E,E,E,E> {
-    pub open spec fn original(&self) -> Option<&E> {
+impl Cause {
+    pub open spec fn original(&self) -> Option<&io::Error> {
         match self {
             Self::Callback(e)
             | Self::Load(FileError { source: LoadError::Resolve(e)
@@ -115,10 +127,10 @@ impl<E> Cause<E,E,E,E> {
 }
 }
 
-impl<E> Cause<E, E, E, E> {
+impl Cause {
     #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(reported_reason), open))]
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.reported_reason(),))]
-    pub(super) fn reason(&self) -> Reason<'_, E> {
+    pub(super) fn reason(&self) -> Reason<'_> {
         match self {
             Self::Load(FileError {
                 source: LoadError::Read(read),
@@ -161,7 +173,7 @@ impl<E> Cause<E, E, E, E> {
 
     /// The original error, if the failing operation supplied one.
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.original(),))]
-    pub fn io_error(&self) -> Option<&E> {
+    pub fn io_error(&self) -> Option<&io::Error> {
         match self.reason() {
             Reason::Read(read) => read.io_error(),
             Reason::Io(error) => Some(error),
@@ -180,50 +192,62 @@ impl<E> Cause<E, E, E, E> {
             _ => None,
         }
     }
+
+    /// Error category for consumers reporting an I/O diagnostic.
+    #[cfg_attr(verus_keep_ghost, verus_spec(k => ensures k == self.classification(),))]
+    pub fn kind(&self) -> io::ErrorKind {
+        match self.reason() {
+            Reason::Read(read) => read.kind(),
+            Reason::Io(error) => error.kind(),
+            Reason::Limit(_) => io::ErrorKind::Other,
+            _ => io::ErrorKind::InvalidData,
+        }
+    }
+
+    /// Carry the typed failure as the payload at an I/O reporting boundary.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures carries(r,self.classification(),Details::Response(self)),
+    ))]
+    pub fn into_io_error(self) -> io::Error {
+        wrap_response(self.kind(), self)
+    }
 }
 
-#[cfg(not(verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures carries(r,kind,Details::Response(cause)),
+))]
+fn wrap_response(kind: io::ErrorKind, cause: Cause) -> io::Error {
+    io::Error::new(kind, cause)
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 mod diagnostic {
+    use super::Cause;
     use super::{INDEX_PREFIX, PATH_PREFIX, PATH_SUFFIX, Reason};
-    use crate::files::quoted_path;
-    use crate::response::Error;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
-    use std::{fmt, io, path::Path};
+    use std::{fmt, path::Path};
 
-    impl Error {
+    impl Cause {
         /// The original or resolved response filename, when this failure names one.
         pub fn path(&self) -> Option<&Path> {
             self.path_bytes()
                 .map(|bytes| Path::new(OsStr::from_bytes(bytes)))
         }
-
-        /// Carry the typed failure as the payload at an I/O reporting boundary.
-        pub fn into_io_error(self) -> io::Error {
-            io::Error::new(self.kind(), self)
-        }
-
-        /// Error category for consumers reporting an I/O diagnostic.
-        pub fn kind(&self) -> io::ErrorKind {
-            match self.reason() {
-                Reason::Read(read) => read.kind(),
-                Reason::Io(error) => error.kind(),
-                Reason::Limit(_) => io::ErrorKind::Other,
-                _ => io::ErrorKind::InvalidData,
-            }
-        }
     }
 
-    impl std::error::Error for Error {
+    impl std::error::Error for Cause {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
             self.io_error().map(|e| e as _)
         }
     }
 
-    impl fmt::Display for Error {
+    impl fmt::Display for Cause {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             if let Some(path) = self.path() {
-                write!(f, "{PATH_PREFIX}{}{PATH_SUFFIX}", quoted_path(path))?;
+                write!(f, "{PATH_PREFIX}{path:?}{PATH_SUFFIX}")?;
             }
             match self.reason() {
                 Reason::Message(text) | Reason::Limit(text) => f.write_str(text),

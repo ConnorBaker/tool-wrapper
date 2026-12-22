@@ -6,8 +6,8 @@ use crate::job;
 use crate::launch::{CommandResult, Report, Stage};
 use crate::native_delivery as receive;
 use crate::native_signals::LinuxSignalIo;
-use crate::raw_sigaction::Kernel as SignalKernel;
 use crate::native_wait as wait;
+use crate::raw_sigaction::Kernel as SignalKernel;
 use crate::reap::{self, ChildCleanup};
 use crate::signals::SignalIo;
 use crate::signals::UnrestoredStop;
@@ -440,48 +440,51 @@ pub(super) proof fn caller<S:SignalKernel,K:crate::native_pipes::native_parent::
     ensures ({
         let log=release.restored.chronology();
         let start=prior.chronology().len();
+        let end=crate::signals::restore_start(&release.restored);
+        let cut=log.take(end);
+        let schedule=crate::signals::restore_schedule(&release.restored);
         &&& crate::launch::notifications(&release.restored,release.stage)
         &&& !(release.stage is Initial) ==> {
             let calls=release.restored.observations();
             let pending=calls[calls.len()-3].schedules().1.pending;
             let sample=log[log.len()-2]->Action_2;
             match release.stage {
-                Stage::Spawned(a,_,Some(done)) => pending || a.start.notify_at() <= sample.at ==>
-                    sample.signals.contains(17) || wake::may_drain(a.first,done.chronology),
+                Stage::Spawned(a,_) => pending || a.start.notify_at() <= sample.at ==>
+                    sample.signals.contains(17) || wake::may_drain(a.first,cut),
                 _ => pending ==> sample.signals.contains(17),
             }
         }
-        &&& release.stage matches Stage::Spawned(a,_,Some(done)) ==>
-            wake::offered(a.start) && wait::timed(a.first,log.take(done.chronology.len() as int),a.start,done.schedule)
-            && (report.outcome==CommandResult::Exited(done.schedule.terminal) <==>
-                a.pipes()==(false,false) && no_fault(a.first,done.chronology))
-        &&& reports(report.outcome,word) ==> (release.stage matches Stage::Spawned(a,_,Some(done))
-            && start<=a.first<done.chronology.len()<=log.len() && terminal(log[done.chronology.len()-1],word)
-            && (log[done.chronology.len()-1]->Wait_0.flags==11)==(report.outcome==CommandResult::Exited(word)))
-        &&& release.stage matches Stage::Spawned(a,_,Some(done)) ==>
-            a.first<=j<done.chronology.len() ==> explained(a,log,j,report.outcome)
-                && (reached_waitability(a,done.chronology,j) ==> wait_only(a,done.chronology,j))
-        &&& start<=j<log.len() && !(log[j] is Action || log[j] is Mask) ==> (release.stage matches Stage::Spawned(a,_,Some(done))
-            && start<=a.first<=j<done.chronology.len() && explained(a,log,j,report.outcome)
-            && (terminal(log[j],word)==(j+1==done.chronology.len() && reports(report.outcome,word)))
+        &&& release.stage matches Stage::Spawned(a,_) ==>
+            wake::offered(a.start) && wait::timed(a.first,cut,a.start,schedule)
+            && (report.outcome==CommandResult::Exited(schedule.terminal) <==>
+                a.pipes()==(false,false) && no_fault(a.first,cut))
+            && (a.first<=j<end ==> explained(a,log,j,report.outcome)
+                && (reached_waitability(a,cut,j) ==> wait_only(a,cut,j)))
+        &&& reports(report.outcome,word) ==> (release.stage matches Stage::Spawned(a,_)
+            && start<=a.first<end<=log.len() && terminal(log[end-1],word)
+            && (log[end-1]->Wait_0.flags==11)==(report.outcome==CommandResult::Exited(word)))
+        &&& start<=j<log.len() && !(log[j] is Action || log[j] is Mask) ==> (release.stage matches Stage::Spawned(a,_)
+            && start<=a.first<=j<end && explained(a,log,j,report.outcome)
+            && (terminal(log[j],word)==(j+1==end && reports(report.outcome,word)))
             && (terminal(log[j],word) ==> (log[j]->Wait_0.flags==11)==(report.outcome==CommandResult::Exited(word))))
     }),
 {
     reveal(crate::launch::signal_reported);
     crate::routing::supervised(prior,&release.restored,release.stage,j);
     let log=release.restored.chronology();
-    if let Stage::Spawned(a,_,Some(done))=release.stage {
-        let cut=done.chronology;
-        assert(log.take(cut.len() as int) =~= cut);
-        if a.pipes()==(false,false) { exit_criterion(a,done.completed,cut,done.schedule,done.stop); }
+    if let Stage::Spawned(a,_)=release.stage {
+        let cut=log.take(crate::signals::restore_start(&release.restored));
+        let schedule=crate::signals::restore_schedule(&release.restored);
+        let (completed,stop)=report.outcome.supervision()->Some_0;
+        if a.pipes()==(false,false) { exit_criterion(a,completed,cut,schedule,stop); }
         if reports(report.outcome,word) {
             let i=cut.len()-1;
-            at(a,done.completed,cut,done.schedule,done.stop,i,word);
+            at(a,completed,cut,schedule,stop,i,word);
             assert(cut[i]==log[i]);
         }
         if a.first<=j<cut.len() {
-            at(a,done.completed,cut,done.schedule,done.stop,j,word);
-            if reached_waitability(a,cut,j) { only_waits(a,done.completed,cut,done.schedule,done.stop,j); }
+            at(a,completed,cut,schedule,stop,j,word);
+            if reached_waitability(a,cut,j) { only_waits(a,completed,cut,schedule,stop,j); }
             assert(cut[j]==log[j]);
             assert(cut.take(j) =~= log.take(j));
             if a.first<j { assert(cut[j-1]==log[j-1]); }

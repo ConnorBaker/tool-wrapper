@@ -1,38 +1,56 @@
-impl<E> ReadError<E> {
+#[cfg(verus_keep_ghost)]
+use crate::response_diagnostic::{Details, carries};
+
+impl ReadError {
     /// The original error when an operation failed.
     #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(original), open))]
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.original(),))]
-    pub fn io_error(&self) -> Option<&E> {
+    pub fn io_error(&self) -> Option<&io::Error> {
         match self {
             Self::Io(_, e) => Some(e),
             _ => None,
         }
     }
-}
 
-#[cfg(not(verus_keep_ghost))]
-impl ReadError {
     /// Error category for an I/O reporting boundary.
-    pub fn kind(&self) -> std::io::ErrorKind {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.classification(),))]
+    pub fn kind(&self) -> io::ErrorKind {
         match self {
             Self::Io(_, e) => e.kind(),
-            Self::PathNotRegular | Self::OpenedNotRegular => std::io::ErrorKind::Other,
-            Self::TooLarge { .. } => std::io::ErrorKind::FileTooLarge,
-            Self::LengthMismatch { .. } => std::io::ErrorKind::InvalidData,
+            Self::PathNotRegular | Self::OpenedNotRegular => io::ErrorKind::Other,
+            Self::TooLarge { .. } => io::ErrorKind::FileTooLarge,
+            Self::LengthMismatch { .. } => io::ErrorKind::InvalidData,
         }
     }
 
     /// Return the original I/O error, or carry the structural failure as the payload.
-    pub fn into_io_error(self) -> std::io::Error {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures match self {
+            Self::Io(_,e) => r==e,
+            _ => carries(r,self.classification(),Details::Read(self)),
+        },
+    ))]
+    pub fn into_io_error(self) -> io::Error {
         match self {
             Self::Io(_, e) => e,
-            reason => std::io::Error::new(reason.kind(), reason),
+            reason => wrap_read(reason.kind(), reason),
         }
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-impl<E: std::fmt::Display> std::fmt::Display for ReadError<E> {
+// The standard constructor accepts a boxed trait object. Its typed
+// operands are checked in the compiled library.
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures carries(r,kind,Details::Read(reason)),
+))]
+fn wrap_read(kind: io::ErrorKind, reason: ReadError) -> io::Error {
+    io::Error::new(kind, reason)
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(_, e) => e.fmt(f),
@@ -44,8 +62,8 @@ impl<E: std::fmt::Display> std::fmt::Display for ReadError<E> {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-impl<E: std::error::Error + 'static> std::error::Error for ReadError<E> {
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl std::error::Error for ReadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.io_error().map(|e| e as _)
     }

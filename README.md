@@ -45,7 +45,7 @@ accept mutable byte slices or open files.
 
 | Area | Source |
 | --- | --- |
-| Byte edits and `object` archive readers | [Artifacts](src/artifact.rs) · [Archives](src/archive.rs) |
+| ELF and byte edits, archive traversal and normalization | [Artifacts](src/artifact.rs) · [Archives](src/archive.rs) |
 | Input staging, direct editing, and publication | [Files](src/files.rs) · [Outputs](src/output.rs) |
 | Argument expansion and directory leases | [Responses](src/response.rs) · [Scratch](src/scratch.rs) |
 | Command execution and supervision | [Process](src/process.rs) · [Shim](src/bin/tool-wrapper.rs) |

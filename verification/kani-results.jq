@@ -1,3 +1,18 @@
+# A successful harness can still have an unsatisfied cover. Recount the
+# individual checks, keeping unreachable assertions separate from passes.
+def checked_counts($harness):
+  reduce .[] as $check (
+    {total_properties: 0, passed: 0, unreachable: 0, satisfied: 0,
+     failed: 0, undetermined: 0, solver_error: 0, unsatisfiable: 0, covered: 0, uncovered: 0};
+    .total_properties += 1
+    | if $check.category == "cover" then
+        if $check.status == "Satisfied" then .satisfied += 1
+        else error("cover not satisfied in \($harness): \($check.description)") end
+      elif $check.status == "Success" then .passed += 1
+      elif $check.status == "Unreachable" then .unreachable += 1
+      else error("unexpected check in \($harness): \($check.status) \($check.description)") end
+  );
+
 # Kani 0.68 records the selected harnesses before running them.
 if length != 1 then error("expected one Kani report") else .[0] end
 | .verification_results as {$summary, $results}
@@ -15,18 +30,12 @@ if length != 1 then error("expected one Kani report") else .[0] end
       != ["completed", $count, $count, $count, 0]
   then error("incomplete or unsuccessful Kani harness results") else . end
 | INDEX($details[]; .harness_id) as $details_by_id
-# A successful harness can still have an unsatisfied cover. Cross-check the
-# checks array with the counts Kani reports for the same property results.
 | all($results[];
     .harness_id as $harness
     | $details_by_id[$harness].property_details as $counts
     | if .status != "Success" then error("failed Kani harness: \($harness)")
-      elif (.checks | type) != "array" or (.checks | length) != $counts.total_properties
+      elif (.checks | type) != "array" or (.checks | length) == 0
       then error("incomplete Kani checks in \($harness)")
-      else [.checks[] | select(.category == "cover")] as $covers
-      | all($covers[];
-          if .status == "Satisfied" then true
-          else error("cover not satisfied in \($harness): \(.description)") end)
-        and (if ($covers | length) == $counts.satisfied then true
-             else error("incomplete Kani covers in \($harness)") end)
-      end)
+      elif (.checks | checked_counts($harness)) != $counts
+      then error("inconsistent Kani property counts in \($harness)")
+      else true end)

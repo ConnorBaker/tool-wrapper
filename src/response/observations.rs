@@ -1,7 +1,6 @@
 //! Record one chronological reply for each observation of the recursive traversal.
 
 use super::{bounds::IncludeField, load, model::*};
-use crate::staged::OpenFile;
 use vstd::prelude::*;
 
 verus! {
@@ -85,12 +84,6 @@ pub(super) proof fn edited_join(left:History,right:History)
         if i < left.len() { assert((left+right)[i] == left[i]); }
         else { assert((left+right)[i] == right[i-left.len()]); }
     }
-}
-
-pub(super) open spec fn owned_stage<F:OpenFile>(at:Address,depth:nat,path:Seq<u8>,words:Words,owner:F) -> Registration {
-    Registration { address: at, depth, image: Image {
-        path, words, slot: owner.slot(), description: owner.description(), bytes: owner.bytes(),
-    } }
 }
 
 pub(super) open spec fn registrations(log: History) -> Registrations {

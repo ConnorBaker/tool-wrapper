@@ -1,17 +1,19 @@
 //! Compare native response visits with the pinned C-locale GNU expansion.
 
 use super::{Address, Image, Registration, Words, backs};
+use crate::replay::Frame;
 use crate::{
     chronology as order,
     exec_runtime::{install_effects, installed_descriptor},
     file_identity::FileIdentity,
     inheritance::{self, DescriptorTable},
+    native_direct_output::PathIo,
     native_invocation::InstalledImage,
     observations::{self as obs, History, Reply, Site},
     quoting::{gnu_represents, tujob_gnu as lexer},
-    read_budget::{self as read, FileEvent, RegularFiles},
+    read_budget::{self as read, FileEvent},
     replay::{self, prefix},
-    response_open::{self, Namespace, Os, RegularInput},
+    response_open::{self, RegularInput},
     staged::OpenFile,
 };
 use vstd::prelude::*;
@@ -212,17 +214,17 @@ pub(crate) closed spec fn visited(log:History,argv:Words,complete:bool,files:Fil
     }
 }
 
-pub(crate) proof fn native_visits<I:replay::Session<F,E>,F,E>(
-    frame:&F,depth:nat,initial:I,observed:I,output:replay::ReplayResult<I::File,E>,files:Files)
+pub(crate) proof fn native_visits<I:replay::Traversal>(
+    frame:&Frame<'_>,depth:nat,initial:I,observed:I,output:replay::ReplayResult,files:Files)
     requires replay::returned(frame,depth,initial,observed,output),
-        I::address(frame)==Address::empty(), !I::file_relative(), initial.progress().history.len()==0,
+        Frame::address(frame)==Address::empty(), !I::file_relative(), initial.progress().history.len()==0,
         I::gnu(), same_contents(observed.progress().history,files,false),
-    ensures visited(observed.progress().history,I::argv(frame),
+    ensures visited(observed.progress().history,Frame::words(frame),
         output matches Ok(core::ops::ControlFlow::Continue(_)),files),
 {
     reveal(comparison);
     let log=observed.progress().history;
-    let argv=I::argv(frame);
+    let argv=Frame::words(frame);
     let root=Address::empty();
     assert(log.skip(0) =~= log);
 
@@ -254,14 +256,14 @@ proof fn installed_stage<F:OpenFile>(stage:Image,owner:F,ready:DescriptorTable,
 
 // A fresh procfs description must name the inherited file. Follow the
 // actual Rust reader's individual replies to derive the returned bytes.
-fn read_staged<N:Namespace>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut usize,
+fn read_staged<N:PathIo>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut usize,
     Ghost(stage):Ghost<Image>,Ghost(installed):Ghost<InstalledImage>,
     Ghost(contents):Ghost<spec_fn(FileIdentity)->Bytes>)
-    -> (r:Result<Vec<u8>,read::ReadError<Os<N>>>)
+    -> (r:Result<Vec<u8>,read::ReadError>)
     requires old(input).events().len()==0, path@==stage.path,
         installed.3.contains_key(stage.slot), installed.3[stage.slot]==stage.description,
         contents(crate::file_identity::inode(stage.description))==stage.bytes,
-    ensures read::read_result::<RegularInput<N>>(final(input).events(),stage.path,*old(remaining),*final(remaining),
+    ensures read::read_result(final(input).events(),stage.path,*old(remaining),*final(remaining),
             match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),
         ({
             let id=crate::file_identity::inode(installed.3[stage.slot]);
@@ -269,8 +271,8 @@ fn read_staged<N:Namespace>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut
                 final(input).budgeted(*old(remaining),*final(remaining),match r {Ok(b)=>Ok(b@),Err(e)=>Err(e)},stage.bytes)
             &&& final(input).identifies(id) && final(input).stable(contents(id)) ==> match r {
                 Ok(bytes) => bytes@==stage.bytes && *old(remaining)==*final(remaining)+stage.bytes.len()
-                    && (final(input).events()[2] matches FileEvent::Stat(_,Ok((sample,true))) &&
-                        sample.sampled_identity()==id),
+                    && (final(input).events()[2] matches FileEvent::Stat(_,Ok(sample)) && sample.regular &&
+                        sample.version.sampled_identity()==id),
                 Err(_) => *old(remaining)==*final(remaining),
             }
         }),
@@ -453,36 +455,36 @@ pub(crate) closed spec fn rewritten_agrees(log:History,depth:nat,actual:Words,fi
     vendor(replay_files(log,files),Seq::empty(),actual,depth,0) == Some(reported(log,true))
 }
 
-pub(crate) proof fn native_rewrite<I:replay::Session<F,E>,F,E>(frame:&F,depth:nat,initial:I,observed:I,
-    output:replay::ReplayResult<I::File,E>,files:Files)
+pub(crate) proof fn native_rewrite<I:replay::Traversal>(frame:&Frame<'_>,depth:nat,initial:I,observed:I,
+    output:replay::ReplayResult,files:Files)
     requires
         replay::returned(frame,depth,initial,observed,output),
         obs::encoded_stages(observed.progress().history,I::encoding()),
         output matches Ok(core::ops::ControlFlow::Continue(_)),
-        I::address(frame).len() == 0,
-        !I::file_relative() && I::replay_mode(frame),
+        Frame::address(frame).len() == 0,
+        !I::file_relative(),
         initial.progress().history.len() == 0,
         I::gnu(),
         forall|word:Bytes| #[trigger] I::ordinary(word) ==> !obs::gnu_include(word),
         I::encoding() == |argv:Words,bytes:Bytes| gnu_represents(bytes,argv),
-        obs::gnu_profile(observed.progress().history,I::argv(frame)),
+        obs::gnu_profile(observed.progress().history,Frame::words(frame)),
         same_contents(observed.progress().history,files,true),
     ensures {
         let actual = match output {
-            Ok(core::ops::ControlFlow::Continue(Some((args,_)))) => crate::quoting::word_bytes(args@),
-            _ => I::argv(frame),
+            Ok(core::ops::ControlFlow::Continue(Some(prepared))) => crate::quoting::word_bytes(prepared.args@),
+            _ => Frame::words(frame),
         };
         rewritten_agrees(observed.progress().history,depth,actual,files)
     },
 {
     let log=observed.progress().history;
     let actual=match output {
-        Ok(core::ops::ControlFlow::Continue(Some((args,_)))) => crate::quoting::word_bytes(args@),
-        _ => I::argv(frame),
+        Ok(core::ops::ControlFlow::Continue(Some(prepared))) => crate::quoting::word_bytes(prepared.args@),
+        _ => Frame::words(frame),
     };
-    assert(I::address(frame) =~= Address::empty());
+    assert(Frame::address(frame) =~= Address::empty());
     assert(log.skip(0) =~= log);
-    assert(replay::gnu_rewrite::<F,I>());
+    assert(replay::gnu_rewrite::<I>());
     conclude_rewrite(log,actual,depth,files);
 }
 

@@ -40,7 +40,6 @@ verus! {
     pub(super) open spec fn backs<F: OpenFile>(owner: F, image: Image) -> bool {
         &&& owner.slot() == image.slot
         &&& owner.description() == image.description
-        &&& owner.bytes() == image.bytes
     }
 
     pub(super) open spec fn has_owner<F: OpenFile>(owners: Seq<F>, occurrence: Registration) -> bool {
@@ -70,49 +69,6 @@ verus! {
         keep_owners(registrations,owners,current);
         assert(current[owners.len() as int] == owner);
         assert(has_owner(current,occurrence));
-    }
-
-    // Instantiate the same storage/encoder call that Walker uses for GNU.
-    // The read-back slice is a kernel observation of the registered file.
-    fn gnu_staged_input<N, D: crate::staged::Storage<N>>(
-        storage: &mut D, files: &mut crate::staged::Owners<D::File>, name: N,
-        words: &[Vec<u8>], readback: &[u8],
-    ) {
-        use crate::staged::OpenFile;
-        let accepts = |w: &Vec<u8>| -> (r: bool)
-            ensures r == !w@.contains(0),
-        { super::bounds::nul_free(w.as_slice()) };
-        let encode = crate::quoting::double_quoted_lines;
-        let observe = |storage:&mut D, _live:&crate::staged::Owners<D::File>, _image:&Result<Vec<u8>,usize>,
-            _checked:Ghost<nat>, _context:&mut ()| -> (r:())
-            ensures *final(storage)==*old(storage),
-        {};
-        let ghost before = files.0@;
-        let mut ready = Ghost(*storage);
-        if let Ok(path) = crate::staged::stage_encoded(storage,files,name,words,accepts,encode,observe,&mut (),&mut ready) {
-            assert forall|i:int| 0 <= i < words.len() implies !(#[trigger] words@[i]@.contains(0)) by {
-                assert(accepts.ensures((&words@[i],), true));
-            }
-            let ghost owner = files.0@.last();
-            let ghost bytes = choose|bytes:Vec<u8>| #[trigger] encode.ensures((words,),bytes)
-                && crate::staged::stored(before,files.0@,bytes@,Ok::<_,crate::staged::StoreError<D::Error>>(path))
-                && crate::staged::store_success(&ready@,storage,name,bytes@,owner);
-            assert(files.0@ == before.push(owner));
-            assert(owner.slot() >= 3 && owner.offset() == 0 && crate::staged::names_slot(path@, owner.slot()));
-            let ghost argv = crate::quoting::word_bytes(words@);
-            assert(owner.bytes() == crate::quoting::encoded_lines(argv));
-            assert(crate::quoting::gnu_represents(owner.bytes(), argv));
-            assert(owner.bytes().len() == crate::quoting::line_bytes(argv));
-            assert(owner.bytes().len() <= 3 * argv.len() + 2 * crate::quoting::payload(argv));
-            let decoded = crate::quoting::split_gnu(readback);
-            assert(readback@ == owner.bytes() ==> (decoded matches Some(argv) &&
-                crate::quoting::word_bytes(argv@) == crate::quoting::word_bytes(words@)));
-            assert(readback@ == owner.bytes() ==> crate::quoting::tujob_gnu::tokens(readback@) == argv) by {
-                if readback@ == owner.bytes() { crate::quoting::tujob_gnu::accepted(readback, decoded->Some_0); }
-            }
-        } else {
-            assert(files.0@ == before);
-        }
     }
 
 }

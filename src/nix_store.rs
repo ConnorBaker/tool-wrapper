@@ -3,7 +3,7 @@
 #[cfg(verus_keep_ghost)]
 use crate::std_os_str::os_bytes;
 #[cfg(verus_keep_ghost)]
-use crate::std_path::{components, remaining};
+use crate::std_path::components;
 #[cfg(verus_keep_ghost)]
 use crate::{blank, lexical, positioned, scan};
 #[cfg(verus_keep_ghost)]
@@ -32,7 +32,7 @@ use crate::{
     transfers::advancing,
 };
 #[cfg(verus_keep_ghost)]
-type Artifact<'a> = ArtifactStorage<&'a mut [u8], &'a std::fs::File>;
+type Artifact<'a> = ArtifactStorage<'a, &'a std::fs::File>;
 use scan::HASH_LEN;
 use std::ffi::OsStr;
 use std::io;
@@ -94,44 +94,11 @@ impl StoreHash {
             suffix_hash(components(path).skip(components(store_dir).len() as int))
         } else { None },
     ))]
-    #[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
     pub fn from_store_path(store_dir: &Path, path: &Path) -> Option<Self> {
-        let prefix = store_dir.iter();
-        let mut parts = path.iter();
-        proof_decl! {
-            let ghost left = prefix.remaining();
-            let ghost right = parts.remaining();
-            let ghost base = components(store_dir);
-            let ghost full = components(path);
-        }
-        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-            invariant iter.iter.obeys_prophetic_iter_laws(), iter.seq() == left,
-                iter.index() <= right.len(), parts.obeys_prophetic_iter_laws(),
-                parts.remaining() == right.skip(iter.index()),
-                base.take(iter.index()) == full.take(iter.index()),
-            ensures parts.remaining() == right.skip(base.len() as int), base.is_prefix_of(full),
-        ))]
-        for expected in prefix {
-            proof_decl! { let ghost n = iter.index(); }
-            let actual = parts.next()?;
-            let expected_bytes = expected.as_bytes();
-            let actual_bytes = actual.as_bytes();
-            proof! {
-                assert(expected == left[n]);
-                assert(actual == right[n]);
-                assert(expected_bytes@ == base[n]);
-                assert(actual_bytes@ == full[n]);
-            }
-            if !crate::bytes::equal(expected_bytes, actual_bytes) {
-                return None;
-            }
-            proof! {
-                assert(parts.remaining() =~= right.skip(n+1));
-                assert(base.take(n+1) =~= full.take(n+1));
-            }
-        }
-        proof_decl! { let ghost original = remaining(&parts); }
-        proof! { assert(original =~= full.skip(base.len() as int)); }
+        proof! { crate::std_path::borrowed_components(store_dir); }
+        let suffix = path.strip_prefix(store_dir).ok()?;
+        let mut parts = suffix.iter();
+        proof_decl! { let ghost original = components(suffix); }
         let item = parts.next()?.as_bytes();
         proof! { assert(item@ == original[0]); }
         let hash = lexical::from_component(item)?;

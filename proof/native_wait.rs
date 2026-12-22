@@ -3,7 +3,7 @@
 use crate::child::{self, Child, InvalidWait, WaitError, WaitStatus};
 use crate::waiting::{self, Request, WaitIo};
 use crate::wake::{self, Observation, Schedule, Scheduled, Timeline};
-use crate::{std_child::number, std_wait};
+use crate::{std_child, std_wait};
 use rustix::process::Pid;
 use vstd::prelude::*;
 
@@ -176,11 +176,11 @@ verus! {
     pub(super) trait Kernel: Sized + Timeline {
         // The kernel supplies chronology and the actor frame for a real
         // Rustix return and its attempts. Replies already supply their status and errno.
-        fn waited(&mut self, pid: Pid, request: Request, reply: std::io::Result<Option<(i32,i32)>>,
+        fn waited(&mut self, child: &std::process::Child, request: Request, reply: std::io::Result<Option<(i32,i32)>>,
             attempts: Ghost<Seq<std_wait::Reply>>)
             -> (r: Reply<Error>)
-            requires number(pid) > 0, number(pid) == old(self).owner().1,
-                std_wait::observed(number(pid),request.bits(),request.retries(),attempts@,reply),
+            requires waiting::bound(child,old(self).owner()),
+                std_wait::observed(std_child::pid(child),request.bits(),request.retries(),attempts@,reply),
             ensures waiting::observed(old(self),final(self),request,r),
                 received_attempts(old(self).chronology(),final(self).chronology(),attempts@),
                 r == as_error(std_wait::value(reply));
@@ -200,18 +200,13 @@ verus! {
 
     impl<K: Kernel> WaitIo for Waiter<K> {
         type Frame = K;
-        type Pid = Pid;
         type Error = Error;
 
         open spec fn timeline(&self) -> K { self.kernel }
-        open spec fn pid(pid: Pid) -> i32 { number(pid) }
-
-        fn raw(pid: Pid) -> i32 { pid.as_raw_pid() }
-
-        fn wait(&mut self, pid: Pid, request: Request) -> Reply<Error> {
+        fn wait(&mut self, pid:Pid, request:Request, child:&std::process::Child) -> Reply<Error> {
             let mut attempts = Ghost(Seq::empty());
-            let reply = waiting::wait_native(pid, request, &mut attempts);
-            self.kernel.waited(pid, request, reply, attempts)
+            let reply = waiting::wait_native(pid,request,child,&mut attempts);
+            self.kernel.waited(child,request,reply,attempts)
         }
     }
 

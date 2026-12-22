@@ -21,12 +21,12 @@ mod hook;
 mod index;
 #[path = "../src/files/inheritance.rs"]
 mod inheritance;
+#[path = "../src/invoke.rs"]
+mod invoke;
 #[path = "../src/archive/layout.rs"]
 mod layout;
 #[path = "../src/archive/read.rs"]
 mod read;
-#[path = "../src/files/staged.rs"]
-mod staged;
 
 use child::Child;
 use std::cell::Cell;
@@ -52,78 +52,19 @@ fn physical_member_end_matches_widened_layout() {
     );
 }
 
-const fn header_bytes(tag: u8) -> header::Raw {
-    let mut raw = [0; header::LENGTH];
-    let mut i = 0;
-    while i < raw.len() {
-        raw[i] = tag + i as u8;
-        i += 1;
-    }
-    raw
-}
-
 #[kani::proof]
-#[kani::unwind(5)]
-fn sparse_reads_return_the_requested_file_bytes() {
-    // Move the same sparse layout anywhere in u64 address space. Distinct
-    // bytes expose both selection of the wrong region and shifts within it.
-    const FIRST: header::Raw = header_bytes(16);
-    const SECOND: header::Raw = header_bytes(96);
-    let base: u64 = kani::any();
-    kani::assume((8..=u64::MAX - 132).contains(&base));
-    let headers = [
-        index::Indexed {
-            offset: base,
-            raw: FIRST,
-            path: None,
-        },
-        index::Indexed {
-            offset: base + 64,
-            raw: SECOND,
-            path: None,
-        },
-    ];
-    let table = index::Table {
-        start: base + 128,
-        bytes: vec![200, 201, 202, 203],
-    };
-    let magic = [0, 1, 2, 3, 4, 5, 6, 7];
-    let size = base + 132;
-    let offset: u64 = kani::any();
-    let len: u64 = kani::any();
-    let end = u128::from(offset) + u128::from(len);
-    let expected = end <= u128::from(size)
-        && (len == 0
-            || end <= 8
-            || (offset >= base && end <= u128::from(base) + 60)
-            || (offset >= base + 64 && end <= u128::from(base) + 124)
-            || offset >= base + 128);
-    let observed = index::read_snapshot(
-        size,
-        &magic,
-        &headers,
-        (table.start, &table.bytes),
-        offset,
-        len,
-    );
-    assert_eq!(observed.is_some(), expected);
-    if let Some(bytes) = observed {
-        assert_eq!(bytes.len() as u64, len);
-        let i: u8 = kani::any();
-        if u64::from(i) < len {
-            let address = offset + u64::from(i);
-            let byte = if address < 8 {
-                address as u8
-            } else if address < base + 60 {
-                16 + (address - base) as u8
-            } else if address < base + 124 {
-                96 + (address - (base + 64)) as u8
-            } else {
-                200 + (address - (base + 128)) as u8
-            };
-            assert_eq!(bytes[usize::from(i)], byte);
-        }
+#[kani::unwind(12)]
+fn thin_table_requires_a_whole_entry_at_the_requested_offset() {
+    let table = b"ab/\nab/\n".to_vec();
+    let at: u64 = kani::any();
+    let name = index::table_path(&table, at);
+    assert_eq!(name.is_some(), matches!(at, 0 | 4));
+    if let Some(name) = name {
+        assert_eq!(name, b"ab");
+        assert_eq!(name.as_ptr(), table[at as usize..].as_ptr());
     }
+    kani::cover!(at == u64::MAX, "maximum offset is outside the name table");
+    kani::cover!(at == 4, "second occurrence has its own address");
 }
 
 #[kani::proof]
@@ -171,7 +112,7 @@ struct Owner<'a> {
     called: bool,
 }
 
-impl staged::OpenFile for Owner<'_> {
+impl inheritance::OpenFile for Owner<'_> {
     fn raw_slot(&self) -> u32 {
         self.slot
     }
@@ -227,7 +168,11 @@ fn command_closure_retains_and_releases_its_files() {
     let [enable_failures, restore_failures] = flags.failures;
     let [enables, restores] = &flags.calls;
     let called = kani::any();
-    let owner = |slot| Owner { slot, flags: &flags, called };
+    let owner = |slot| Owner {
+        slot,
+        flags: &flags,
+        called,
+    };
     let files = vec![owner(3), owner(4), owner(5)];
     let mut callback = hook::callback(inheritance::Hook::capture(files), &flags);
 

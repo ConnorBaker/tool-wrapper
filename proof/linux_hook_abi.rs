@@ -1,10 +1,13 @@
 //! Rustix and libc calls made by the supervised Linux child hook.
 
-use rustix::process::{getppid, set_parent_process_death_signal, Pid, Signal};
+use rustix::process::{Pid, Signal, getppid, set_parent_process_death_signal};
 use std::io;
 use vstd::prelude::*;
 
-use crate::{std_child::number, std_wait::{errno, io_errno}};
+use crate::{
+    std_child::number,
+    std_wait::{errno, io_errno},
+};
 
 verus! {
 

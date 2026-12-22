@@ -3,7 +3,12 @@
 use crate::file_identity::FileIdentity;
 
 #[cfg(verus_keep_ghost)]
-use crate::native_commit;
+use crate::{
+    native_commit,
+    native_directory::Physical,
+    native_unlink::Namespace,
+    scratch_lease::{CoordinateScope, named_directory, traversal::pruned},
+};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -36,13 +41,6 @@ pub(crate) fn removal_error<E>(report: &Option<ScratchRelease<E>>) -> Option<&E>
 }
 
 verus! {
-    pub(super) type Tree = Set<Seq<Seq<u8>>>;
-
-    // A failed recursive removal can leave a remainder of the same subtree.
-    pub(super) open spec fn pruned<E>(before: Tree, after: Option<Tree>, reply: Result<(),E>) -> bool {
-        after matches Some(tree) ==> reply is Err && tree.subset_of(before)
-    }
-
     pub(super) struct Sample<K,T> { pub before:K, pub after:K, pub target:T }
 
     // The most recent observation determines the authorized next step.
@@ -52,8 +50,8 @@ verus! {
         Ready,
         Lock(Result<bool,E>),
         Open(Result<FileIdentity,E>, S),
-        Path(Result<Option<FileIdentity>,E>, Option<Tree>, S),
-        Remove(FileIdentity, Result<(),E>, Tree, Option<Tree>, S),
+        Path(Result<Option<FileIdentity>,E>, S),
+        Remove(Result<(),E>, S),
     }
 
     pub(super) enum LeasePhase<H,E,S> {
@@ -63,14 +61,15 @@ verus! {
         Finished(H, Result<(H, Observation<E,S>),E>),
     }
 
-    pub(super) open spec fn outcome<E,S>(identity: FileIdentity, observed: Observation<E,S>, report: ScratchRelease<E>) -> bool {
+    pub(super) open spec fn outcome<E,K:Namespace<Scope=CoordinateScope>,T>(
+        identity:FileIdentity, observed:Observation<E,Sample<K,T>>, end:&K, report:ScratchRelease<E>,
+    ) -> bool {
         match observed {
-            Observation::Lock(Err(e)) | Observation::Open(Err(e),_) | Observation::Path(Err(e),_,_) =>
+            Observation::Lock(Err(e)) | Observation::Open(Err(e),_) | Observation::Path(Err(e),_) =>
                 report == ScratchRelease::Unexamined(e),
             Observation::Lock(Ok(false)) => report == ScratchRelease::InUse,
-            Observation::Path(Ok(binding),_,_) => binding != Some(identity) && report == ScratchRelease::Detached,
-            Observation::Remove(target,reply,before,after,_) =>
-                target == identity && pruned(before,after,reply) && match reply {
+            Observation::Path(Ok(binding),_) => binding != Some(identity) && report == ScratchRelease::Detached,
+            Observation::Remove(reply,sample) => pruned(&sample.after,end,reply) && match reply {
                     Ok(()) => report == ScratchRelease::Removed,
                     Err(e) => report == ScratchRelease::RemovalFailed(e),
                 },
@@ -82,7 +81,7 @@ verus! {
 proof_trait! {
     trait Release: Sized {
         spec {
-            type Native: native_commit::Observations;
+            type Native: Namespace<Scope=CoordinateScope>;
             spec fn native(&self) -> Self::Native;
             type Target;
             spec fn target(&self) -> Self::Target;
@@ -161,25 +160,25 @@ proof_trait! {
         }
         fn path_identity(&mut self, file: &Self::Handle) -> (r: Result<Option<FileIdentity>,Self::Error>) {
             requires old(self).cleaning(*file), old(self).locked(*file),
-                old(self).phase()->Cleaning_2 matches Observation::Open(Ok(id),_) && id==Self::identity(*file),
+                old(self).phase()->Cleaning_2 matches Observation::Open(Ok(id),sample) && id==Self::identity(*file) && sample.after==old(self).native(),
             ensures native_commit::retains(&old(self).native(),&final(self).native()),
                 final(self).coordinate() == old(self).coordinate(), final(self).slots() == old(self).slots(),
                 final(self).cleaning(*file), final(self).locked(*file),
-                final(self).phase() matches LeasePhase::Cleaning(owner,reopened,Observation::Path(answer,tree,sample)) &&
-                    sample == old(self).phase()->Cleaning_2->Open_1 &&
-                    owner == old(self).phase()->Cleaning_0 && reopened == *file && answer == r &&
-                    (r == Ok(Some(Self::identity(*file))) ==> tree is Some),
+                final(self).phase() == LeasePhase::Cleaning(old(self).phase()->Cleaning_0,*file,
+                    Observation::Path(r,old(self).phase()->Cleaning_2->Open_1)),
+                final(self).native().frame()==old(self).phase()->Cleaning_2->Open_1.after.frame(),
+                r == Ok(Some(Self::identity(*file))) ==> named_directory(&final(self).native(),final(self).coordinate(),Self::slot(*file)),
         }
         fn remove(self, file: &Self::Handle) -> (r: (Self,Result<(),Self::Error>)) {
             requires self.cleaning(*file), self.locked(*file),
-                self.phase()->Cleaning_2 matches Observation::Path(Ok(Some(id)),Some(_),_) && id == Self::identity(*file),
+                self.phase()->Cleaning_2 matches Observation::Path(Ok(Some(id)),sample) && id == Self::identity(*file)
+                    && sample.after.frame()==self.native().frame(), named_directory(&self.native(),self.coordinate(),Self::slot(*file)),
             ensures native_commit::retains(&self.native(),&r.0.native()),
                 r.0.coordinate() == self.coordinate(), r.0.slots() == self.slots(),
                 r.0.cleaning(*file), r.0.locked(*file),
-                r.0.phase() matches LeasePhase::Cleaning(owner,reopened,Observation::Remove(id,reply,before,after,sample)) &&
-                    sample == self.phase()->Cleaning_2->Path_2 &&
-                    owner == self.phase()->Cleaning_0 && reopened == *file && id == Self::identity(*file) &&
-                    reply == r.1 && before == self.phase()->Cleaning_2->Path_1->Some_0 && pruned(before,after,reply),
+                r.0.phase() == LeasePhase::Cleaning(self.phase()->Cleaning_0,*file,
+                    Observation::Remove(r.1,self.phase()->Cleaning_2->Path_1)),
+                pruned(&self.phase()->Cleaning_2->Path_1.after,&r.0.native(),r.1),
         }
         fn retire(&mut self, file: Self::Handle) -> (r: ()) {
             requires old(self).cleaning(file),
@@ -187,6 +186,7 @@ proof_trait! {
                 final(self).coordinate() == old(self).coordinate(),
                 final(self).slots() == old(self).slots().remove(Self::slot(file)), !final(self).owns(file),
                 !final(self).owns(old(self).phase()->Cleaning_0),
+                final(self).native().frame()==old(self).native().frame(),
                 final(self).phase() == LeasePhase::Finished(old(self).phase()->Cleaning_0,Ok((file,old(self).phase()->Cleaning_2))),
         }
     }
@@ -202,7 +202,7 @@ verus! {
     )->bool {
         let sample=match observed {
             Observation::Open(r,s) => Some((s,r)),
-            Observation::Path(_,_,s) | Observation::Remove(_,_,_,_,s) => Some((s,Ok(R::identity(file)))),
+            Observation::Path(_,s) | Observation::Remove(_,s) => Some((s,Ok(R::identity(file)))),
             _ => None,
         };
         sample matches Some((s,reply)) ==> s.target==target && R::inspected(s,file,reply) &&
@@ -220,7 +220,7 @@ verus! {
             LeasePhase::Finished(owner,Ok((file,observed))) => owner == lease &&
                 !owns_lease(slots,R::slot(file),R::description(file)) && R::description(file) != R::description(lease) &&
                 R::identity(file) == R::identity(lease) &&
-                sampled::<R>(start,end,target,file,observed) && outcome(R::identity(file),observed,report),
+                sampled::<R>(start,end,target,file,observed) && outcome(R::identity(file),observed,&end,report),
             _ => false,
         }
     }
@@ -236,7 +236,7 @@ verus! {
         r.0.coordinate() == io.coordinate(), r.0.slots() == io.slots(),
         r.0.cleaning(*file), r.0.phase()->Cleaning_0 == io.phase()->Cleaning_0,
         sampled::<R>(io.native(),r.0.native(),io.target(),*file,r.0.phase()->Cleaning_2),
-        outcome(R::identity(*file),r.0.phase()->Cleaning_2,r.1),
+        outcome(R::identity(*file),r.0.phase()->Cleaning_2,&r.0.native(),r.1),
 ))]
 fn cleanup<R: Release>(mut io: R, file: &R::Handle) -> (R, ScratchRelease<R::Error>) {
     proof_decl! { let ghost start = io.native(); }

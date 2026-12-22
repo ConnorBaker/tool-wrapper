@@ -1,11 +1,11 @@
 //! Public command assembly and ownership updates on the Tool passed to the wrapper.
 use super::{Tool, caller, native_invocation};
+use crate::command_runtime::materialization::{self, Physical};
 use crate::command_words;
 use crate::native_pipes::{Command as NativeCommand, Lease};
 use crate::public_producer::tool_image;
 use crate::staged::Owners;
 use crate::tool::{PreparedArgs, prepared_selection};
-use crate::command_runtime::materialization::{self, Physical};
 use vstd::{
     atomic::{PAtomicU8, PermissionU8},
     prelude::*,
@@ -86,7 +86,7 @@ impl Tool {
     {
         let state = native_invocation::load(word,Tracked(permission.borrow()));
         let words = observe(args,word,permission,received);
-        materialization::assemble(self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,Owners(Vec::new()),words)
+        materialization::assemble(self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,Owners::default(),words)
     }
 
     pub(crate) fn command(&self, word: &PAtomicU8, permission: &mut Tracked<PermissionU8>,

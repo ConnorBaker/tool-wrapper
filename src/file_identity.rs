@@ -165,7 +165,9 @@ fn entry_from_raw(info: RawStat) -> Entry {
 }
 
 #[cfg(all(feature = "wrapper", not(verus_keep_ghost)))]
-const _: () = assert!(AtFlags::SYMLINK_NOFOLLOW.bits() == 256);
+const _: () = {
+    assert!(AtFlags::SYMLINK_NOFOLLOW.bits() == 256);
+};
 
 verus! {
     #[verus::trusted]

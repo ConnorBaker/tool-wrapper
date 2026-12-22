@@ -1,8 +1,24 @@
 //! Set close-on-exec on retained handles after exec fails, or clear it before launch.
 
-use super::staged::{Duplicate, OpenFile};
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, std_specs::iter::IteratorSpec};
+
+// A live File supplies its process-local slot for the entire retained lifetime.
+proof_trait! {
+    pub(crate) trait OpenFile {
+        spec {
+            spec fn slot(&self) -> u32;
+            // Identifies the open file description throughout this owner's lifetime.
+            spec fn description(&self) -> int;
+            // Snapshot at registration, before the consumer can write through an alias.
+            spec fn bytes(&self) -> Seq<u8>;
+            spec fn offset(&self) -> int;
+            // Snapshot of this descriptor's FD_CLOEXEC flag.
+            spec fn close_on_exec(&self) -> bool;
+        }
+        fn raw_slot(&self) -> (slot:u32) { ensures slot == self.slot(), }
+    }
+}
 
 verus! {
     // Each open descriptor has one open file description and one FD_CLOEXEC bit.
@@ -121,9 +137,8 @@ verus! {
         forall|j: int| 0 <= j < n ==> (#[trigger] log[j]).1 is Ok
     }
 
-    pub(super) open spec fn pass_result<E>(log: Calls<E>) -> Result<(),E> {
-        log.fold_left(Ok(()), |prior: Result<(),E>, call:(u32,Result<(),E>)|
-            if prior is Ok { call.1 } else { prior })
+    pub(super) open spec fn enable_reply<E>(calls: Calls<E>) -> Result<(),E> {
+        if calls.len() == 0 { Ok(()) } else { calls.last().1 }
     }
 
     pub(super) open spec fn marked<F: OpenFile>(file: F, table: DescriptorTable, close: bool) -> bool {
@@ -168,15 +183,15 @@ verus! {
     }
 
     pub(super) open spec fn flag_pass<F: OpenFile,E>(owners: Seq<F>, before: DescriptorTable,
-        after: DescriptorTable, calls: Calls<E>, close: bool, result: Result<(),E>) -> bool {
-        &&& addressed(owners,calls,before)
-        &&& after == after_pass(before,calls,close) && result == pass_result(calls)
-        &&& match result {
-            Ok(()) => calls.len() == owners.len() && successes(calls,owners.len() as int) &&
-                forall|i:int| 0 <= i < owners.len() ==> marked(#[trigger] owners[i],after,close),
-            Err(e) => if close { calls.len() == owners.len() }
-                else { calls.last().1 == Err(e) && successes(calls,calls.len() - 1) },
-        }
+        after: DescriptorTable, calls: Calls<E>, close: bool) -> bool {
+        &&& addressed(owners,calls,before) && after == after_pass(before,calls,close)
+        &&& (close || successes(calls,calls.len() as int)) ==> calls.len() == owners.len()
+        &&& !close ==> successes(calls,calls.len() - 1)
+    }
+
+    pub(super) open spec fn enabled<F: OpenFile,E>(owners: Seq<F>, before: DescriptorTable,
+        after: DescriptorTable, calls: Calls<E>, result: Result<(),E>) -> bool {
+        flag_pass(owners,before,after,calls,false) && result == enable_reply(calls)
     }
 
     pub(super) open spec fn set_bit<E>(table: DescriptorTable, slot: u32, close: bool, r: Result<(),E>) -> DescriptorTable {
@@ -193,13 +208,20 @@ verus! {
     }
 
     pub(super) proof fn project_pass<F: OpenFile,E>(owners: Seq<F>, before: DescriptorTable,
-        after: DescriptorTable, calls: Calls<E>, close: bool, r: Result<(),E>)
-        requires flag_pass(owners,before,after,calls,close,r),
-        ensures hook_effect(owners,before,after,close,r is Ok),
+        after: DescriptorTable, calls: Calls<E>, close: bool)
+        requires flag_pass(owners,before,after,calls,close),
+        ensures hook_effect(owners,before,after,close,successes(calls,calls.len() as int)),
     {
         assert forall|s:u32| before.contains_key(s) && (#[trigger] after[s]) != before[s] implies captured(owners,s) by {
             let j = choose|j:int| 0 <= j < calls.len() && calls[j] == (s,Ok(()));
             assert(calls[j].0 == owners[j].slot());
+        }
+        if successes(calls,calls.len() as int) {
+            assert forall|i:int| 0 <= i < owners.len() implies marked(#[trigger] owners[i],after,close) by {
+                if let Ok(unit) = calls[i].1 { assert(unit == ()); }
+                assert(calls[i] == (owners[i].slot(),Ok(())));
+                assert(succeeded(calls,owners[i].slot()));
+            }
         }
     }
 
@@ -240,40 +262,15 @@ proof_trait! {
     }
 }
 
-verus! {
-    spec fn progressed<F:OpenFile,E>(owners:Seq<F>,initial:DescriptorTable,current:DescriptorTable,
-        calls:Calls<E>,close:bool,r:Result<(),E>) -> bool {
-        &&& addressed(owners,calls,initial)
-        &&& current==after_pass(initial,calls,close) && r==pass_result(calls)
-        &&& r is Ok ==> successes(calls,calls.len() as int)
-        &&& !close && r is Err ==> calls.last().1==r && successes(calls,calls.len()-1)
-    }
-
-    proof fn completed<F:OpenFile,E>(owners:Seq<F>,initial:DescriptorTable,current:DescriptorTable,
-        calls:Calls<E>,close:bool,r:Result<(),E>)
-        requires progressed(owners,initial,current,calls,close,r),
-            (close || r is Ok) ==> calls.len()==owners.len(),
-        ensures flag_pass(owners,initial,current,calls,close,r),
-            hook_effect(owners,initial,current,close,r is Ok),
-    {
-        assert forall|j:int| r is Ok && 0<=j<owners.len() implies marked(#[trigger] owners[j],current,close) by {
-            if let Ok(unit)=calls[j].1 { assert(unit==()); }
-            assert(calls[j]==(owners[j].slot(),Ok(())));
-            assert(succeeded(calls,owners[j].slot()));
-        }
-        project_pass(owners,initial,current,calls,close,r);
-    }
-
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).calls().len() == 0,
-    ensures flag_pass(files@,old(io).table(),final(io).table(),final(io).calls(),close,result),
-        hook_effect(files@,old(io).table(),final(io).table(),close,result is Ok),
+    ensures flag_pass(files@,old(io).table(),final(io).table(),final(io).calls().skip(old(io).calls().len() as int),close),
+        close ==> result is Ok,
+        !close ==> enabled(files@,old(io).table(),final(io).table(),final(io).calls().skip(old(io).calls().len() as int),result)
+            && hook_effect(files@,old(io).table(),final(io).table(),close,result is Ok),
         final(io).frame() == old(io).frame(), crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
-pub(super) fn set_flags<D: DescriptorFlags>(
+fn set_flags<D: DescriptorFlags>(
     io: &mut D,
     files: &HookFiles<D::File>,
     close: bool,
@@ -282,36 +279,45 @@ pub(super) fn set_flags<D: DescriptorFlags>(
     let entries = files.iter();
     proof_decl! {
         let ghost initial = io.table();
+        let ghost start = io.calls().len() as int;
         let ghost all = files@;
         let ghost owners = entries.remaining();
     }
-    proof! { assert(initial =~= after_pass(initial,io.calls(),close)); }
-    let mut status = Ok(());
+    proof! { assert(initial =~= after_pass(initial,io.calls().skip(start),close)); }
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant iter.iter.obeys_prophetic_iter_laws(), iter.seq() == owners,
-            io.calls().len() == iter.index(), owners == all.as_ref(),
-            progressed(all,initial,io.table(),io.calls(),close,status), close || status is Ok,
+            io.calls().len() == start + iter.index(), owners == all.as_ref(),
+            addressed(all,io.calls().skip(start),initial),
+            io.table() == after_pass(initial,io.calls().skip(start),close),
+            close || successes(io.calls().skip(start),iter.index()),
             io.frame() == old(io).frame(),
             crate::native_commit::retains(&old(io).actor(),&io.actor()),
-        ensures io.calls().len() == all.len(),
+        ensures io.calls().len() == start + all.len(),
     ))]
     for file in entries {
         proof_decl! { let ghost before = *io; }
         proof! { assert(*file == all[iter.index()]); }
-        let attempt = io.set(file, close);
+        let reply = io.set(file, close);
         proof! {
-            extend(initial,before.table(),before.calls(),file.slot(),close,attempt);
-            assert(io.calls().drop_last() =~= before.calls());
+            extend(initial,before.table(),before.calls().skip(start),file.slot(),close,reply);
+            assert(io.calls().skip(start) =~= before.calls().skip(start).push((file.slot(),reply)));
+            assert(io.calls().skip(start).drop_last() =~= before.calls().skip(start));
             crate::native_commit::retain(&old(io).actor(),&before.actor(),&io.actor());
         }
-        status = status.and(attempt);
-        if !close && status.is_err() {
-            proof! { completed(all,initial,io.table(),io.calls(),close,status); }
-            return status;
+        if !close && reply.is_err() {
+            proof! { project_pass(all,initial,io.table(),io.calls().skip(start),close); }
+            return reply;
         }
     }
-    proof! { completed(all,initial,io.table(),io.calls(),close,status); }
-    status
+    proof! {
+        let calls = io.calls().skip(start);
+        if !close && calls.len() > 0 {
+            assert(calls.last().1 is Ok);
+            assert(calls.last().1->Ok_0 == ());
+        }
+        project_pass(all,initial,io.table(),calls,close);
+    }
+    Ok(())
 }
 
 // The command owns this snapshot. In a spawned child mutations to the hook
@@ -381,10 +387,9 @@ impl<F: OpenFile> Hook<F> {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires old(io).calls().len() == 0,
-        ensures final(self).owner_storage() == old(self).owner_storage(),
+            ensures final(self).owner_storage() == old(self).owner_storage(),
             final(self).owners() == old(self).owners(), final(self).owned() == old(self).owned(), final(self).armed(),
-            flag_pass(old(self).owners(),old(io).table(),final(io).table(),final(io).calls(),false,r),
+            enabled(old(self).owners(),old(io).table(),final(io).table(),final(io).calls().skip(old(io).calls().len() as int),r),
             hook_effect(old(self).owners(),old(io).table(),final(io).table(),false,r is Ok),
             final(io).frame() == old(io).frame(),
             crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
@@ -401,26 +406,19 @@ impl<F: OpenFile> Hook<F> {
         set_flags(io, &self.files, false)
     }
 
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires old(io).calls().len() == 0,
-        ensures final(self).owner_storage() == old(self).owner_storage(),
-            final(self).owners() == old(self).owners(), final(self).owned() == old(self).owned(), !final(self).armed(),
-            final(io).frame() == old(io).frame(),
-            crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
-            if old(self).armed() {
-                flag_pass(old(self).owners(),old(io).table(),final(io).table(),final(io).calls(),true,r)
-            } else { *final(io) == *old(io) && r is Ok },
-            old(self).armed() ==> hook_effect(old(self).owners(),old(io).table(),final(io).table(),true,r is Ok),
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self).owner_storage() == old(self).owner_storage(),
+        final(self).owners() == old(self).owners(), final(self).owned() == old(self).owned(), !final(self).armed(),
+        final(io).frame() == old(io).frame(),
+        crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
+        if old(self).armed() {
+            flag_pass(old(self).owners(),old(io).table(),final(io).table(),final(io).calls().skip(old(io).calls().len() as int),true)
+        } else { *final(io) == *old(io) },
     ))]
-    pub(super) fn restore<D: DescriptorFlags<File = F>>(
-        &mut self,
-        io: &mut D,
-    ) -> Result<(), D::Error> {
+    pub(super) fn restore<D: DescriptorFlags<File = F>>(&mut self, io: &mut D) {
         if self.armed {
             self.armed = false;
-            set_flags(io, &self.files, true)
-        } else {
-            Ok(())
+            let _ = set_flags(io, &self.files, true);
         }
     }
 }
@@ -486,6 +484,25 @@ verus! {
         let owners = after.last();
         &&& after == before.push(owners) && owners.len() == 1
         &&& super::staged::duplicate_of(&lease,&owners[0])
+    }
+}
+
+proof_trait! {
+    pub(crate) trait Duplicate {
+        spec {
+            type Native: crate::native_commit::Observations;
+            spec fn descriptor_actor(&self) -> Self::Native;
+            spec fn duplicate_scope(&self, after: &Self, file: &Self::File, result: Result<Self::File,Self::Error>) -> bool;
+            spec fn table(&self) -> DescriptorTable;
+        }
+        type File: OpenFile;
+        type Error;
+        fn above_stdio(&mut self, file: &Self::File) -> (r: Result<Self::File, Self::Error>) {
+            ensures crate::native_commit::retains(&old(self).descriptor_actor(),&final(self).descriptor_actor()),
+                old(self).duplicate_scope(final(self),file,r),
+                duplicated_table(old(self).table(),final(self).table(),file,r),
+                r matches Ok(copy) ==> super::staged::duplicate_of(file,&copy),
+        }
     }
 }
 

@@ -1,17 +1,16 @@
 //! Connect direct pathname and descriptor observations to the returning Linux calls.
 
-use crate::direct;
 use crate::file_identity::{Entry, StatusSource};
-use crate::installed_open::{self as installed, OpenMode, description, slot};
+use crate::installed_open::{self as installed, description, slot};
 use crate::native_artifact::Error;
 use crate::native_commit::{
-    Abi, Call, File, Observations, Reply, allocated, borrowed, carrying_close, current_slots, finished,
-    opening, retain, retains, unchanged_slots,
+    Abi, Call, File, Observations, Reply, allocated, borrowed, carrying_close, current_slots,
+    finished, retains, unchanged_slots,
 };
-use crate::native_metadata::{Stat, describes, sampled};
-use crate::native_publication_io::installed_files::{open_installed, retire_installed, status_installed};
 use crate::native_fcntl::Target;
-use std::{fs::File as Owner, os::fd::AsRawFd};
+use crate::native_metadata::{Stat, describes, sampled};
+use crate::native_publication_io::installed_files::status_installed;
+use std::fs::File as Owner;
 use vstd::prelude::*;
 
 verus! {
@@ -114,95 +113,54 @@ pub(super) open spec fn direct_open(abi: Abi, path: Seq<u8>) -> Call {
     else { Call::Open(2,None,path,0o2504402,0) }
 }
 
-pub(super) open spec fn opened<I:PathIo>(
-    abi:Abi, path:Seq<u8>, before:&I, after:&I,
-    r:Result<(Owner,Entry),Error>,
+pub(super) open spec fn opened_trace(
+    abi:Abi, path:Seq<u8>, start:Seq<(Call,Reply)>, trace:Seq<(Call,Reply)>,
+    before:crate::native_directory::Slots, after:crate::native_directory::Slots,
+    r:Result<(Owner,Entry),i32>,
 ) -> bool {
     let request = direct_open(abi,path);
-    let start = before.history();
-    let trace = after.history();
-    &&& allocated(current_slots(before),current_slots(after),request,match r {
-        Ok((file,_)) => Reply::Opened(slot(&file)), Err(Error::Os(e)) => Reply::Error(e),
-        _ => arbitrary(),
+    &&& allocated(before,after,request,match r {
+        Ok((file,_)) => Reply::Opened(slot(&file)), Err(e) => Reply::Error(e),
     })
     &&& match r {
-        _ if path.contains(0u8) => trace == start && r == Err(Error::Os(22)),
+        _ if path.contains(0u8) => trace == start && r == Err(22),
         Ok((file,e)) => trace.len() > start.len() + 1
             && finished(request,start,trace.drop_last(),Reply::Opened(slot(&file)))
             && trace.last().0 == stat_fd(abi,slot(&file))
             && entry_reply(Ok(e),trace.last().1)
-            && borrowed(current_slots(after),slot(&file),description(&file))
-            && describes(current_slots(after),slot(&file),e.version.identity),
-        Err(Error::Os(e)) => finished(request,start,trace,Reply::Error(e)) ||
+            && borrowed(after,slot(&file),description(&file))
+            && describes(after,slot(&file),e.version.identity),
+        Err(e) => finished(request,start,trace,Reply::Error(e)) ||
             exists|fd:i32| {
                 &&& trace.len() > start.len() + 2
                 &&& finished(request,start,trace.drop_last().drop_last(),Reply::Opened(fd))
                 &&& trace.drop_last().last() == (stat_fd(abi,fd),Reply::Error(e))
                 &&& trace.last().0 == close_call(abi,fd)
             },
-        _ => false,
     }
 }
 
+pub(super) open spec fn opened<I:PathIo>(
+    abi:Abi, path:Seq<u8>, before:&I, after:&I, r:Result<(Owner,Entry),Error>,
+) -> bool {
+    let receipt = |reply| opened_trace(abi,path,before.history(),after.history(),
+        current_slots(before),current_slots(after),reply);
+    match r { Ok(value) => receipt(Ok(value)), Err(Error::Os(e)) => receipt(Err(e)), _ => false }
+}
+
 pub(super) open spec fn closed<I:PathIo>(
-    before:&I,after:&I,target:Target,fd:i32,result:direct::Close<Error>,
+    before:&I,after:&I,target:Target,fd:i32,result:Result<(),Error>,
 ) -> bool {
     let reply = after.history().last().1;
     &&& after.history() == before.history().push((close_call(target.abi(),fd),reply))
     &&& carrying_close(before,after,fd,reply)
     &&& match reply {
-        Reply::Done => result is Released,
-        Reply::Error(4) => if target is Musl { result is Released } else { result is Interrupted },
-        Reply::Error(e) => result == direct::Close::Failed(Error::Os(e)),
+        Reply::Done | Reply::Error(4) => result == Ok(()),
+        Reply::Error(e) => result == Err(Error::Os(e)),
         _ => false,
     }
 }
 
-proof fn rejected_open<I:PathIo>(
-    abi:Abi,path:Seq<u8>,baseline:&I,acquired:&I,inspected:&I,after:&I,fd:i32,error:i32,
-)
-    requires !path.contains(0u8),
-        finished(direct_open(abi,path),baseline.history(),acquired.history(),Reply::Opened(fd)),
-        opening(baseline,acquired,direct_open(abi,path),Reply::Opened(fd)),
-        unchanged_slots(acquired,inspected),
-        inspected.history() == acquired.history().push((stat_fd(abi,fd),Reply::Error(error))),
-        after.history() == inspected.history().push((close_call(abi,fd),after.history().last().1)),
-        carrying_close(inspected,after,fd,after.history().last().1),
-    ensures retains(baseline,after), opened(abi,path,baseline,after,Err(Error::Os(error))),
-{
-    retain(baseline,acquired,inspected);
-    retain(baseline,inspected,after);
-    assert(after.history().drop_last() =~= inspected.history());
-    assert(inspected.history().drop_last() =~= acquired.history());
-    assert(current_slots(inspected) == current_slots(acquired));
-    assert(current_slots(after) =~= current_slots(baseline));
-}
-
-pub(super) fn open<I:PathIo>(io:&mut I,target:Target,path:&[u8]) -> (r:Result<(Owner,Entry),Error>)
-    requires target.abi() == installed::abi(),
-    ensures opened(target.abi(),path@,old(io),final(io),r), retains(old(io),final(io)),
-{
-    let abi = target.architecture();
-    let ghost baseline = *io;
-    let file = open_installed(io,path,OpenMode::Generated)?;
-    let ghost acquired = *io;
-    let fd = file.as_raw_fd();
-    match status_installed(io,StatusSource::Descriptor(&file)) {
-        Err(error) => {
-            let ghost inspected = *io;
-            retire_installed(io,file);
-            proof { rejected_open(abi,path@,&baseline,&acquired,&inspected,io,fd,error); }
-            Err(Error::Os(error))
-        },
-        Ok(entry) => {
-            proof {
-                retain(&baseline,&acquired,io);
-                assert(io.history().drop_last() =~= acquired.history());
-                assert(current_slots(io) == current_slots(&acquired));
-            }
-            Ok((file,entry))
-        },
-    }
-}
+pub(super) use crate::native_publication_io::installed_files::open_generated as open;
 
 } // verus!

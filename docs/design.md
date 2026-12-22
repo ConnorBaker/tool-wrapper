@@ -97,9 +97,11 @@ including through aliases held by callbacks.
 
 A range fits exactly when `offset <= size` and `count <= size - offset`.
 This admits an empty range at EOF. An invalid range causes no allocation or
-file operation. A successful read owns the selected bytes. Positioned
-transfers preserve the seek position. `is_elf` tests just the four magic
-bytes and skips the read on a shorter input.
+file operation. A successful read owns the selected bytes. A whole-file
+snapshot is the same read at offset zero with the recorded size. `read` and `is_elf`
+borrow the artifact mutably for the operation. Both preserve its bytes,
+recorded size and seek position, including on failure. `is_elf` tests just
+the four magic bytes and skips the read on a shorter input.
 
 ### Artifact file mutation
 
@@ -115,27 +117,48 @@ recorded length immediately, even if the later write fails.
 
 ### ELF sections
 
-The [editor](../src/artifact/object_elf.rs) uses `object` to decode
-little-endian ELF64. Identification must be current. File version zero is
-invalid and `EV_CURRENT` is accepted. Any other version requires a positive
-decision from the caller's version predicate, called once before table
-validation. All versions share the [layout rules](../src/artifact/elf.rs).
+The [editor](../src/artifact/table_driver.rs) reads little-endian ELF64
+fields from fixed-width records. Identification must be current. File
+version zero is invalid and `EV_CURRENT` is accepted. Neither consults the
+version policy. Any other version calls the caller's `FnOnce` exactly once,
+after reading and identifying the header and before validating the tables.
+Use the answer returned for those fields. Refusal yields an unsupported
+version error without another read. A later failure preserves the effects
+of the call. All admitted versions share the [layout rules](../src/artifact/elf.rs).
+
+If the mode check fails, neither callback runs. Retire the unused editor
+before the unused policy on that path. Once the mode check succeeds,
+admission consumes the policy or drops it before planning and before the
+editor runs or is dropped. Callbacks and destructors must preserve the
+stable image and file status used for admission.
 
 [Metadata admission](../proof/elf_wire_tables.rs) requires a header of at
-least 64 bytes and a direct section count below `0xff00`. Resolve extended
-counts and indices through `object`. Require a complete table of 64-byte
-rows starting with a null row. The name table must be a distinct string
-table. Reject compression before checking its bounds or later tables.
-Its bytes must fit and be empty or begin and end in NUL.
+least 64 bytes and a direct section count below `0xff00`. The section table must
+have a nonzero offset and 64-byte rows. A direct count of zero selects
+`sh_size` of row zero, which must fit in 32 bits. Require a complete
+nonempty table starting with a null row. Resolve an extended string index
+and program count (`0xffff`) from `sh_link` and `sh_info` of this row.
+Direct string indices must be below `0xff00`. The resolved name index must
+select a string table after row zero. Reject compression before checking
+the table's bounds or the program headers. The string table must fit and
+be empty or begin and end in NUL.
 A nonzero program count requires a nonzero offset and a complete table of
-56-byte rows. A zero count requires offset zero. The ELF header and both table spans
-must fit the sampled image. Planning uses those endpoints and the same
-sampled length.
+56-byte rows. A zero count requires offset zero. The ELF header and both
+table spans must fit the sampled image. Planning uses those endpoints and
+the same sampled length.
+
+For a stable image, inspect at most four metadata ranges, in order.
+Read the first 64 bytes only when present, then the first section row only
+for an extended section count, then the complete table, then its strings.
+These are separate requests, even if their ranges overlap. An out-of-bounds
+request rejects the format without allocation or I/O. A valid empty range
+needs no I/O. File reads keep the first allocation or transfer error and
+issue no later request. Memory inputs lend the corresponding ranges.
 
 Each nonempty metadata borrow starts at its declared offset. Names run from
 the row's index to the first NUL. An empty table permits only index zero
-for unnamed sections. Use that same row's payload coordinates. File-backed
-ranges must fit.
+for unnamed sections. Use the same row's payload coordinates. File-backed
+ranges must fit the sampled image. An empty range may start at EOF.
 Skip `SHT_NULL` and exclude `SHT_NOBITS` from editing. Reject a matching
 compressed file-backed section. A nonempty selected range must be disjoint
 from the headers and every other nonempty section. Unselected sections can
@@ -155,22 +178,36 @@ opening and leaves metadata untouched. A header visit follows
 physical member extents, including special members. A break or error leaves
 later headers unread. `date` trims ASCII padding.
 
-For a stable image, thin selection and normalization use the same admitted
-physical prefix. EOF and a short trailing header issue no further read.
-A rejected full header consumes the positioned read that exposed it.
+For a stable image, thin visits and normalization use the same physical
+header rule. EOF and a short trailing header issue no further read. A rejected
+full header consumes exactly the read that exposed it.
 
-For stable GNU thin archives, validate layout before delivering paths. Visit
-the first occurrence of each distinct external name field in order.
-Admission keeps the name form and the extent of any table index. Delivery
-projects the offset from that extent. The table read uses the file range
-already admitted by physical layout and checks that its length fits the
-buffer size type. Borrow each name from its retained header or the exact
-offset in the table filled by the reader. An equal spelling at another
-offset is a different borrow. A nested reference names
-the containing archive. A bad name can end delivery after earlier visits.
+[Thin member visits](../src/archive/thin.rs) on an ordinary archive return
+`Continue` without reading. On a thin archive walk physical headers from
+byte eight. Only `/`, `/SYM64/` and `//` have stored data. Skip symbol tables.
+At the first `//` load the declared name bytes once, without the pad byte.
+An empty table requires no allocation or read. Reject another `//`, a
+short layout, an unrepresentable length or a failed allocation before
+issuing the corresponding table read.
+
+For each external member call the visitor once with the physical header
+offset and the borrowed path, in order, including repeats. GNU inline
+names end at the first slash or, if absent, the first space. `__.SYMDEF`
+is an ordinary filename. Reject BSD `#1/` names. A GNU reference needs an
+earlier name table. Parse its decimal offset and check any nested decimal
+member offset after `:`. A nested member names its containing archive.
+Require the start of a whole entry ending in `/\n`. Empty names and NUL in
+a name are invalid. The path borrows from the current header or the selected
+offset in the loaded table.
+
+A break, callback error, read error or format failure stops immediately.
+Earlier callback effects survive. No later header, table or callback runs.
+A new visit starts again at byte eight.
 
 [Normalization](../src/artifact/metadata.rs) plans all changes before
-writing. Set date, UID and GID to padded zero in physical order. Preserve
+writing. A failed read returns the original I/O error. Only the bytes of
+a successful read can establish a malformed header. Set date, UID and GID
+to padded zero in physical order. Preserve
 blank GNU name-table metadata and leave nonarchives untouched. After success
 a second normalization needs no writes.
 
@@ -188,6 +225,15 @@ A short file stops at EOF. A long file stops one byte beyond the measurement.
 Either mismatch leaves the budget intact. A later parse failure keeps the
 charge. Errors preserve the failed operation and cause or the mismatched counts.
 
+Read, staging, rewrite and response failures retain each supplied `io::Error`
+intact. Its OS code, category and any custom payload remain observable through
+`io_error` or the stored source. A diagnostic conversion for a read or input
+rewrite returns that same error when present. For a structural read refusal it
+wraps the typed `ReadError` instead. A response conversion always wraps the
+complete response error, including any path and original cause. The outer
+category follows the original error or the structural reason. Only an
+unwrapped OS error exposes its code at the outer level.
+
 `same_file` compares device and inode. `special_file` requires a successful
 followed lookup of a nonregular entry. A mapped working directory requires
 an absolute replacement for the observed cwd and matching identities for `.`
@@ -196,13 +242,17 @@ the special-file query or `None` for the alias.
 
 ### Retaining an input
 
-An [anonymous file](../src/files.rs) starts empty, seekable and
+An [anonymous file](../src/files/staged.rs) starts empty, seekable and
 close-on-exec. Its `/proc/self/fd/N` spelling depends on the descriptor
 table of the process resolving it. [InputFiles](../src/files/staged.rs)
 retains each staged image at a slot above stderr. `reserve` instead gives
 the caller a separate writer sharing the retained file description.
-Creation, write and duplication errors remain distinct. Failure releases any
-candidate, adds no owner and preserves the existing bindings.
+Creation, write and duplication errors remain distinct. A failed positioned
+write leaves the acknowledged prefix on the private file until retirement.
+On a low slot, finish writing before duplicating and release the original
+after the duplication attempt. Failure releases any candidate, adds no
+owner and preserves the existing bindings at every step. A late close error
+neither replaces the primary error nor permits another close.
 
 `stage_rewrite` releases the input before invoking the editor on a complete
 read or dropping it unused. Only a requested replacement goes to storage.
@@ -241,48 +291,66 @@ NUL-free fields. The identifier alone cannot establish ownership.
 
 ## Response-file reuse
 
-The [walk](../src/response.rs) counts each include occurrence separately.
-The defaults are 15 active include levels and 64 MiB of file input.
+One [walk](../src/response.rs) starts with the caller's entire argument
+list, no enclosing file, no staged owners and the supplied depth and byte
+limits. The defaults are 15 active include levels and 64 MiB of file input.
+Depth bounds the number of active includes on one path.
+Returning to a sibling restores the depth available at its parent. Each
+successful file read spends bytes from one shared budget, even when a
+sibling names the same file. Exhausting the budget preserves the prefix
+already delivered to the callback.
+
+The callback chooses `Keep`, `Replace` or `Stop` for each effective argument.
+Reading without editing means returning only `Keep` or `Stop`. In the
+absence of any replacement there is no staged file and no transferred
+owner. A file-relative grammar can be asked to spell a rebased include
+when its child returns, even if the enclosing file ultimately stays put.
+An unavailable spelling matters only if that file needs relocation.
 
 ```mermaid
 flowchart TD
     item{Next group or include field}
     item -->|None| finish[Finish this level]
-    item -->|Word| callback[Call the visitor or editor]
+    item -->|Word| callback[Call the editor]
     item -->|Include| load["Load, decode and prepare the file"]
     load --> child[Walk the child to completion]
     child -->|Changed| stage[Stage the child and replace its include]
     child -->|Unchanged| item
     stage --> item
-    callback -->|Continue successfully| item
+    callback -->|Keep or valid replacement| item
+    callback -->|Stop| stop[Discard changes and return Break]
 ```
 
-- **Grouping.** Group the unedited suffix and deliver the exact typed word
-  from that group to the callback. Inline equals suppresses lookahead even
-  for empty operands. Plain include fields take consecutive nonempty runs
-  between separators.
-- **Replacement.** Each editor gets an empty staging collection and may move
-  in owners it already holds. Earlier accepted and internal stage owners stay
-  private to the walker and remain occupied throughout the callback. Reopening
-  a staged path yields a separate owner and may allow changes to the contents.
-  A selected replacement counts even with identical bytes. Transfer every
-  offered owner in order before checking the prefixed word. Retire declined
-  owners before resuming traversal. Reject NUL before calling the validator.
-  Keep selected owners live through the editor's destructor on a returning
-  error.
+- **Grouping.** Group the unedited suffix in its original source context
+  (`None` for argv, the source path inside an included file). Deliver the
+  exact typed word from that group to the callback. An inline equals sign
+  suppresses lookahead even for empty operands. Plain include fields take
+  consecutive nonempty runs between separators.
+- **Replacement.** A replacement owns its bytes and the inputs that
+  those bytes need. Append exactly those owners in order before checking
+  the prefixed word, even when the replacement bytes are unchanged. Reject
+  NUL before calling the validator. Keep every transferred owner live through
+  the editor's destructor on a returning error. `Keep`, `Stop` and callback
+  errors transfer no files. Inputs the callback retains or drops remain
+  its responsibility. Earlier replacements and internal stage owners stay
+  private and occupied throughout each callback. Reopening a staged path
+  yields a separate owner and may allow changes to the contents.
 - **Replay.** Preserve group positions and file boundaries. Stage a file
-  only from the completed, changed replay of that occurrence. Rebase
+  only from the completed, changed replay of that occurrence. A replacement
+  at index `i` changes the sequence `w` to `w[..i] + [new] + w[i+1..]`.
+  Keep the original argv borrowed until the first replacement. Retain the
+  supplied bytes for that word and copy only the surviving words. Rebase
   unchanged relative references on relocation.
   Validate final words in order to the first refusal. Encode a fully accepted
   list once, even if empty. The supported [GNU decoder](../src/response/gnu.rs)
   recovers those words. Child replay needs compatible syntax and stable files.
-- **Stop or error.** A visit reports a callback break. An editor chooses
-  `Keep`, `Replace` or `Stop`. Stopped or unchanged rewrites return
-  `Ok(None)`. Break or error discards pending edits and releases their owners
-  once in retention order. Earlier callback effects survive. A failed write
-  can leave a prefix. The first failure keeps its phase, available path and
-  cause or refusal position. Format the cause only after writing the quoted
-  path, when present.
+- **Stop or error.** `Stop` returns `Ok(Break(()))`. A completed traversal
+  returns `Ok(Continue(None))` if unchanged and `Ok(Continue(Some(args)))`
+  with the prepared command if changed. Break and error discard pending
+  changes and release all transferred owners once in retention order.
+  Earlier callback effects survive. A failed write can leave a prefix. The
+  first failure keeps its phase, available path and cause or refusal position.
+  Format the cause only after writing the quoted path, when present.
 
 The reply ledger records the depth-first prefix, including completed siblings
 and the group or field where traversal stopped. A field's raw scan cursor
@@ -296,11 +364,12 @@ without a second sequence of visits.
 
 ### Entry and transfer
 
-[Standalone mode](../src/process/invocation.rs) uses the installed
-executable and an explicit name or its basename. Launcher mode consumes
-leading `--` options and requires an absolute launcher path with a file
-name. Private options stay out of vendor arguments. Preserve the captured
-`argv[0]`, even if empty. Only a missing word defaults to the selected name.
+[Standalone mode](../src/process/invocation.rs) looks up `/proc/self/exe`
+once, including any buffer growth. Use that path and an explicit name or
+its basename. Launcher mode skips the lookup. It consumes leading `--`
+options and requires an absolute launcher path with a file name. Keep
+private options out of vendor arguments. Preserve the captured `argv[0]`,
+even if empty. Only a missing word defaults to the selected name.
 The [argument cursor](../src/process/arguments.rs) supplies these words once.
 The [launcher partition](../src/process/command_words.rs) supplies the
 admitted path and both command word lists. Both modes construct a
@@ -337,6 +406,15 @@ interrupted shutdown and successful transfer leave different histories.
 A supervised launch checks standard slots in order from zero. The guard
 reserves any missing slots before the one spawn attempt and releases the
 reservations on return. A reservation failure prevents the spawn.
+
+A reservation preserves what exec would inherit from each standard slot.
+An absent slot stays absent in that view even while the guard holds a
+placeholder. In the child, closing the private channel reader precedes
+stream setup. Each redirection takes the description selected at fork
+from a slot above stderr. No standard stream move can change a later
+source or the private writer. An inherited stream keeps the caller's
+exec view. These are the bindings at hook entry. Subsequent hooks can
+change them, including the restoration below.
 
 The pre-main hook records standard slots whose flag probes failed and
 whether `SIGPIPE` was observed ignored. Interrupted probes retry. Other
@@ -404,16 +482,22 @@ channel alone cannot establish that the vendor ran.
   further signal receipt.
 
 [Completion](../src/process/producer.rs) starts after command retirement.
-The report selects the remaining effects in this order.
+Release scratch on every outcome, then invoke the callback if and only if
+the child returned the exact zero wait word and restoration succeeded.
+Otherwise drop the unused callback. Keep the report alive through both
+steps. This gives the same order to the callback's captured destructors
+on wrapper errors and child failures. A nonreturning destructor prevents
+all later effects. A completed callback supplies zero or its own error.
+A refusal uses the CLI projection below.
 
-| Report | Effects |
-| --- | --- |
-| Setup failure, supervision failure, or zero wait word with failed restoration | Retire the callback, release scratch, then return the primary error. |
-| Launch failure or nonzero wait word | Release scratch, retire the callback, then return 127 or propagate the wait word. |
-| Zero wait word with successful restoration | Release scratch, invoke the callback once, then return 0 or the callback error. |
-
-The output helpers use the same admission and retirement order, and retain the
-complete report in `ProducerReturned` when it rules out editing.
+The configured command determines what runs. A raw run needs only the
+command and an optional lease. The output helpers run the supplied or
+prepared command without a lease or an implicit launch diagnostic.
+They borrow the report to decide whether to edit and drop an admitted report
+before editing. On refusal, direct editing discards the editor without another
+lookup. Staged publication attempts directory cleanup before dropping the
+editor and then the staged path. Both return the original report in
+`ProducerReturned`. A cleanup failure stays separate from that report.
 
 `into_cli_status` maps setup and supervision failures to their primary
 errors, launch failure to a diagnostic and 127, and a zero word with failed

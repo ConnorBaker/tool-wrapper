@@ -191,7 +191,7 @@ impl Tool {
     ) -> T {
         match replacements {
             Some(prepared) => build(&prepared.args, prepared.inputs),
-            None => build(&self.args, Owners(Vec::new())),
+            None => build(&self.args, Owners::default()),
         }
     }
 }

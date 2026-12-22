@@ -1,152 +1,110 @@
-//! Bounded checks of field semantics through object’s public archive reader.
+//! Exercise the installed thin archive decoder on symbolic wire bytes.
 
-use super::{Snapshot, header, index};
-use crate::{bytes, decimal};
-use object::archive::{TERMINATOR, THIN_MAGIC};
-use object::read::archive::{ArchiveFile, ArchiveMember, ArchiveOffset};
-
-const HEADER: usize = header::LENGTH;
-const FIRST: u64 = THIN_MAGIC.len() as u64;
-const SECOND: u64 = FIRST + HEADER as u64;
-const TABLE_LEN: usize = 25;
-const AFTER_TABLE: u64 = SECOND + TABLE_LEN.next_multiple_of(2) as u64;
-
-fn entry(offset: u64, name: &[u8], size: &[u8]) -> index::Indexed {
-    let mut raw = [b' '; HEADER];
-    raw[..name.len()].copy_from_slice(name);
-    raw[48..48 + size.len()].copy_from_slice(size);
-    raw[58..].copy_from_slice(&TERMINATOR);
-    index::Indexed {
-        offset,
-        raw,
-        path: None,
-    }
-}
-
-fn member<'a>(
-    headers: &'a [index::Indexed; 2],
-    table: &'a index::Table,
-) -> Option<ArchiveMember<'a>> {
-    let at = headers[1].offset;
-    ArchiveFile::parse(Snapshot {
-        size: at + HEADER as u64,
-        headers,
-        table,
-    })
-    .unwrap()
-    .member(ArchiveOffset(at))
-    .ok()
-}
-
-fn empty_table() -> index::Table {
-    index::Table {
-        start: 0,
-        bytes: Vec::new(),
-    }
-}
-
-fn names(data: [u8; TABLE_LEN]) -> index::Table {
-    index::Table {
-        start: SECOND,
-        bytes: Vec::from(data),
-    }
-}
+use super::{
+    header,
+    index::{self, Member},
+};
 
 #[kani::proof]
-#[kani::stub(super::kani_object::pinned_byte, super::kani_object::find_byte)]
-#[kani::stub(super::kani_object::pinned_either, super::kani_object::find_either)]
-#[kani::unwind(17)]
-fn pinned_inline_name_borrows_the_first_delimited_prefix() {
-    let field: [u8; 16] = kani::any();
-    kani::assume(field[0] != b'/' && !(&field[..3] == b"#1/" && field[3].is_ascii_digit()));
-    let entries = [entry(FIRST, b"first/", b"0"), entry(SECOND, &field, b"0")];
-    let table = empty_table();
-    let name = member(&entries, &table).unwrap().name();
-    let slash = bytes::first(&field, b'/');
-    let n = if slash < field.len() {
-        slash
-    } else {
-        bytes::first(&field, b' ')
+#[kani::unwind(18)]
+fn inline_name_borrows_the_first_delimited_prefix() {
+    let raw: [u8; 16] = kani::any();
+    kani::assume(raw[0] != b'/' && &raw[..3] != b"#1/");
+    let path = match index::classify(&raw, &None) {
+        Member::External(name) => Some(name),
+        Member::Invalid => None,
+        _ => unreachable!(),
     };
-    assert_eq!(name.len(), n);
-    assert_eq!(name.as_ptr(), entries[1].raw.as_ptr());
-
+    let n = raw
+        .iter()
+        .position(|&b| b == b'/')
+        .or_else(|| raw.iter().position(|&b| b == b' '))
+        .unwrap_or(16);
+    let valid = n != 0 && !raw[..n].contains(&0);
+    assert_eq!(path.is_some(), valid);
+    if let Some(name) = path {
+        assert_eq!(name.len(), n);
+        assert_eq!(name.as_ptr(), raw.as_ptr());
+    }
     kani::cover!(n == 0, "empty inline name");
-    kani::cover!(n == 16, "full sixteen-byte inline name");
+    kani::cover!(n == 16 && valid, "full sixteen-byte inline name");
     kani::cover!(
-        n > 1 && field[0] == b' ',
+        n > 1 && raw[0] == b' ' && valid,
         "slash preserves an embedded space"
     );
-    kani::cover!(n > 0 && field[0] == 0, "inline candidate contains NUL");
+    kani::cover!(n > 0 && raw[0] == 0, "inline candidate contains NUL");
 }
 
 #[kani::proof]
-#[kani::stub(super::kani_object::pinned_byte, super::kani_object::find_byte)]
-#[kani::stub(super::kani_object::pinned_either, super::kani_object::find_either)]
-#[kani::unwind(17)]
-fn pinned_member_size_decimal() {
+#[kani::unwind(18)]
+fn member_size_decimal() {
     let field: [u8; 10] = kani::any();
-    let entries = [
-        entry(FIRST, b"first/", b"0"),
-        entry(SECOND, b"next/", &field),
-    ];
-    let actual = member(&entries, &empty_table()).map(|member| member.size());
-    let expected = decimal::parse(&field[..bytes::first(&field, b' ')]);
-    assert_eq!(actual, expected);
-
+    let mut raw = [b' '; header::LENGTH];
+    raw[48..58].copy_from_slice(&field);
+    raw[58] = 96;
+    raw[59] = 10;
+    let actual = header::decode(&raw).map(|r| r.0);
+    // Ten digits fit in a u64. Only trailing padding is admitted.
+    let n = field.iter().take_while(|b| b.is_ascii_digit()).count();
+    let valid = n != 0 && field[n..].iter().all(|b| b.is_ascii_whitespace());
+    assert_eq!(actual.is_some(), valid);
+    if let Some(size) = actual {
+        assert_eq!(
+            size,
+            field[..n]
+                .iter()
+                .fold(0u64, |v, &b| 10 * v + u64::from(b - b'0'))
+        );
+    }
     kani::cover!(
         actual == Some(9_999_999_999),
         "ten-digit maximum member size"
     );
     kani::cover!(actual.is_none(), "invalid decimal field");
+    kani::cover!(
+        actual == Some(1) && field[1] == 9,
+        "tab padding after a digit"
+    );
 }
 
 #[kani::proof]
-#[kani::stub(super::kani_object::pinned_byte, super::kani_object::find_byte)]
-#[kani::stub(super::kani_object::pinned_either, super::kani_object::find_either)]
-#[kani::unwind(17)]
-fn pinned_name_offset_decimal() {
-    let mut encoded = *b"/000000000000000";
-    // Exercise both a full-width in-range spelling and an out-of-range
-    // fifteen-digit offset. The reader exposes only rejection of the latter.
-    encoded[1] = b'0' + kani::any::<u8>() % 10;
-    encoded[15] = b'0' + kani::any::<u8>() % 10;
-    let mut table = [b'x'; TABLE_LEN];
-    table[TABLE_LEN - 1] = 0;
-    let entries = [
-        entry(FIRST, b"//", b"25"),
-        entry(AFTER_TABLE, &encoded, b"0"),
-    ];
-    let table = names(table);
-    let got = member(&entries, &table).map(|member| member.name());
-    let within = encoded[1] == b'0';
-    let at = usize::from(encoded[15] - b'0');
-    assert_eq!(got.map(<[u8]>::len), within.then_some(TABLE_LEN - 1 - at));
-    if let Some(name) = got {
-        assert_eq!(name.as_ptr(), table.bytes[at..].as_ptr());
+#[kani::unwind(18)]
+fn name_offset_decimal() {
+    let mut raw = *b"/000000000000000";
+    raw[1] = b'0' + kani::any::<u8>() % 10;
+    raw[15] = b'0' + kani::any::<u8>() % 10;
+    let names = Some(b"ab/\ncd/\nef/\n".to_vec());
+    let table = names.as_ref().unwrap();
+    let path = match index::classify(&raw, &names) {
+        Member::External(name) => Some(name),
+        Member::Invalid => None,
+        _ => unreachable!(),
+    };
+    let at = usize::from(raw[15] - b'0');
+    let within = raw[1] == b'0';
+    assert_eq!(path.is_some(), within && matches!(at, 0 | 4 | 8));
+    if let Some(name) = path {
+        assert_eq!(name.len(), 2);
+        assert_eq!(name.as_ptr(), table[at..].as_ptr());
     }
-    kani::cover!(within, "fifteen-digit in-range spelling");
+    kani::cover!(path.is_some(), "fifteen-digit in-range spelling");
     kani::cover!(!within, "fifteen-digit out-of-range offset");
 }
 
 #[kani::proof]
-#[kani::stub(super::kani_object::pinned_byte, super::kani_object::find_byte)]
-#[kani::stub(super::kani_object::pinned_either, super::kani_object::find_either)]
-#[kani::unwind(26)]
-fn pinned_sysv_name_obeys_first_terminator() {
-    let entries = [entry(FIRST, b"//", b"25"), entry(AFTER_TABLE, b"/1", b"0")];
-    let table = names(kani::any());
-    let data = &table.bytes[1..];
-    let end = data.iter().position(|&byte| matches!(byte, 0 | b'\n'));
+#[kani::unwind(27)]
+fn gnu_name_obeys_first_terminator() {
+    let data: [u8; 24] = kani::any();
+    let end = data.iter().position(|&b| matches!(b, 0 | b'\n'));
     let len = end.and_then(|i| match data[i] {
-        0 => Some(i),
-        _ if i > 0 && data[i - 1] == b'/' => Some(i - 1),
+        b'\n' if i >= 2 && data[i - 1] == b'/' => Some(i - 1),
         _ => None,
     });
-    let found = member(&entries, &table).map(|member| member.name());
+    let table = Vec::from(data);
+    let found = index::table_path(&table, 0);
     assert_eq!(found.map(<[u8]>::len), len);
     if let Some(name) = found {
-        assert_eq!(name.as_ptr(), data.as_ptr());
+        assert_eq!(name.as_ptr(), table.as_ptr());
     }
     kani::cover!(end.is_none(), "no name terminator");
     kani::cover!(
@@ -154,11 +112,55 @@ fn pinned_sysv_name_obeys_first_terminator() {
         "last-byte GNU terminator"
     );
     kani::cover!(
-        end == Some(23) && len == Some(23),
-        "last-byte COFF terminator"
+        end == Some(23) && data[23] == 0,
+        "a COFF terminator is not a GNU name"
     );
     kani::cover!(
         end == Some(7) && len.is_none() && data[23] == 0,
         "earlier invalid newline beats later NUL"
     );
+}
+
+#[kani::proof]
+#[kani::unwind(9)]
+fn opening_uses_only_the_available_magic() {
+    let size: u64 = kani::any();
+    let supplied: [u8; 8] = kani::any();
+    let fail: bool = kani::any();
+    let calls = std::cell::Cell::new(0);
+    let result = super::Archive::open(size, |at, buf: &mut [u8]| {
+        assert_eq!(at, 0);
+        assert_eq!(buf, &[0; 8]);
+        calls.set(calls.get() + 1);
+        buf.copy_from_slice(&supplied);
+        if fail {
+            Err(std::io::Error::from_raw_os_error(5))
+        } else {
+            Ok(())
+        }
+    })
+    .map(|archive| archive.map(|a| (a.size, a.thin)))
+    .map_err(|e| e.raw_os_error());
+    assert_eq!(calls.get(), i32::from(size >= 8));
+    assert_eq!(
+        result,
+        match () {
+            () if size < 8 => Ok(None),
+            () if fail => Err(Some(5)),
+            () if supplied == *b"!<arch>\n" => Ok(Some((size, false))),
+            () if supplied == *b"!<thin>\n" => Ok(Some((size, true))),
+            () => Ok(None),
+        }
+    );
+    kani::cover!(matches!(result, Ok(Some((_, true)))), "physical thin magic");
+    kani::cover!(
+        matches!(result, Ok(Some((_, false)))),
+        "physical regular magic"
+    );
+    kani::cover!(
+        size >= 8 && result == Ok(None),
+        "non-archive after a successful read"
+    );
+    kani::cover!(size < 8 && fail, "short input suppresses an error");
+    kani::cover!(result.is_err(), "reader failure survives a filled buffer");
 }

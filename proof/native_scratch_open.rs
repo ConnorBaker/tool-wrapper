@@ -138,7 +138,9 @@ fn native_scratch_attempt_preserves_path_order_and_outcome() {
             }
             assert_eq!(file.into_raw_fd(), handle);
         }
-        Ok(None) => assert!(admitted && open_errno == libc::ENOENT),
+        Ok(None) => {
+            assert!(admitted && open_errno == libc::ENOENT);
+        }
         Err(error) => {
             assert!(!admitted || (open_errno != 0 && open_errno != libc::ENOENT));
             assert_eq!(

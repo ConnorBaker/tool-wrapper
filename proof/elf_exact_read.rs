@@ -1,13 +1,16 @@
-//! Positioned read and reservation laws for the artifact cache.
-use crate::metadata_cache::{self as cache, allocation};
+//! Positioned read and reservation laws for owned artifact ranges.
+use crate::bytes::borrowed::allocation;
 use crate::owned_read;
 use crate::staged::{OpenFile, same_descriptor};
 use crate::transfers;
-pub(super) use cache::history::ReadFailure as Error;
 use vstd::iset::ISet;
 use vstd::prelude::*;
 
 verus! {
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[verus::trusted]
+pub(crate) enum Error { Os(i32), UnexpectedEof, Allocation, AddressRange }
 
 #[verus::trusted]
 pub(crate) type Call = transfers::Raw<usize>;
@@ -80,7 +83,7 @@ pub(crate) proof fn progress(prior:nat, trace:Seq<Call>, start:int, end:int, r:R
 
 pub(super) type Reservation = (usize, Option<*const u8>);
 
-// The retained cache observes the same allocation as the reservation.
+// The reader returns the same allocation as the reservation.
 pub(super) trait Allocator {
     type Failure;
     spec fn capacity(bytes: &Vec<u8>) -> usize;

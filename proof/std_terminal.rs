@@ -1,7 +1,12 @@
 //! The read-only Unix OpenOptions request used for the controlling terminal.
 
 use crate::{installed_open::slot, std_wait::io_errno};
-use std::{fs::{File, OpenOptions}, io, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 verus! {

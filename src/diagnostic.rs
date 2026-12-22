@@ -30,8 +30,8 @@ pub(super) fn stderr(line: Line<&std::ffi::OsStr, &std::io::Error>) {
         Line::Producer(error) => writeln!(stderr, "wrapper: error launching producer: {error}"),
         Line::Scratch(path, error) => writeln!(
             stderr,
-            "tool wrapper: cannot remove {}: {error}",
-            crate::files::quoted_path(Path::new(path))
+            "tool wrapper: cannot remove {:?}: {error}",
+            Path::new(path)
         ),
     };
 }

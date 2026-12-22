@@ -152,6 +152,7 @@ os.execv(sys.argv[1], sys.argv[1:])
 
     for injection, diagnostic in (
         ("memfd_create:error=ENOMEM", f"(os error {errno.ENOMEM})".encode()),
+        ("memfd_create:error=EINTR", f"(os error {errno.EINTR})".encode()),
         ("pwrite64:error=EIO", f"(os error {errno.EIO})".encode()),
         ("pwrite64:retval=0", b"failed to write whole buffer"),
     ):

@@ -28,12 +28,4 @@ pub(super) open spec fn current_binding<K:Namespace<Scope=CoordinateScope>>(io:&
         io.frame().scope.directories.contains(io.frame().entries[key])
 }
 
-pub(super) fn probe<K:Kernel>(io:&mut K,target:Target,p:&[u8]) -> (r:Result<Stat,i32>)
-    requires !p@.contains(0u8),
-    ensures status::unchanged(old(io),final(io)), old(io).status_history().is_prefix_of(final(io).status_history()),
-        status::observed(target,p@,final(io).status_history().skip(old(io).status_history().len() as int),r),
-{
-    status::lstat(io,target,p)
-}
-
 }

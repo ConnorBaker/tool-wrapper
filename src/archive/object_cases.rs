@@ -1,11 +1,14 @@
 //! Shared wire cases for Kani and native replay through the pinned object reader.
 
-use super::index::Members;
-use super::{Snapshot, header, index};
+#[cfg(test)]
+use super::header;
+use super::index::{self, Member};
 #[cfg(test)]
 use object::archive::THIN_MAGIC;
-use object::read::archive::ArchiveFile;
+#[cfg(test)]
+use object::read::archive::{ArchiveFile, ArchiveOffset};
 
+#[cfg(test)]
 const fn empty_header() -> header::Raw {
     let mut raw = [b' '; header::LENGTH];
     raw[48] = b'0';
@@ -15,100 +18,69 @@ const fn empty_header() -> header::Raw {
 }
 
 pub(super) fn inline(first: u8, second: u8) {
-    let mut raw = empty_header();
-    raw[0] = b'x';
-    raw[1] = first;
-    raw[2] = second;
-    raw[3] = b'/';
-    let entries = [index::Indexed {
-        offset: 8,
-        raw,
-        path: Some(index::NameMode::Inline),
-    }];
-    let table = index::Table {
-        start: 0,
-        bytes: Vec::new(),
+    // Distinct raw fields can spell the same inline filename.
+    let mut raw = [b' '; 16];
+    raw[..4].copy_from_slice(&[b'x', first, second, b'/']);
+    let mut other = raw;
+    other[4] = b'z';
+    let Member::External(path) = index::classify(&raw, &None) else {
+        unreachable!()
     };
-    let file = ArchiveFile::parse(Snapshot {
-        size: 8 + header::LENGTH as u64,
-        headers: &entries,
-        table: &table,
-    })
-    .unwrap();
-    let path = index::path(&entries, 0, &table, &file).unwrap();
     assert_eq!(path, &[b'x', first, second]);
-    assert_eq!(path.as_ptr(), entries[0].raw.as_ptr());
+    assert_eq!(path.as_ptr(), raw.as_ptr());
+    assert_ne!(path.as_ptr(), other.as_ptr());
 
     #[cfg(test)]
     {
-        let mut image = [0u8; 8 + header::LENGTH];
-        image[..8].copy_from_slice(&THIN_MAGIC);
-        image[8..].copy_from_slice(&raw);
+        let mut header = empty_header();
+        header[..16].copy_from_slice(&raw);
+        let mut image = THIN_MAGIC.to_vec();
+        image.extend(header);
         let file = ArchiveFile::parse(&image[..]).unwrap();
-        let member = file.member(super::ArchiveOffset(8)).unwrap();
+        let member = file.member(ArchiveOffset(8)).unwrap();
         assert!(member.is_thin());
-        assert_eq!(member.name(), &[b'x', first, second]);
+        assert_eq!(member.name(), path);
         assert_eq!(member.name().as_ptr(), image[8..].as_ptr());
     }
 }
 
 pub(super) fn table(x: u8, y: u8, at: usize) {
-    // Two GNU names occupy four bytes each. The first header declares their
-    // eight-byte table. The member's single digit can point at either name,
-    // its suffix, its terminator, the end of the table or one byte beyond it.
-    const TABLE_START: u64 = 8 + header::LENGTH as u64;
-    const MEMBER: u64 = TABLE_START + 8;
-    let mut names = empty_header();
-    names[..2].copy_from_slice(b"//");
-    names[48] = b'8';
-    let mut external = empty_header();
-    external[0] = b'/';
-    external[1] = b'0' + at as u8;
-    let table = index::Table {
-        start: TABLE_START,
-        bytes: vec![b'A', x, b'/', b'\n', b'A', y, b'/', b'\n'],
+    let mut raw = [b' '; 16];
+    raw[..2].copy_from_slice(&[b'/', b'0' + at as u8]);
+    let names = Some(vec![b'A', x, b'/', b'\n', b'A', y, b'/', b'\n']);
+    let table = names.as_ref().unwrap();
+    let path = match index::classify(&raw, &names) {
+        Member::External(path) => Some(path),
+        Member::Invalid => None,
+        _ => unreachable!(),
     };
-    let entries = [
-        index::Indexed {
-            offset: 8,
-            raw: names,
-            path: None,
-        },
-        index::Indexed {
-            offset: MEMBER,
-            raw: external,
-            path: Some(index::NameMode::Table(2)),
-        },
-    ];
-    let snapshot = Snapshot {
-        size: MEMBER + header::LENGTH as u64,
-        headers: &entries,
-        table: &table,
-    };
-    let file = ArchiveFile::parse(snapshot).unwrap();
-    let candidate = file.candidate(MEMBER);
-    let expected = match at {
-        0..=2 => Some(&table.bytes[at..2]),
-        4..=6 => Some(&table.bytes[at..6]),
-        _ => None,
-    };
-    assert_eq!(candidate, expected);
-    if let Some(name) = candidate {
-        assert_eq!(name.as_ptr(), table.bytes[at..].as_ptr());
-    }
-
-    // The production validator requires a nonempty whole GNU entry. The
-    // pointer check distinguishes the two physical entries even when x == y.
-    let path = index::path(&entries, 1, &table, &file);
     assert_eq!(path.is_some(), matches!(at, 0 | 4));
     if let Some(name) = path {
-        assert_eq!(name, &table.bytes[at..at + 2]);
-        assert_eq!(name.as_ptr(), table.bytes[at..].as_ptr());
+        assert_eq!(name, &table[at..at + 2]);
+        assert_eq!(name.as_ptr(), table[at..].as_ptr());
+    }
+    #[cfg(test)]
+    {
+        // Compare complete entries against the pinned reader on a full image.
+        // A suffix the reader can decode is not a whole GNU entry.
+        let mut names = empty_header();
+        names[..2].copy_from_slice(b"//");
+        names[48] = b'8';
+        let mut external = empty_header();
+        external[..16].copy_from_slice(&raw);
+        let mut image = THIN_MAGIC.to_vec();
+        image.extend(names);
+        image.extend(table);
+        let offset = image.len() as u64;
+        image.extend(external);
+        let file = ArchiveFile::parse(&image[..]).unwrap();
+        let candidate = file.member(ArchiveOffset(offset)).ok().map(|m| m.name());
+        assert_eq!(candidate.filter(|_| matches!(at, 0 | 4)), path);
     }
 }
 
 #[test]
-fn pinned_parser_with_native_byte_search() {
+fn compare_gnu_names_with_the_pinned_reader() {
     for first in b'a'..=b'p' {
         inline(first, b' ');
         for second in 128..=u8::MAX {
@@ -125,7 +97,7 @@ fn pinned_parser_with_native_byte_search() {
 }
 
 #[test]
-fn wire_layout_and_object_admission_both_constrain_public_visits() {
+fn thin_magic_selects_gnu_rules_for_every_header() {
     // None means object rejects the file. Some(false) means it admits the
     // archive but excludes the first header from member lookup.
     for (name, size, layout_ok, member_at_eight) in [
@@ -154,9 +126,15 @@ fn wire_layout_and_object_admission_both_constrain_public_visits() {
         .unwrap()
         .unwrap();
         let mut paths = Vec::new();
-        let visited = archive.visit_thin_paths(|name| paths.push(name.to_vec()));
-        let accepted = layout_ok && member_at_eight == Some(true);
-        assert_eq!(visited.is_ok(), accepted);
-        assert_eq!(paths.len(), usize::from(accepted));
+        let visited = archive.visit_thin_members(|_, name| {
+            paths.push(name.to_vec());
+            Ok(std::ops::ControlFlow::Continue(()))
+        });
+        assert_eq!(visited.is_ok(), layout_ok);
+        if layout_ok {
+            assert_eq!(paths, [name.strip_suffix(b"/").unwrap_or(name)]);
+        } else {
+            assert!(paths.is_empty());
+        }
     }
 }

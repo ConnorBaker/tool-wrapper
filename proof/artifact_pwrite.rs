@@ -1,12 +1,13 @@
 //! Refine the returning FileExt write using its positioned Linux trace.
 
-use super::{Error, completed, write_receipt};
+use super::{Error, completed};
 use crate::staged::{OpenFile, same_descriptor};
 use crate::transfers::{self, Raw, unsigned};
 use vstd::prelude::*;
 
 verus! {
 
+#[verus::trusted]
 pub(crate) type RawCall = Raw<Seq<u8>>;
 
 pub(crate) trait Kernel: OpenFile + Sized {
@@ -15,18 +16,15 @@ pub(crate) trait Kernel: OpenFile + Sized {
     spec fn buffered(&self) -> bool;
     spec fn calls(&self) -> Seq<RawCall>;
     spec fn errno_reads(&self) -> nat;
+}
 
+pub(crate) trait Write: Kernel {
     // A returning FileExt call accounts for the raw attempts on the same
     // descriptor and for their effect on the file image.
     fn write_all_at(&mut self, bytes:&[u8], start:u64) -> (r:Result<(),Error>)
         requires start + bytes.len() <= u64::MAX, start <= old(self).bytes().len(),
             !old(self).buffered() ==> start + bytes.len() <= old(self).bytes().len(),
-        ensures same_descriptor(old(self),final(self)), final(self).buffered()==old(self).buffered(),
-            final(self).write_frame()==old(self).write_frame(),
-            transfers::recorded((old(self).calls(),old(self).errno_reads()),(final(self).calls(),final(self).errno_reads()),
-                old(self).slot() as int,|s:Seq<u8>| s.len()),
-            write_receipt((old(self).bytes(),final(self).bytes()),start,bytes@,
-                (old(self).calls().len(),final(self).calls()),old(self).buffered(),r);
+        ensures completed(old(self),final(self),start,bytes@,r);
 }
 
 pub(crate) open spec fn observed<K:Kernel>(before:&K,after:&K) -> bool {

@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 /// One filename returned by a response-list grammar, in original operand coordinates.
 #[derive(Debug)]
@@ -172,7 +172,30 @@ pub(super) fn nul_free(word: &[u8]) -> bool {
 pub(super) const fn gnu_file_relative() -> bool {
     false
 }
-pub(super) const GNU_STAGED_NAME: &[u8; 13] = b"gnu-response\0";
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures
+    crate::installed_open::label(GNU_STAGED_NAME) == b"gnu-response"@,
+))]
+pub(super) const GNU_STAGED_NAME: &std::ffi::CStr = {
+    let bytes = b"gnu-response\0";
+    proof! {
+        reveal_byteslit(b"gnu-response\0");
+        reveal_byteslit(b"gnu-response");
+        assert(bytes@.drop_last() =~= b"gnu-response"@);
+    }
+    match std::ffi::CStr::from_bytes_with_nul(bytes) {
+        Ok(name) => name,
+        Err(_) => panic!("invalid staging name"),
+    }
+};
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures crate::response_diagnostic::literal(r,std::io::ErrorKind::InvalidData,true,text.spec_bytes()),
+))]
+pub(super) fn invalid_data(text: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, text)
+}
+
 pub(super) const GNU_QUOTING_ERROR: &str = "unsupported GNU response-file quoting";
 pub(super) const GNU_REPLACEMENT_ERROR: &str =
     "GNU replacement would be expanded as a response file";

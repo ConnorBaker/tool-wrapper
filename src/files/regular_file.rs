@@ -2,143 +2,69 @@
 
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
-    marker::PhantomData,
+    io::{Read, Seek, SeekFrom},
 };
 
-use crate::read_budget::ReadSource;
+use crate::read_budget::{ReadError, ReadOperation, observe_io};
 
 #[cfg(verus_keep_ghost)]
 use {
     super::response_take::{self, Transfer, collected, collection, terminal_read_error},
     crate::{
         installed_open::{description, slot},
-        read_budget::{ReadOperation, ReadState, read_cap},
+        read_budget::{ReadState, read_cap, settled},
         std_wait::io_errno,
     },
-    std::io::Take,
+    std::io::{self, Take},
     vstd::prelude::*,
 };
 
-proof_trait! {
-    pub(crate) trait FromReadError: Sized {
-        spec {
-            spec fn projected(error: io::Error) -> Self;
-        }
-
-        fn from_read_error(error: io::Error) -> (r: Self) {
-            ensures r == Self::projected(error),
-        }
+// The second seek and the extra byte distinguish the measured length
+// from the bytes actually available. Only agreement spends the budget.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires old(collection)@ is None,
+    ensures ({
+        let file = Stream { initial:*old(owner), owner:*final(owner), stream:final(collection)@ };
+        &&& file.on_owner(slot(old(owner)) as int)
+        &&& settled(file.state(),*old(remaining),*final(remaining),
+            match result { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) })
+    }),
+))]
+pub(super) fn read_bounded(
+    owner: &mut File,
+    remaining: &mut usize,
+    #[cfg(verus_keep_ghost)] collection: &mut Ghost<Option<Collection>>,
+) -> Result<Vec<u8>, ReadError> {
+    let length = observe_io(ReadOperation::Measure, owner.seek(SeekFrom::End(0)))?;
+    if length > *remaining as u64 {
+        return Err(ReadError::TooLarge {
+            measured: length,
+            remaining: *remaining,
+        });
     }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl FromReadError for io::Error {
-    #[cfg(verus_keep_ghost)]
-    verus_trait_impl! {
-        open spec fn projected(error: io::Error) -> Self { error }
-    }
-
-    fn from_read_error(error: io::Error) -> Self {
-        error
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(not(verus_keep_ghost), repr(transparent))]
-pub(crate) struct RegularFile<E = io::Error> {
-    pub(super) owner: File,
-    pub(super) marker: PhantomData<E>,
-    #[cfg(verus_keep_ghost)]
-    pub(super) initial: Ghost<File>,
-    #[cfg(verus_keep_ghost)]
-    pub(super) stream: Ghost<Option<(Seq<Transfer>, Result<(), io::Error>)>>,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<E: FromReadError> RegularFile<E> {
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        ensures r.owner==owner, r.witnessed(), r.state() is Open,
-    ))]
-    pub(super) fn new(owner: File) -> Self {
-        #[cfg(verus_keep_ghost)]
-        let initial = verus_exec_expr!(Ghost(owner));
-        Self {
-            owner,
-            marker: PhantomData,
-            #[cfg(verus_keep_ghost)]
-            initial,
-            #[cfg(verus_keep_ghost)]
-            stream: verus_exec_expr!(Ghost(None)),
-        }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<E: FromReadError> ReadSource for RegularFile<E> {
-    type Error = E;
-
-    #[cfg(verus_keep_ghost)]
-    verus_trait_impl! {
-        type Initial = File;
-        closed spec fn initial(&self) -> File { self.initial@ }
-        open spec fn handle(&self) -> int { slot(&self.owner) as int }
-        open spec fn witnessed(&self) -> bool { self.on_owner(self.handle()) }
-
-        open spec fn state(&self) -> ReadState<E> {
-            let seeks = self.seeks();
-            if seeks.len() == 0 { ReadState::Open }
-            else {
-                match seeks[0].2 {
-                    Err(e) => ReadState::Failed(ReadOperation::Measure,E::projected(e)),
-                    Ok(n) if seeks.len()==1 => ReadState::AtEnd(n),
-                    Ok(n) => match seeks[1].2 {
-                        Err(e) => ReadState::Failed(ReadOperation::Rewind(n),E::projected(e)),
-                        Ok(_) => match self.stream@ {
-                            None => ReadState::Rewound(n),
-                            Some((reads, Ok(()))) => ReadState::Observed(n,collected(reads)),
-                            Some((_, Err(e))) => ReadState::Failed(ReadOperation::Read(n),E::projected(e)),
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn seek_end(&mut self) -> Result<u64, E> {
-        match self.owner.seek(SeekFrom::End(0)) {
-            Ok(at) => Ok(at),
-            Err(error) => Err(E::from_read_error(error)),
-        }
-    }
-
-    fn rewind(&mut self) -> Result<(), E> {
-        match self.owner.seek(SeekFrom::Start(0)) {
+    observe_io(
+        ReadOperation::Rewind(length),
+        owner.seek(SeekFrom::Start(0)),
+    )?;
+    proof! { std_file_take(); }
+    let mut bytes = Vec::new();
+    let mut input = (&*owner).take(length.saturating_add(1));
+    let result = input.read_to_end(&mut bytes);
+    proof! {
+        *collection = Ghost(Some((transfers(&input), match &result {
             Ok(_) => Ok(()),
-            Err(error) => Err(E::from_read_error(error)),
-        }
+            Err(e) => Err(*e),
+        })));
     }
-
-    fn read_capped(&mut self, limit: u64) -> Result<Vec<u8>, E> {
-        proof! { std_file_take(); }
-        let mut bytes = Vec::new();
-        let mut input = (&self.owner).take(limit);
-        let result = input.read_to_end(&mut bytes);
-        #[cfg(verus_keep_ghost)]
-        {
-            self.stream = verus_exec_expr!(Ghost(Some((
-                transfers(&input),
-                match &result {
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(*e),
-                }
-            ))));
-        }
-        match result {
-            Ok(_) => Ok(bytes),
-            Err(error) => Err(E::from_read_error(error)),
-        }
+    observe_io(ReadOperation::Read(length), result)?;
+    if bytes.len() as u64 != length {
+        return Err(ReadError::LengthMismatch {
+            measured: length,
+            collected: bytes.len(),
+        });
     }
+    *remaining -= bytes.len();
+    Ok(bytes)
 }
 
 verus! {
@@ -199,19 +125,54 @@ verus! {
                     match r { Ok(_) => Ok(final(bytes)@), Err(e) => Err(e) });
     }
 
-    impl<E:FromReadError> RegularFile<E> {
-        pub(super) closed spec fn seeks(&self) -> Seq<SeekCall> {
-            seek_calls(&self.owner).skip(seek_calls(&self.initial@).len() as int)
+    pub(super) type Collection = (Seq<Transfer>, io::Result<()>);
+
+    // The two File snapshots are observations of a single owner. The
+    // production code carries only that File and the collected bytes.
+    pub(super) struct Stream {
+        pub initial: File,
+        pub owner: File,
+        pub stream: Option<Collection>,
+    }
+
+    impl Stream {
+        pub(super) open spec fn unread(file:File) -> Self {
+            Stream { initial:file, owner:file, stream:None }
+        }
+
+        pub(super) open spec fn handle(&self) -> int { slot(&self.owner) as int }
+
+        pub(super) open spec fn state(&self) -> ReadState {
+            let seeks = self.seeks();
+            if seeks.len() == 0 { ReadState::Open }
+            else {
+                match seeks[0].2 {
+                    Err(e) => ReadState::Failed(ReadOperation::Measure,e),
+                    Ok(n) if seeks.len()==1 => ReadState::AtEnd(n),
+                    Ok(n) => match seeks[1].2 {
+                        Err(e) => ReadState::Failed(ReadOperation::Rewind(n),e),
+                        Ok(_) => match self.stream {
+                            None => ReadState::Rewound(n),
+                            Some((reads, Ok(()))) => ReadState::Observed(n,collected(reads)),
+                            Some((_, Err(e))) => ReadState::Failed(ReadOperation::Read(n),e),
+                        }
+                    }
+                }
+            }
+        }
+
+        pub(super) open spec fn seeks(&self) -> Seq<SeekCall> {
+            seek_calls(&self.owner).skip(seek_calls(&self.initial).len() as int)
         }
 
         pub(super) open spec fn reads(&self) -> Seq<Transfer> {
-            match self.stream@ { None => Seq::empty(), Some((rows,_)) => rows }
+            match self.stream { None => Seq::empty(), Some((rows,_)) => rows }
         }
 
         pub(super) open spec fn on_owner(&self,fd:int) -> bool {
             let seeks=self.seeks();
-            &&& self.handle()==fd && slot(&self.initial@)==fd && description(&self.initial@)==description(&self.owner)
-            &&& seek_calls(&self.initial@).is_prefix_of(seek_calls(&self.owner))
+            &&& self.handle()==fd && slot(&self.initial)==fd && description(&self.initial)==description(&self.owner)
+            &&& seek_calls(&self.initial).is_prefix_of(seek_calls(&self.owner))
             &&& seeks.len()<=2
             &&& forall|i:int| 0<=i<seeks.len() ==> {
                 let (fd_,from,reply)=#[trigger] seeks[i];
@@ -219,14 +180,14 @@ verus! {
                 &&& reply matches Err(e) ==> io_errno(&e) is Some
                 &&& i+1<seeks.len() ==> reply is Ok
             }
-            &&& self.stream@ matches Some((reads,result)) ==> seeks.len()==2 && seeks[1].2 is Ok
+            &&& self.stream matches Some((reads,result)) ==> seeks.len()==2 && seeks[1].2 is Ok
                 && collection(reads,fd as i32,read_cap(seeks[0].2->Ok_0),
                     match result {Ok(())=>Ok(collected(reads)),Err(e)=>Err(e)})
         }
 
         pub(super) open spec fn stable(&self,image:Seq<u8>) -> bool {
             &&& image.len()<=u64::MAX
-            &&& self.stream@ is Some ==> self.seeks()[1].2==Ok(0)
+            &&& self.stream is Some ==> self.seeks()[1].2==Ok(0)
             &&& response_take::stable(self.reads(),image)
         }
 
@@ -234,7 +195,7 @@ verus! {
             let seeks=self.seeks();
             let reads=self.reads();
             &&& self.stable(image)
-            &&& !(self.stream@ matches Some((_,Err(e))) && io_errno(&e) is None)
+            &&& !(self.stream matches Some((_,Err(e))) && io_errno(&e) is None)
             &&& forall|i:int| 0<=i<seeks.len() ==> {
                 let (_,_,reply)=#[trigger] seeks[i];
                 reply==Ok(if i==0 {image.len() as u64} else {0u64})
@@ -271,7 +232,7 @@ verus! {
             response_take::prefix(calls,image,calls.len() as int);
             if let ReadState::Observed(n,data) = self.state() {
                 assert(self.seeks()[0].2==Ok(n));
-                assert(self.stream@ matches Some((calls,Ok(()))) && calls==self.reads());
+                assert(self.stream matches Some((calls,Ok(()))) && calls==self.reads());
                 assert(data.len() < read_cap(n) ==> response_take::reached_eof(calls));
             }
         }

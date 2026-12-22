@@ -274,7 +274,9 @@ pub(super) fn configure(command: &mut std::process::Command, group: Group) {
 const NOCTTY: i32 = 256;
 
 #[cfg(not(verus_keep_ghost))]
-const _: () = assert!(NOCTTY == libc::O_NOCTTY);
+const _: () = {
+    assert!(NOCTTY == libc::O_NOCTTY);
+};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures crate::std_terminal::returned(b"/dev/tty"@,true,256,r),

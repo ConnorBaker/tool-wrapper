@@ -45,7 +45,7 @@ fn signal_state() -> io::Result<SignalState> {
     }
 }
 
-pub(super) fn unwind_after_protect() {
+pub(in crate::process) fn unwind_after_protect() {
     if UNWIND_AFTER_PROTECT.replace(false) {
         panic_any(signal_state().unwrap());
     }

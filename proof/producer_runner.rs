@@ -1,19 +1,17 @@
-//! Observe the concrete Runner at the entry to the Verus-checked launch driver.
+//! Observe the command handoff at the entry to the Verus-checked launch driver.
 
 use super::{LinuxLaunch, watched_signals};
-use crate::files::inheritance::HookTarget;
+use crate::inheritance::HookTarget;
 use crate::process::{
-    ChildCleanup, RunOutcome, SignalRestoration, Tool, UnrestoredStop, child, exec, launch,
-    producer,
+    ChildCleanup, RunOutcome, SignalRestoration, UnrestoredStop, child, exec, launch, run_command,
+    run_command_report,
 };
-use producer::Runner;
 use rustix::process::Pid;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, Ordering::Relaxed};
 
@@ -167,7 +165,6 @@ impl Observe for LinuxLaunch {
         // SAFETY: watched initializes the complete mask and selects an in-bounds offset.
         let actual = unsafe { *std::ptr::from_ref(mask).cast::<u8>().add(index) };
         assert_eq!(actual, BYTE.load(Relaxed));
-        assert!(self.saved.is_none());
         assert_eq!(
             lease.map(AsRawFd::as_raw_fd).unwrap_or(-1),
             LEASE.load(Relaxed)
@@ -274,14 +271,6 @@ fn native_producer_returns_launch_result() {
     });
     // The caller still owns the scratch lease when the command is retired.
     let scratch = std::mem::ManuallyDrop::new(scratch);
-    let tool = Tool {
-        name: "tool".into(),
-        args: vec![],
-        launcher_options: vec![],
-        argv0: Default::default(),
-        installed: PathBuf::new(),
-        vendor: PathBuf::new(),
-    };
     let mut command = Command::new("x");
     command.current_dir("x");
     DIR.store(directory(&command), Relaxed);
@@ -294,10 +283,32 @@ fn native_producer_returns_launch_result() {
         });
     }
     let diagnose = kani::any::<bool>();
-    let result = Runner::supervise(&mut &tool, command, &scratch, diagnose);
+    let lease = scratch
+        .as_ref()
+        .and_then(crate::scratch::ScratchDirectory::lease);
+    let result = if diagnose {
+        run_command_report(command, lease, Some(OsStr::new("tool")))
+    } else {
+        run_command(command, lease)
+    };
     assert_eq!(CALLS.load(Relaxed), 1);
     assert_eq!(RETIRED.load(Relaxed), 1);
     assert_eq!(DIAGNOSTIC.load(Relaxed), u8::from(diagnose && tag == 1));
+    // The launch model supplies both restore replies for every exited child.
+    let authorized = result.authorizes_edit();
+    assert_eq!(
+        authorized,
+        tag == 2 && word == 0 && action_errno == 0 && mask_errno == 0
+    );
+    kani::cover!(authorized, "output edit admitted after both restores");
+    kani::cover!(
+        !authorized && tag == 2 && word == 0 && action_errno != 0 && mask_errno != 0,
+        "output refusal preserves both restoration failures"
+    );
+    kani::cover!(
+        !authorized && tag == 0 && !PAYLOAD.load(Relaxed).is_null() && stop_signal != 0,
+        "output refusal preserves boxed supervision error and stop failure"
+    );
     // Observe the public handoff before the caller drops its arbitrary error payloads.
     let result = std::mem::ManuallyDrop::new(result);
     let (cleanup_result, stop) = match &result.outcome {

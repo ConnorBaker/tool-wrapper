@@ -1,5 +1,7 @@
 //! Returning Linux opens establish the live owner used by filesystem operations.
 
+use crate::file_identity::{Entry, StatusSource, status};
+use crate::staged::{self, OpenFile};
 use rustix::{
     fs::{AtFlags, CWD, MemfdFlags, Mode, OFlags, unlinkat},
     io::{self as rx, retry_on_intr},
@@ -8,93 +10,124 @@ use std::{
     ffi::CStr,
     fs::File,
     io,
-    os::fd::{IntoRawFd, OwnedFd},
+    os::fd::{AsRawFd, IntoRawFd, OwnedFd},
+    os::unix::fs::FileExt,
     path::Path,
 };
 
 #[cfg(any(feature = "publish", verus_keep_ghost))]
 use rustix::fs::{RenameFlags, renameat, renameat_with};
 
-#[cfg(not(verus_keep_ghost))]
-use super::direct;
-
 #[cfg(verus_keep_ghost)]
 use crate::{
-    direct,
+    artifact_exact_write as write,
+    inheritance::{self, Descriptor},
     native_commit::{
-        Abi, Call, Reply, allocated, borrowed, directory, finished, memfd_call, open_call,
+        Abi, Call, Reply, allocated, borrowed, duplicate_slots, finished, memfd_call, open_call,
         released, rename_call, sync_call, unit_reply,
     },
-    native_direct_output::{close_call, direct_open, unlink_call},
-    native_directory::{Slot, Slots, has_slot},
+    native_direct_output::{close_call, direct_open, opened_trace, unlink_call},
+    native_directory::{Slot, Slots, descriptors, has_slot},
     native_fcntl::Target,
+    response_stage::{copy_call, fresh, snapshot, write_result},
     std_path::spelling,
     std_wait::{errno, io_errno},
 };
 #[cfg(verus_keep_ghost)]
-use {
-    std::{ffi::CString, os::fd::AsRawFd},
-    vstd::prelude::*,
-};
+use {std::ffi::CString, vstd::prelude::*};
 
-#[cfg_attr(verus_keep_ghost, verus_spec(ensures bits(OUTPUT) == if cfg!(target_arch = "aarch64") {0o100402u32} else {0o400402u32},))]
-const OUTPUT: OFlags = {
-    proof! {
-        assert(((2u32 | 0o100000u32) | 0o400u32) == 0o100402u32) by (bit_vector);
-        assert(((2u32 | 0o400000u32) | 0o400u32) == 0o400402u32) by (bit_vector);
-    }
-    OFlags::RDWR.union(OFlags::NOFOLLOW).union(OFlags::NOCTTY)
-};
-#[cfg_attr(verus_keep_ghost, verus_spec(ensures bits(PARENT) == if cfg!(target_arch = "aarch64") {0o40000u32} else {0o200000u32},))]
-const PARENT: OFlags = {
-    proof! {
-        assert((0u32 | 0o40000u32) == 0o40000u32) by (bit_vector);
-        assert((0u32 | 0o200000u32) == 0o200000u32) by (bit_vector);
-    }
-    OFlags::RDONLY.union(OFlags::DIRECTORY)
-};
-#[cfg_attr(verus_keep_ghost, verus_spec(ensures bits(INPUT) == 0o400u32,))]
-const INPUT: OFlags = {
-    proof! { assert((0u32 | 0o400u32) == 0o400u32) by (bit_vector); }
-    OFlags::RDONLY.union(OFlags::NOCTTY)
-};
+// Each returning operation borrows the actor's original descriptor timeline.
+macro_rules! file_trace {
+    ($actor:ident, $law:ident, $operation:path, $($arg:expr),+) => {{
+        proof_decl! { let ghost input = *$actor; }
+        #[cfg(verus_keep_ghost)]
+        let trace = $actor.file_trace();
+        proof_decl! { let ghost before = trace@; }
+        let reply = $operation($($arg,)+ #[cfg(verus_keep_ghost)] trace);
+        proof_decl! { let ghost after = trace@; }
+        proof! { crate::native_publication_io::installed_files::$law(&input,$actor,before,after); }
+        reply
+    }};
+}
+pub(crate) use file_trace;
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ensures bits(BASE) == 0o2004000u32,))]
 const BASE: OFlags = {
     proof! { assert((0o4000u32 | 0o2000000u32) == 0o2004000u32) by (bit_vector); }
     OFlags::NONBLOCK.union(OFlags::CLOEXEC)
 };
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures
+    close_on_exec(OPEN_GENERATED),
+    forall|path:Seq<u8>| #[trigger] request(OPEN_GENERATED,path) == direct_open(abi(),path),
+))]
+pub(crate) const OPEN_GENERATED: OFlags = {
+    proof! {
+        let nofollow = if cfg!(target_arch = "aarch64") { 0o100000u32 } else { 0o400000u32 };
+        let large_file = if cfg!(target_arch = "aarch64") { 0o400000u32 } else { 0o100000u32 };
+        let word = ((0o2004000u32 | 2u32) | nofollow) | 0o400u32;
+        assert((word & 0o2000000u32) != 0 && word | large_file == 0o2504402u32)
+            by (bit_vector) requires word == ((0o2004000u32 | 2u32) | nofollow) | 0o400u32,
+                (nofollow == 0o100000u32 && large_file == 0o400000u32) ||
+                    (nofollow == 0o400000u32 && large_file == 0o100000u32);
+    }
+    BASE.union(OFlags::RDWR)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::NOCTTY)
+};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures
+    close_on_exec(OPEN_DIRECTORY),
+    forall|path:Seq<u8>| #[trigger] request(OPEN_DIRECTORY,path) == crate::native_commit::directory(abi(),path),
+))]
+pub(crate) const OPEN_DIRECTORY: OFlags = {
+    proof! {
+        let directory = if cfg!(target_arch = "aarch64") { 0o40000u32 } else { 0o200000u32 };
+        let large_file = if cfg!(target_arch = "aarch64") { 0o400000u32 } else { 0o100000u32 };
+        let word = (0o2004000u32 | 0u32) | directory;
+        let expected = if cfg!(target_arch = "aarch64") { 0o2444000u32 } else { 0o2304000u32 };
+        assert((word & 0o2000000u32) != 0 && word | large_file == expected)
+            by (bit_vector) requires word == (0o2004000u32 | 0u32) | directory,
+                (directory == 0o40000u32 && large_file == 0o400000u32 && expected == 0o2444000u32) ||
+                    (directory == 0o200000u32 && large_file == 0o100000u32 && expected == 0o2304000u32);
+    }
+    BASE.union(OFlags::RDONLY).union(OFlags::DIRECTORY)
+};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures
+    close_on_exec(OPEN_INPUT),
+    forall|path:Seq<u8>| #[trigger] request(OPEN_INPUT,path) == open_call(abi(),path,0o2004400,0),
+))]
+pub(crate) const OPEN_INPUT: OFlags = {
+    proof! {
+        assert((((0o2004000u32 | 0u32) | 0o400u32) & 0o2000000u32) != 0 &&
+            ((0o2004000u32 | 0u32) | 0o400u32) == 0o2004400u32) by (bit_vector);
+    }
+    BASE.union(OFlags::RDONLY).union(OFlags::NOCTTY)
+};
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const EINTR: i32 = 4;
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) enum OpenMode {
-    Input,
-    Generated,
-    #[cfg(any(feature = "publish", verus_keep_ghost))]
-    Directory,
-}
-
 #[cfg(not(verus_keep_ghost))]
 const _: () = {
-    assert!(BASE.bits() == 0o2004000 && INPUT.bits() == 0o400);
+    assert!(OPEN_INPUT.bits() == 0o2004400);
+    assert!(MIN_COPY == libc::STDERR_FILENO + 1);
     assert!(EINTR == libc::EINTR && MemfdFlags::CLOEXEC.bits() == 1);
     if cfg!(target_arch = "aarch64") {
-        assert!(OUTPUT.bits() == 0o100402 && PARENT.bits() == 0o40000);
+        assert!(OPEN_GENERATED.bits() == 0o2104402 && OPEN_DIRECTORY.bits() == 0o2044000);
     } else if cfg!(target_arch = "x86_64") {
-        assert!(OUTPUT.bits() == 0o400402 && PARENT.bits() == 0o200000);
+        assert!(OPEN_GENERATED.bits() == 0o2404402 && OPEN_DIRECTORY.bits() == 0o2204000);
     }
 };
 
 verus! {
-    impl OpenMode {
-        pub(crate) open spec fn request(self,path:Seq<u8>) -> Call {
-            match self {
-                Self::Input => open_call(abi(),path,0o2004400,0),
-                Self::Generated => direct_open(abi(),path),
-                Self::Directory => directory(abi(),path),
-            }
-        }
+    pub(crate) open spec fn request(flags:OFlags,path:Seq<u8>) -> Call {
+        open_call(abi(),path,bits(flags),0)
+    }
+
+    pub(crate) open spec fn close_on_exec(flags:OFlags) -> bool {
+        bits(flags) & 0o2000000u32 != 0
     }
 
     #[verus::trusted]
@@ -127,6 +160,16 @@ verus! {
 
     #[verus::trusted]
     pub uninterp spec fn label(name:&CStr) -> Seq<u8>;
+
+    #[verus::trusted]
+    #[verifier::external_type_specification]
+    #[verifier::external_body]
+    pub struct ExFromBytesWithNulError(std::ffi::FromBytesWithNulError);
+
+    #[verus::trusted]
+    pub assume_specification[CStr::from_bytes_with_nul](bytes:&[u8]) -> (r:Result<&CStr,std::ffi::FromBytesWithNulError>)
+        ensures (r is Ok) == (bytes@.len()>0 && bytes@.last()==0 && !bytes@.drop_last().contains(0u8)),
+            r matches Ok(name) ==> label(name)==bytes@.drop_last();
 
     #[verus::trusted]
     pub assume_specification[CStr::to_bytes](name:&CStr) -> (bytes:&[u8])
@@ -164,11 +207,11 @@ verus! {
 
     #[verus::trusted]
     pub assume_specification[<File as From<OwnedFd>>::from](fd: OwnedFd) -> (r:File)
-        ensures slot(&r) == slot(&fd), description(&r) == description(&fd);
+        ensures slot(&r) == slot(&fd), description(&r) == description(&fd), snapshot(&r)==snapshot(&fd);
 
     #[verus::trusted]
     pub assume_specification[<File as AsRawFd>::as_raw_fd](file: &File) -> (r:i32)
-        ensures r == slot(file);
+        ensures r == slot(file), r >= 0;
 
     #[verus::trusted]
     pub assume_specification[<OwnedFd as AsRawFd>::as_raw_fd](file: &OwnedFd) -> (r:i32)
@@ -413,76 +456,102 @@ fn returning_open(path: &Path, flags: OFlags) -> rx::Result<OwnedFd> {
 
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires well_formed(old(state)@),
-    ensures opened(spelling(path),open_call(abi(),spelling(path),bits(flags)|0o2004000u32,0),
-        old(state)@,final(state)@,match r { Ok(fd) => Ok(fd), Err(error) => Err(errno(error)) }),
+    requires well_formed(old(state)@), close_on_exec(flags),
+    ensures r matches Err(error) ==> io_errno(&error) is Some,
+        opened(spelling(path),request(flags,spelling(path)),old(state)@,final(state)@,convert(r)),
 ))]
-fn open_owned(
+pub(crate) fn open_file(
     path: &Path,
     flags: OFlags,
     #[cfg(verus_keep_ghost)] state: &mut Tracked<State>,
-) -> rx::Result<OwnedFd> {
+) -> io::Result<File> {
     proof_decl! { let ghost before = state@.1.last(); }
-    let request_flags = flags.union(BASE);
-    proof! {
-        let from = bits(flags);
-        let requested = bits(request_flags);
-        assert((requested & 0o2000000u32) != 0) by (bit_vector)
-            requires requested == from | 0o2004000u32;
-    }
     proof_with! { Ghost(before) => Ghost(receipt) }
-    let result = returning_open(path, request_flags);
+    let result = returning_open(path, flags);
     proof! {
         if !spelling(path).contains(0u8) {
-            let request = open_call(abi(),spelling(path),bits(request_flags),0);
+            let request = request(flags,spelling(path));
             let answer = match &result { Ok(fd) => Reply::Opened(slot(fd)), Err(e) => Reply::Error(errno(*e)) };
             let next = match (&result,receipt.1) {
                 (Ok(fd),Some(entry)) => before.insert(slot(fd) as u32,entry),
                 _ => before,
             };
             let word = bits(flags);
-            assert(((word | 0o2004000u32 | 0o400000u32) & 0o2000000u32) != 0) by (bit_vector);
-            assert(((word | 0o2004000u32 | 0o100000u32) & 0o2000000u32) != 0) by (bit_vector);
+            assert(((word | 0o400000u32) & 0o2000000u32) != 0 && ((word | 0o100000u32) & 0o2000000u32) != 0)
+                by (bit_vector) requires word & 0o2000000u32 != 0;
             assert(allocated(before,next,request,answer));
             let start = state@.0.len();
             record(state.borrow_mut(),request,receipt.0,answer,next);
             assert(state@.0.len() == start + receipt.0 + 1);
         }
     }
-    result
+    Ok(File::from(result?))
 }
 
-#[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires well_formed(old(state)@),
     ensures r matches Err(error) ==> io_errno(&error) is Some,
-        opened(spelling(path),mode.request(spelling(path)),old(state)@,final(state)@,convert(r)),
+        preserves(old(state)@,final(state)@),
+        opened_trace(abi(),spelling(path),old(state)@.0,final(state)@.0,
+            old(state)@.1.last(),final(state)@.1.last(),convert(r)),
 ))]
-pub(crate) fn open_file(
+pub(crate) fn open_generated(
     path: &Path,
-    mode: OpenMode,
     #[cfg(verus_keep_ghost)] state: &mut Tracked<State>,
-) -> io::Result<File> {
-    let flags = match mode {
-        OpenMode::Input => INPUT,
-        OpenMode::Generated => OUTPUT,
-        #[cfg(any(feature = "publish", verus_keep_ghost))]
-        OpenMode::Directory => PARENT,
-    };
-    proof! {
-        assert((0o400u32|0o2004000u32)==0o2004400u32) by (bit_vector);
-        assert((0o100402u32|0o2004000u32|0o400000u32)==0o2504402u32) by (bit_vector);
-        assert((0o400402u32|0o2004000u32|0o100000u32)==0o2504402u32) by (bit_vector);
-        assert((0o40000u32|0o2004000u32|0o400000u32)==0o2444000u32) by (bit_vector);
-        assert((0o200000u32|0o2004000u32|0o100000u32)==0o2304000u32) by (bit_vector);
-    }
-    let fd = open_owned(
+) -> io::Result<(File, Entry)> {
+    let file = open_file(
         path,
-        flags,
+        OPEN_GENERATED,
         #[cfg(verus_keep_ghost)]
         state,
     )?;
-    Ok(File::from(fd))
+    proof_decl! { let ghost acquired = state@; let ghost fd = slot(&file); }
+    match status(
+        StatusSource::Descriptor(&file),
+        #[cfg(verus_keep_ghost)]
+        state,
+    ) {
+        Ok(entry) => {
+            proof! {
+                assert(state@.0.drop_last() =~= acquired.0);
+                assert(state@.1.last() == acquired.1.last());
+            }
+            Ok((file, entry))
+        }
+        Err(error) => {
+            proof_decl! { let ghost inspected = state@; }
+            retire_file(
+                file,
+                #[cfg(verus_keep_ghost)]
+                state,
+            );
+            proof! {
+                assert(state@.0.drop_last() =~= inspected.0);
+                assert(inspected.0.drop_last() =~= acquired.0);
+                assert(inspected.1.last() == acquired.1.last());
+                assert(state@.1.last() =~= old(state)@.1.last());
+                assert(finished(direct_open(abi(),spelling(path)),old(state)@.0,
+                    state@.0.drop_last().drop_last(),Reply::Opened(fd)));
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl OpenFile for File {
+    #[cfg(verus_keep_ghost)]
+    verus_trait_impl! {
+        open spec fn slot(&self) -> u32 { slot(self) as u32 }
+        open spec fn description(&self) -> int { description(self) }
+        open spec fn bytes(&self) -> Seq<u8> { snapshot(self).image }
+        open spec fn offset(&self) -> int { snapshot(self).offset }
+        open spec fn close_on_exec(&self) -> bool { snapshot(self).cloexec }
+    }
+
+    fn raw_slot(&self) -> u32 {
+        staged::raw_slot(self.as_raw_fd())
+    }
 }
 
 // Rustix returns the fresh close-on-exec slot or the original Linux errno.
@@ -493,7 +562,7 @@ pub(crate) fn open_file(
     with before: Ghost<Slots> -> receipt: Ghost<Option<Slot>>
     ensures match r {
         Ok(fd) => receipt@ matches Some(entry)
-            && slot(&fd) >= 0 && !before@.contains_key(slot(&fd) as u32)
+            && fresh(&fd) && slot(&fd) >= 0 && !before@.contains_key(slot(&fd) as u32)
             && entry.descriptor.description == description(&fd) && entry.descriptor.close_on_exec
             && entry.directory is None
             && forall|i:u32| #[trigger] before@.contains_key(i) ==> before@[i].descriptor.description != description(&fd),
@@ -512,7 +581,7 @@ fn returning_memfd(name: &CStr) -> rx::Result<OwnedFd> {
         final(state)@.0 == old(state)@.0.push((memfd_call(abi(),label(name)),open_reply(convert(r)))),
         allocated(old(state)@.1.last(),final(state)@.1.last(),memfd_call(abi(),label(name)),open_reply(convert(r))),
         match r {
-            Ok(file) => owns(final(state)@,&file)
+            Ok(file) => fresh(&file) && slot(&file)>=0 && owns(final(state)@,&file)
                 && final(state)@.1.last()[slot(&file) as u32].directory is None,
             Err(error) => io_errno(&error) matches Some(code) && 1 <= code <= 4095,
         },
@@ -534,6 +603,94 @@ pub(crate) fn memfd_file(
         record(state.borrow_mut(),memfd_call(abi(),label(name)),0,reply,next);
     }
     Ok(File::from(result?))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const MIN_COPY: i32 = 3;
+
+// F_DUPFD_CLOEXEC supplies the first available slot at or above the
+// requested minimum. Both handles name the same open file description.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    with before: Ghost<Slots>
+    requires minimum>=0,
+    ensures match r {
+        Ok(copy) => {
+            &&& slot(file)>=0 && before@.contains_key(slot(file) as u32)
+            &&& before@[slot(file) as u32].descriptor.description==description(file)
+            &&& slot(&copy)>=minimum && !before@.contains_key(slot(&copy) as u32)
+            &&& forall|fd:u32| minimum<=fd<slot(&copy) ==> #[trigger] before@.contains_key(fd)
+            &&& description(&copy)==description(file) && snapshot(&copy).cloexec
+            &&& snapshot(&copy).image==snapshot(file).image && snapshot(&copy).offset==snapshot(file).offset
+        },
+        Err(error) => 1<=errno(error)<=4095,
+    },
+))]
+fn returning_duplicate(file: &File, minimum: i32) -> rx::Result<OwnedFd> {
+    rustix::io::fcntl_dupfd_cloexec(file, minimum)
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires well_formed(old(state)@),
+    ensures preserves(old(state)@,final(state)@),
+        final(state)@.0==old(state)@.0.push((copy_call(file.slot()),open_reply(convert(r)))),
+        match r {
+            Ok(copy) => staged::duplicate_of(file,&copy) && copy.slot()<=i32::MAX &&
+                borrowed(old(state)@.1.last(),slot(file),description(file)) &&
+                inheritance::first_vacancy(descriptors(old(state)@.1.last()),3,copy.slot()) &&
+                duplicate_slots(old(state)@.1.last(),final(state)@.1.last(),slot(file),3,true,copy.slot() as i64),
+            Err(error) => (io_errno(&error) matches Some(code) && 1<=code<=4095)
+                && old(state)@.1.last()==final(state)@.1.last(),
+        },
+))]
+pub(crate) fn duplicate_file(
+    file: &File,
+    #[cfg(verus_keep_ghost)] state: &mut Tracked<State>,
+) -> io::Result<File> {
+    proof_decl! { let ghost before = state@.1.last(); }
+    proof_with! { Ghost(before) }
+    let result = returning_duplicate(file, MIN_COPY);
+    proof! {
+        let (reply,next) = match &result {
+            Err(e) => (Reply::Error(errno(*e)),before),
+            Ok(copy) => {
+                let source=before[file.slot()];
+                let entry=Slot { descriptor:Descriptor { close_on_exec:true, ..source.descriptor }, ..source };
+                assert(!before.contains_key(slot(copy) as u32));
+                (Reply::Opened(slot(copy)),before.insert(slot(copy) as u32,entry))
+            },
+        };
+        record(state.borrow_mut(),copy_call(file.slot()),0,reply,next);
+    }
+    Ok(File::from(result?))
+}
+
+// The fresh memfd is private to the writer. As with positioned reads,
+// the FileExt contract records each attempt, including short transfers.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires slot(old(file))>=0, snapshot(old(file)).buffered,
+        offset<=snapshot(old(file)).image.len(), offset+bytes.len()<=u64::MAX,
+    ensures slot(final(file))==slot(old(file)), description(final(file))==description(old(file)),
+        ({
+            let before=snapshot(old(file));
+            let after=snapshot(final(file));
+            &&& after.offset==before.offset && after.cloexec==before.cloexec && after.buffered
+            &&& crate::transfers::recorded((before.calls,before.errno_reads),(after.calls,after.errno_reads),
+                slot(old(file)) as int,|s:Seq<u8>| s.len())
+            &&& write::write_receipt((before.image,after.image),offset,bytes@,
+                (before.calls.len(),after.calls),before.buffered,write_result(r))
+        }),
+        r matches Err(e) ==> io_errno(&e) is Some || crate::response_diagnostic::simple_message(&e)
+            == Some((io::ErrorKind::WriteZero,b"failed to write whole buffer"@)),
+))]
+pub(crate) fn write_at(file: &mut File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    file.write_all_at(bytes, offset)
 }
 
 // The standard library absorbs EINTR from libc fsync on this borrowed
@@ -594,7 +751,7 @@ fn drop_file(file: File) {
     ensures preserves(old(state)@,final(state)@),
         final(state)@.0 == old(state)@.0.push((close_call(abi(),slot(&file)),final(state)@.0.last().1)),
         released(old(state)@.1.last(),final(state)@.1.last(),slot(&file),final(state)@.0.last().1),
-        final(state)@.0.last().1 matches Reply::Error(code) ==> 1 <= code <= 4095,
+        final(state)@.0.last().1 == Reply::Done || (final(state)@.0.last().1 matches Reply::Error(code) && 1 <= code <= 4095),
 ))]
 pub(crate) fn retire_file(file: File, #[cfg(verus_keep_ghost)] state: &mut Tracked<State>) {
     proof_decl! {
@@ -636,9 +793,8 @@ fn close_descriptor(fd: i32) -> io::Result<()> {
         final(state)@.0 == old(state)@.0.push((close_call(abi(),slot(&file)),final(state)@.0.last().1)),
         released(old(state)@.1.last(),final(state)@.1.last(),slot(&file),final(state)@.0.last().1),
         match final(state)@.0.last().1 {
-            Reply::Done => r is Released,
-            Reply::Error(4) => if target@ is Musl { r is Released } else { r is Interrupted },
-            Reply::Error(code) => r matches direct::Close::Failed(error) && io_errno(&error) == Some(code),
+            Reply::Done | Reply::Error(4) => r == Ok(()),
+            Reply::Error(code) => r matches Err(error) && io_errno(&error) == Some(code),
             _ => false,
         },
 ))]
@@ -646,14 +802,13 @@ pub(crate) fn close_output(
     file: File,
     #[cfg(verus_keep_ghost)] target: Ghost<Target>,
     #[cfg(verus_keep_ghost)] state: &mut Tracked<State>,
-) -> direct::Close<io::Error> {
+) -> io::Result<()> {
     let fd = file.into_raw_fd();
     proof_with! { Ghost(has_slot(state@.1.last(),fd)), Ghost(target@ is Musl) => Ghost(observed) }
     let reply = close_descriptor(fd);
     proof! { record_close(state.borrow_mut(),fd,observed); }
     match reply {
-        Ok(()) => direct::Close::Released,
-        Err(error) if error.raw_os_error() == Some(EINTR) => direct::Close::Interrupted,
-        Err(error) => direct::Close::Failed(error),
+        Err(error) if error.raw_os_error() == Some(EINTR) => Ok(()),
+        result => result,
     }
 }

@@ -137,6 +137,7 @@ def long_installed_path(shim, probe, directory):
              "-o", trace, *options, wrapper, "captured-state", "_"],
             preexec_fn=(lambda: os.close(1)) if close_stdout else None,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_target, timeout=10,
+            env={**os.environ, "LC_ALL": "C"},
         )
         lines = trace.read_text().splitlines()
         execs = [line for line in lines if line.startswith("execve(")]
@@ -154,8 +155,17 @@ def long_installed_path(shim, probe, directory):
     count = sum(line.startswith(call + "(") for line in lines[:lines.index(reads[1]) + 1])
     result, reads, execs, lines = run("-e", f"inject={call}:error=EIO:when={count}")
     assert result.returncode == 1 and len(reads) == 2 and len(execs) == 1, lines
-    assert "EIO" in reads[-1] and b"(os error 5)" in result.stderr, (reads, result.stderr)
+    assert "EIO" in reads[-1], reads
+    assert result.stderr == b"tool wrapper: error: I/O error (os error 5)\n", result.stderr
     assert [line.split(" ", 1)[0] for line in lines if line.startswith(("exit(", "exit_group("))] == ["exit_group(1)"], lines
+
+    # Deliver a lookup reply with no basename through the packaged startup path.
+    buffer_operand = 3 if call == "readlinkat" else 2
+    result, reads, execs, lines = run(
+        "-e", f"inject={call}:retval=1:poke_exit=@arg{buffer_operand}=2f:when={count}"
+    )
+    assert result.returncode == 1 and len(reads) == 2 and len(execs) == 1, lines
+    assert result.stderr == b"tool wrapper: error: invalid installed wrapper name\n", result.stderr
 
     poll = next(line.split("(", 1)[0] for line in lines if line.startswith(("poll(", "ppoll(")))
     result, reads, execs, lines = run("-e", f"inject={poll}:error=EIO:when=1")

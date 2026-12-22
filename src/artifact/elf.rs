@@ -1,9 +1,7 @@
-//! Validate the offsets and section observations supplied by the object reader.
+//! Validate the ranges and names of the admitted ELF section rows.
 
 use super::object_row::{self, Observed};
-use super::range::{Region, range_end};
-#[cfg(verus_keep_ghost)]
-use crate::object_contracts::row_bytes;
+use crate::file_bytes::range_end;
 use std::ops::Range;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -11,6 +9,15 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 #[path = "../../proof/elf_callbacks.rs"]
 pub(super) mod callbacks;
+
+// Include the ELF and table headers. Only overlaps involving an editable
+// region could affect an unintended byte. The public planning law uses
+// this type to name the allocation budget for regions.
+pub(super) struct Region {
+    start: u64,
+    end: u64,
+    edit: bool,
+}
 
 pub(super) struct Headers {
     pub size: u64,
@@ -79,7 +86,7 @@ verus! {
     impl View for Tables<'_> {
         type V = TableValues;
         open(super) spec fn view(&self) -> Self::V {
-            Table { headers:self.headers, rows:self.rows@.map_values(|row:object_row::Header| row_bytes(&row)), names:self.names@ }
+            Table { headers:self.headers, rows:self.rows@.map_values(|row:object_row::Header| row@), names:self.names@ }
         }
     }
 
@@ -125,8 +132,10 @@ verus! {
         a.start < a.end && b.start < b.end && a.end > b.start && b.end > a.start
     }
 
-    spec fn isolated(regions: Seq<Region>) -> bool {
-        forall|i:int,j:int| 0 <= i < j < regions.len() && ((#[trigger] regions[i]).edit || (#[trigger] regions[j]).edit) ==>
+    spec fn isolated(regions: Seq<Region>) -> bool { isolated_prefix(regions, regions.len()) }
+
+    spec fn isolated_prefix(regions: Seq<Region>, n: nat) -> bool {
+        forall|i:int,j:int| 0 <= i < j < n && ((#[trigger] regions[i]).edit || (#[trigger] regions[j]).edit) ==>
             !overlaps(regions[i],regions[j])
     }
 
@@ -443,8 +452,8 @@ fn region_start(region: &Region) -> u64 {
     region.start
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    requires forall|i:int| 0 <= i < old(regions).len() ==> (#[trigger] old(regions)@[i]).start <= old(regions)@[i].end,
     ensures ok == isolated(old(regions)@),
 ))]
 fn isolated_after_sort(regions: &mut [Region]) -> bool {
@@ -456,10 +465,35 @@ fn isolated_after_sort(regions: &mut [Region]) -> bool {
             assert(call_ensures(region_start, (&regions@[i],), regions@[i].start));
             assert(call_ensures(region_start, (&regions@[j],), regions@[j].start));
         }
-        assert forall|i: int| 0 <= i < regions.len() implies
-            (#[trigger] regions@[i]).start <= regions@[i].end by { occurrence(regions@,input,i); }
         if isolated(input) { isolation_permuted(regions@,input); }
         if isolated(regions@) { isolation_permuted(input,regions@); }
     }
-    super::range::isolated_edits(regions)
+    // In start order a nonempty region can collide only with an earlier end
+    // beyond its start. An edited region must clear every earlier end.
+    let mut end = 0;
+    let mut edit_end = 0;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= regions.len(), isolated_prefix(regions@, i as nat),
+            forall|j:int| 0 <= j < i && (#[trigger] regions@[j]).start < regions@[j].end ==> regions@[j].end <= end
+                && (regions@[j].edit ==> regions@[j].end <= edit_end),
+            isolated(regions@) ==> forall|j:int| i <= j < regions.len() && (#[trigger] regions@[j]).start < regions@[j].end ==>
+                edit_end <= regions@[j].start && (regions@[j].edit ==> end <= regions@[j].start),
+        decreases regions.len()-i,
+    ))]
+    while i < regions.len() {
+        let region = &regions[i];
+        i += 1;
+        if region.start >= region.end {
+            continue;
+        }
+        if edit_end > region.start || (region.edit && end > region.start) {
+            return false;
+        }
+        end = end.max(region.end);
+        if region.edit {
+            edit_end = region.end;
+        }
+    }
+    true
 }

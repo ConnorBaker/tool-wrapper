@@ -45,7 +45,6 @@ pub(super) struct Occurrence {
     pub(super) source: Option<Seq<u8>>,
     pub(super) depth: nat,
     pub(super) relative: bool,
-    pub(super) replay: bool,
 }
 
 /// A successful frame prefix carries the words derived from its completed groups.
@@ -199,7 +198,7 @@ pub(super) open spec fn child_visit(
                         walk_prefix(child_before, body, child, input.prepared, FrameEnd::Cut)
                     } else {
                         complete && !changed
-                            && decision == Some(paths::use_child(None::<Seq<u8>>, here.replay, rebased))
+                            && decision == Some(paths::unchanged(rebased))
                     }
                 },
             }
@@ -209,11 +208,11 @@ pub(super) open spec fn child_visit(
 
 #[verifier::opaque]
 pub(super) open spec fn ledger_closed(log: History, start: int, at: Address, original: Words,
-    depth: nat, cwd: bool, replay: bool, revised: Words) -> bool {
+    depth: nat, cwd: bool, revised: Words) -> bool {
     &&& 0 <= start <= log.len()
     &&& obs::grows(log.take(start), log, obs::group_suffix(at, 0))
     &&& walk_prefix(log.take(start), log.skip(start), Occurrence {
-        at, source: obs::origin(log.take(start), at), depth, relative: !cwd, replay,
+        at, source: obs::origin(log.take(start), at), depth, relative: !cwd,
     }, original, FrameEnd::At(original.len() as int, revised))
 }
 

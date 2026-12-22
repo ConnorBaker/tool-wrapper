@@ -1,8 +1,8 @@
 //! A capped read is a prefix of positive-count reads on one descriptor.
 
 use crate::std_wait::io_errno;
-use std::io;
 use crate::transfers::libc::EINTR;
+use std::io;
 use vstd::prelude::*;
 
 verus! {

@@ -1,15 +1,14 @@
 //! Dispatch the public file helpers through the shared native file laws.
 
-use crate::inputs::RewriteError;
-use crate::read_budget::{ReadSource, RegularFiles};
-use crate::response_open::{self, Namespace, Os, RegularInput, read_regular};
-use crate::response_stage::{self, Kernel, LinuxDescriptors, appended, descriptor_table};
+use crate::inputs::{Edit, ReservedInput, RewriteError};
+use crate::response_open::{self, RegularInput, read_regular};
+use crate::response_stage::{self, appended, copied, created, descriptor_table};
 use crate::{
     file_identity::{Entry, FileIdentity, same_identity},
     native_commit::{self, Abi, Call, Observations, Reply, current_slots, restored_slots},
     native_direct_output::{PathIo, entry_follow, followed_entry},
     native_metadata::{Stat, file_identity},
-    path_coordinates::{AbsolutePath, WorkingDirectory, cwd_effect},
+    path_coordinates::{self, ResolveError, bare_name, final_name, rooted, terminal},
     public_values::{
         self, PathPrefixMap, Rules,
         environment::{Environment, lookup},
@@ -18,48 +17,38 @@ use crate::{
 };
 use crate::{
     inputs, read_budget,
-    staged::{self, Duplicate, OpenFile, Owners, Storage, StoreError},
+    staged::{self, OpenFile, Owners, StoreError},
 };
 
+use std::{ffi::CStr, fs::File};
 use vstd::prelude::*;
 
 use crate::native_fcntl::Target as Libc;
 
 verus! {
 
-type Stage<K> = LinuxDescriptors<K>;
-type Files<K> = Owners<<K as Kernel>::File>;
-type Reserved<K> = inputs::ReservedInput<<K as Kernel>::File, Os<K>>;
+type Files = Owners<File>;
 
-fn open_regular<N:Namespace>(io:&mut RegularInput<N>, path:&[u8]) -> (r:read_budget::OpenResult<RegularInput<N>>)
+fn open_regular<N:PathIo>(io:&mut RegularInput<N>, path:&[u8]) -> (r:read_budget::OpenResult)
     requires old(io).events().len() == 0,
     ensures final(io).origin()==old(io).origin(), final(io).recorded(),
-        read_budget::opened::<RegularInput<N>>(final(io).events(),path@,match r {
-        Ok((file,info)) => Ok((file.handle(),info)), Err(e) => Err(e),
-    }), match r {
-        Ok((file,info)) => file.state() is Open && file.on_owner(file.handle())
-            && final(io).handed_over(path@,file.handle(),info),
+        read_budget::opened(final(io).events(),path@,r), match r {
+        Ok((file,info)) => final(io).handed_over(path@,file,info),
         Err(e) => final(io).restored() && final(io).stream_bound() && final(io).failure(path@,e),
     },
 {
     let result=read_budget::open(io,path);
     proof {
-        io.finish_open(path@,match &result { Ok((h,m))=>Ok((h.handle(),*m)), Err(e)=>Err(*e) });
+        io.finish_open(path@,result);
     }
     result
 }
 
-fn anonymous_file<K:Kernel>(storage:&mut Stage<K>, name:&[u8]) -> (r:Result<K::File,Os<K>>)
-    ensures staged::created(old(storage),final(storage),name,r),
-{
-    Storage::create(storage,name)
-}
-
-fn reserve<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8]) -> (r:Reserved<K>)
+fn reserve<K:PathIo>(files:&mut Files, storage:&mut K, name:&CStr) -> (r:ReservedInput)
     ensures inputs::reserved(old(storage),final(storage),name,old(files).0@,final(files).0@,r),
         match r {
-            Err(_) => restored_slots(&old(storage).0,&final(storage).0),
-            Ok((_,writer)) => appended(&old(storage).0,&final(storage).0,final(files).0@.last().slot(),Some(writer.slot())),
+            Err(_) => restored_slots(old(storage),final(storage)),
+            Ok((_,writer)) => appended(old(storage),final(storage),final(files).0@.last().slot(),Some(writer.slot())),
         },
 {
     let result=inputs::reserve(storage,&mut files.0,name);
@@ -67,19 +56,18 @@ fn reserve<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8]) -> 
         match &result {
             Err(e) => response_stage::failed(old(storage),storage,name,None,*e),
             Ok((_,writer)) => {
-                let made=choose|made:Stage<K>| #[trigger] staged::created(old(storage),&made,name,Ok(*writer))
-                    && staged::copied(&made,storage,writer,Ok(files.0@.last()));
-                native_commit::retain(&old(storage).0,&made.0,&storage.0);
+                let made=choose|made:K| #[trigger] created(old(storage),&made,name,Ok(*writer))
+                    && copied(&made,storage,writer,Ok(files.0@.last()));
+                native_commit::retain(old(storage),&made,storage);
             },
         }
     }
     result
 }
 
-type Edit<E> = Result<Option<Vec<u8>>,E>;
-type Rewritten<K> = Edit<RewriteError<Os<K>>>;
+type Rewritten = Edit<RewriteError>;
 
-spec fn returned<K:Kernel>(before:&K,after:&K,live:Files<K>,input:Option<Seq<u8>>)->bool {
+spec fn returned<K:PathIo>(before:&K,after:&K,live:Files,input:Option<Seq<u8>>)->bool {
     let start=descriptor_table(before);
     let end=descriptor_table(after);
     &&& native_commit::retains(before,after)
@@ -92,144 +80,118 @@ spec fn returned<K:Kernel>(before:&K,after:&K,live:Files<K>,input:Option<Seq<u8>
 
 // Destruction and a returning callback can both run user code. Protect
 // the live owners, but take a new observation of the rest of the table.
-trait Rewrite: Kernel {
-    fn discard<C>(&mut self,files:&Files<Self>,unused:C)
-        ensures returned(old(self),final(self),*files,None);
-
-    fn after_call(&mut self,files:&Files<Self>,bytes:&[u8])
-        ensures returned(old(self),final(self),*files,Some(bytes@));
-}
-
-fn invoke<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
-    storage:&mut Stage<K>,files:&Files<K>,rewrite:C,bytes:&[u8],ready:&mut Ghost<Stage<K>>,
-) -> (r:Edit<Os<K>>)
-    requires rewrite.requires((bytes,)),
-    ensures final(ready)@==*final(storage), rewrite.ensures((bytes,),r), returned(&old(storage).0,&final(storage).0,*files,Some(bytes@)),
-{
-    let decision=rewrite(bytes);
-    storage.0.after_call(files,bytes);
-    *ready=Ghost(*storage);
-    decision
+trait Rewrite: PathIo {
+    fn after_editor(&mut self,files:&Files,input:Option<&[u8]>)
+        ensures returned(old(self),final(self),*files,match input { Some(b)=>Some(b@),None=>None });
 }
 
 #[verifier::prophetic]
-spec fn rewritten<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
-    files:Files<K>,out:Files<K>,reader:RegularInput<K>,ready:Stage<K>,end:Stage<K>,
-    name:&[u8],path:&[u8],editor:C,r:Rewritten<K>,
+spec fn rewritten<K:Rewrite,C:FnOnce(&[u8])->Edit>(
+    files:Files,out:Files,reader:RegularInput<K>,ready:K,end:K,
+    name:&CStr,path:&[u8],editor:C,r:Rewritten,
 ) -> bool {
     &&& reader.recorded() && reader.restored() && reader.stream_bound()
-    &&& exists|remaining:usize,read:Result<Seq<u8>,read_budget::ReadError<Os<K>>>|
-        #[trigger] read_budget::read_result::<RegularInput<K>>(reader.events(),path@,usize::MAX,remaining,read)
-        && match read {
-            Err(e) => returned(&reader.actor(),&end.0,files,None) && reader.failure(path@,e)
-                && out==files && r==Err(RewriteError::Read(e)),
-            Ok(bytes) => returned(&reader.actor(),&ready.0,files,Some(bytes))
-                && exists|input:&[u8],decision:Edit<Os<K>>|
-                    input@==bytes && #[trigger] editor.ensures((input,),decision) && match decision {
-                        Err(e) => r==Err(RewriteError::Edit(e)) && out==files && end==ready,
-                        Ok(None) => r==Ok(None) && out==files && end==ready,
-                        Ok(Some(image)) => match r {
-                            Ok(Some(p)) => staged::stored(files.0@,out.0@,image@,Result::<_,StoreError<Os<K>>>::Ok(p))
-                                && staged::store_success(&ready,&end,name,image@,out.0@.last())
-                                && appended(&ready.0,&end.0,out.0@.last().slot(),None),
-                            Err(RewriteError::Store(e)) => out.0@==files.0@ && staged::store_error(&ready,&end,name,Some(image@),e)
-                                && restored_slots(&ready.0,&end.0),
-                            _ => false,
-                        },
-                    },
-        }
+    &&& exists|remaining:usize,read:Result<Seq<u8>,read_budget::ReadError>|
+        #[trigger] read_budget::read_result(reader.events(),path@,usize::MAX,remaining,read)
+        && returned(&reader.actor(),&ready,files,match read { Ok(bytes)=>Some(bytes), Err(_)=>None })
+        && inputs::after_read(files,out,&ready,&end,name,read,editor,r)
+    &&& match r {
+        Ok(Some(_)) => appended(&ready,&end,out.0@.last().slot(),None),
+        Err(RewriteError::Store(_)) => restored_slots(&ready,&end),
+        _ => end==ready,
+    }
     &&& r matches Err(RewriteError::Read(e)) ==> reader.failure(path@,e)
 }
 
 // A caller can recover the callback cut from the retained history. In
 // particular, a slot the callback occupied is unavailable to the store.
-proof fn rewrite_scope<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
-    files:Files<K>,out:Files<K>,reader:RegularInput<K>,ready:Stage<K>,end:Stage<K>,
-    name:&[u8],path:&[u8],editor:C,r:Rewritten<K>,
+proof fn rewrite_scope<K:Rewrite,C:FnOnce(&[u8])->Edit>(
+    files:Files,out:Files,reader:RegularInput<K>,ready:K,end:K,
+    name:&CStr,path:&[u8],editor:C,r:Rewritten,
 )
     requires rewritten(files,out,reader,ready,end,name,path,editor,r),
     ensures ({
-        let start=reader.origin().1;
+        let start=reader.origin();
         let i=reader.actor().history().len() as int;
-        let later=end.0.slots_at(i+1);
-        &&& native_commit::retains(&start,&end.0) && native_commit::retains(&reader.actor(),&end.0)
-        &&& i<end.0.history().len() && end.0.slots_at(i)==current_slots(&start)
-        &&& end.0.history()[i].0 matches Call::RewriteReturned(bytes)
+        let later=end.slots_at(i+1);
+        &&& native_commit::retains(&start,&end) && native_commit::retains(&reader.actor(),&end)
+        &&& i<end.history().len() && end.slots_at(i)==current_slots(&start)
+        &&& end.history()[i].0 matches Call::RewriteReturned(bytes)
             && (bytes is None) == (r matches Err(RewriteError::Read(_)))
         &&& match r {
             Ok(Some(path)) => {
                 let fd=out.0@.last().slot();
                 &&& out.0@.len()==files.0@.len()+1 && staged::names_slot(path@,fd)
-                &&& !later.contains_key(fd) && current_slots(&end.0).contains_key(fd)
-                &&& later.submap_of(current_slots(&end.0))
+                &&& !later.contains_key(fd) && current_slots(&end).contains_key(fd)
+                &&& later.submap_of(current_slots(&end))
             },
-            _ => out.0@==files.0@ && current_slots(&end.0)==later,
+            _ => out.0@==files.0@ && current_slots(&end)==later,
         }
-        &&& !(r matches Ok(Some(_))) && !(r matches Err(RewriteError::Store(_))) ==> end.0.history().len()==i+1
+        &&& !(r matches Ok(Some(_))) && !(r matches Err(RewriteError::Store(_))) ==> end.history().len()==i+1
     }),
 {
     let done=reader.actor();
-    let cut=if r matches Err(RewriteError::Read(_)) { end.0 } else { ready.0 };
+    let cut=ready;
     assert(native_commit::retains(&done,&cut));
-    assert(native_commit::retains(&cut,&end.0));
-    native_commit::retain(&done,&cut,&end.0);
-    native_commit::retain(&reader.origin().1,&done,&end.0);
+    assert(native_commit::retains(&cut,&end));
+    native_commit::retain(&done,&cut,&end);
+    native_commit::retain(&reader.origin(),&done,&end);
     let i=done.history().len() as int;
     assert(cut.history().len()==i+1);
-    assert(end.0.history()[i]==cut.history()[i]);
-    assert(end.0.slots_at(i+1)==current_slots(&cut));
-    assert(current_slots(&cut).submap_of(current_slots(&end.0)));
+    assert(end.history()[i]==cut.history()[i]);
+    assert(end.slots_at(i+1)==current_slots(&cut));
+    assert(current_slots(&cut).submap_of(current_slots(&end)));
 }
 
-fn stage_rewrite<K:Rewrite,C:FnOnce(&[u8])->Edit<Os<K>>>(
-    files:&mut Files<K>, reader:&mut RegularInput<K>, storage:&mut Stage<K>,
-    name:&[u8], path:&[u8], rewrite:C,
-) -> (r:(Rewritten<K>,Ghost<RegularInput<K>>,Ghost<Stage<K>>))
+fn stage_rewrite<K:Rewrite,C:FnOnce(&[u8])->Edit>(
+    files:&mut Files, reader:&mut RegularInput<K>,
+    name:&CStr, path:&[u8], rewrite:C,
+) -> (r:(Rewritten,Ghost<RegularInput<K>>,Ghost<K>))
     requires forall|input:&[u8]| #[trigger] rewrite.requires((input,)),
-    ensures r.1@.origin()==(crate::native_task::HOST,old(storage).0),
-        rewritten(*old(files),*final(files),r.1@,r.2@,*final(storage),name,path,rewrite,r.0),
+    ensures r.1@.origin()==old(reader).actor(),
+        rewritten(*old(files),*final(files),r.1@,r.2@,final(reader).storage,name,path,rewrite,r.0),
 {
-    reader.swap_actor(&mut storage.0);
-    let mut seen=Ghost(*reader);
-    let mut ready=Ghost(*storage);
+    reader.begin();
     let mut remaining = usize::MAX;
     let input = read_regular(reader,path,&mut remaining);
-    seen = Ghost(*reader);
-    reader.swap_actor(&mut storage.0);
-    let result = match input {
-        Err(error) => {
-            storage.0.discard(files,rewrite);
-            Err(RewriteError::Read(error))
-        },
-        Ok(bytes) => match invoke(storage,files,rewrite,&bytes,&mut ready) {
-            Err(error) => Err(RewriteError::Edit(error)),
-            Ok(None) => Ok(None),
-            Ok(Some(replacement)) => match stage(files,storage,name,&replacement) {
-                Ok(path) => Ok(Some(path)),
-                Err(error) => Err(RewriteError::Store(error)),
-            },
-        },
-    };
+    let seen = Ghost(*reader);
+    let storage=&mut reader.storage;
+    let mut ready=Ghost(*storage);
+    let result = inputs::stage_replacement(storage,files,name,input,rewrite,
+        |io:&mut K, live:&Files, bytes:Option<&[u8]>|
+            ensures returned(old(io),final(io),*live,match bytes { Some(b)=>Some(b@),None=>None }),
+        { io.after_editor(live,bytes); }, &mut ready);
+    proof {
+        if let Err(RewriteError::Store(e))=&result {
+            let image=choose|image:Seq<u8>| #[trigger] staged::store_error(&ready@,storage,name,Some(image),*e);
+            response_stage::failed(&ready@,storage,name,Some(image),*e);
+        } else if result matches Ok(Some(_)) {
+            let fd=files.0@.last().slot();
+            let end=current_slots(storage);
+            assert(end =~= current_slots(&ready@).insert(fd,end[fd]));
+            assert(appended(&ready@,storage,fd,None));
+        }
+    }
     assert(rewritten(*old(files),*files,seen@,ready@,*storage,name,path,rewrite,result));
     (result,seen,ready)
 }
 
-pub(crate) fn stage<K:Kernel>(files:&mut Files<K>, storage:&mut Stage<K>, name:&[u8], contents:&[u8]) -> (r:Result<Vec<u8>,StoreError<Os<K>>>)
-    ensures staged::stored(old(files).0@,final(files).0@,contents@,r),
-        r matches Err(e) ==> staged::store_error(old(storage),final(storage),name,Some(contents@),e),
-        r is Ok ==> staged::store_success(old(storage),final(storage),name,contents@,final(files).0@.last()),
-        match r {
-            Err(_) => restored_slots(&old(storage).0,&final(storage).0),
-            Ok(_) => appended(&old(storage).0,&final(storage).0,final(files).0@.last().slot(),None),
-        },
+pub(crate) fn stage<K:PathIo>(files:&mut Files, storage:&mut K, name:&CStr, contents:&[u8]) -> (r:Result<Vec<u8>,StoreError>)
+    ensures match r {
+        Err(e) => final(files).0@==old(files).0@
+            && staged::store_error(old(storage),final(storage),name,Some(contents@),e)
+            && restored_slots(old(storage),final(storage)),
+        Ok(path) => staged::registered(old(storage),final(storage),name,old(files).0@,final(files).0@,contents@,path@)
+            && appended(old(storage),final(storage),final(files).0@.last().slot(),None),
+    },
 {
     let result=staged::store(storage,&mut files.0,name,contents);
     proof {
         if let Err(e)=&result { response_stage::failed(old(storage),storage,name,Some(contents@),*e); }
         else {
             let fd=files.0@.last().slot();
-            let end=current_slots(&storage.0);
-            assert(end =~= current_slots(&old(storage).0).insert(fd,end[fd]));
+            let end=current_slots(storage);
+            assert(end =~= current_slots(old(storage)).insert(fd,end[fd]));
         }
     }
     result
@@ -407,7 +369,7 @@ pub(crate) open spec fn cwd_report(report:CwdReport) -> bool {
 // The returning Unix std::env::current_dir operation samples an absolute
 // spelling or an errno. Its libc retries and temporary walk descriptors
 // are internal. It returns with the caller's descriptor set still live.
-pub(crate) trait CwdKernel: AbsolutePath {
+pub(crate) trait CwdKernel {
     spec fn libc() -> Libc;
     spec fn live(&self) -> Set<i32>;
     spec fn captured(before:&Self, after:&Self, report:CwdReport) -> bool;
@@ -420,26 +382,27 @@ pub(crate) trait CwdKernel: AbsolutePath {
             cwd_report(cwd_reply(r));
 }
 
-spec fn cwd_capture<K:CwdKernel>(before:Cwd<K>,after:Cwd<K>,report:CwdReport) -> bool {
-    after.kernel.live() == before.kernel.live() &&
-        after.calls@ == before.calls@.push(report) &&
-        K::captured(&before.kernel,&after.kernel,report) && cwd_report(report)
+pub(crate) open spec fn cwd_effect<K:CwdKernel>(before:Cwd<K>,after:Cwd<K>) -> bool {
+    after == before || ({
+        let reports = after.observations();
+        &&& reports.len()>0
+        &&& reports == before.observations().push(reports.last())
+        &&& before.live()==after.live()
+        &&& cwd_report(reports.last())
+    })
 }
 
 pub(crate) struct Cwd<K> { kernel: K, calls: Ghost<Seq<CwdReport>> }
 
 impl<K:CwdKernel> Cwd<K> {
+    pub(crate) closed spec fn observations(&self) -> Seq<CwdReport> { self.calls@ }
+
     pub(crate) closed spec fn live(&self) -> Set<i32> { self.kernel.live() }
 
     pub(crate) open spec fn covers<I:Observations>(&self,io:&I) -> bool {
         forall|fd:i32| fd>=0 && native_commit::current_slots(io).contains_key(fd as u32)
             ==> #[trigger] self.live().contains(fd)
     }
-
-    pub(crate) proof fn preserved(before:Self,after:Self)
-        requires cwd_effect(before,after),
-        ensures before.live()==after.live(),
-    {}
 
     pub(crate) closed spec fn unused(&self) -> bool { self.calls@.len() == 0 }
 
@@ -453,37 +416,49 @@ impl<K:CwdKernel> Cwd<K> {
     {}
 
     fn current_dir(&mut self) -> (result: Result<Vec<u8>,i32>)
-        ensures cwd_capture(*old(self),*final(self),cwd_reply(result)),
+        ensures final(self).calls@==old(self).calls@.push(cwd_reply(result)),
+            cwd_effect(*old(self),*final(self)),
+            K::captured(&old(self).kernel,&final(self).kernel,cwd_reply(result)),
             result matches Ok(path) ==> crate::path_coordinates::clean_root(path@),
     {
         let result = self.kernel.capture();
         self.calls = Ghost(self.calls@.push(cwd_reply(result)));
         result
     }
-}
 
-impl<K:CwdKernel> WorkingDirectory for Cwd<K> {
-    type Error = i32;
-    type Path = K;
-
-    closed spec fn observations(&self) -> Seq<CwdReport> { self.calls@ }
-
-    closed spec fn sampled(before:Self, after:Self) -> bool {
-        cwd_capture(before,after,after.calls@.last())
+    pub(crate) fn absolute(&mut self,path:&[u8]) -> (r:Result<Vec<u8>,ResolveError<i32>>)
+        ensures path_coordinates::resolution(path@,
+                final(self).observations().skip(old(self).observations().len() as int),r),
+            cwd_effect(*old(self),*final(self)),
+            path@.len()==0 || rooted(path@) ==> *final(self)==*old(self),
+            r matches Ok(p) ==> rooted(p@) &&
+                (forall|at:int| terminal(path@,at) && bare_name(path@.skip(at)) ==>
+                    #[trigger] final_name(p@,path@.skip(at))),
+    {
+        let mut captured = Ghost(Seq::empty());
+        let result = crate::unix_path::absolute_bytes(path,&mut captured);
+        let ghost reports = captured@;
+        let ghost prior = self.calls@;
+        self.calls = Ghost(prior + reports);
+        proof {
+            let expected = path_coordinates::resolved_bytes(path@,reports)->Some_0;
+            path_coordinates::resolution_samples(path@,reports,expected);
+            assert(self.calls@.skip(prior.len() as int) =~= reports);
+            if reports.len()==1 {
+                assert(self.calls@ =~= prior.push(reports[0]));
+            } else {
+                assert(self.calls@ =~= prior);
+            }
+        }
+        match result {
+            Ok(path) => Ok(path),
+            Err(error) => match error.raw_os_error() {
+                Some(errno) => Err(ResolveError::CurrentDirectory(errno)),
+                None => Err(ResolveError::EmptyPath),
+            },
+        }
     }
 
-    fn current_dir(&mut self) -> Result<Vec<u8>,i32> { Cwd::current_dir(self) }
-}
-
-fn working_directory<S: Directories>(paths: &PathPrefixMap, cwd: &[u8], status: &mut S)
-    -> (result: Option<Vec<u8>>)
-    requires old(status).connected(),
-    ensures final(status).connected(), final(status).origin()==old(status).origin(),
-        old(status).samples().is_prefix_of(final(status).samples()),
-        mapped_directory(mapped(paths.0.deep_view(),cwd@),
-            remap::identities::<S>(final(status).samples().skip(old(status).samples().len() as int)),bytes(result)),
-{
-    remap::working_directory(&paths.0,cwd,status)
 }
 
 // The map decoded by the public API is also the map used for cwd aliases.
@@ -497,26 +472,12 @@ spec fn alias<S:Directories,E>(rules:Rules,cwd:Result<Bytes,E>,before:&S,after:&
     }
 }
 
-fn mapped_working_directory<C: WorkingDirectory,S: Directories>(
-    paths: &PathPrefixMap, cwd_source: &mut C, status: &mut S,
-) -> (result: Option<Vec<u8>>)
-    requires old(status).connected(),
-    ensures C::sampled(*old(cwd_source),*final(cwd_source)),
-        final(cwd_source).observations().len() == old(cwd_source).observations().len() + 1,
-        final(cwd_source).observations().drop_last() == old(cwd_source).observations(),
-        alias(paths.0.deep_view(),final(cwd_source).observations().last(),old(status),final(status),result),
-{
-    match cwd_source.current_dir() {
-        Ok(cwd) => working_directory(paths,&cwd,status),
-        Err(_) => None,
-    }
-}
-
 spec fn native_alias<K:CwdKernel,I:PathIo>(rules:Rules,before:&Cwd<K>,after:&Cwd<K>,
     prior:&NativeFollow<I>,status:&NativeFollow<I>,answer:Option<Vec<u8>>) -> bool {
     &&& prior.extends(status)
-    &&& before.live() == after.live()
-    &&& cwd_capture(*before,*after,after.calls@.last())
+    &&& after.calls@.len()==before.calls@.len()+1
+    &&& cwd_effect(*before,*after)
+    &&& K::captured(&before.kernel,&after.kernel,after.calls@.last())
     &&& alias(rules,after.calls@.last(),prior,status,answer)
 }
 
@@ -526,7 +487,10 @@ fn mapped_native<K:CwdKernel,I:PathIo>(
     requires old(status).connected(),
     ensures native_alias(paths.0.deep_view(),old(cwd_source),final(cwd_source),old(status),final(status),result),
 {
-    let result = mapped_working_directory(paths,cwd_source,status);
+    let result = match cwd_source.current_dir() {
+        Ok(cwd) => remap::working_directory(&paths.0,&cwd,status),
+        Err(_) => None,
+    };
     proof { old(status).extend(status); }
     result
 }

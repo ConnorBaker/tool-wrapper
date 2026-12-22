@@ -2,9 +2,9 @@
 
 use super::header::{self, MemberHeader, Raw};
 #[cfg(not(verus_keep_ghost))]
-use super::read::{Archive, MAGIC_SIZE};
+use super::read::{Archive, MAGIC_SIZE, read_block};
 #[cfg(verus_keep_ghost)]
-use crate::archive_read::{Archive, MAGIC_SIZE};
+use crate::archive_read::{Archive, MAGIC_SIZE, read_block, read_call};
 use std::ops::ControlFlow;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -41,12 +41,16 @@ pub(super) fn member_end(
 }
 
 verus! {
+    pub(super) open spec fn wire_header(bytes:Seq<u8>) -> Raw {
+        choose|raw:Raw| raw@ == bytes
+    }
+
     pub(super) open spec fn decoded_at(raw:Seq<u8>, offset:u64, limit:u64, thin:bool) -> Option<(Member,u64)> {
         match header::decoded(raw) {
             None => None,
             Some((declared,table)) => {
                 let next = offset as int + header::LENGTH + extent(declared,thin,table);
-                if next > limit { None } else { Some((Member {offset,declared,table},next as u64)) }
+                if next > limit { None } else { Some((Member {offset,declared,table,raw:wire_header(raw)},next as u64)) }
             }
         }
     }
@@ -58,11 +62,13 @@ pub(crate) struct Member {
     pub(crate) declared: u64,
     #[cfg(verus_keep_ghost)]
     pub(crate) table: bool,
+    #[cfg(verus_keep_ghost)]
+    pub(crate) raw: Raw,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r == decoded_at(raw@,offset,limit,thin),
-        r matches Some((m,end)) ==> m.offset == offset
+        r matches Some((m,end)) ==> m.offset == offset && m.raw == *raw
             && header::describes(raw@,m.declared,m.table)
             && end as int == follows(m,header::LENGTH as u64,thin)
             && offset as int + header::LENGTH <= end <= limit,
@@ -70,6 +76,10 @@ pub(crate) struct Member {
 pub(crate) fn decode_at(raw: &Raw, offset: u64, limit: u64, thin: bool) -> Option<(Member, u64)> {
     let (declared, table) = header::decode(raw)?;
     let next = member_end(offset, header::LENGTH as u64, declared, thin, table, limit)?;
+    proof! {
+        assert(exists|bytes:Raw| bytes@ == raw@);
+        assert(wire_header(raw@) =~= *raw);
+    }
     Some((
         Member {
             #[cfg(verus_keep_ghost)]
@@ -77,27 +87,12 @@ pub(crate) fn decode_at(raw: &Raw, offset: u64, limit: u64, thin: bool) -> Optio
             declared,
             #[cfg(verus_keep_ghost)]
             table,
+            #[cfg(verus_keep_ghost)]
+            raw: *raw,
         },
         next,
     ))
 }
-
-// Keep positioned read failures in the caller's effect contract. Validate the
-// request before the read and propagate its error unchanged.
-macro_rules! read_member {
-    ($io:ident.$read:ident, $at:ident, $limit:ident, $thin:expr) => {{
-        if $limit - $at < header::LENGTH as u64 {
-            Err($io.malformed())
-        } else {
-            let raw = $io.$read($at)?;
-            match layout::decode_at(&raw, $at, $limit, $thin) {
-                Some((member, next)) => Ok((raw, member, next)),
-                None => Err($io.malformed()),
-            }
-        }
-    }};
-}
-pub(crate) use read_member;
 
 verus! {
     pub(crate) open spec fn prepend<T>(prefix:Seq<T>, tail:Option<Seq<T>>) -> Option<Seq<T>> {
@@ -196,21 +191,6 @@ verus! {
         } else { None }
     }
 
-    // A successful positioned read returns exactly the bytes left by the caller.
-    // On error the caller still observes its own state change and retains its error.
-    #[verifier::prophetic]
-    pub(super) open spec fn read_call<E, R: FnMut(u64, &mut [u8]) -> Result<(), E>>(
-        before:R, after:R, offset:u64, result:Result<Raw,E>,
-    ) -> bool {
-        exists|cb:&mut R, buf:&mut [u8], reply:Result<(),E>|
-            #[trigger] cb.ensures((offset,buf),reply) && *cb == before && *final(cb) == after
-            && buf@ == Seq::<u8>::new(header::LENGTH as nat,|_| 0u8)
-            && match (reply,result) {
-                (Ok(()),Ok(raw)) => final(buf)@ == raw@,
-                (Err(e),Err(returned)) => returned == e,
-                _ => false,
-            }
-    }
     #[verifier::prophetic]
     pub(super) open spec fn visit_call<E,F:FnMut(&MemberHeader<'_>)->Result<ControlFlow<()>,E>>(
         before:F, after:F, raw:Raw, result:Result<ControlFlow<()>,E>,
@@ -225,56 +205,6 @@ verus! {
             && buf@ == Seq::<u8>::new(header::LENGTH as nat,|_| 0u8) ==> #[trigger] cb.requires((at,buf))
         &&& wants_header(first,limit) ==> forall|cb:&mut F, arg:&MemberHeader| header::decoded(arg.fields@) is Some ==> #[trigger] cb.requires((arg,))
     }
-}
-
-// Pass the exact request through to the callback. Recreating a slice from
-// its initial and final bytes would lose which allocation was filled.
-#[cfg_attr(verus_keep_ghost, verus_spec(reply =>
-    requires read.requires(request),
-    ensures read.ensures(request,reply),
-))]
-pub(super) fn fill_buffer<B, T>(read: impl FnOnce(u64, B) -> T, request: (u64, B)) -> T {
-    read(request.0, request.1)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(reply =>
-    requires visit.requires((h,)),
-    ensures visit.ensures((h,),reply),
-))]
-fn visit_header<E, F: FnOnce(&MemberHeader<'_>) -> Result<ControlFlow<()>, E>>(
-    visit: F,
-    h: &MemberHeader<'_>,
-) -> Result<ControlFlow<()>, E> {
-    visit(h)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires forall|cb:&mut R, buf:&mut [u8]| *cb == *old(read)
-        && buf@ == Seq::<u8>::new(header::LENGTH as nat,|_| 0u8) ==> #[trigger] cb.requires((offset,buf)),
-    ensures read_call(*old(read),*final(read),offset,result),
-))]
-pub(super) fn read_header<E, R: FnMut(u64, &mut [u8]) -> Result<(), E>>(
-    read: &mut R,
-    offset: u64,
-) -> Result<Raw, E> {
-    let mut raw = [0; header::LENGTH];
-    let buffer: &mut [u8] = &mut raw;
-    proof_decl! { let ghost before = *read; }
-    proof! { assert(buffer@ =~= Seq::<u8>::new(header::LENGTH as nat,|_| 0u8)); }
-    let actual = &mut *read;
-    let reply = fill_buffer(actual, (offset, &mut *buffer));
-    proof_decl! { let ghost destination=buffer@; }
-    let r = match reply {
-        Ok(()) => Ok(raw),
-        Err(e) => Err(e),
-    };
-    proof! {
-        let (cb,buf) = choose|cb:&mut R, buf:&mut [u8]| #[trigger] cb.ensures((offset,buf),reply)
-            && *cb == before && *final(cb) == *read && buf@ == Seq::<u8>::new(header::LENGTH as nat,|_| 0u8) && final(buf)@ == destination;
-        assert(r matches Ok(bytes) ==> bytes@ == destination);
-        assert(read_call(before,*read,offset,r));
-    }
-    r
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
@@ -316,7 +246,7 @@ where
             return Err(malformed());
         }
         proof_decl! { let ghost prior_read = archive.read; }
-        let response = read_header(&mut archive.read, offset);
+        let response: Result<Raw, E> = read_block(&mut archive.read, offset);
         proof! {
             let event=HeaderEvent::Read(offset,response,archive.read);
             assert(read_call(prior_read,archive.read,offset,response));
@@ -333,7 +263,7 @@ where
         let h = MemberHeader { fields: &raw };
         proof_decl! { let ghost prior_visit = *visit; }
         let actual = &mut *visit;
-        let reply = visit_header(actual, &h);
+        let reply = crate::invoke::one(actual, &h);
         proof! {
             let event=HeaderEvent::Visit(raw,reply,*visit);
             assert(visit_call(prior_visit,*visit,raw,reply));

@@ -21,7 +21,7 @@ mod producer_runner;
 
 pub(super) fn supervise(command: &mut Command, lease: Option<&File>) -> RunReport {
     launch::run(
-        &mut LinuxLaunch { saved: None },
+        &mut LinuxLaunch,
         command,
         lease,
         &mut LinuxSignalIo,
@@ -56,9 +56,7 @@ pub(super) fn watched_signals() -> libc::sigset_t {
     }
 }
 
-struct LinuxLaunch {
-    saved: Option<launch::ChildSetup<libc::sigset_t, libc::sigaction>>,
-}
+struct LinuxLaunch;
 
 impl launch::Parent for LinuxLaunch {
     type Mask = libc::sigset_t;
@@ -67,12 +65,6 @@ impl launch::Parent for LinuxLaunch {
     type Command = Command;
     type Error = io::Error;
     type Signals = LinuxSignalIo;
-
-    fn protect(&mut self, setup: launch::ChildSetup<Self::Mask, Self::Action>) {
-        self.saved = Some(setup);
-        #[cfg(test)]
-        tests::unwind_after_protect();
-    }
 
     fn select_group(&mut self) -> group::Group {
         group::choose(self)
@@ -83,7 +75,7 @@ impl launch::Parent for LinuxLaunch {
     }
 
     fn attach_lease(&mut self, command: &mut Command, file: &File) -> io::Result<()> {
-        crate::files::inheritance::attach_lease(&mut crate::files::LinuxDescriptors, command, file)
+        crate::inheritance::attach_lease(&mut crate::files::LinuxDescriptors, command, file)
     }
 
     fn install(
@@ -119,20 +111,6 @@ impl launch::Parent for LinuxLaunch {
     ) -> Option<UnrestoredStop<io::Error>> {
         drop(child.handle);
         child.unrestored_stop
-    }
-
-    fn release(&mut self, _: &Self::Signals) {
-        self.saved = None;
-    }
-}
-
-impl Drop for LinuxLaunch {
-    fn drop(&mut self) {
-        // The verified driver handles every ordinary return. Preserve restoration
-        // during unwinding after the saved state has been installed.
-        if let Some(setup) = self.saved.take() {
-            let _ = setup.restore(&mut LinuxSignalIo);
-        }
     }
 }
 
@@ -285,11 +263,6 @@ struct LinuxWait;
 
 impl waiting::WaitIo for LinuxWait {
     type Error = io::Error;
-    type Pid = Pid;
-
-    fn raw(child: Pid) -> i32 {
-        child.as_raw_pid()
-    }
 
     fn wait(&mut self, child: Pid, request: waiting::Request) -> io::Result<Option<(i32, i32)>> {
         waiting::wait_native(child, request)
@@ -324,7 +297,7 @@ impl supervision::DirectChild for LinuxChild {
     }
 
     fn wait(&mut self) -> io::Result<child::Child> {
-        waiting::poll(&mut LinuxWait, stdio::child_pid(&self.handle))
+        waiting::poll(&mut LinuxWait, &self.handle)
     }
 
     fn receive(&mut self) -> io::Result<wake::Notice<Delivery<Signal>>> {
@@ -353,7 +326,7 @@ impl supervision::DirectChild for LinuxChild {
     }
 
     fn poll(&mut self) -> io::Result<Option<child::WaitStatus>> {
-        waiting::probe(&mut LinuxWait, stdio::child_pid(&self.handle))
+        waiting::probe(&mut LinuxWait, &self.handle)
     }
 
     fn terminate(&mut self) -> io::Result<()> {
@@ -361,7 +334,7 @@ impl supervision::DirectChild for LinuxChild {
     }
 
     fn reap(&mut self) -> io::Result<child::WaitStatus> {
-        waiting::reap(&mut LinuxWait, stdio::child_pid(&self.handle))
+        waiting::reap(&mut LinuxWait, &self.handle)
     }
 }
 
@@ -489,4 +462,4 @@ impl completion::ExitIo for LinuxExit {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

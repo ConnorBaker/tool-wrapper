@@ -141,9 +141,9 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     fn wait(&mut self) -> Result<child::Child,Error> {
         let ghost start = self.state();
-        let pid = self.child.child_id();
+        proof { self.child.waiting_on(); }
         let mut waiter = wait::Waiter { kernel: self.native.take().unwrap() };
-        let result = crate::waiting::poll(&mut waiter, pid);
+        let result = crate::waiting::poll(&mut waiter,&self.child.handle);
         self.native = Some(waiter.kernel);
         let ghost receipt = result;
         proof {
@@ -214,9 +214,9 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     fn no_such_process(error: &Error) -> bool { raw_os_error(*error) == Some(ESRCH) }
 
     fn poll(&mut self) -> Result<Option<WaitStatus>,Error> {
-        let pid = self.child.child_id();
+        proof { self.child.waiting_on(); }
         let mut waiter = wait::Waiter { kernel: self.native.take().unwrap() };
-        let result = crate::waiting::probe(&mut waiter, pid);
+        let result = crate::waiting::probe(&mut waiter,&self.child.handle);
         self.native = Some(waiter.kernel);
         self.phase = Ghost(if result == Ok(None) { Phase::Terminate } else { Phase::Cleaned });
         proof {
@@ -243,9 +243,9 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     }
 
     fn reap(&mut self) -> Result<WaitStatus,Error> {
-        let pid = self.child.child_id();
+        proof { self.child.waiting_on(); }
         let mut waiter = wait::Waiter { kernel: self.native.take().unwrap() };
-        let result = crate::waiting::reap(&mut waiter, pid);
+        let result = crate::waiting::reap(&mut waiter,&self.child.handle);
         self.native = Some(waiter.kernel);
         self.phase = Ghost(Phase::Cleaned);
         proof {

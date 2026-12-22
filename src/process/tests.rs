@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::OsString;
 use std::{
     env, fs,
     os::unix::{
@@ -94,11 +95,7 @@ fn lease_stays_locked_until_the_command_releases_its_duplicate() -> io::Result<(
     let probe = File::open(directory.path())?;
     source.lock()?;
     let mut command = Command::new("/unused");
-    crate::files::inheritance::attach_lease(
-        &mut crate::files::LinuxDescriptors,
-        &mut command,
-        &source,
-    )?;
+    crate::inheritance::attach_lease(&mut crate::files::LinuxDescriptors, &mut command, &source)?;
     drop(source);
     assert!(matches!(
         probe.try_lock(),
@@ -132,7 +129,7 @@ fn supervised_launch_results() -> io::Result<()> {
     let mut fails = Command::new(env::current_exe()?);
     // SAFETY: constructing an OS error from a fixed errno is async-signal-safe.
     unsafe { fails.pre_exec(|| Err(io::Error::from_raw_os_error(libc::EACCES))) };
-    let failed = Tool::run_command(fails, None);
+    let failed = run_command(fails, None);
     let RunOutcome::LaunchFailed(error) = &failed.outcome else {
         panic!("expected a pre-exec failure")
     };
@@ -142,17 +139,13 @@ fn supervised_launch_results() -> io::Result<()> {
     child
         .args(["--exact", "process::tests::returns_127"])
         .env("TOOL_WRAPPER_TEST_EXIT_127", "1");
-    let exited = Tool::run_command(child, None);
+    let exited = run_command(child, None);
     let RunOutcome::Exited(status) = &exited.outcome else {
         panic!("expected a process exit")
     };
     assert_eq!(status.into_exit_status().code(), Some(127));
     assert_eq!(exited.into_cli_status()?, 127);
-    let code = wrapper_main(
-        Invocation::Standalone(Some("producer")),
-        check_output_producers,
-    );
-    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    assert_eq!(check_output_producers()?, 0);
     Ok(())
 }
 
@@ -170,7 +163,7 @@ fn wait_status_and_cleanup_diagnostic_use_the_complete_wait_word() {
 }
 
 // The calling test has its own process for signal supervision.
-fn check_output_producers(tool: Tool) -> io::Result<i32> {
+fn check_output_producers() -> io::Result<i32> {
     let directory = tempfile::tempdir()?;
     let output = directory.path().join("result");
     fs::write(&output, b"original")?;
@@ -183,27 +176,26 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
     };
     use crate::files::DirectEditOutcome;
     let result = PathBuf::from("result");
-    let outcome = tool
-        .edit_output(
-            sh("printf partial > \"$1\"; exit 127", &result),
-            result.clone(),
-            |_| panic!("edited after a failed producer"),
-        )
-        .map_err(io::Error::other)?;
+    let outcome = crate::files::edit_output(
+        sh("printf partial > \"$1\"; exit 127", &result),
+        result.clone(),
+        |_| panic!("edited after a failed producer"),
+    )
+    .map_err(io::Error::other)?;
     assert!(
         matches!(outcome, DirectEditOutcome::ProducerReturned(RunReport { outcome: RunOutcome::Exited(s), .. }) if s.into_exit_status().code() == Some(127))
     );
     assert_eq!(fs::read(&output)?, b"partial");
 
-    let outcome = tool
-        .edit_output(sh("printf generated > \"$1\"", &result), result, |file| {
+    let outcome =
+        crate::files::edit_output(sh("printf generated > \"$1\"", &result), result, |file| {
             file.write(0, b"G")
         })
         .map_err(io::Error::other)?;
     assert!(matches!(outcome, DirectEditOutcome::Edited));
     assert_eq!(fs::read(&output)?, b"Generated");
 
-    let missing = tool.edit_output(
+    let missing = crate::files::edit_output(
         Command::new(directory.path().join("missing-producer")),
         output.clone(),
         |_| panic!("edited after exec failed"),
@@ -212,11 +204,10 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
         matches!(missing, Ok(DirectEditOutcome::ProducerReturned(RunReport { outcome: RunOutcome::LaunchFailed(e), .. })) if e.raw_os_error() == Some(libc::ENOENT))
     );
 
-    let signaled = tool
-        .edit_output(sh("kill -TERM $$", &output), output.clone(), |_| {
-            panic!("edited after producer signal death")
-        })
-        .map_err(io::Error::other)?;
+    let signaled = crate::files::edit_output(sh("kill -TERM $$", &output), output.clone(), |_| {
+        panic!("edited after producer signal death")
+    })
+    .map_err(io::Error::other)?;
     assert!(
         matches!(signaled, DirectEditOutcome::ProducerReturned(RunReport { outcome: RunOutcome::Exited(s), .. }) if s.into_exit_status().signal() == Some(libc::SIGTERM))
     );
@@ -226,13 +217,13 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
         use crate::output::{
             PublicationOperation, PublishError, PublishOutcome, StagingCleanup, UnpublishedCause,
         };
-        let invalid = tool.publish_output(
+        let invalid = crate::output::publish(
             &directory.path().join("output/"),
             |_| panic!("built a producer for an invalid destination"),
             |_| panic!("published an invalid destination"),
         );
         assert!(matches!(invalid.cleanup, StagingCleanup::NoOwner));
-        let missing = tool.publish_output(
+        let missing = crate::output::publish(
             &output,
             |_| Ok(Command::new(directory.path().join("missing-producer"))),
             |_| panic!("published after exec failed"),
@@ -242,17 +233,16 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
         );
         assert!(matches!(missing.cleanup, StagingCleanup::Attempted(Ok(()))));
 
-        let error = tool
-            .publish_output(
-                &output,
-                |staged| {
-                    fs::write(staged, b"abandoned")?;
-                    Err(io::Error::from_raw_os_error(libc::ECANCELED))
-                },
-                |_| panic!("published after command preparation failed"),
-            )
-            .outcome
-            .unwrap_err();
+        let error = crate::output::publish(
+            &output,
+            |staged| {
+                fs::write(staged, b"abandoned")?;
+                Err(io::Error::from_raw_os_error(libc::ECANCELED))
+            },
+            |_| panic!("published after command preparation failed"),
+        )
+        .outcome
+        .unwrap_err();
         assert!(
             matches!(error, PublishError::NotPublished(UnpublishedCause::Io(PublicationOperation::BuildProducerCommand, e)) if e.raw_os_error() == Some(libc::ECANCELED))
         );
@@ -260,7 +250,7 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
         if !rustix::process::geteuid().is_root() {
             use std::os::unix::fs::PermissionsExt;
             let mut abandoned = None;
-            let report = tool.publish_output(
+            let report = crate::output::publish(
                 &output,
                 |staged| {
                     fs::write(staged, b"unremoved")?;
@@ -313,48 +303,45 @@ fn check_output_producers(tool: Tool) -> io::Result<i32> {
                 staging: &staging,
                 retired: &retired,
             };
-            let outcome = tool
-                .publish_output(
-                    &output,
-                    |staged| {
-                        *staging.borrow_mut() = staged.parent().map(Path::to_owned);
-                        Ok(sh(script, staged))
-                    },
-                    move |_| {
-                        drop(editor);
-                        panic!("edited a failed producer");
-                    },
-                )
-                .outcome
-                .map_err(io::Error::other)?;
+            let outcome = crate::output::publish(
+                &output,
+                |staged| {
+                    *staging.borrow_mut() = staged.parent().map(Path::to_owned);
+                    Ok(sh(script, staged))
+                },
+                move |_| {
+                    drop(editor);
+                    panic!("edited a failed producer");
+                },
+            )
+            .outcome
+            .map_err(io::Error::other)?;
             assert!(
                 matches!(outcome, PublishOutcome::ProducerReturned(RunReport { outcome: RunOutcome::Exited(s), .. }) if s.into_exit_status().code() == code && s.into_exit_status().signal() == signal)
             );
             assert!(retired.get());
         }
 
-        let code = tool
-            .publish_output(
-                &output,
-                |staged| Ok(sh("printf unpublished > \"$1\"; exit 127", staged)),
-                |_| panic!("published after a failed producer"),
-            )
-            .outcome
-            .map_err(io::Error::other)?;
+        let code = crate::output::publish(
+            &output,
+            |staged| Ok(sh("printf unpublished > \"$1\"; exit 127", staged)),
+            |_| panic!("published after a failed producer"),
+        )
+        .outcome
+        .map_err(io::Error::other)?;
         assert!(
             matches!(code, PublishOutcome::ProducerReturned(RunReport { outcome: RunOutcome::Exited(s), .. }) if s.into_exit_status().code() == Some(127))
         );
         assert_eq!(fs::read(&output)?, b"Generated");
         assert_eq!(fs::read_dir(directory.path())?.count(), 1);
 
-        let code = tool
-            .publish_output(
-                &output,
-                |staged| Ok(sh("printf published > \"$1\"", staged)),
-                |file| file.write(0, b"P"),
-            )
-            .outcome
-            .map_err(io::Error::other)?;
+        let code = crate::output::publish(
+            &output,
+            |staged| Ok(sh("printf published > \"$1\"", staged)),
+            |file| file.write(0, b"P"),
+        )
+        .outcome
+        .map_err(io::Error::other)?;
         assert!(matches!(code, PublishOutcome::PublishedDurably));
         assert_eq!(fs::read(&output)?, b"Published");
         assert_eq!(fs::read_dir(directory.path())?.count(), 1);

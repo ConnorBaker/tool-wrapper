@@ -95,19 +95,6 @@ spec fn stream(trace: Seq<Call>, restore: bool) -> Seq<u8>
     }
 }
 
-#[verifier::inline]
-spec fn delivered(trace: Seq<Call>) -> Seq<u8> { stream(trace,false) }
-
-spec fn restored<K: Invocation<Auxiliary=Seq<Call>>>(io:&K) -> Seq<u8> { stream(io.frame().1,true) }
-
-// Reinsert only the unconsumed fragment tails at their actual EBADF cuts.
-spec fn accounted<K: Invocation<Auxiliary=Seq<Call>>>(a:&K,b:&K,text:Seq<u8>,complete:bool) -> bool {
-    let n = restored(b).len() - restored(a).len();
-    &&& 0 <= n <= text.len()
-    &&& restored(b) == restored(a) + text.take(n)
-    &&& complete ==> n == text.len()
-}
-
 pub(super) closed spec fn sink(call: Call, image: Image, fd: i32) -> bool {
     &&& call.fd == fd
     &&& call.count <= call.offered.len() && call.count <= i64::MAX
@@ -115,16 +102,6 @@ pub(super) closed spec fn sink(call: Call, image: Image, fd: i32) -> bool {
     &&& call.description == description(image,fd)
     &&& call.description is None ==> call.raw == -1 && call.errno == EBADF
     &&& call.broken_pipe ==> call.description is Some && (0 < call.raw || call.raw == -1 && call.errno == EPIPE)
-}
-
-#[verifier::inline]
-spec fn prefix<K: Invocation<Auxiliary=Seq<Call>>>(before: &K, after: &K, want: Seq<u8>, n: int) -> bool {
-    0 <= n <= want.len() && delivered(after.frame().1) == delivered(before.frame().1) + want.take(n)
-}
-
-#[verifier::inline]
-spec fn written<K: Invocation<Auxiliary=Seq<Call>>>(before: &K, after: &K) -> int {
-    delivered(after.frame().1).len() - delivered(before.frame().1).len()
 }
 
 pub(super) open spec fn stderr_effect<K: Invocation<Auxiliary=Seq<Call>>>(before: &K, after: &K) -> bool {
@@ -158,22 +135,18 @@ pub(super) proof fn blocked_pipe_write<K: Linux>(before: &K, after: &K, i: int)
 {}
 
 // Account for failures only in the writes made by this diagnostic.
-spec fn write_evidence(trace:Seq<Call>, start:nat, outcome:WriteResult) -> bool {
+spec fn write_evidence(trace:Seq<Call>, outcome:WriteResult) -> bool {
     let last = trace.last();
-    &&& outcome.1@ ==> exists|i:int| start <= i < trace.len()
-        && (#[trigger] trace[i]).raw == -1 && trace[i].errno == EBADF
-    &&& match outcome.0 {
-        Ok(()) => true,
-        Err(Error::NoProgress) => start < trace.len() && last.raw == 0,
-        Err(Error::Os(e)) => start < trace.len() && last.raw == -1 && last.errno == e
+    &&& forall|i:int| 0 <= i < trace.len() - 1 ==> {
+        let call = #[trigger] trace[i];
+        call.raw > 0 || call.raw == -1 && (call.errno == EBADF || call.errno == EINTR)
+    }
+    &&& match outcome {
+        Ok(()) => trace.len() == 0 || last.raw > 0 || last.raw == -1 && last.errno == EBADF,
+        Err(Error::NoProgress) => trace.len() > 0 && last.raw == 0,
+        Err(Error::Os(e)) => trace.len() > 0 && last.raw == -1 && last.errno == e
             && e != EBADF && e != EINTR,
     }
-}
-
-pub(super) struct Spelling {
-    pub(super) lossy: spec_fn(Seq<u8>) -> Seq<u8>,
-    pub(super) decimal: spec_fn(i32) -> Seq<u8>,
-    pub(super) strerror: spec_fn(i32) -> Seq<u8>,
 }
 
 pub(super) trait FormatError<E>: quoted_path::Unicode + Sized {
@@ -194,39 +167,21 @@ pub(super) trait WriteLine<E>: Linux + FormatError<E> {
             printed(old(self),final(self),line_text::<Self,E>(line.map(|n:&[u8]| n@,|e:&E| *e)),reply);
 }
 
-pub(super) trait Formatter: Linux {
-    spec fn spelling() -> Spelling;
-
-    fn write_errno(&mut self, line: Line<&[u8],Option<i32>>) -> (reply: WriteResult)
-        requires ready(old(self)),
-        ensures stderr_returned(old(self),final(self)),
-            printed(old(self),final(self),errno_text(Self::spelling(),line.map(|n:&[u8]| n@,|e:Option<i32>| e)),reply);
-}
-
-pub(super) open spec fn errno_text(spell:Spelling, line:Line<Seq<u8>,Option<i32>>) -> Seq<u8> {
-    line.text(spell.lossy,|_:Seq<u8>| Seq::empty(),|errno:Option<i32>| match errno {
-        Some(e) => (spell.strerror)(e) + b" (os error "@ + (spell.decimal)(e) + b")"@,
-        None => b"invalid installed wrapper name"@,
-    })
-}
-
-pub(super) open spec fn message(spell:Spelling, name:Seq<u8>, program:Option<Seq<u8>>, errno:Option<i32>) -> Seq<u8> {
-    errno_text(spell,match program { Some(p) => Line::Exec(name,p,errno), None => Line::Startup(name,errno) })
-}
-
 pub(super) closed spec fn printed<K: Invocation<Auxiliary=Seq<Call>>>(before: &K, after: &K, text: Seq<u8>,
-    outcome: (Result<(), Error>, Ghost<bool>)) -> bool
+    outcome: WriteResult) -> bool
 {
-    &&& accounted(before,after,text,outcome.0 is Ok)
-    &&& write_evidence(after.frame().1,before.frame().1.len(),outcome)
-    &&& !outcome.1@ ==> {
-        &&& prefix(before,after,text,written(before,after))
-        &&& outcome.0 is Ok ==> written(before,after) == text.len()
-    }
+    let trace = after.frame().1.skip(before.frame().1.len() as int);
+    let consumed = stream(trace,true);
+    let absorbed = exists|i:int| 0 <= i < trace.len()
+        && (#[trigger] trace[i]).raw == -1 && trace[i].errno == EBADF;
+    &&& write_evidence(trace,outcome)
+    &&& consumed.len() <= text.len() && consumed == text.take(consumed.len() as int)
+    &&& outcome is Ok ==> consumed == text
+    &&& !absorbed ==> stream(trace,false) == consumed
 }
 
 pub(super) proof fn through_guard<K: Linux>(before: &K, guarded: &K, after: &K,
-    text: Seq<u8>, outcome: (Result<(),Error>,Ghost<bool>))
+    text: Seq<u8>, outcome: WriteResult)
     requires before.frame() == guarded.frame(), before.image().0 == guarded.image().0,
         crate::native_invocation::same_activity(before,guarded),
         before.installed() == guarded.installed(), stderr_after(guarded,after), printed(guarded,after,text,outcome),

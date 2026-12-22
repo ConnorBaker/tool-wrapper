@@ -5,10 +5,10 @@ use crate::child::{Child, WaitError};
 use crate::launch::{self, CommandResult, Report, Stage};
 use crate::native_delivery as receive;
 use crate::native_forward as send;
-use crate::native_signals::{self, Call, LinuxSignalIo};
-use crate::raw_sigaction::Kernel as SignalKernel;
+use crate::native_signals::LinuxSignalIo;
 use crate::native_wait as wait;
 use crate::primary;
+use crate::raw_sigaction::Kernel as SignalKernel;
 use crate::reap::{self, ChildCleanup};
 use crate::signals::{self, SignalIo, UnrestoredStop};
 use crate::supervision::{self as child_io, Admission, Delivery, JobControl, Target};
@@ -251,33 +251,23 @@ pub(super) proof fn sent<E:WaitError>(a:Admission,r:reap::Completed<E>,log:Log,e
     } else { forwarded(a,log,log,j); }
 }
 
-// Setup and restoration add only signal mask and action calls. This
-// includes musl's optional extra unmask before installing a handler.
-spec fn guard(prior:Log,log:Log,j:int) -> bool {
-    wake::prefix(prior,log) && (prior.len()<=j<log.len() ==> log[j] is Mask || log[j] is Action)
-}
-
-proof fn two<S:SignalKernel,const MUSL:bool>(a:Call,b:Call,prior:Log,log:Log,j:int)
-    requires signals::pair::<LinuxSignalIo<S,MUSL>>(a,b,prior,log),
-    ensures guard(prior,log,j),
+proof fn two<S:SignalIo>(a:S::Event,b:S::Event,prior:Log,log:Log,j:int)
+    requires signals::pair::<S>(a,b,prior,log),
+    ensures prior.len()<=j<log.len() ==> log[j] is Mask || log[j] is Action,
 {
-    let mid=choose|mid:Log| #[trigger] LinuxSignalIo::<S,MUSL>::recorded(a,prior,mid)
-        && LinuxSignalIo::<S,MUSL>::recorded(b,mid,log);
-    native_signals::signal_suffix(crate::native_task::linked(MUSL),a,prior,mid,j);
-    native_signals::signal_suffix(crate::native_task::linked(MUSL),b,mid,log,j);
-    wake::prefix_transitive(prior,mid,log);
-    if j<mid.len() && 0<=j { assert(log[j]==mid[j]); }
+    let mid=log.take(S::start(b) as int);
+    if prior.len()<=j<mid.len() { assert(log[j]==mid[j]); }
 }
 
-pub(super) proof fn supervised<S:SignalKernel,const MUSL:bool>(prior:&LinuxSignalIo<S,MUSL>,after:&LinuxSignalIo<S,MUSL>,
+pub(super) proof fn supervised<S:SignalIo<Mask=signals::Mask,Error=wait::Error>>(prior:&S,after:&S,
     stage:Stage<signals::Mask,wait::Error>,j:int)
     requires launch::signal_history(prior,after,stage),
     ensures
-        stage matches Stage::Spawned(a,_,Some(done)) ==>
-            prior.chronology().len()<=a.first<done.chronology.len() && wake::prefix(done.chronology,after.chronology()),
+        stage matches Stage::Spawned(a,_) ==>
+            prior.chronology().len() <= a.first < signals::restore_start(after) <= after.chronology().len(),
         prior.chronology().len()<=j<after.chronology().len()
             && !(after.chronology()[j] is Mask || after.chronology()[j] is Action) ==>
-            (stage matches Stage::Spawned(a,_,Some(done)) && a.first<=j<done.chronology.len()),
+            (stage matches Stage::Spawned(a,_) && a.first <= j < signals::restore_start(after)),
 {
     reveal(launch::signal_history);
     let calls=after.observations();
@@ -286,30 +276,18 @@ pub(super) proof fn supervised<S:SignalKernel,const MUSL:bool>(prior:&LinuxSigna
     let log=after.chronology();
     let inside=start.len()<=j<log.len() && !(log[j] is Mask || log[j] is Action);
     if stage is Initial {
-        if calls.len()==i+1 { native_signals::signal_suffix(crate::native_task::linked(MUSL),calls[i],start,log,j); }
-        if calls.len()==i+2 { two::<S,MUSL>(calls[i],calls[i+1],start,log,j); }
+        if calls.len()==i+2 { two::<S>(calls[i],calls[i+1],start,log,j); }
         if calls.len()==i+3 {
-            let mid=choose|mid:Log| #[trigger] signals::pair::<LinuxSignalIo<S,MUSL>>(calls[i],calls[i+1],start,mid)
-                && LinuxSignalIo::<S,MUSL>::recorded(calls[i+2],mid,log);
-            two::<S,MUSL>(calls[i],calls[i+1],start,mid,j);
-            native_signals::signal_suffix(crate::native_task::linked(MUSL),calls[i+2],mid,log,j);
+            let mid=log.take(S::start(calls[i+2]) as int);
+            two::<S>(calls[i],calls[i+1],start,mid,j);
             if inside { assert(j<mid.len() && log[j]==mid[j]); }
         }
     } else {
-        let ready=choose|ready:Log| {
-            let end=match stage {Stage::Spawned(_,_,Some(done))=>done.chronology,_=>ready};
-            &&& #[trigger] signals::pair::<LinuxSignalIo<S,MUSL>>(calls[i],calls[i+1],start,ready)
-            &&& wake::prefix(ready,end)
-            &&& stage matches Stage::Spawned(child,_,_) ==> child.first==ready.len() && ready.len()<end.len()
-            &&& signals::pair::<LinuxSignalIo<S,MUSL>>(calls[i+2],calls[i+3],end,log)
-        };
-        let end=match stage {Stage::Spawned(_,_,Some(done))=>done.chronology,_=>ready};
-        two::<S,MUSL>(calls[i],calls[i+1],start,ready,j);
-        two::<S,MUSL>(calls[i+2],calls[i+3],end,log,j);
-        if inside {
-            assert(log[j]==end[j]);
-            if j<ready.len() { assert(end[j]==ready[j]); }
-        }
+        let end=signals::restore_start(after);
+        let ready=match stage { Stage::Spawned(child,_)=>child.first as int, _=>end };
+        two::<S>(calls[i],calls[i+1],start,log.take(ready),j);
+        two::<S>(calls[i+2],calls[i+3],log.take(end),log,j);
+        if inside && j<ready { assert(log[j]==log.take(ready)[j]); }
     }
 }
 
@@ -323,20 +301,21 @@ pub(super) proof fn caller<S:SignalKernel,K:crate::native_pipes::native_parent::
     ensures ({
         let log=release.restored.chronology();
         let kill=log[j]->Kill_0.signal==9;
-        release.stage matches Stage::Spawned(a,_,Some(done))
-            && prior.chronology().len()<=a.first<j<done.chronology.len()
+        release.stage matches Stage::Spawned(a,_)
+            && prior.chronology().len()<=a.first<j<signals::restore_start(&release.restored)
             && (!kill == (exists|i:int| #[trigger] paired(a,log,i,j)))
             && (kill == (report.outcome matches CommandResult::SupervisionFailed {error,..}
                 && cleanup_send(a,log,j,error)))
     }),
 {
+    reveal(launch::signal_reported);
     supervised(prior,&release.restored,release.stage,j);
     let a=release.stage->Spawned_0;
-    let done=release.stage->Spawned_2->Some_0;
     let log=release.restored.chronology();
-    let cut=done.chronology;
+    let cut=log.take(signals::restore_start(&release.restored));
     assert(log[j]==cut[j]);
-    sent(a,done.completed,cut,done.schedule,done.stop,j);
+    let (completed,stop)=report.outcome.supervision()->Some_0;
+    sent(a,completed,cut,signals::restore_schedule(&release.restored),stop,j);
     assert(!receive::watched().contains(9i32));
     assert forall|i:int| #[trigger] paired(a,log,i,j) implies log[j]->Kill_0.signal!=9 by {}
     if exists|i:int| #[trigger] paired(a,cut,i,j) {

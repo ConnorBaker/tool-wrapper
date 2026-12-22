@@ -11,18 +11,12 @@ mod native_direct;
 pub use direct::{DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry};
 mod generated;
 mod generated_state;
-pub(crate) use generated::edit_after;
-pub use generated::{DirectEditError, GeneratedFile};
+pub use generated::{DirectEditError, GeneratedFile, edit_output};
 mod hook;
-pub(crate) mod inheritance;
+use crate::inheritance;
 mod inputs;
-mod open;
-mod regular_file;
+use crate::installed_open as open;
 pub use inputs::RewriteError;
-pub(crate) use open::{OpenMode, open_file, retire_file};
-#[cfg(feature = "publish")]
-pub(crate) use open::{rename_file, sync_file};
-use regular_file::RegularFile;
 #[cfg(kani)]
 #[path = "../proof/response_owners.rs"]
 mod response_owners;
@@ -32,29 +26,26 @@ mod response_storage;
 use crate::read_budget;
 pub use crate::read_budget::{ReadError, ReadOperation};
 use crate::staged;
-pub use crate::staged::{StoreError, StoreOperation};
+pub use crate::staged::{InputFiles, StoreError, StoreOperation, anonymous_file};
 
 pub use crate::file_identity::Version as FileVersion;
 use crate::file_identity::{FileIdentity, StatusSource, same_identity, status};
 use crate::path_prefix_map::PathPrefixMap;
 #[cfg(test)]
 use rustix::fs::OFlags;
-use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
+use rustix::io::{FdFlags, fcntl_setfd};
 use std::env;
 use std::ffi::{CStr, OsStr, OsString};
-use std::fmt;
 use std::fs::{File, Metadata};
 use std::io;
+#[cfg(test)]
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileExt, MetadataExt};
+#[cfg(test)]
+use std::os::unix::fs::FileExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-pub(crate) fn quoted_path(path: &Path) -> impl fmt::Display + '_ {
-    // Keep quotes and escapes, including for paths with non-UTF-8 bytes.
-    fmt::from_fn(move |f| fmt::Debug::fmt(path, f))
-}
 
 /// Return the procfs path for the open descriptor. It is valid while the
 /// descriptor remains open in the process that resolves the path.
@@ -64,36 +55,13 @@ pub fn descriptor_path(file: &File) -> String {
         .unwrap_or_else(|_| unreachable!("the procfs prefix and decimal digits are ASCII"))
 }
 
-/// Create an empty, seekable file with close-on-exec set. It can be passed
-/// to `Command` as standard I/O without inheriting its original descriptor.
-///
-/// # Errors
-/// Returns an error if the kernel cannot create the anonymous file.
-pub fn anonymous_file(name: &CStr) -> io::Result<File> {
-    staged::Storage::create(&mut LinuxDescriptors, name)
-}
-
-/// Owns anonymous files named in arguments. Commands prepared by
-/// `Tool::command_prepared` inherit them and keep their descriptor paths valid.
-pub type InputFiles = staged::Owners<File>;
-
 impl InputFiles {
     /// Store the contents and return the inherited file's path as argument bytes.
     ///
     /// # Errors
     /// Identifies the failed create, write or duplicate operation and its original error.
     pub fn stage(&mut self, name: &CStr, contents: &[u8]) -> Result<Vec<u8>, StoreError> {
-        staged::store(&mut LinuxDescriptors, &mut self.0, name, contents)
-    }
-
-    pub(crate) fn stage_encoded(
-        &mut self,
-        name: &CStr,
-        words: &[Vec<u8>],
-        accepts: impl Fn(&Vec<u8>) -> bool,
-        encode: impl FnOnce(&[Vec<u8>]) -> Vec<u8>,
-    ) -> Result<Vec<u8>, staged::StageError<io::Error>> {
-        staged::stage_encoded(&mut LinuxDescriptors, self, name, words, accepts, encode)
+        staged::store(&mut self.0, name, contents)
     }
 
     /// Reserve a path now and fill it through the returned handle before launch.
@@ -102,7 +70,7 @@ impl InputFiles {
     /// # Errors
     /// Identifies a failed create or duplicate operation. This method never writes.
     pub fn reserve(&mut self, name: &CStr) -> Result<(Vec<u8>, File), StoreError> {
-        inputs::reserve(&mut LinuxDescriptors, &mut self.0, name)
+        inputs::reserve(&mut self.0, name)
     }
 
     /// Read a regular input and stage the replacement returned by the editor.
@@ -118,30 +86,13 @@ impl InputFiles {
         rewrite: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
     ) -> Result<Option<Vec<u8>>, RewriteError> {
         let mut remaining = usize::MAX;
-        let bytes = match read_regular(path, &mut remaining) {
-            Ok(input) => input,
-            Err(error) => {
-                drop(rewrite);
-                return Err(RewriteError::Read(error));
-            }
-        };
-        let Some(replacement) = rewrite(&bytes).map_err(RewriteError::Edit)? else {
-            return Ok(None);
-        };
-        self.stage(name, &replacement)
-            .map(Some)
-            .map_err(RewriteError::Store)
+        let read = read_regular(path, &mut remaining);
+        inputs::stage_replacement(self, name, read, rewrite)
     }
 
     #[cfg(test)]
     pub(crate) const fn len(&self) -> usize {
         self.0.len()
-    }
-}
-
-impl staged::OpenFile for File {
-    fn raw_slot(&self) -> u32 {
-        staged::raw_slot(self.as_raw_fd())
     }
 }
 
@@ -157,26 +108,12 @@ impl inheritance::HookTarget for Command {
 
 pub(crate) struct LinuxDescriptors;
 
-impl staged::Duplicate for LinuxDescriptors {
+impl inheritance::Duplicate for LinuxDescriptors {
     type File = File;
     type Error = io::Error;
 
     fn above_stdio(&mut self, file: &File) -> io::Result<File> {
-        Ok(fcntl_dupfd_cloexec(file, libc::STDERR_FILENO + 1)?.into())
-    }
-}
-
-impl staged::Storage<&CStr> for LinuxDescriptors {
-    fn create(&mut self, name: &CStr) -> io::Result<File> {
-        open::memfd_file(name)
-    }
-
-    fn write_at_zero(&self, file: &mut File, contents: &[u8]) -> io::Result<()> {
-        file.write_all_at(contents, 0)
-    }
-
-    fn release(&mut self, file: File) {
-        retire_file(file);
+        open::duplicate_file(file)
     }
 }
 
@@ -227,33 +164,7 @@ pub fn special_file(path: &Path) -> bool {
 /// Rejects nonregular inputs and preserves the errors from opening or inspecting the file.
 /// A pathname containing a NUL byte returns `EINVAL` before lookup.
 pub fn open_regular(path: impl AsRef<Path>) -> Result<(File, FileVersion), ReadError> {
-    read_budget::open(&mut RegularInput, path.as_ref().as_os_str().as_bytes())
-        .map(|(file, version)| (file.owner, version))
-}
-
-pub(crate) struct RegularInput;
-
-impl read_budget::RegularFiles for RegularInput {
-    type File = RegularFile;
-    type Error = io::Error;
-    type Metadata = FileVersion;
-
-    fn path_regular(&mut self, path: &[u8]) -> io::Result<bool> {
-        Ok(status(StatusSource::Path(None, path, true))?.regular)
-    }
-
-    fn open(&mut self, path: &[u8]) -> io::Result<RegularFile> {
-        open_file(Path::new(OsStr::from_bytes(path)), OpenMode::Input).map(RegularFile::new)
-    }
-
-    fn stat(&mut self, file: &RegularFile) -> io::Result<(FileVersion, bool)> {
-        let entry = status(StatusSource::Descriptor(&file.owner))?;
-        Ok((entry.version, entry.regular))
-    }
-
-    fn close(&mut self, file: RegularFile) {
-        retire_file(file.owner);
-    }
+    read_budget::open(path.as_ref().as_os_str().as_bytes())
 }
 
 /// Read a regular tool input whose seekable length agrees with its bytes at EOF.
@@ -263,7 +174,7 @@ impl read_budget::RegularFiles for RegularInput {
 /// Returns errors from opening, seeking, or reading. An input larger than the
 /// remaining budget or with a length inconsistent with its contents is rejected.
 pub fn read_regular(path: &OsStr, remaining: &mut usize) -> Result<Vec<u8>, ReadError> {
-    read_budget::regular(&mut RegularInput, path.as_bytes(), remaining)
+    read_budget::regular(path.as_bytes(), remaining)
 }
 
 #[cfg(test)]
@@ -284,35 +195,6 @@ mod tests {
         assert!(reserve.get_ref().is_none());
         assert_eq!(kernel.kind(), io::ErrorKind::OutOfMemory);
         assert_eq!(kernel.raw_os_error(), Some(libc::ENOMEM));
-    }
-
-    #[test]
-    fn quoted_diagnostic_keeps_path_bytes_and_stops_at_formatter_error() {
-        use std::fmt::Write as _;
-
-        struct Limited(Vec<u8>, usize);
-        impl fmt::Write for Limited {
-            fn write_str(&mut self, chunk: &str) -> fmt::Result {
-                let n = (self.1 - self.0.len()).min(chunk.len());
-                self.0.extend_from_slice(&chunk.as_bytes()[..n]);
-                if n == chunk.len() {
-                    Ok(())
-                } else {
-                    Err(fmt::Error)
-                }
-            }
-        }
-
-        let path = Path::new(OsStr::from_bytes(
-            b"\xF0\x9F\xA6\x80/\xff\xe2\x82\0'\"\\\n\t\r",
-        ));
-        let complete = "\"🦀/\\xFF\\xE2\\x82\\0'\\\"\\\\\\n\\t\\r\"";
-        assert_eq!(quoted_path(path).to_string(), complete);
-        for limit in 0..complete.len() {
-            let mut writer = Limited(Vec::new(), limit);
-            assert!(write!(writer, "{}", quoted_path(path)).is_err());
-            assert_eq!(writer.0, complete.as_bytes()[..limit]);
-        }
     }
 
     #[test]
@@ -424,12 +306,16 @@ mod tests {
             Ok(ReadError::PathNotRegular)
         ));
 
+        // A filesystem can reject the name bytes before looking up the inode.
+        let non_utf8 = directory.path().join(OsStr::from_bytes(b"missing-\xff"));
+        let lookup = fs::File::open(&non_utf8)
+            .unwrap_err()
+            .raw_os_error()
+            .unwrap();
+        assert!(matches!(lookup, libc::ENOENT | libc::EILSEQ));
         for (name, code) in [
             (directory.path().join("missing"), libc::ENOENT),
-            (
-                directory.path().join(OsStr::from_bytes(b"missing-\xff")),
-                libc::ENOENT,
-            ),
+            (non_utf8, lookup),
             (
                 directory.path().join(OsStr::from_bytes(b"bad\0path")),
                 libc::EINVAL,
@@ -471,14 +357,30 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, RewriteError::Edit(_)));
         assert_eq!(error.into_io_error().raw_os_error(), Some(libc::ENOENT));
+        let original = io::Error::other("editor error");
+        let payload = std::ptr::from_ref(original.get_ref().unwrap());
+        let error = inputs
+            .stage_rewrite(name, path, |_| Err(original))
+            .unwrap_err();
+        assert!(matches!(error, RewriteError::Edit(_)));
+        assert!(std::ptr::eq(
+            error.into_io_error().get_ref().unwrap(),
+            payload
+        ));
         assert_eq!(inputs.len(), 0);
 
+        // The editor may claim a free slot while the input is closed.
+        let mut claimed = None;
         let staged = inputs
             .stage_rewrite(name, path, |bytes| {
                 assert_eq!(bytes, b"input");
+                claimed = Some(File::open(path)?);
                 Ok(Some(b"replacement".to_vec()))
             })?
             .unwrap();
+        let claimed = claimed.unwrap();
+        assert_ne!(claimed.as_raw_fd(), inputs.0[0].as_raw_fd());
+        assert_eq!(fs::read(descriptor_path(&claimed))?, b"input");
         assert_eq!(fs::read(OsStr::from_bytes(&staged))?, b"replacement");
         assert_eq!(fs::read(path)?, b"input");
         Ok(())
