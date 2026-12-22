@@ -125,11 +125,7 @@ The group change itself required no further edits in either consumer.
 | Output, 540 | Neither pin enables `publish`. The [publication example](../examples/publish-output.rs) uses its atomic replacement and durability reports. | It is already optional. Moving it to another crate would reduce neither consumer's enabled code. Some native proofs also serve direct output and response inputs. |
 | Files, byte and path utilities, remaining 1,580 | Both pins need regular reads. CUDA uses staged paths, store hash screening and editing. | Review convenience entry points such as `StoreHash::from_store_path`, `special_file` and `descriptor_path` individually before removal. Removing a public spelling does not remove shared internal behavior. |
 
-For further reduction, measure the lifetime of one configured launch
-through [pipe allocation](../proof/native_pipes.rs), [parent state](../proof/native_parent.rs),
-[child preparation](../proof/supervised_command.rs) and [channel delivery](../proof/launch_channel.rs).
-These four files total 5,100 lines at the checkpoint. A useful comparison
-would retain one child identity, the same stream bindings and the exact
-failure prefix through all four. The [open connections](verification.md#open-connections)
-include connecting a returning preparation failure to the errno in the
-packet actually delivered for that child.
+The [launch comparison](launch-lifecycle.md) follows one configured
+command through pipe allocation, parent state, child preparation and
+channel delivery. It measures the cost of repeated facts separately
+from the cost of adapting the standard descriptor guard.

@@ -470,6 +470,30 @@ The [selector](../src/process/group.rs) and the [native history](../proof/native
 use the [same reply order](io-model.md#process-effects). The caller's
 descriptor bindings must survive the complete operation.
 
+### Reporting child preparation
+
+Under exclusive descriptor access, keep internal allocations above
+stderr without changing what an inherited standard stream names at exec.
+Hold a close-on-exec placeholder for each missing slot. On any ordinary
+return, retire those owners in reverse order. A reservation failure
+prevents spawn and preserves the failing operation's errno.
+
+One ordinary fork has a birth identity, a command, prepared streams and
+two private channel endpoints. The child closes the reader and attempts
+stream remapping, credentials, the working directory and the process
+group in that order. The first fatal reply ends preparation. Earlier
+effects remain visible. Later preparation steps and callbacks are skipped.
+Cleanup can still close temporary stream owners before the child reports.
+
+When the child reports that failure, the writer sends its errno. On a
+returning parent path, delivery of the packet requires a wait for that
+birth's PID before the reader closes. The launch report must preserve
+the first fatal errno, even when restoration also fails. A successful
+wait can describe a traced stop. If sending fails, EOF can instead admit
+the child for supervision. Neither EOF nor a numeric PID identifies a
+successful image replacement. See the [channel assumptions](io-model.md#supervised-command-admission)
+and [distinguishing checks](verification.md#process-lifecycle).
+
 ### Deriving process completion
 
 [RunReport](../src/process/launch.rs) keeps the command outcome separate

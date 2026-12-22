@@ -35,6 +35,10 @@ and the faults each check caught. In particular, [MIR](../verification/tests/edi
 checks the platform-only stream call's actual descriptor and strict
 positive test under both panic strategies. Changing either can pass Verus.
 
+The [preparation law](design.md#reporting-child-preparation) also covers
+a fork that returns no std `Child` to the caller. The [launch comparison](launch-lifecycle.md)
+separates redundant statements from necessary connections between observations.
+
 | Law | Production and proof | Distinguishing evidence |
 | --- | --- | --- |
 | Reserve missing standard slots and select a group before spawn. Close the terminal probe before probing stderr, stdin and stdout in order. | [Group selection](../src/process/group.rs), [stdio guard and launch cut](../src/process/stdio.rs), [parent composition](../proof/native_parent.rs) and [spawn contract](../proof/native_pipes.rs). The [terminal actor](../proof/native_group.rs) carries the actual std `File` through selection and retirement. The selected group is stored through the installed std setter on the composed command. The [reservation actor](../proof/native_stdio_guard.rs) records the raw slot reply and the actual Rustix owner in the guard that determines the fork witness and endpoints. | [Native launch and group cases](../verification/tests/process_lifecycle.py) trace the exact tty flags and interrupted open retry under GNU and musl, then the owning query and close before probing stderr, stdin and stdout, including an `EBADF` reply from the still-vacant stderr slot. They check the raw descriptor number, flag command and zero ABI word. They also observe channel reaping and receiver retirement before reverse-order placeholder closes, plus stdin EOF and output peers. |
@@ -56,12 +60,22 @@ disposition and supervision of that child. Arbitrary callbacks can change
 bindings. Keeping the channel reader in the first table or ignoring a
 nonzero group breaks the proof.
 
-The separate packet and wait proof covers returning launch errors. The
-[credential fixture](../verification/tests/credential_setup.py) follows
-an injected failure in `setgid`, `setgroups` or `setuid` on GNU and musl.
-It matches the child's writer, packet bytes and exit to the parent's
-reader, wait for that PID and public errno. EOF alone cannot establish
-that the requested image ran.
+[`failed_preparation`](../proof/launch_channel.rs) starts from the
+[parent report](../proof/native_parent.rs), the associated child path
+and the [native setup prefix](../proof/child_setup.rs) for the same fork.
+It identifies the failing operation, proves that the reader is gone and
+the writer survives preparation, and follows a delivered error through
+the wait and public report. A failed send permits supervision on EOF.
+Verus rejects matching forks by PID alone, changing the failed step,
+changing the packet, or accepting a wait for another PID.
+
+The [GNU and musl fixture](../verification/tests/credential_setup.py)
+injects failures in the stdin move, `setgid`, `setgroups`, `setuid`,
+`chdir` and `setpgid`. It also fails the error write after a group
+failure. These cases distinguish a returned launch errno from the raw
+abort status observed after EOF. [MIR](../verification/tests/editor-unwind.py)
+checks the installed command operand at guard entry and spawn, and the
+placeholder drop under both panic strategies.
 
 ### Producer report ownership
 
@@ -245,13 +259,13 @@ that handoff. Check that changing the handoff can fail the composed proof.
 | Static shim | The [static proof](../proof/exec_runtime.rs) projects the public overlay under the [startup contract](io-model.md#startup). The reset, registered callback, libc and retirement observations must describe one task. The [image check](../verification/tests/linked-startup.rs) and [fault trace](../verification/tests/startup_hooks.py) connect selected linked instructions and the first failed descriptor mark. Attach the live callback and terminal observations to that same task. |
 | Direct exec | Join actual callback dispatch, descriptor retirement and the replacement or returning lookup failure on one actor under the [in-place contract](io-model.md#in-place-command-admission). [Ordered process proof](../proof/supervised_command.rs) |
 | CLI diagnostics | Packaged startup uses the [same typed write receipt](../proof/native_diagnostic.rs) as library entry. Join the [installed stderr lock](../src/diagnostic.rs) to that receipt for stable formatting. The [pinned Verus formatting contracts](https://github.com/verus-lang/verus/blob/f823b28/source/vstd/std_specs/fmt.rs#L91-L161) hide the template bytes and typed argument order. [External effects](io-model.md#reporting-and-completion) · [Native write faults](../verification/tests/startup_hooks.py) |
-| Parent spawn | Supply the [conditional proof](../proof/launch_channel.rs) with the live child’s observations. Join the [fork](../proof/std_child.rs) to the [descriptor actor](../src/process/stdio.rs), the reader close, preparation, callback dispatch and image replacement. Bind the registered closure’s live signals to that child. Connect a failed preparation step to the errno sent on its channel. The [traces](../verification/tests/process_lifecycle.py) check selected histories. |
+| Parent spawn | Supply the [conditional proofs](../proof/launch_channel.rs) with observations from one live std call. Join the [fork](../proof/std_child.rs) to the [descriptor history](../src/process/stdio.rs), reader close, native setup logs and observed child path. Account for stream-owner cleanup after a failure. Bind callback dispatch, the registered closure’s signals and image replacement to that child. [Native traces](../verification/tests/credential_setup.py) cover selected failures. |
 | Calling thread signals | Tie each installed libc reply and saved or restored signal state to the calling task used by spawn, supervision and cleanup. An errno observation belongs to the failed call on that task. The [returning signal model](../proof/native_signals.rs) and [installed adapter](../src/process/linux.rs) still use separate actors. [Linux and libc contracts](io-model.md#process-effects) |
 | Scratch acquisition | Join actual open, lock, cursor and retirement to the [directory actor](../proof/native_dirstream.rs). The [installed metadata sample](../src/scratch/cursor.rs) shares the descriptor-status observation used before and after locking. The cursor takes the borrowed lease for its procfd spelling and records the actual marker decision. The [admission receipt](../src/scratch/acquire.rs) ends after preparation retires the stream. Verus rejects changing a sampled mode or procfd slot, skipping marker inspection and returning the earlier lookup state. |
 | Staged command lifetime | Join the mutable capture of the actual std callback with the ordered restoration and File close observations on that command. Pinned Verus rejects a mutable closure capture, including a move capture. [Pinned Verus regression](https://github.com/verus-lang/verus/blob/f823b28ad5034dfc7cd88674241558cf543682e0/source/rust_verify_test/tests/mut_refs_closures.rs#L7-L20) · [Retirement proof](../proof/command_drop.rs) · [Rust drop contract](io-model.md#retiring-a-batch) · [Native descriptor trace](../verification/tests/descriptor_effects.py) |
 | ELF adapter | [Wire admission](../proof/elf_wire_admission.rs) derives the result, policy visit and read prefix from the original bytes for both sources. The [memory borrow](../src/artifact/table_driver.rs) uses the same verified offset calculation in both. The [installed adapter](../src/artifact/object_elf.rs) still needs unbounded composition of descriptor transfers and Rust error projection. Memory reborrows and fixed-width row addresses rely on [standard-library contracts](io-model.md#artifact-source-offsets) and [bounded native evidence](../proof/object_elf.rs). |
 | Adjacent installer | Compose the [installation law](design.md#adjacent-installation) with Bash and utility effects for all admitted histories. Native faults cover selected histories. |
-| Target check | All four [suites](#choice-of-verifier) passed on AArch64 and x86-64 Linux at the rewrite checkpoint and after [group selection](launch-groups.md). The [lookup test](../src/files.rs) compares the reported error for a non-UTF-8 name with the filesystem's own reply. [Scratch traces](../verification/tests/process_lifecycle.py) recognize direct `lstat` as well as no-follow `*at` calls. The [package](../nix/package.nix) permits RPATH fixup on both images and forbids store references in both. |
+| Target check | All four [suites](#choice-of-verifier) passed on AArch64 and x86-64 Linux at the rewrite checkpoint, after [group selection](launch-groups.md) and after the [launch pass](launch-lifecycle.md). The [lookup test](../src/files.rs) compares the reported error for a non-UTF-8 name with the filesystem's own reply. [Scratch traces](../verification/tests/process_lifecycle.py) recognize direct `lstat` as well as no-follow `*at` calls. The [package](../nix/package.nix) permits RPATH fixup on both images and forbids store references in both. |
 
 ### Obligations by owner
 
@@ -293,6 +307,11 @@ The AArch64 CUDA migration passed eight static adapter tests, all 17 CUDA
 and after group selection changed. This run did not exercise a real 12.6
 toolkit or GPU execution. Neither project's published pin changed.
 
+After the [launch pass](launch-lifecycle.md), the same AArch64 CUDA
+checks passed again. The packaged tujob launcher passed the three stock
+fallback cases for byte preservation, a missing builder and an invalid
+launcher option. This pass did not repeat the full tujob workspace tests.
+
 ### Redesign size
 
 The last four columns track the rewrite on `a99117f9a09a`.
@@ -331,7 +350,14 @@ expanded lines, 6,928 filtered lines and 63,630 physical Rust lines
 lines. Across `src/`, `proof/` and `verification/` the net reduction
 was 154 lines.
 
-On AArch64 Linux, pinned Verus `f823b28` with six verifier threads
+The [launch pass](launch-lifecycle.md#measurements) starts at `7b26b6bbd7ef`.
+The library now has 8,107 expanded and 6,879 filtered lines. There are
+30,229 Rust lines in `src/` and 33,160 in `proof/`. The 241-line Rust
+reduction includes the new preparation proof. Checks under `verification/`
+grew by 62 lines, for a net reduction of 179 lines.
+
+For the earlier boundary checks on AArch64 Linux, pinned Verus
+`f823b28` with six verifier threads
 reported 767,399,616 SMT resource units before these checks and
 430,455,339 afterward (43.9% fewer). Restricting
 predicate unfolding in [two publication proofs](../proof/native_publication_io.rs)

@@ -738,10 +738,12 @@ rollback. [Setup driver](../src/process/signals.rs)
   in reverse order on every ordinary return, including reservation failure.
   Libc preserves errno, Rustix transfers the fresh owner, and `OwnedFd`
   drop retires the slot after a late close error. Checked Rust builds may
-  probe it first. The model records each actual flag or errno reply and
-  the opened owner's slot and description on the descriptor timeline. The shared guard records the
-  failing slot or the actor immediately before and after spawn. The return and those observations
-  determine the child, fork witness, and descriptor changes.
+  probe it first. The guard uses the actual probe reply and Rustix owner.
+  Verification records those observations on the descriptor timeline and
+  retains the failing slot or the states immediately before and after
+  spawn. The [compiler check](../verification/tests/editor-unwind.py)
+  checks the command operand and the release of an owned placeholder.
+  Matching the modeled command to this std call remains an assumption.
   [Shared guard](../src/process/stdio.rs) [Guard contract](../proof/native_stdio_guard.rs)
 - **Child setup.** The installed `pre_exec` call appends the supplied callable
   and preserves the earlier registrations, command words and requested group.
@@ -771,10 +773,15 @@ rollback. [Setup driver](../src/process/signals.rs)
   snapshot has the fork table with the channel reader removed. The
   returning prefix remaps streams in order, then applies credentials, cwd
   and group. Each `dup2` retries `EINTR` for the same pair. Any other
-  failure stops the prefix. The [move law](../proof/native_pipes.rs)
+  remapping failure stops the prefix. During [credential setup](../proof/command_setup.rs)
+  std tolerates `EPERM` when clearing supplementary groups. The first
+  fatal step and its errno determine which logs may have changed.
+  The [move law](../proof/native_pipes.rs)
   uses the actual source, target and result of each attempt. It derives
   the inherited and redirected bindings and preservation of high slots
-  from that snapshot through preparation. The reader is already gone.
+  from that snapshot through preparation, including preservation of the
+  high slots on error. The reader is already gone. Cleanup after a failure
+  can retire temporary stream sources before the packet write.
   The [hook frame](../proof/launch_channel.rs) relates the table at first
   dispatch to this prepared table and preserves the private writer.
   Dispatch visits each registration in order, including repeats, and
@@ -811,9 +818,13 @@ wait test. EOF permits supervision even when the child exited before exec.
 If the hook's exit determines termination, any reported status preserves
 `127 << 8` and the success callback stays withheld. A retained writer may
 delay EOF. A hard receive or wait failure or a malformed packet can panic
-without producing a report. A successful parent read establishes delivery. When a child observation accompanies the parent
-channel, the report proof derives packet-and-wait and hook-exit consequences
-from the two histories. Independent child death can leave only parent EOF.
+without producing a report. The [preparation proof](../proof/launch_channel.rs)
+assumes that the observed child path and the native setup logs describe
+the same attempt. It checks the final failed operation against the
+command at fork. Given std's packet format and isolated delivery, the
+same errno must reach the parent after a successful send and wait. A
+failed write can abort the child and leave the parent with EOF. Independent
+child death can also leave only parent EOF.
 [Spawn boundary](../proof/std_child.rs) · [Channel law](../proof/launch_channel.rs) · [Reader close, error packet and parent read](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/unix.rs#L93-L159)
 [Wait encodings](https://man7.org/linux/man-pages/man2/waitpid.2.html)
 
@@ -838,10 +849,12 @@ the caller's `Command` to std, which can perform those additional effects.
 
 Native checks cover closed slots, placeholder failures, descriptor disposal,
 output pipes, allocation and fork failures, interrupted receipt and wait,
-packet bytes, endpoint closure and fork-time masks. The [credential
-fixture](../verification/tests/credential_setup.py) follows each injected
-fatal error from the call on the forked child through the writer, reader,
-wait and public launch result on GNU and musl. The redirected-stream check
+packet bytes, endpoint closure and fork-time masks. The [preparation
+fixture](../verification/tests/credential_setup.py) injects remapping,
+credential, directory and group errors on GNU and musl. It matches the
+child's failed operation to the writer, reader, wait and public result.
+Failing the write after a group error checks that the parent receives EOF,
+closes its reader and supervises the child that aborted. The redirected-stream check
 matches the child's first two moves to the parent's pipe writers before
 the supervisor hook. The stdin trace joins the fork PID and channel EOF to
 stdin writer closure before the first wait, and checks the same PID across

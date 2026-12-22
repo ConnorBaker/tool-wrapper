@@ -6,15 +6,15 @@ use super::native_direct_output::close_call;
 use super::native_directory::descriptors;
 use super::native_fcntl as fcntl;
 use super::native_pipes::Process;
-use super::stdio_guard::{self, Reservation, occupied};
+use super::stdio_guard::occupied;
 use crate::launch_channel::{self, Event};
 use crate::native_task::Current;
-use crate::{child::WaitError, installed_open, std_wait::io_errno};
-use std::os::fd::{AsRawFd, OwnedFd};
+use crate::{child::WaitError, installed_open};
+use std::os::fd::OwnedFd;
 use vstd::iset::ISet;
 use vstd::prelude::*;
 
-pub(super) const EBADF: i32 = 9;
+use crate::caller::abi::EBADF;
 
 verus! {
 
@@ -27,7 +27,6 @@ pub(super) open spec fn placeholder(owner:&OwnedFd) -> (u32,Descriptor) {
 pub(super) trait LaunchError: WaitError {
     spec fn embedded_nul() -> Self;
     spec fn os_errno(self) -> Option<i32>;
-    fn number(&self) -> (r: Option<i32>) ensures r == self.os_errno();
     fn from_errno(errno:i32) -> (r:Self)
         ensures r == Self::os(errno), r.os_errno() == Some(errno);
     fn invalid_command() -> (r:Self)
@@ -38,9 +37,6 @@ impl LaunchError for crate::native_wait::Error {
     open spec fn embedded_nul() -> Self { Self::EmbeddedNul }
     open spec fn os_errno(self) -> Option<i32> {
         match self { Self::Os(n) => Some(n), _ => None }
-    }
-    fn number(&self) -> Option<i32> {
-        match self { Self::Os(n) => Some(*n), _ => None }
     }
     fn from_errno(errno:i32) -> Self { Self::Os(errno) }
     fn invalid_command() -> Self { Self::EmbeddedNul }
@@ -197,7 +193,7 @@ pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=Pi
     spec fn checks_ub(&self) -> bool;
 
     // Record the reply from the raw standard slot on the descriptor timeline.
-    fn record_standard_probe(&mut self, slot:u32, reply:Result<u32,i32>)
+    fn record_standard_probe(&mut self, slot:u32, Ghost(reply):Ghost<Result<u32,i32>>)
         requires slot < 3,
         ensures retains(old(self),final(self)),
             current_slots(final(self)) == current_slots(old(self)),
@@ -263,7 +259,6 @@ pub(super) open spec fn retired_trace<K: Observations>(before:&K, after:&K, targ
     &&& checked ==> after.history()[before.history().len() as int].0 == status_flags(target,fd)
 }
 
-
 pub(super) open spec fn reserved_slot<K:Linux>(before:&K, after:&K, slot:u32, r:Result<Option<OwnedFd>,K::Error>) -> bool {
     &&& r is Ok ==> reserved(before.history().len(),after,slot)
     &&& retains(before,after)
@@ -280,74 +275,6 @@ pub(super) open spec fn reserved_slot<K:Linux>(before:&K, after:&K, slot:u32, r:
     }
 }
 
-impl<K:Linux> Reservation for K {
-    type Owner = OwnedFd;
-    type Error = K::Error;
-
-    closed spec fn ready(&self, slot:u32) -> bool {
-        slot < 3 && occupied(self.table(),slot)
-    }
-
-    closed spec fn missing(origin:&Self, current:&Self, slot:u32) -> bool {
-        &&& first_hole(current.table(),slot)
-        &&& retains(origin,current)
-        &&& current_slots(origin) == current_slots(current)
-        &&& origin.table() == current.table()
-        &&& origin.pipe_history() == current.pipe_history()
-    }
-
-    closed spec fn finished(origin:&Self, current:&Self, slot:u32, r:Result<Option<OwnedFd>,K::Error>) -> bool {
-        reserved_slot(origin,current,slot,r)
-    }
-
-    closed spec fn slot(owner:OwnedFd) -> i32 {
-        installed_open::slot(&owner)
-    }
-
-    closed spec fn vacant(error:&K::Error) -> bool {
-        error.os_errno() == Some(EBADF)
-    }
-
-    fn probe(&mut self, slot:u32) -> Result<(),K::Error> {
-        let ghost table = self.table();
-        let ghost known = if table.contains_key(slot) { Some(table[slot].close_on_exec) } else { None };
-        let reply = match stdio_guard::probe_slot(slot,Ghost(known)) {
-            Ok(flags) => Ok(flags),
-            Err(error) => Err(error.raw_os_error().unwrap()),
-        };
-        self.record_standard_probe(slot,reply);
-        match reply { Ok(_) => Ok(()), Err(n) => Err(K::Error::from_errno(n)) }
-    }
-
-    fn open_root(&mut self, slot:u32, Ghost(origin):Ghost<Self>) -> Result<OwnedFd,K::Error> {
-        let ghost checked = *self;
-        let reply = stdio_guard::open_placeholder(Ghost(self.table().dom()),Ghost(slot));
-        let ghost observed = match &reply {
-            Ok(owner) => Ok(placeholder(owner)),
-            Err(error) => Err(io_errno(error).unwrap()),
-        };
-        self.record_standard_open(slot,Ghost(observed));
-        proof { native_commit::retain(&origin,&checked,self); }
-        match reply {
-            Ok(owner) => Ok(owner),
-            Err(error) => Err(K::Error::from_errno(error.raw_os_error().unwrap())),
-        }
-    }
-
-    fn number(owner:&OwnedFd) -> i32 {
-        owner.as_raw_fd()
-    }
-
-    fn is_missing(error:&K::Error) -> bool {
-        K::Error::number(error) == Some(EBADF)
-    }
-
-    fn conflict(&mut self, _owner:OwnedFd) -> K::Error {
-        proof { assert(false); }
-        unreachable!()
-    }
-}
-
 pub(super) fn close_owned<K:Linux>(io:&mut K, fd:i32)
     requires fd >= 0, old(io).table().contains_key(fd as u32),
     ensures retired(old(io),final(io),fd),
@@ -356,23 +283,4 @@ pub(super) fn close_owned<K:Linux>(io:&mut K, fd:i32)
 {
     io.observe_descriptor_drop(fd);
 }
-
-pub(super) fn reserve<K:Linux>(io:&mut K, slot:u32) -> (r:Result<Option<OwnedFd>,K::Error>)
-    requires slot < 3, occupied(old(io).table(),slot),
-    ensures reserved_slot(old(io),final(io),slot,r),
-{
-    stdio_guard::reserve_slot(io,slot)
-}
-
-pub(super) fn release<K:Linux>(io:&mut K, owner:OwnedFd)
-    requires old(io).table().contains_pair(placeholder(&owner).0,placeholder(&owner).1),
-    ensures retired(old(io),final(io),placeholder(&owner).0 as i32),
-        final(io).table() == old(io).table().remove(placeholder(&owner).0),
-        final(io).pipe_history() == old(io).pipe_history(),
-{
-    let fd = owner.as_raw_fd();
-    stdio_guard::retire_placeholder(owner);
-    close_owned(io,fd);
-}
-
 }

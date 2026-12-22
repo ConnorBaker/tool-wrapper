@@ -16,8 +16,8 @@ use super::native_fcntl::Target as OpenTarget;
 use super::native_stdio_guard::{self as low, Channel, LaunchError, PipeHistory};
 use super::signals::UnrestoredStop;
 use super::stdio_guard::{
-    Cut, Slots, Supervised, admit, child_pid, extended, has_output, no_peers, occupied,
-    prepared as guarded, protect, same_stdio,
+    Cut, Supervised, admit, child_pid, extended, has_output, occupied, prepared as guarded,
+    protect, same_stdio,
 };
 use crate::inheritance::{Hook, HookTarget};
 use crate::launch::ChildSetup;
@@ -29,7 +29,7 @@ use crate::std_child;
 use crate::supervised_command::ChildState;
 use crate::supervised_command::{self, Env};
 use crate::supervision::Peer;
-use std::{os::fd::OwnedFd, process::Child};
+use std::process::Child;
 use vstd::prelude::*;
 
 use vstd::iset::ISet;
@@ -322,14 +322,13 @@ impl Command {
 }
 
 pub(super) struct Process {
-    pid: i32,
     origin: Ghost<Channel>,
 }
 
 impl Process {
     pub(super) closed spec fn channel(&self) -> Channel { self.origin@ }
 
-    pub(super) closed spec fn key(&self) -> (int,i32) { (self.fork_origin().0.0,self.pid) }
+    pub(super) closed spec fn key(&self) -> launch_channel::Birth { self.fork_origin().0 }
 
     pub(super) closed spec fn fork_origin(&self) -> launch_channel::ForkOrigin { self.channel().origin()->Some_0 }
 
@@ -346,14 +345,8 @@ impl Process {
     #[verifier::type_invariant]
     pub(super) closed spec fn fork_observed(&self) -> bool {
         self.channel().admits(self.key()) && self.channel().mask() is Some
-            && launch_channel::reports_fork(self.fork_mask(),Ok(self.pid))
+            && launch_channel::reports_fork(self.fork_mask(),Ok(self.key().1))
     }
-
-    pub(super) proof fn observed_fork(&self)
-        requires self.fork_observed(),
-        ensures self.fork_origin().0 == self.key(),
-            crate::fork_mask::captured(self.fork_mask()), self.fork_mask().fork.1 == Ok(self.key().1),
-    {}
 }
 
 // The actor connects the birth and descriptor receipt to the returned
@@ -1009,8 +1002,7 @@ spec fn fork_report<K:Linux>(command:&Command, entry:Mask, before:PipeHistory<K:
     &&& issued matches Some(token) ==> token.belongs::<K::Task>(entry)
     &&& match result {
         Ok(process) => issued matches Some(token) && token.newborn() == Some(process.key()) && process.fork_observed()
-            && token.mask() == process.fork_mask() && process.fork_origin().0 == process.key()
-            && process.channel().mask() == Some(token.mask()),
+            && token.mask() == process.fork_mask(),
         Err(error) => if after.launches == before.launches { issued is None } else {
             let channel = after.launches.last()->Err_0.1;
             &&& after.launches == before.launches.push(Err((error,channel)))
@@ -1022,22 +1014,11 @@ spec fn fork_report<K:Linux>(command:&Command, entry:Mask, before:PipeHistory<K:
     }
 }
 
-struct Guarded<K:Linux> {
-    start: Ghost<nat>,
-    entry: Ghost<Mask>,
-    issued: Tracked<Option<launch_channel::ParentFork>>,
-    kernel: K,
-}
-
-impl<K:Linux> Guarded<K> {
-    spec fn quiet(before:&Self,after:&Self) -> bool {
-        &&& native_commit::retains(&before.kernel,&after.kernel)
-        &&& before.start == after.start && before.entry == after.entry && before.issued == after.issued
-        &&& before.kernel.pipe_history() == after.kernel.pipe_history()
-    }
-    spec fn decision(&self) -> (int,Call,Reply) {
-        low::decision(self.kernel.history(),self.kernel.checks_ub())
-    }
+pub(super) struct Guarded<K:Linux> {
+    pub(super) start: Ghost<nat>,
+    pub(super) entry: Ghost<Mask>,
+    pub(super) issued: Tracked<Option<launch_channel::ParentFork>>,
+    pub(super) kernel: K,
 }
 
 // The Rust boundary supplies just one fork and descriptor observation. The
@@ -1070,64 +1051,60 @@ pub(crate) closed spec fn command_returned<K:Linux>(command:&Command,before:&K,a
     }
 }
 
-impl<K:LaunchKernel> Slots for Guarded<K> {
-    type Owner = OwnedFd;
-    type Child = Spawned;
-    type Command = Command;
-    type Error = K::Error;
+impl<K:LaunchKernel> Guarded<K> {
+    pub(super) open spec fn quiet(before:&Self,after:&Self) -> bool {
+        &&& native_commit::retains(&before.kernel,&after.kernel)
+        &&& before.start == after.start && before.entry == after.entry && before.issued == after.issued
+        &&& before.kernel.pipe_history() == after.kernel.pipe_history()
+    }
 
-    closed spec fn table(&self) -> DescriptorTable { self.kernel.table() }
-    closed spec fn reserved(&self, count:u32) -> bool {
+    pub(super) open spec fn reserved(&self, count:u32) -> bool {
         self.start@ <= self.kernel.history().len()
             && (count > 0 ==> low::reserved(self.start@,&self.kernel,(count-1) as u32))
     }
-    closed spec fn descriptor(owner: OwnedFd) -> (u32,Descriptor) { low::placeholder(&owner) }
-    closed spec fn peers(child: Spawned) -> DescriptorTable { bindings(process(&child).fork_table(),parent_pipes(&child).owners()) }
-    closed spec fn admitted(command: &Command) -> bool { command.hooks@.len() > 0 }
-    closed spec fn same_command(before: &Command, after: &Command) -> bool {
+    pub(super) closed spec fn returned(r:Result<Spawned,K::Error>) -> DescriptorTable {
+        match r {
+            Ok(child) => bindings(process(&child).fork_table(),parent_pipes(&child).owners()),
+            Err(_) => Map::empty(),
+        }
+    }
+
+    pub(super) proof fn no_peers(table:DescriptorTable,error:K::Error)
+        ensures extended(table,Self::returned(Err(error)),table),
+    {
+        assert(table.union_prefer_right(Map::empty()) =~= table);
+    }
+
+    pub(super) closed spec fn same_command(before: &Command, after: &Command) -> bool {
         before.unchanged_except_validation(after)
             && after.saw_nul == supervised_command::rejects_environment(before.saw_nul,&before.env)
     }
-    closed spec fn entered(before:&Self,after:&Self) -> bool { Self::quiet(before,after) }
-    closed spec fn exited(before:&Self,after:&Self) -> bool {
-        Self::quiet(before,after) && before.decision() == after.decision()
-    }
-    closed spec fn scope(before:&Self,after:&Self,cut:Cut<Self>,r:Result<Spawned,K::Error>) -> bool {
+
+    pub(super) open spec fn scope(before:&Self,after:&Self,cut:Cut<Self>,r:Result<Spawned,K::Error>) -> bool {
         &&& native_commit::retains(&before.kernel,&after.kernel)
         &&& match cut {
             Cut::ReservationFailed(slot) => Self::quiet(before,after) && (r matches Err(error)
                 && low::descriptor_failure(before.kernel.history().len(),&after.kernel,error)
                 && low::reservation_failed(&after.kernel,slot)),
             Cut::Spawned(reserved,returned) =>
-                Self::quiet(before,&reserved) && Self::exited(&returned,after)
+                Self::quiet(before,&reserved) && Self::quiet(&returned,after)
+                && low::decision(returned.kernel.history(),returned.kernel.checks_ub())
+                    == low::decision(after.kernel.history(),after.kernel.checks_ub())
                 && low::reserved(before.start@,&reserved.kernel,2),
         }
     }
-    proof fn unroll(before:&Self,held:&Self,used:&Self,after:&Self,cut:Cut<Self>,r:Result<Spawned,K::Error>) {
-        native_commit::retain(&before.kernel,&held.kernel,&used.kernel);
-        native_commit::retain(&before.kernel,&used.kernel,&after.kernel);
-        if let Cut::Spawned(reserved,returned) = cut {
-            native_commit::retain(&before.kernel,&held.kernel,&reserved.kernel);
-            native_commit::retain(&returned.kernel,&used.kernel,&after.kernel);
-        }
-    }
-    closed spec fn launched(command:&Command,before:&Self,after:&Self,r:Result<Spawned,K::Error>) -> bool {
-        command_returned(command,&before.kernel,&after.kernel,before.entry@,after.issued@,r)
-    }
 
-    fn reserve(&mut self, slot: u32) -> (r: Result<Option<OwnedFd>,K::Error>) {
-        low::reserve(&mut self.kernel,slot)
-    }
-
-    fn release(&mut self, owner: OwnedFd) {
-        low::release(&mut self.kernel,owner)
-    }
-
-    fn launch(&mut self, command: &mut Command) -> (r: Result<Spawned,K::Error>) {
+    pub(super) fn launch(&mut self, command: &mut Command) -> (r: Result<Spawned,K::Error>)
+        requires old(self).reserved(3), occupied(old(self).kernel.table(),3), old(command).hooks@.len() > 0,
+        ensures extended(old(self).kernel.table(),Self::returned(r),final(self).kernel.table()),
+            Self::scope(old(self),final(self),Cut::Spawned(*old(self),*final(self)),r),
+            command_returned(old(command),&old(self).kernel,&final(self).kernel,old(self).entry@,final(self).issued@,r),
+            Self::same_command(old(command), final(command)),
+    {
         let ghost before = self.kernel.table();
         let (reply,issued) = self.kernel.command_spawn(command,self.entry);
         self.issued = issued;
-        proof { if reply is Err { no_peers(before); } }
+        proof { if reply is Err { Self::no_peers(before,reply->Err_0); } }
         reply
     }
 }
@@ -1271,7 +1248,7 @@ fn release_child<K: LaunchKernel, M>(
                 && after.allocated == before.allocated + allocated_pipes(ours)
         },
 )]
-fn launch_adapter<K: LaunchKernel, M: Copy>(
+fn launch_adapter<K: LaunchKernel<Error = crate::native_wait::Error>, M: Copy>(
     io: &mut Guarded<K>,
     command: &mut Command,
     watched: &M,
@@ -1306,7 +1283,7 @@ fn launch_adapter<K: LaunchKernel, M: Copy>(
             assert(at.contains_key(fd));
             assert(after_exec(fd,at) == after_exec(fd,initial));
         }
-        close_input_frame(initial,io.table(),process(&handle).fork_table(),parent_pipes(&handle));
+        close_input_frame(initial,io.kernel.table(),process(&handle).fork_table(),parent_pipes(&handle));
     }
     let before_close = handle.receipt;
     let child = admit(handle.handle, watched, before_close);
@@ -1480,66 +1457,25 @@ spec fn bound(source: Option<i32>, target: i32, before: Snapshot, after: Snapsho
     }
 }
 
-spec fn failure(reply: Result<(),i32>) -> Option<i32> {
-    match reply { Ok(_) => None, Err(error) => Some(error) }
-}
-
-spec fn route_prefix(
-    sources: Seq<Option<i32>>, before: Snapshot, after: Snapshot, r: Result<(),i32>,
-    states: Seq<Snapshot>, results: Seq<Result<(),i32>>,
-) -> bool {
-    &&& 1 <= results.len() <= sources.len()
-    &&& states.len() == results.len() + 1
-    &&& states[0] == before && states.last() == after
-    &&& failure(results.last()) == failure(r)
-    &&& (r is Ok ==> results.len() == sources.len())
-    &&& forall|i:int| 0 <= i < results.len() - 1 ==> (#[trigger] results[i]) is Ok
-    &&& forall|i:int| 0 <= i < results.len() ==>
-        bound(sources[i],i as i32,states[i],states[i+1],#[trigger] results[i])
+// Rust has exactly three targets. The first failure is the last attempt,
+// so only the two intermediate snapshots can be unknown.
+spec fn moves(sources:Seq<Option<i32>>, a:Snapshot, b:Snapshot, result:Result<(),i32>,
+    stdin:Snapshot, stdout:Snapshot) -> bool {
+    ||| result is Err && bound(sources[0],0,a,b,result)
+    ||| bound(sources[0],0,a,stdin,Ok(())) && (
+        (result is Err && bound(sources[1],1,stdin,b,result))
+        || (bound(sources[1],1,stdin,stdout,Ok(())) && bound(sources[2],2,stdout,b,result)))
 }
 
 pub(super) closed spec fn routes(sources: Seq<Option<i32>>, before: Snapshot, after: Snapshot, r: Result<(),i32>) -> bool {
-    exists|states: Seq<Snapshot>, results: Seq<Result<(),i32>>|
-        #[trigger] route_prefix(sources,before,after,r,states,results)
+    sources.len() == 3 && exists|stdin,stdout| #[trigger] moves(sources,before,after,r,stdin,stdout)
 }
 
 pub(super) proof fn inherited_route<A:ChildState,B:ChildState>(before:&A,after:&B,result:Result<(),i32>)
     requires routes(seq![None::<i32>,None::<i32>,None::<i32>],recorded(before),recorded(after),result),
     ensures recorded(before) == recorded(after), before.table() == after.table(),
         before.moves() == after.moves(), result == Ok(()),
-{
-    let sources = seq![None::<i32>,None::<i32>,None::<i32>];
-    let (cuts,replies) = choose|cuts:Seq<Snapshot>,replies:Seq<Result<(),i32>>|
-        route_prefix(sources,recorded(before),recorded(after),result,cuts,replies);
-    assert(bound(sources[0],0,cuts[0],cuts[1],replies[0]));
-    if replies.len() > 1 { assert(bound(sources[1],1,cuts[1],cuts[2],replies[1])); }
-    if replies.len() > 2 { assert(bound(sources[2],2,cuts[2],cuts[3],replies[2])); }
-    assert(replies.last() == Ok(())) by {
-        assert(replies.len() == 1 || replies.len() == 2 || replies.len() == 3);
-    }
-    assert(result is Ok);
-    assert(result->Ok_0 == ());
-}
-
-proof fn preserved(
-    sources: Seq<Option<i32>>, states: Seq<Snapshot>, results: Seq<Result<(),i32>>,
-    before: int, after: int, fd: u32,
-)
-    requires 0 <= before <= after <= results.len(), after < states.len(),
-        fd < before || after <= fd,
-        forall|i:int| before <= i < after ==>
-            bound(sources[i],i as i32,states[i],states[i+1],#[trigger] results[i]),
-        after <= 3,
-    ensures states[after].table.contains_key(fd) == states[before].table.contains_key(fd),
-        states[before].table.contains_key(fd) ==> states[after].table[fd] == states[before].table[fd],
-    decreases after - before,
-{
-    if after > before {
-        preserved(sources,states,results,before,after-1,fd);
-        assert(bound(sources[after-1],(after-1) as i32,
-            states[after-1],states[after],results[after-1]));
-    }
-}
+{}
 
 // A prepared CLOEXEC descriptor can already occupy its own target.
 pub(super) proof fn in_place_self_dup<C:ChildState>(child:&ChildPipes,before:&C,after:&C,slot:u32)
@@ -1548,16 +1484,7 @@ pub(super) proof fn in_place_self_dup<C:ChildState>(child:&ChildPipes,before:&C,
         before.table().contains_key(slot), before.table()[slot].close_on_exec,
     ensures after_exec(slot,after.table()) is None,
 {
-    let sources = child.sources();
-    let before = recorded(before);
-    let after = recorded(after);
-    let (states,results) = choose|states:Seq<Snapshot>,results:Seq<Result<(),i32>>|
-        route_prefix(sources,before,after,Ok(()),states,results);
-    let index = slot as int;
-    preserved(sources,states,results,0,index,slot);
-    assert(bound(sources[index],slot as i32,states[index],states[index+1],results[index]));
-    assert(states[index+1].table == states[index].table);
-    preserved(sources,states,results,index+1,3,slot);
+    assert(slot == 0 || slot == 1 || slot == 2);
 }
 
 // An inherited stream keeps its pre-guard exec view. A redirection must
@@ -1588,33 +1515,18 @@ pub(super) open spec fn same_high(before: DescriptorTable, after: DescriptorTabl
 pub(super) proof fn routed_streams<C:ChildState>(
     child:ChildPipes, before:&C, after:&C, r:Result<(),i32>,
 )
-    requires peers_above_stdio(child),
-        routes(child.sources(),recorded(before),recorded(after),r),
+    requires routes(child.sources(),recorded(before),recorded(after),r),
     ensures same_high(before.table(),after.table()),
-        r is Ok ==> forall|fd:u32| fd < 3 ==> assigned(child.sources(),fd,before.table(),
+        r is Err ==> after.moves().len() > before.moves().len() && after.moves().last().result == r,
+        r is Ok && peers_above_stdio(child) ==> forall|fd:u32| fd < 3 ==> assigned(child.sources(),fd,before.table(),
             before.table(),#[trigger] after_exec(fd,after.table())),
 {
     let sources = child.sources();
-    let (cuts,replies) = choose|cuts:Seq<Snapshot>,replies:Seq<Result<(),i32>>|
-        route_prefix(sources,recorded(before),recorded(after),r,cuts,replies);
-    assert forall|fd:u32| 3 <= fd implies
-        (#[trigger] after.table().contains_key(fd)) == before.table().contains_key(fd)
-        && (before.table().contains_key(fd) ==> after.table()[fd] == before.table()[fd]) by {
-        preserved(sources,cuts,replies,0,replies.len() as int,fd);
-    }
-    if r is Ok {
+    if r is Ok && peers_above_stdio(child) {
         assert forall|fd:u32| fd < 3 implies assigned(sources,fd,before.table(),
             before.table(),#[trigger] after_exec(fd,after.table())) by {
-            let i = fd as int;
-            assert(bound(sources[i],fd as i32,cuts[i],cuts[i+1],replies[i]));
-            assert(replies[i] is Ok);
-            if let Some(source) = sources[i] {
-                assert(source >= 3);
-                preserved(sources,cuts,replies,0,i,source as u32);
-            } else {
-                preserved(sources,cuts,replies,0,i,fd);
-            }
-            preserved(sources,cuts,replies,i+1,3,fd);
+            assert(fd == 0 || fd == 1 || fd == 2);
+            if let Some(source) = sources[fd as int] { assert(source >= 3); }
         }
     }
 }

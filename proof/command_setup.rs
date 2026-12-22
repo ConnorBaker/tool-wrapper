@@ -2,7 +2,7 @@
 
 use vstd::prelude::*;
 
-const EPERM: i32 = 1;
+pub(super) const EPERM: i32 = 1;
 
 verus! {
 
@@ -70,6 +70,18 @@ pub(super) closed spec fn completed(c: Credentials, observations: Seq<Receipt>, 
             && (observations.len() > 0 ==> fatal(observations.last()) is None),
         Err(e) => observations.len() > 0 && fatal(observations.last()) == Some(e),
     }
+}
+
+pub(super) proof fn failed(c:Credentials, log:Seq<Receipt>, errno:i32)
+    requires completed(c,log,Err(errno)),
+    ensures log.len() > 0, log.last().1 == Err(errno),
+        log.last().0 is Supplementary ==> errno != EPERM,
+{
+    let requested = requested(c);
+    let ops = log.map_values(|e:Receipt| e.0);
+    assert(ops.last() == requested[log.len()-1]);
+    assert(0 <= log.len()-1 < 3);
+    assert(log.len() == 1 || log.len() == 2 || log.len() == 3);
 }
 
 pub(super) proof fn inherit_credentials(c:Credentials, log:Seq<Receipt>, result:Result<(),i32>)

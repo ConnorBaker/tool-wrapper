@@ -1,6 +1,7 @@
 //! Refine the private Linux channel used by Rust's ordinary supervised fork.
 use crate::inheritance::HookTarget;
 use crate::inheritance::{DescriptorTable, Table, after_exec};
+use crate::launch::ChildStep;
 use crate::native_commit::{Call, Observations, Reply};
 use crate::native_directory::descriptors;
 use crate::native_fcntl::Target;
@@ -11,7 +12,7 @@ use crate::native_pipes::{
 };
 use crate::native_stdio_guard::{self as low, Bounds, Channel};
 use crate::native_task::Current;
-use crate::pre_exec::{os_errno, packet, packet_errno, packet_roundtrip, valid_packet_footer};
+use crate::pre_exec::{packet, packet_errno, packet_roundtrip, valid_packet_footer};
 use crate::signals::{self, SignalIo};
 use crate::staged::OpenFile;
 use crate::supervised_command::{Child, Effect, ImageState};
@@ -149,26 +150,6 @@ spec fn waited(trace:Seq<Event>, start:Seq<Event>, pid:i32, status:i32) -> bool 
     completed(trace,start,Event::Wait(pid,0,Err(EINTR),None),Event::Wait(pid,0,Ok(pid),Some(status)))
 }
 
-pub(super) type Failure = (ChildEnd,Ghost<Option<i32>>);
-spec fn terminal_writer(trace: Seq<Event>, before: Seq<Event>, output: i32,
-    end: Option<Failure>, step: Option<Result<crate::launch::ChildStep,i32>>) -> bool {
-    if trace == before {
-        match end {
-            None => step == Some(Ok(crate::launch::ChildStep::Exec)),
-            Some((ChildEnd::Exit(code),cause)) => cause@ is None && code == 127
-                && step == Some(Ok(crate::launch::ChildStep::Exit(code))),
-            Some((ChildEnd::Abort,_)) => false,
-        }
-    } else {
-        &&& trace.drop_last() == before
-        &&& !(step matches Some(Ok(crate::launch::ChildStep::Exit(_))))
-        &&& trace.last() matches Event::Send(fd,bytes,reply)
-            && fd == output && (reply is Ok ==> reply == Ok(8))
-            && (step matches Some(Err(errno)) ==> packet(bytes,errno))
-            && (end matches Some((stop,cause)) && cause@ is Some && packet(bytes,cause@->Some_0)
-                && stop == if reply == Ok(8usize) { ChildEnd::Exit(1) } else { ChildEnd::Abort })
-    }
-}
 // The dependency enters here after preparation and SIGPIPE reset. Check
 // only the wrapper-owned callback prefix and the saved-state supervisor.
 #[verifier::spinoff_prover]
@@ -439,47 +420,68 @@ spec fn queued(cut:Seq<Event>, child:Seq<Event>) -> Option<Seq<u8>> {
     }
 }
 
-spec fn cause(end:Option<Failure>) -> Option<i32> {
-    match end { Some((_,error)) => error@, None => None }
+// The first returning error supplies the packet, even if the send fails.
+// Caller errors have already undergone std's raw_os_error fallback.
+pub(super) enum Path {
+    Preparation(crate::child_setup::Failure), Caller(i32), Supervisor(i32),
+    Exit(i32), Exec(Result<(),i32>),
 }
-
-// Match the two fork observations. The only transport premise is the data
-// on a successful read from this isolated channel. A receive can still
-// fail, including after an acknowledged send.
-spec fn intact(start:Seq<Event>, cut:Seq<Event>, child:Seq<Event>, parent:Seq<Event>,
-    origin:ForkOrigin, input:i32, output:i32, end:Option<Failure>,
-    step:Option<Result<crate::launch::ChildStep,i32>>) -> bool {
-    &&& launch_trace(start,cut,LaunchSide::Child { output })
-    &&& channel_origin(start,cut) == Some(origin) && channel_origin(start,parent) == Some(origin)
-    &&& channel_endpoints(start,cut) == Some((input,output))
-    &&& channel_endpoints(start,parent) == Some((input,output))
-    &&& terminal_writer(child,cut,output,end,step)
-    &&& forall|i:int| start.len() <= i < parent.len() ==> match #[trigger] parent[i] {
-        Event::Receive(fd,_,Ok(n),data) if fd == input => data == queued(cut,child)
-            && n == match data { Some(bytes) => bytes.len(), None => 0nat },
-        _ => true,
+impl Path {
+    spec fn errno(self) -> Option<i32> {
+        match self {
+            Self::Preparation((_,e)) | Self::Caller(e) | Self::Supervisor(e) | Self::Exec(Err(e)) => Some(e),
+            _ => None,
+        }
+    }
+    pub(super) open spec fn supervisor(self) -> Option<Result<ChildStep,i32>> {
+        match self {
+            Self::Preparation(_) | Self::Caller(_) => None,
+            Self::Supervisor(e) => Some(Err(e)),
+            Self::Exit(code) => Some(Ok(ChildStep::Exit(code))),
+            Self::Exec(_) => Some(Ok(ChildStep::Exec)),
+        }
     }
 }
-
-// The child trace belongs to the returned private channel through the
-// fork origin and both endpoints. Preparation can stop before dispatch.
 pub(super) struct ChildObservation {
     pub(super) at_fork: Seq<Event>,
     pub(super) end: Seq<Event>,
-    pub(super) termination: Option<Failure>,
-    pub(super) supervisor: Option<Result<crate::launch::ChildStep,i32>>,
+    pub(super) path: Path,
+    pub(super) termination: Option<ChildEnd>,
 }
 
+impl ChildObservation {
+    spec fn writer(self,output:i32) -> bool {
+        match self.path.errno() {
+            None => self.end == self.at_fork && match self.termination {
+                None => self.path == Path::Exec(Ok(())),
+                Some(ChildEnd::Exit(127)) => self.path == Path::Exit(127),
+                _ => false,
+            },
+            Some(e) => self.end.len() == self.at_fork.len()+1 && self.end.drop_last() == self.at_fork
+                && (self.end.last() matches Event::Send(fd,bytes,reply) && fd == output && packet(bytes,e)
+                    && (reply is Ok ==> reply == Ok(8))
+                    && self.termination == Some(if reply is Ok { ChildEnd::Exit(1) } else { ChildEnd::Abort })),
+        }
+    }
+}
+
+// Only successful reads constrain delivery on the isolated channel.
 #[verifier::opaque]
 pub(super) closed spec fn paired(channel:Channel) -> bool {
-    match (channel.origin(),channel.child) {
-        (_,None) => true,
-        (Some(origin),Some(child)) => {
-            &&& channel_endpoints(channel.begin,channel.end) matches Some((input,output))
-                && intact(channel.begin,child.at_fork,child.end,channel.end,
-                    origin,input,output,child.termination,child.supervisor)
-        },
-        _ => false,
+    let start = channel.begin;
+    let parent = channel.end;
+    channel.child matches Some(child) ==> {
+        let ends = channel_endpoints(start,parent);
+        let (input,output) = ends->Some_0;
+        &&& channel.origin() is Some && channel_origin(start,child.at_fork) == channel.origin()
+        &&& ends is Some && channel_endpoints(start,child.at_fork) == ends
+        &&& launch_trace(start,child.at_fork,LaunchSide::Child { output })
+        &&& child.writer(output)
+        &&& forall|i:int| start.len() <= i < parent.len() ==> match #[trigger] parent[i] {
+            Event::Receive(fd,_,Ok(n),data) if fd == input => data == queued(child.at_fork,child.end)
+                && n == match data { Some(bytes) => bytes.len(), None => 0nat },
+            _ => true,
+        }
     }
 }
 
@@ -493,17 +495,30 @@ spec fn packet_wait(trace:Seq<Event>, pid:i32) -> bool {
             crate::child::decoded(word) == Some(crate::child::Child::Exited(crate::child::WaitStatus(word))))
 }
 
-proof fn paired_reply(start:Seq<Event>, cut:Seq<Event>, child:Seq<Event>, parent:Seq<Event>,
-    origin:ForkOrigin, input:i32, output:i32, end:Option<Failure>,
-    step:Option<Result<crate::launch::ChildStep,i32>>, result:Outcome)
-    requires intact(start,cut,child,parent,origin,input,output,end,step),
-        launch_trace(start,parent,LaunchSide::Parent(result)),
+// The successful receive and wait precede retirement of the reader.
+pub(super) closed spec fn delivered(channel:Channel,errno:i32) -> bool {
+    let reader = channel_endpoints(channel.begin,channel.end)->Some_0.0;
+    let log = channel.end;
+    &&& log.last() == Event::Close(reader)
+    &&& packet_wait(log,channel.origin()->Some_0.0.1)
+    &&& exists|i:int| channel.begin.len() <= i < log.len()-2
+        && (#[trigger] log[i] matches Event::Receive(fd,0,Ok(8),Some(bytes)) && fd == reader && packet(bytes,errno))
+}
+
+proof fn paired_reply(channel:Channel, observation:ChildObservation, origin:ForkOrigin, result:Outcome)
+    requires paired(channel), channel.child == Some(observation), channel.origin() == Some(origin),
+        launch_trace(channel.begin,channel.end,LaunchSide::Parent(result)),
     ensures match result {
-        Outcome::Admit(pid) => queued(cut,child) is None && pid == origin.0.1,
-        Outcome::Error(e) => queued(cut,child) is Some && end == Some((ChildEnd::Exit(1),Ghost(Some(e))))
-            && packet_wait(parent,origin.0.1),
+        Outcome::Admit(pid) => queued(observation.at_fork,observation.end) is None && pid == origin.0.1,
+        Outcome::Error(e) => queued(observation.at_fork,observation.end) is Some
+            && observation.termination == Some(ChildEnd::Exit(1)) && observation.path.errno() == Some(e)
+            && delivered(channel,e),
     },
 {
+    reveal(paired);
+    let (start,parent) = (channel.begin,channel.end);
+    let (cut,child) = (observation.at_fork,observation.end);
+    let (input,output) = channel_endpoints(start,parent)->Some_0;
     let k = start.len() as int;
     let unlocked = start.push(parent[k]).push(parent[k+1]).push(parent[k+2]).push(Event::Unlock(origin.3));
     let pid = origin.0.1;
@@ -523,9 +538,10 @@ proof fn paired_reply(start:Seq<Event>, cut:Seq<Event>, child:Seq<Event>, parent
         let bytes = read.last()->Receive_3->Some_0;
         assert(message == Some(bytes));
         assert(child.last() matches Event::Send(_,bytes,Ok(8)));
-        assert(packet(bytes,os_errno(cause(end))));
-        packet_roundtrip(bytes,os_errno(cause(end)));
+        packet_roundtrip(bytes,observation.path.errno()->Some_0);
         if crate::native_wait::terminal_encoding(word) { crate::native_wait::terminal_decode(word); }
+        assert(start.len() <= read.len()-1 < parent.len()-2);
+        assert(delivered(channel,e));
     } else {
         assert(parent[read.len()-1] == read.last());
     }
@@ -569,10 +585,13 @@ pub(super) closed spec fn child_report<K:native_parent::ForkTimeline,S:SignalIo<
     if crate::native_stdio_guard::born(before,&release.supervised) && channel.child is Some {
         let origin = channel.origin()->Some_0;
         let child = channel.child->Some_0;
-        if child.termination matches Some((ChildEnd::Exit(1),why)) && why@ is Some {
-            let e = cause(child.termination)->Some_0;
+        &&& channel_origin(channel.begin,child.at_fork) == Some(origin)
+        &&& channel_endpoints(channel.begin,child.at_fork) == channel_endpoints(channel.begin,channel.end)
+        &&& if child.termination == Some(ChildEnd::Exit(1)) {
+            let e = child.path.errno()->Some_0;
+            &&& child.path.errno() is Some
             &&& queued(child.at_fork,child.end) is Some
-            &&& packet_wait(channel.end,origin.0.1)
+            &&& delivered(channel,e)
             &&& release.stage is Failed
             &&& report.outcome == crate::launch::CommandResult::LaunchFailed(crate::native_wait::Error::Os(e))
             &&& report.result() == Ok(crate::child::Outcome::LaunchFailed(crate::native_wait::Error::Os(e)))
@@ -580,11 +599,11 @@ pub(super) closed spec fn child_report<K:native_parent::ForkTimeline,S:SignalIo<
             &&& queued(child.at_fork,child.end) is None
             &&& release.stage matches crate::launch::Stage::Spawned(admission,_)
                 && origin.0 == (admission.handle,admission.pid)
-            &&& child.supervisor matches Some(Ok(crate::launch::ChildStep::Exit(code))) ==> {
+            &&& child.path.supervisor() matches Some(Ok(ChildStep::Exit(code))) ==> {
                 let word = crate::child::WaitStatus(crate::native_wait::exit_word(code));
                 let io = &release.restored;
                 let a = release.stage->Spawned_0;
-                &&& code == 127 && child.termination == Some((ChildEnd::Exit(code),Ghost(None)))
+                &&& code == 127 && child.termination == Some(ChildEnd::Exit(code))
                 &&& a.start.terminal == word ==> exit_observed(a,io.chronology().take(signals::restore_start(io)),report,word)
             }
         }
@@ -594,7 +613,7 @@ pub(super) closed spec fn child_report<K:native_parent::ForkTimeline,S:SignalIo<
 pub(super) proof fn reported_child<K:native_parent::ForkTimeline,S:SignalIo<Mask=signals::Mask,Error=crate::native_wait::Error>>(
     before:&K, release:&native_parent::ParentRelease<S,K>, report:crate::launch::Report<crate::native_wait::Error>,
 )
-    requires release.channel_report(before,report),
+    requires crate::launch::channel_result(before,&release.supervised,release.stage),
         crate::launch::reported(release.stage,crate::native_delivery::watched_mask(),
             crate::native_wait::Error::ImplicitPipes,report,&release.restored),
     ensures child_report(before,release,report),
@@ -606,17 +625,13 @@ pub(super) proof fn reported_child<K:native_parent::ForkTimeline,S:SignalIo<Mask
     reveal(crate::native_stdio_guard::routed);
     let origin = channel.origin()->Some_0;
     let child = channel.child->Some_0;
-    let (input,output) = channel_endpoints(channel.begin,channel.end)->Some_0;
     let result = match release.supervised.pipe_history().launches.last() {
         Ok(p) => Outcome::Admit(p.key().1),
         Err((error,_)) => Outcome::Error(error->Os_0),
     };
-    paired_reply(channel.begin,child.at_fork,child.end,channel.end,origin,input,output,
-        child.termination,child.supervisor,result);
-    if let Some(Ok(crate::launch::ChildStep::Exit(code))) = child.supervisor {
-        assert(terminal_writer(child.end,child.at_fork,output,child.termination,child.supervisor));
+    paired_reply(channel,child,origin,result);
+    if let Some(Ok(ChildStep::Exit(code))) = child.path.supervisor() {
         assert(child.end == child.at_fork);
-        assert(child.termination == Some((ChildEnd::Exit(code),Ghost(None))));
         let word = crate::child::WaitStatus(crate::native_wait::exit_word(code));
         assert(code == 127);
         assert(crate::native_wait::exit_word(127) == 32512) by (compute);
@@ -633,6 +648,67 @@ pub(super) proof fn reported_child<K:native_parent::ForkTimeline,S:SignalIo<Mask
                 assert(exit_observed(a,history,report,word));
             }
         }
+    }
+}
+
+// A returning preparation failure belongs to the launch even when std
+// returned no Child. Identify its native reply before the child drops
+// stream owners. Only the private channel is observed through delivery.
+pub(crate) proof fn failed_preparation<K,S,C>(
+    before:&K, command:&native_pipes::Command, lease:Option<native_pipes::Lease>,
+    release:&native_parent::ParentRelease<S,K>, prior:&S, report:crate::launch::Report<crate::native_wait::Error>, after:&K,
+    channel:Channel, origin:ForkOrigin, input:i32, output:i32, start:&C, stopped:&C, failure:crate::child_setup::Failure,
+)
+    where K:native_parent::ForkTimeline + crate::command_drop::Runtime,
+        S:SignalIo<Mask=signals::Mask,Child=crate::native_signals::Action,Error=crate::native_wait::Error>,
+        C:CallerHooks<Task=K::Task> + crate::command_setup::Linux + crate::native_group::Child,
+    requires release.returned(before,command,lease,prior,report,after),
+        low::born(before,&release.supervised), channel == low::last_channel(&release.supervised),
+        channel.origin() == Some(origin), channel.child matches Some(child) && child.path == Path::Preparation(failure),
+        channel_endpoints(channel.begin,channel.end) == Some((input,output)),
+        input != output, origin.2.contains_key(input as u32), origin.2.contains_key(output as u32),
+        start.table() == origin.2.remove(input as u32),
+        crate::child_setup::prepared(origin,start,stopped,Some(failure)),
+    ensures ({
+        let child = channel.child->Some_0;
+        let (step,e) = failure;
+        &&& channel_origin(channel.begin,child.at_fork) == Some(origin)
+        &&& channel_endpoints(channel.begin,child.at_fork) == Some((input,output))
+        &&& origin.1.0 == (command.identity@,release.command.pgroup()) && origin.1.3 == command.fork_fields().3
+        &&& stopped.child_birth() == Some(origin.0) && stopped.pid() == origin.0.1
+        &&& native_pipes::same_high(start.table(),stopped.table())
+        &&& !stopped.table().contains_key(input as u32) && stopped.table().contains_pair(output as u32,origin.2[output as u32])
+        &&& match step {
+            crate::child_setup::Step::Streams => stopped.moves().len() > start.moves().len() && stopped.moves().last().result == Err(e),
+            crate::child_setup::Step::Credentials => stopped.credential_log().len() > start.credential_log().len()
+                && stopped.credential_log().last().1 == Err(e),
+            crate::child_setup::Step::Directory => stopped.trace().last() == Effect::ChangeDirectory(command.cwd_bytes()->Some_0,Err(e)),
+            crate::child_setup::Step::Group => stopped.assignments().last() == (0,release.command.pgroup()->Some_0,Err(e)),
+        }
+        &&& child.path.supervisor() is None
+        &&& child.end.last() matches Event::Send(fd,bytes,reply) && fd == output && packet(bytes,e)
+            && if reply is Ok {
+                &&& reply == Ok(8) && child.termination == Some(ChildEnd::Exit(1))
+                &&& delivered(channel,e)
+                &&& report.result() == Ok(crate::child::Outcome::LaunchFailed(crate::native_wait::Error::Os(e)))
+            } else {
+                &&& child.termination == Some(ChildEnd::Abort)
+                &&& release.stage matches crate::launch::Stage::Spawned(a,_) && origin.0 == (a.handle,a.pid)
+            }
+    }),
+{
+    reveal(child_report);
+    reveal(low::routed);
+    reveal(paired);
+    let child = channel.child->Some_0;
+    assert(child.writer(output));
+    assert(input >= 3 && output >= 3);
+    native_pipes::routed_streams(origin.5,start,stopped,crate::child_setup::reply(Some(failure),crate::child_setup::Step::Streams));
+    if failure.0 is Credentials {
+        let log = stopped.credential_log();
+        let calls = log.skip(start.credential_log().len() as int);
+        crate::command_setup::failed(command.credentials,calls,failure.1);
+        assert(calls.last() == log.last());
     }
 }
 
@@ -680,13 +756,13 @@ pub(crate) closed spec fn stream_at<C:Child>(
 }
 proof fn install_observed<C:CallerHooks + crate::command_setup::Linux + crate::native_group::Child>(
     original:DescriptorTable, origin:ForkOrigin, input:i32, output:i32, start:&C, ready:&C,
-    replies:Seq<Result<(),i32>>, state:(C,native_pipes::Command,Seq<Effect>),
+    state:(C,native_pipes::Command,Seq<Effect>),
 )
     requires native_pipes::peers_above_stdio(origin.5),
         crate::stdio_guard::same_stdio(original,origin.2),
         input >= 3, output >= 3, input != output, origin.2.contains_key(output as u32),
         start.table() == origin.2.remove(input as u32),
-        crate::child_setup::prepared(origin,start,ready,replies,Ok(())),
+        crate::child_setup::prepared(origin,start,ready,None),
         hook_frame(ready,&state.0,state.2,output as u32), installed(state,origin),
     ensures native_pipes::same_high(start.table(),ready.table()),
         forall|fd:u32| fd < 3 ==> #[trigger] stream_at(original,origin,ready,&state.0,fd),
@@ -695,7 +771,6 @@ proof fn install_observed<C:CallerHooks + crate::command_setup::Linux + crate::n
     reveal(installed);
     let (child,command,hooks) = state;
     let image = supervised_command::installed_image(&child);
-    assert(replies[0] == Ok(()));
     native_pipes::routed_streams(origin.5,start,ready,Ok(()));
     crate::exec_runtime::installed_descriptor(image,(child.table(),image.4),image.5,output as u32);
     assert(ready.table().contains_key(output as u32));
@@ -794,7 +869,7 @@ pub(crate) proof fn installed_command<K,S,C>(
     before:&K,command:&native_pipes::Command,lease:Option<native_pipes::Lease>,
     release:&native_parent::ParentRelease<S,K>,prior:&S,report:crate::launch::Report<crate::native_wait::Error>,after:&K,
     channel:Channel, origin:ForkOrigin, input:i32, output:i32, start:&C, ready:&C,
-    replies:Seq<Result<(),i32>>,state:(C,native_pipes::Command,Seq<Effect>),index:int,
+    state:(C,native_pipes::Command,Seq<Effect>),index:int,
 )
     where K:native_parent::ForkTimeline + crate::command_drop::Runtime,
         S:SignalIo<Mask=signals::Mask,Child=crate::native_signals::Action,Error=crate::native_wait::Error>,
@@ -805,7 +880,7 @@ pub(crate) proof fn installed_command<K,S,C>(
         channel_endpoints(channel.begin,channel.end) == Some((input,output)),
         input != output, origin.2.contains_key(input as u32), origin.2.contains_key(output as u32),
         start.table() == origin.2.remove(input as u32),
-        crate::child_setup::prepared(origin,start,ready,replies,Ok(())),
+        crate::child_setup::prepared(origin,start,ready,None),
         hook_frame(ready,&state.0,state.2,output as u32), installed(state,origin),
     ensures release.stage matches crate::launch::Stage::Spawned(admission,_) && {
             &&& origin.0 == (admission.handle,admission.pid)
@@ -815,7 +890,7 @@ pub(crate) proof fn installed_command<K,S,C>(
                 else { admission.group.configured() }
         },
         report.outcome.supervision() is Some, channel.child->Some_0.at_fork == channel.child->Some_0.end,
-        channel.child->Some_0.supervisor == Some(Ok(crate::launch::ChildStep::Exec)),
+        channel.child->Some_0.path.supervisor() == Some(Ok(ChildStep::Exec)),
         native_pipes::same_high(origin.2.remove(input as u32),ready.table()),
         forall|fd:u32| fd < 3 ==> #[trigger] stream_at(before.table(),origin,ready,&state.0,fd),
         supervised_command::directory_change(start,ready,command.cwd_bytes(),Ok(())),
@@ -850,10 +925,9 @@ pub(crate) proof fn installed_command<K,S,C>(
     reveal(paired);
     assert(release.stage is Spawned);
     assert(channel.admits(origin.0));
-    assert(replies[3] == Ok(()));
     assert(input >= 3 && output >= 3);
     native_pipes::admitted_streams(before,&release.supervised,command,release.stage,origin);
-    install_observed(before.table(),origin,input,output,start,ready,replies,state);
+    install_observed(before.table(),origin,input,output,start,ready,state);
     installed_inputs(state,origin);
     let hooks = origin.1.1;
     assert(command.fork_fields().1.len() == command.hooks@.len());

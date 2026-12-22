@@ -289,7 +289,14 @@ fn main() -> ExitCode {
                 if choices == "uid" || choices == "both" {
                     command.uid(uid);
                 }
+                if choices == "streams" {
+                    command.stdin(Stdio::piped()).current_dir(".");
+                }
                 match run_command(command, None).outcome {
+                    RunOutcome::Exited(status) if choices == "lost" => {
+                        assert!(libc::WIFSIGNALED(status.0));
+                        assert_eq!(libc::WTERMSIG(status.0), libc::SIGABRT);
+                    }
                     RunOutcome::Exited(status) => assert_eq!(status.0, 0),
                     RunOutcome::LaunchFailed(error) => {
                         println!("launch {}", error.raw_os_error().unwrap());

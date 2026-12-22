@@ -68,28 +68,10 @@ pub(crate) open spec fn same_thread<N:native_child::Kernel>(prior:&N, after:&N) 
     &&& prior.first_unmask() == after.first_unmask()
     &&& prior.chronology() == after.chronology()
 }
-spec fn last_fork<K: ForkTimeline>(kernel:&K) -> Option<Process> {
-    let launches = kernel.pipe_history().launches;
-    if launches.len() > 0 && launches.last() is Ok {
-        Some(launches.last()->Ok_0)
-    } else { None }
-}
-pub(crate) closed spec fn forked_mask<K: ForkTimeline>(kernel:&K) -> Option<ISet<i32>> {
-    match last_fork(kernel) {
-        Some(child) => Some(child.fork_mask().entry.members()),
-        _ => None,
-    }
-}
-spec fn inherited_from<K: ForkTimeline>(kernel:&K) -> Option<((int,i32),DescriptorTable)> {
-    match last_fork(kernel) {
-        Some(child) => Some((child.fork_origin().0,child.fork_table())),
-        None => None,
-    }
-}
 pub(crate) open spec fn before_supervisor(fields:ForkFields) -> LaunchImage {
     (fields.1.drop_last(),fields.2,fields.3)
 }
-spec fn forked_image<K:ForkTimeline>(actor:&K) -> Option<(LaunchImage,ChildSetup<Mask,Action>)> {
+pub(crate) open spec fn forked_image<K:ForkTimeline>(actor:&K) -> Option<(LaunchImage,ChildSetup<Mask,Action>)> {
     match low::last_origin(actor) {
         Some(origin) => {
             let fields = origin.1;
@@ -101,7 +83,7 @@ spec fn forked_image<K:ForkTimeline>(actor:&K) -> Option<(LaunchImage,ChildSetup
         None => None,
     }
 }
-pub(crate) closed spec fn original_image<K:ForkTimeline>(actor:&K,expected:LaunchImage) -> bool {
+pub(crate) open spec fn original_image<K:ForkTimeline>(actor:&K,expected:LaunchImage) -> bool {
     forked_image(actor) matches Some((image,_)) && image == expected
 }
 pub(crate) open spec fn admitted<K:ForkTimeline,S>(
@@ -127,11 +109,7 @@ pub(crate) open spec fn launched<K:ForkTimeline,S>(
     &&& release.stage matches Stage::Spawned(a,_) && a == admission
     &&& admitted(release,command,admission)
     &&& files::captured_bindings(command.captures(),before.table())
-    &&& release.inherited() == Some((origin.0,origin.2))
     &&& original_image(&release.retiring,image)
-    &&& origin.1.1.len() > 0 && origin.1.1.last() is Supervisor
-    &&& origin.1.1.drop_last() == image.0 && origin.1.2 == image.1 && origin.1.3 == image.2
-    &&& supervised_command::environment(&command.env,origin.4)
     &&& launch::placement(before.table(),release.retiring.table(),command,actual,lease,release.stage)
     &&& lease is Some ==> files::marked(actual.captures().last()[0],origin.2,true)
 }
@@ -171,20 +149,6 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
     closed spec fn holds(&self, admission: crate::supervision::Admission) -> bool {
         has_output_peers(self.pipes.kernel.table(), admission.peers)
     }
-
-    closed spec fn invoked(&self) -> Option<(int,Option<i32>)> {
-        match last_fork(&self.pipes.kernel) {
-            Some(child) => Some(child.fork_fields().0),
-            None => None,
-        }
-    }
-
-
-    closed spec fn inherited(&self) -> Option<((int,i32),DescriptorTable)> {
-        inherited_from(&self.pipes.kernel)
-    }
-
-    closed spec fn forked_mask(&self) -> Option<ISet<i32>> { forked_mask(&self.pipes.kernel) }
 
     fn select_group(&mut self) -> Group {
         let choice = crate::group::choose(&mut self.pipes.kernel);
@@ -264,7 +228,6 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
                 Err(error)
             }
             Ok(child) => {
-                proof { child.process().observed_fork(); }
                 let owned = native_child::admit(child,native,Ghost(group));
                 proof { assert(pending_after_spawn(before,owned.schedule(),true)); }
                 self.stage = Ghost(Stage::Spawned(owned.state().admission,*watched));
@@ -908,20 +871,6 @@ pub(crate) struct ParentRelease<S,K> {
     pub(crate) callbacks: (Seq<command_drop::Receipt>,DescriptorTable),
 }
 impl<S,K: ForkTimeline> ParentRelease<S,K> {
-    pub(crate) open spec fn channel_report(&self, before:&K, report:Report<Error>) -> bool {
-        &&& launch::channel_result(before,&self.supervised,self.stage)
-        &&& !low::same_launches(before,&self.supervised) ==> {
-            let last = self.supervised.pipe_history().launches.last();
-            match last {
-                Ok(child) => self.stage matches Stage::Spawned(admission,_)
-                    && (admission.handle,admission.pid) == child.key(),
-                Err((error,_)) => error is Os && self.stage == Stage::Failed(error)
-                    && report.outcome == launch::CommandResult::LaunchFailed(error)
-                    && report.result() == Ok(crate::child::Outcome::LaunchFailed(error)),
-            }
-        }
-    }
-
     pub(crate) open spec fn lease_failure(&self,before:&K,command:&Command,lease:Option<Lease>,report:Report<Error>) -> bool {
         self.stage matches Stage::LeaseFailed(group,error) ==> {
             &&& lease matches Some(file) && exists|cut:K| #[trigger] native_group::selected(before,&cut,group)
@@ -930,10 +879,6 @@ impl<S,K: ForkTimeline> ParentRelease<S,K> {
             &&& self.supervised.table() == before.table()
             &&& report.result() == Ok(crate::child::Outcome::LaunchFailed(error))
         }
-    }
-
-    pub(crate) closed spec fn inherited(&self) -> Option<((int,i32),DescriptorTable)> {
-        inherited_from(&self.retiring)
     }
 
     pub(crate) open spec fn diagnosed<D:LaunchWriter<K>>(&self, want:Option<ProgramDiagnostic>) -> bool {
@@ -996,16 +941,16 @@ impl<S:SignalIo<Mask=Mask,Child=Action,Error=Error>,K:ForkTimeline> ParentReleas
             }
             &&& report.result() == Ok(crate::child::Outcome::LaunchFailed(error))
         }
-        &&& self.channel_report(before,report)
+        &&& launch::channel_result(before,&self.supervised,self.stage)
         &&& launch_channel::child_report(before,self,report)
         &&& self.stage is Spawned ==> low::born(before,&self.supervised)
         &&& self.stage matches Stage::Spawned(admission,_) ==> admitted(self,original,admission)
         &&& low::born(before,&self.supervised) ==> {
             let hooks = self.command.hooks@;
-            let captures = low::last_origin(&self.supervised)->Some_0.1.1;
-            &&& launch_channel::distinct::<K::Task>(low::last_origin(&self.supervised)->Some_0.0)
+            let origin = low::last_origin(&self.supervised)->Some_0;
+            let captures = origin.1.1;
+            &&& origin.1.0 == self.command.invocation()
             &&& original_image(&self.supervised,files::supplied_image(original,&self.command,leased))
-            &&& supervised_command::environment(&original.env,low::last_origin(&self.supervised)->Some_0.4)
             &&& hooks.len() > 0 && captures.len() > 0
             &&& hooks.last() matches CommandHook::Supervisor(setup)
                 && captures.last() == Capture::Supervisor(setup)
@@ -1013,8 +958,8 @@ impl<S:SignalIo<Mask=Mask,Child=Action,Error=Error>,K:ForkTimeline> ParentReleas
         }
         &&& launch::rejection_mask(before,&self.supervised,self.stage,&self.restored)
         &&& launch::signal_reported(self.stage,prior,&self.restored,report,watched)
-        &&& self.stage is Spawned ==> forked_mask(&self.retiring)
-            == signals::ready_mask(&self.restored,(self.restored.observations().len()-2) as int)
+        &&& self.stage is Spawned ==> (low::last_channel(&self.retiring).mask() matches Some(mask)
+            && signals::ready_mask(&self.restored,(self.restored.observations().len()-2) as int) == Some(mask.entry.members()))
         &&& launch::group_report(before,&self.retiring,self.stage,self.command.invocation().1)
     }
 }

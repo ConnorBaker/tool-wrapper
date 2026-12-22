@@ -603,6 +603,22 @@ def run_output(body, receiver):
     return block, moves, launch, command
 
 
+def spawn_boundary(mir, abort):
+    # The guard observes a modeled command under Verus. Check what the
+    # installed launcher passes to std and how it retires a placeholder.
+    Body(mir, r"::spawn\(_1: &mut LinuxLaunch,").site(r"stdio::spawn\(", r"stdio::spawn\(copy _2\)")
+    Body(mir, r"^stdio::spawn\(_1: &mut Command\)").returning(
+        r"_0 = protect\(copy _1, const 0_u32\)", abort=abort)
+    guard = Body(mir, r"^protect\(_1: &mut Command, _2: u32\)")
+    _, _, spawn = guard.site(r"spawn_at_boundary\(", r"(_\d+) = spawn_at_boundary\(copy _1\)")
+    returned = guard.blocks[re.search(RETURN, spawn.string)[1]][1]
+    assert returned[0] == f"_0 = move {spawn[1]};", returned
+    Body(mir, r"^spawn_at_boundary\(_1: &mut Command\)").returning(
+        r"_0 = Command::spawn\(copy _1\)", abort=abort)
+    Body(mir, r"^retire_placeholder\(_1: OwnedFd\)").returning(
+        r"_\d+ = std::mem::drop::<OwnedFd>\(copy _1\)", abort=abort)
+
+
 def terminal_retirement(mir, abort):
     # The Linux probes and the Verus observer share the driver. Check the
     # actual calls and their projections on both sides of the File drop.
@@ -811,6 +827,7 @@ def check(path, abort):
     reservation_failure(reservation, reserve_block, returned, abort)
     reservation_forwarding(mir)
     terminal_retirement(mir, abort)
+    spawn_boundary(mir, abort)
     supervised_parent(mir, abort)
 
     build, _, builder_call, arguments = once(reservation, "<B as FnOnce<", 1)
@@ -915,7 +932,7 @@ def check(path, abort):
         (r"^one\(_1: impl FnOnce\(A\) -> R,", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::discard\(_1: &mut FileInspection,", r"\bstd::mem::drop::<C>\((?:copy|move) _3\)", ()),
         (r"::publish\(_1: PendingOutput,", r"\bReserved::<PathBuf, TempDir>::publish::<", ("pending",)),
-        (r"^reservation::produce\(", r"\bReserved::<<A as reservation::Reservation>::Path, .*>::publish::<", ("reserved",)),
+        (r"^reservation::produce\(", r"\bReserved::<<A as Reservation>::Path, .*>::publish::<", ("reserved",)),
         (r"::publish\(_1: &Reserved<P, D>,", r"= publication::publish::<P, H, C,", ()),
         (r"^output::publish\(", r"\breservation::produce::<Filesystem, Filesystem, .*File, .*\}>\(", ()),
         (r"^direct::produce\(", r"\bedit_produced::<P, H, C,", ()),
