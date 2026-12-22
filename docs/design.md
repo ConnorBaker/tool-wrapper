@@ -450,6 +450,26 @@ mask. Failed setup can require mask rollback. Record each result separately.
 Restoration can discard or deliver a pending notification. See the
 [libc-specific rules](./io-model.md#process-effects).
 
+### Selecting the launch group
+
+Share the caller's group exactly when the controlling terminal opens,
+the local group number is positive and either that group is foreground
+or a standard stream has a positive foreground group. Request the local
+number when sharing and zero for a child-led group. This is a request.
+The child can still fail to set its group.
+
+The order matters. A failed open ends selection. After a successful
+open, sample the local number and query the terminal owner only for a
+positive number. Close the owner even if the number was invisible. For
+a visible group with no foreground match, probe stderr, stdin and stdout
+through the first positive reply. An error or zero cannot establish a
+match. A vacant stderr can hold the temporary owner, so probing it before
+close would observe the wrong object.
+
+The [selector](../src/process/group.rs) and the [native history](../proof/native_group.rs)
+use the [same reply order](io-model.md#process-effects). The caller's
+descriptor bindings must survive the complete operation.
+
 ### Deriving process completion
 
 [RunReport](../src/process/launch.rs) keeps the command outcome separate

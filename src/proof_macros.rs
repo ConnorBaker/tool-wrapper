@@ -31,8 +31,8 @@ macro_rules! verus_exec_expr {
 // first argument. The callee and all runtime operands stay in the call.
 #[cfg(any(verus_keep_ghost, feature = "wrapper"))]
 macro_rules! with_actor {
-    ($actor:ident, $($callee:ident)::+($($arg:expr),+ $(,)?)) => {
-        $($callee)::+(#[cfg(verus_keep_ghost)] $actor, $($arg),+)
+    ($actor:ident, $($callee:ident)::+($($arg:expr),* $(,)?)) => {
+        $($callee)::+(#[cfg(verus_keep_ghost)] $actor, $($arg),*)
     };
 }
 

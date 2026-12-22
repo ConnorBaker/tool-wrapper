@@ -6,7 +6,6 @@ use super::{
 };
 use libc::SIGCHLD;
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group};
-use rustix::termios::tcgetpgrp;
 use std::fs::File;
 use std::io;
 use std::mem::MaybeUninit;
@@ -67,7 +66,7 @@ impl launch::Parent for LinuxLaunch {
     type Signals = LinuxSignalIo;
 
     fn select_group(&mut self) -> group::Group {
-        group::choose(self)
+        group::choose()
     }
 
     fn configure(&mut self, command: &mut Command, group: group::Group) {
@@ -208,34 +207,6 @@ fn check_errno(result: libc::c_int) -> Result<(), i32> {
         Err(unsafe { *libc::__errno_location() })
     } else {
         Ok(())
-    }
-}
-
-impl group::Terminal for LinuxLaunch {
-    type Handle = File;
-
-    fn open_tty(&mut self) -> Option<File> {
-        group::open_tty().ok()
-    }
-
-    fn process_group(&mut self) -> i32 {
-        // SAFETY: getpgrp has no arguments. Preserve zero when the inherited
-        // process group is outside this PID namespace.
-        unsafe { libc::getpgrp() }
-    }
-
-    fn foreground_group(&mut self, tty: &File) -> Option<i32> {
-        tcgetpgrp(tty).ok().map(Pid::as_raw_pid)
-    }
-
-    fn release_tty(&mut self, tty: File) {
-        drop(tty);
-    }
-
-    fn terminal_stream(&mut self, stream: group::Stream) -> bool {
-        // SAFETY: The raw query also accepts vacant standard slots and reports
-        // EBADF. A live descriptor is only required for the owning tty query.
-        unsafe { libc::tcgetpgrp(stream as i32) > 0 }
     }
 }
 

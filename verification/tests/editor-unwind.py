@@ -604,42 +604,44 @@ def run_output(body, receiver):
 
 
 def terminal_retirement(mir, abort):
-    choice = Body(mir, r"^choose\(_1: &mut T\) -> process::group::Group$")
-    owner = unique(re.findall(r"(_\d+) = move \(\(_\d+ as Some\)\.0: <T as .*Terminal>::Handle\);",
+    # The Linux probes and the Verus observer share the driver. Check the
+    # actual calls and their projections on both sides of the File drop.
+    Body(mir, r"::select_group\(_1: &mut LinuxLaunch\)").returning(r"_0 = choose\(\)", abort=abort)
+    Body(mir, r"^process::group::process_group\(\)").returning(r"_0 = libc::getpgrp\(\)", abort=True)
+    Body(mir, r"^foreground_group\(_1: &File\)").returning(
+        r"_3 = rustix::termios::tcgetpgrp::<&File>\(copy _1\)",
+        r"_2 = Result::<rustix::process::Pid, Errno>::ok\(move _3\)",
+        r"_0 = Option::<rustix::process::Pid>::map::<i32, .*>\(move _2, rustix::process::Pid::as_raw_pid\)",
+        abort=abort,
+    )
+    stream = Body(mir, r"^terminal_stream\(_1: i32\)")
+    assert stream.blocks["bb0"] == (False, ["_2 = libc::tcgetpgrp(copy _1) -> [return: bb1, unwind unreachable];"])
+    assert stream.blocks["bb1"] == (False, ["_0 = Gt(move _2, const 0_i32);", "return;"])
+
+    choice = Body(mir, r"^choose\(\) -> process::group::Group$")
+    owner = unique(re.findall(r"(_\d+) = move \(\(_\d+ as Some\)\.0: std::fs::File\);",
                               choice.body), "terminal owner")
-    assert f"debug tty => {owner};" in choice.body, choice.name
-    group, _, query = choice.site(r"<T as Terminal>::process_group\(",
-                                   r"(_\d+) = <T as Terminal>::process_group\(copy _1\) ->")
-    observe, borrows, sample = choice.site(r"<T as Terminal>::foreground_group\(",
-                                          r"::foreground_group\(copy _1, " + PLACE + r"\)")
-    retire, moves, release_call = choice.site(r"<T as Terminal>::release_tty\(",
-                                              r"::release_tty\(copy _1, " + PLACE + r"\)")
-    assert f"{sample[1]} = &{owner};" in borrows, sample.string
-    assert release_call[1] == owner or f"{release_call[1]} = move {owner};" in moves, release_call.string
+    assert f"debug tty => {owner};" in choice.body
+    group, _, query = choice.site(r"::process_group\(", r"(_\d+) = process::group::process_group\(\)")
+    observe, borrows, sample = choice.site(r"foreground_group\(", r"foreground_group\(" + PLACE)
+    release = "std::mem::drop::<File>"
+    retire, moves, drop = choice.site(release, release + r"\(" + PLACE)
+    assert f"{sample[1]} = &{owner};" in borrows
+    assert forwarded(moves, drop[1], owner)
     choice.check_unwind(group, abort, (owner,))
-    choice.check_unwind(observe, abort, (owner,), before=("::process_group(",),
-                        forbidden=("::release_tty(",))
+    choice.check_unwind(observe, abort, (owner,), before=("::process_group(",), forbidden=(release,))
     choice.check_unwind(retire, abort, (), before=("::process_group(",))
 
     _, (compare, branch) = choice.blocks[re.search(RETURN, query.string)[1]]
     visible = re.fullmatch(rf"(_\d+) = Gt\(copy {query[1]}, const 0_i32\);", compare)[1]
-    nonpositive = re.fullmatch(rf"switchInt\(copy {visible}\) -> \[0: (bb\d+), otherwise: {observe}\];", branch)[1]
-    assert list(choice.at(retire, forbidden=("::foreground_group(",), entry=(nonpositive, {})))
-    assert list(choice.at(retire, entry=(re.search(RETURN, sample.string)[1], {})))
-    _, (decision,) = choice.blocks[re.search(RETURN, release_call.string)[1]]
-    child_led = re.fullmatch(rf"switchInt\(copy {visible}\) -> \[0: (bb\d+), otherwise: bb\d+\];", decision)[1]
-    assert choice.blocks[child_led][1][0] == "_0 = process::group::Group::ChildLed;"
-    streams = choice.call(r"probe_standard::<T>\(")
-    choice.check_unwind(streams, abort, (), before=("::release_tty(",), forbidden=(f"drop({owner})",))
-
-    release = Body(mir, r"::release_tty\(_1: &mut LinuxLaunch, _2: File\)")
-    release.call(r"std::mem::drop::<File>\((?:move|copy) _2\)")
-
-    foreground = Body(mir, r"::foreground_group\(_1: &mut LinuxLaunch, _2: &File\)")
-    query = r"rustix::termios::tcgetpgrp::<&File>"
-    foreground.site(query, query + r"\((?:move|copy) _2\)")
-    option = foreground.call(r"Result::<rustix::process::Pid, Errno>::ok\(")
-    assert list(foreground.at(option, (query,)))
+    skip = re.fullmatch(rf"switchInt\(copy {visible}\) -> \[0: (bb\d+), otherwise: {observe}\];", branch)[1]
+    assert list(choice.at(retire, forbidden=("foreground_group(",), entry=(skip, {})))
+    assert list(choice.at(retire, entry=(observe, {})))
+    _, (decision,) = choice.blocks[re.search(RETURN, drop.string)[1]]
+    led = re.fullmatch(rf"switchInt\(copy {visible}\) -> \[0: (bb\d+), otherwise: bb\d+\];", decision)[1]
+    assert choice.blocks[led][1][0].endswith(" = process::group::Group::ChildLed;")
+    choice.check_unwind(choice.call(r"probe_standard\("), abort, (), before=(release,),
+                        forbidden=(f"drop({owner})",))
 
 
 def io_payloads(mir, abort):

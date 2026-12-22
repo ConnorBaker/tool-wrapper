@@ -721,6 +721,11 @@ rollback. [Setup driver](../src/process/signals.rs)
   A vacant slot reports `EBADF` without constructing a borrowed descriptor.
   The raw query can update libc's thread-local errno. Selection uses only
   its return value.
+  The [proof](../proof/native_group.rs) keeps the actual open result and
+  the descriptor tables around open and close. It reads the intervening
+  queries and the fallback prefix from the existing history. The executable
+  stores no trace. Connecting the three [compiled queries](../verification/tests/editor-unwind.py)
+  to the replies of this invocation remains an external assumption.
   When fallback finds no positive group, the child leads its own group.
   The [checked setter](../src/process/group.rs) records the selected group
   and preserves the command words. Rust applies `setpgid(0, group)`

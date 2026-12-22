@@ -84,6 +84,10 @@ can generate the executable wrapper during packaging.
 
 ## Migrating existing adapters
 
+Refresh the consumer workspace's `Cargo.lock` before a locked build.
+The library's normal dependencies no longer include `memchr` or `object`.
+Its tests use `object`. Other workspace members may still need either crate.
+
 | Previous interface | Change |
 | --- | --- |
 | `Tool::run_command`, `tool.edit_output`, `tool.publish_output` | Call `process::run_command`, `files::edit_output` or `output::publish` with the same explicit arguments. `Tool::run_then` now releases scratch before either invoking or dropping the callback, including on wrapper errors. |

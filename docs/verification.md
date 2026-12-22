@@ -29,6 +29,12 @@ and solver work](#redesign-size) separately.
 
 ### Process lifecycle
 
+The [group law](design.md#selecting-the-launch-group) applies to the shared
+selector. The [comparison](launch-groups.md) records the proof boundary
+and the faults each check caught. In particular, [MIR](../verification/tests/editor-unwind.py)
+checks the platform-only stream call's actual descriptor and strict
+positive test under both panic strategies. Changing either can pass Verus.
+
 | Law | Production and proof | Distinguishing evidence |
 | --- | --- | --- |
 | Reserve missing standard slots and select a group before spawn. Close the terminal probe before probing stderr, stdin and stdout in order. | [Group selection](../src/process/group.rs), [stdio guard and launch cut](../src/process/stdio.rs), [parent composition](../proof/native_parent.rs) and [spawn contract](../proof/native_pipes.rs). The [terminal actor](../proof/native_group.rs) carries the actual std `File` through selection and retirement. The selected group is stored through the installed std setter on the composed command. The [reservation actor](../proof/native_stdio_guard.rs) records the raw slot reply and the actual Rustix owner in the guard that determines the fork witness and endpoints. | [Native launch and group cases](../verification/tests/process_lifecycle.py) trace the exact tty flags and interrupted open retry under GNU and musl, then the owning query and close before probing stderr, stdin and stdout, including an `EBADF` reply from the still-vacant stderr slot. They check the raw descriptor number, flag command and zero ABI word. They also observe channel reaping and receiver retirement before reverse-order placeholder closes, plus stdin EOF and output peers. |
@@ -245,7 +251,7 @@ that handoff. Check that changing the handoff can fail the composed proof.
 | Staged command lifetime | Join the mutable capture of the actual std callback with the ordered restoration and File close observations on that command. Pinned Verus rejects a mutable closure capture, including a move capture. [Pinned Verus regression](https://github.com/verus-lang/verus/blob/f823b28ad5034dfc7cd88674241558cf543682e0/source/rust_verify_test/tests/mut_refs_closures.rs#L7-L20) · [Retirement proof](../proof/command_drop.rs) · [Rust drop contract](io-model.md#retiring-a-batch) · [Native descriptor trace](../verification/tests/descriptor_effects.py) |
 | ELF adapter | [Wire admission](../proof/elf_wire_admission.rs) derives the result, policy visit and read prefix from the original bytes for both sources. The [memory borrow](../src/artifact/table_driver.rs) uses the same verified offset calculation in both. The [installed adapter](../src/artifact/object_elf.rs) still needs unbounded composition of descriptor transfers and Rust error projection. Memory reborrows and fixed-width row addresses rely on [standard-library contracts](io-model.md#artifact-source-offsets) and [bounded native evidence](../proof/object_elf.rs). |
 | Adjacent installer | Compose the [installation law](design.md#adjacent-installation) with Bash and utility effects for all admitted histories. Native faults cover selected histories. |
-| Target check | All four [suites](#choice-of-verifier) passed on AArch64 and x86-64 Linux at the rewrite checkpoint. The [lookup test](../src/files.rs) compares the reported error for a non-UTF-8 name with the filesystem's own reply. [Scratch traces](../verification/tests/process_lifecycle.py) recognize direct `lstat` as well as no-follow `*at` calls. The [package](../nix/package.nix) permits RPATH fixup on both images and forbids store references in both. |
+| Target check | All four [suites](#choice-of-verifier) passed on AArch64 and x86-64 Linux at the rewrite checkpoint and after [group selection](launch-groups.md). The [lookup test](../src/files.rs) compares the reported error for a non-UTF-8 name with the filesystem's own reply. [Scratch traces](../verification/tests/process_lifecycle.py) recognize direct `lstat` as well as no-follow `*at` calls. The [package](../nix/package.nix) permits RPATH fixup on both images and forbids store references in both. |
 
 ### Obligations by owner
 
@@ -272,6 +278,20 @@ commands because [tujob](https://github.com/ConnorBaker/nix-tujob/blob/a71ac7ecc
 installs a pre-exec callback and [nvcc](https://github.com/ConnorBaker/nixpkgs/blob/c6ca4fdb3137df151afadb09d1c80427006c6697/pkgs/development/cuda-modules/wrapper/rust/src/adapters/nvcc.rs#L306-L325)
 can redirect stdout before choosing exec or supervision. Restricting the
 API would leave those responsibilities with the adapters.
+
+Separate exports of those consumer revisions used the [new APIs](wrappers.md#migrating-existing-adapters)
+and updated lockfiles. The installed tujob launcher passed three AArch64
+smoke cases on the stock fallback path. Both the checkpoint and the
+revised selector passed 606 tests in an AArch64 guest and 607 serially
+on x86-64.
+Host namespace restrictions and changes to the shared build directory
+affected ordinary test runs. The full consumer check still stops at
+Clippy diagnostics in unchanged tujob code.
+
+The AArch64 CUDA migration passed eight static adapter tests, all 17 CUDA
+13.5 checks and the vendor-independent 12.6 fixture both at the checkpoint
+and after group selection changed. This run did not exercise a real 12.6
+toolkit or GPU execution. Neither project's published pin changed.
 
 ### Redesign size
 
@@ -303,6 +323,13 @@ mistakes the checks detect.
 
 The two-architecture checkpoint adds four Rust test lines and eight Python
 lines to these figures. It has 63,786 Rust lines and the same expansion.
+
+The [group selection comparison](launch-groups.md#comparison) starts at
+that checkpoint (`71344418b3b4`). The selected implementation has 8,156
+expanded lines, 6,928 filtered lines and 63,630 physical Rust lines
+(30,326 in `src/` and 33,304 in `proof/`). The MIR check grew by two
+lines. Across `src/`, `proof/` and `verification/` the net reduction
+was 154 lines.
 
 On AArch64 Linux, pinned Verus `f823b28` with six verifier threads
 reported 767,399,616 SMT resource units before these checks and

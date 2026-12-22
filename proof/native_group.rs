@@ -1,14 +1,13 @@
 //! Native contracts for group selection and the command's group request.
 
-use crate::group::{self, Group, Stream, Terminal};
+use crate::group::Group;
 use crate::native_commit::{
     self, Abi, Call, Reply, borrowed, current_slots, retains, unchanged_slots,
 };
-use crate::native_directory::Slots;
 use crate::native_fcntl::Target;
 use crate::native_invocation::Running;
 use crate::native_pipes::{Command, Linux, device_opened};
-use crate::native_stdio_guard::{self, retired};
+use crate::native_stdio_guard::retired;
 use crate::native_task::Current;
 use crate::{
     installed_open::{convert, description, slot},
@@ -18,13 +17,6 @@ use std::{fs::File, io, os::fd::AsRawFd};
 use vstd::prelude::*;
 
 verus! {
-
-pub(super) open spec fn stream_fd(stream:Stream) -> i32 { stream as i32 }
-
-proof fn standard_descriptors()
-    ensures stream_fd(Stream::Stderr) == 2,
-        stream_fd(Stream::Stdin) == 0, stream_fd(Stream::Stdout) == 1,
-{}
 
 pub(super) open spec fn tty_ioc(target:Target, fd:i32) -> Call {
     Call::ForegroundGroup(if target.abi() is Arm { 29 } else { 16 },fd,21519)
@@ -43,14 +35,39 @@ pub(super) open spec fn kept<K:Linux>(before:&K, after:&K) -> bool {
     &&& after.pipe_history() == before.pipe_history()
 }
 
+// A query records one native call, including the actual reply even if it
+// only contributes a Boolean to the forwarding decision.
+pub(super) open spec fn answer(event:(Call,Reply), call:Call) -> bool {
+    &&& event.0 == call
+    &&& match event.1 {
+        Reply::ProcessGroup(pgid) => pgid >= 0,
+        Reply::Error(errno) => 0 < errno <= 4095,
+        _ => false,
+    }
+}
+
+pub(super) open spec fn query(target:Target, event:(Call,Reply), fd:i32) -> bool {
+    answer(event,tty_ioc(target,fd))
+}
+
+pub(super) open spec fn read_only<K:Linux>(before:&K, after:&K) -> bool {
+    kept(before,after) && unchanged_slots(before,after)
+}
+
+pub(super) broadcast proof fn join_queries<K:Linux>(a:&K, b:&K, c:&K)
+    requires #[trigger] read_only(a,b), #[trigger] read_only(b,c),
+    ensures read_only(a,c),
+{
+    native_commit::retain(a,b,c);
+    native_commit::frame_slots(a,b,c);
+}
+
 pub(super) open spec fn foreground_read<K:Linux>(before:&K, after:&K, fd:i32, result:Option<i32>) -> bool {
-    let answer = after.history().last().1;
-    &&& kept(before,after)
-    &&& unchanged_slots(before,after)
-    &&& after.history() == before.history().push((tty_ioc(before.target(),fd),answer))
-    &&& ((answer matches Reply::ProcessGroup(pgid) && pgid >= 0)
-        || (answer matches Reply::Error(errno) && 0 < errno <= 4095))
-    &&& result == positive_group(answer)
+    let event = after.history().last();
+    &&& read_only(before,after)
+    &&& after.history() == before.history().push(event)
+    &&& query(before.target(),event,fd)
+    &&& result == positive_group(event.1)
 }
 
 pub(super) open spec fn tty_acquired<K:Linux>(before:&K, after:&K, result:io::Result<File>) -> bool {
@@ -77,15 +94,11 @@ pub(super) open spec fn getpgrp_value(target: Target, answer: Reply) -> i32 {
 }
 
 pub(super) open spec fn group_read<K: Linux>(before: &K, after: &K, result: i32) -> bool {
-    let answer = after.history().last().1;
-    &&& after.history() == before.history().push((getpgrp_call(before.target()),answer))
-    &&& match answer {
-        Reply::ProcessGroup(number) => number >= 0,
-        Reply::Error(errno) => 0 < errno <= 4095,
-        _ => false,
-    }
-    &&& unchanged_slots(before,after)
-    &&& result == getpgrp_value(before.target(),answer)
+    let event = after.history().last();
+    &&& after.history() == before.history().push(event)
+    &&& answer(event,getpgrp_call(before.target()))
+    &&& read_only(before,after)
+    &&& result == getpgrp_value(before.target(),event.1)
 }
 
 // These primitives describe the native adapter at the calls to libc and
@@ -97,91 +110,82 @@ pub(super) trait Observed: Linux {
         ensures tty_acquired(old(self),final(self),*result);
 
     fn group_number(&mut self) -> (r:i32)
-        ensures group_read(old(self),final(self),r), kept(old(self),final(self));
+        ensures group_read(old(self),final(self),r);
     fn terminal_group(&mut self, fd:i32) -> (r:Option<i32>)
         ensures foreground_read(old(self),final(self),fd,r);
 }
 
-impl<K:Observed> Terminal for K {
-    type Handle = File;
-    type Frame = Slots;
+pub(super) fn process_group<K:Observed>(io:&mut K) -> (g:i32)
+    ensures group_read(old(io),final(io),g),
+{
+    io.group_number()
+}
 
-    open spec fn frame(&self, tty:Option<File>) -> Slots {
-        if let Some(file) = tty { current_slots(self).remove(slot(&file) as u32) } else { current_slots(self) }
-    }
+pub(super) fn foreground_group<K:Observed>(io:&mut K, file:&File) -> (r:Option<i32>)
+    requires borrowed(current_slots(old(io)),slot(file),description(file)),
+    ensures foreground_read(old(io),final(io),slot(file),r),
+{
+    io.terminal_group(file.as_raw_fd())
+}
 
-    open spec fn retained(before:&Self, after:&Self) -> bool { kept(before,after) }
+pub(super) fn terminal_stream<K:Observed>(io:&mut K, fd:i32) -> (r:bool)
+    ensures foreground_read(old(io),final(io),fd,positive_group(final(io).history().last().1)),
+        r == (positive_group(final(io).history().last().1) is Some),
+{
+    io.terminal_group(fd).is_some()
+}
 
-    proof fn retain(before:&Self, mid:&Self, after:&Self) {
-        native_commit::retain(before,mid,after);
-    }
+// A suffix of the kernel history identifies exactly which streams were
+// tested. Earlier probes must all have failed. The last probe decides.
+pub(super) open spec fn streams<K:Linux>(before:&K, after:&K, found:bool) -> bool {
+    let start = before.history().len() as int;
+    let log = after.history();
+    let n = log.len() - start;
+    &&& read_only(before,after)
+    &&& 1 <= n <= 3
+    &&& query(before.target(),log[start],2)
+    &&& n >= 2 ==> positive_group(log[start].1) is None && query(before.target(),log[start+1],0)
+    &&& n == 3 ==> positive_group(log[start+1].1) is None && query(before.target(),log[start+2],1)
+    &&& found == (positive_group(log.last().1) is Some)
+    &&& !found ==> n == 3
+}
 
-    open spec fn owns(&self, file:File) -> bool {
-        borrowed(current_slots(self),slot(&file),description(&file))
-    }
+// Keep the boundaries of the two operations which can change the table.
+// Every observation between and after them belongs to the same history.
+pub(super) type Cuts<K> = (K,io::Result<File>,K,K);
 
-    open spec fn opened(before:&Self, after:&Self, tty:Option<File>) -> bool {
-        exists|reply:io::Result<File>| #[trigger] tty_acquired(before,after,reply)
-            && tty == if reply is Ok { Some(reply->Ok_0) } else { None }
-    }
-
-    open spec fn read_group(before:&Self, after:&Self, pgid:i32) -> bool {
-        group_read(before,after,pgid) && kept(before,after)
-    }
-
-    open spec fn read_foreground(before:&Self, after:&Self, file:File, pgid:Option<i32>) -> bool {
-        foreground_read(before,after,slot(&file),pgid)
-    }
-
-    open spec fn released(before:&Self, after:&Self, file:File) -> bool {
-        retired(before,after,slot(&file)) && kept(before,after)
-    }
-
-    open spec fn probed(before:&Self, after:&Self, stream:Stream, terminal:bool) -> bool {
-        exists|pgid:Option<i32>| #[trigger] foreground_read(before,after,stream_fd(stream),pgid)
-            && terminal == (pgid is Some)
-    }
-
-    fn open_tty(&mut self) -> (r:Option<File>) {
-        let result = group::open_tty();
-        self.observe_tty_open(Ghost(&result));
-        proof {
-            assert(tty_acquired(old(self),self,result));
-            if let Ok(file) = &result {
-                assert(current_slots(self).remove(slot(file) as u32) =~= current_slots(old(self)));
+pub(super) open spec fn interval<K:Linux>(before:&K, after:&K, choice:Group, cuts:Cuts<K>) -> bool {
+    let (opened,reply,observed,closed) = cuts;
+    let start = opened.history().len() as int;
+    let log = after.history();
+    &&& tty_acquired(before,&opened,reply)
+    &&& match reply {
+        Err(_) => *after == opened && choice == Group::ChildLed,
+        Ok(file) => {
+            let fd = slot(&file);
+            let pgid = getpgrp_value(before.target(),log[start].1);
+            &&& read_only(&opened,&observed)
+            &&& borrowed(current_slots(&observed),fd,description(&file))
+            &&& answer(log[start],getpgrp_call(before.target()))
+            &&& observed.history().len() == start + if pgid > 0 { 2int } else { 1int }
+            &&& retired(&observed,&closed,fd) && kept(&observed,&closed)
+            &&& if pgid <= 0 {
+                *after == closed && choice == Group::ChildLed
+            } else {
+                &&& query(before.target(),log[start+1],fd)
+                &&& if positive_group(log[start+1].1) == Some(pgid) {
+                    *after == closed && choice == Group::Shared(pgid)
+                } else {
+                    streams(&closed,after,choice is Shared)
+                        && (choice is Shared ==> choice == Group::Shared(pgid))
+                }
             }
-            assert(Self::opened(old(self),self,if result is Ok { Some(result->Ok_0) } else { None }));
         }
-        result.ok()
-    }
-
-    fn process_group(&mut self) -> (r:i32) {
-        self.group_number()
-    }
-
-    fn foreground_group(&mut self, tty:&File) -> (r:Option<i32>) {
-        self.terminal_group(tty.as_raw_fd())
-    }
-
-    fn release_tty(&mut self, tty:File) {
-        let fd = tty.as_raw_fd();
-        drop(tty);
-        proof { self.descriptor_cut(); }
-        native_stdio_guard::close_owned(self,fd);
-    }
-
-    fn terminal_stream(&mut self, stream:Stream) -> (r:bool) {
-        let reply = self.terminal_group(stream as i32);
-        proof {
-            assert(stream as i32 == stream_fd(stream));
-            assert(Self::probed(old(self),self,stream,reply is Some));
-        }
-        reply.is_some()
     }
 }
 
-pub(super) open spec fn selected<K:Observed>(before:&K, after:&K, choice:Group) -> bool {
-    &&& group::selection(before,after,choice)
+pub(super) open spec fn selected<K:Linux>(before:&K, after:&K, choice:Group) -> bool {
+    &&& exists|cuts:Cuts<K>| #[trigger] interval(before,after,choice,cuts)
     &&& kept(before,after)
     &&& current_slots(after) == current_slots(before)
 }
