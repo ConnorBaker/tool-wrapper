@@ -31,7 +31,7 @@ pub use invocation::{Invocation, caller_state, save_invocation, wrapper_main};
 use crate::diagnostic;
 use crate::files::InputFiles;
 use crate::scratch::ScratchDirectory;
-use exec::{LinuxExec, launch_failed};
+use exec::launch_failed;
 use linux::LinuxExit;
 #[cfg(kani)]
 #[doc(hidden)]
@@ -171,8 +171,9 @@ impl Tool {
     /// wrapper's standard-descriptor flags and signal dispositions. Return the
     /// status from the adapter so the wrapper exits with it.
     #[must_use = "return the failed-exec status from the adapter"]
-    pub fn exec(&self, command: Command) -> i32 {
-        entry::overlay(&mut LinuxExec(self.name()), command)
+    pub fn exec(&self, mut command: Command) -> i32 {
+        let error = entry::unix_exec(&mut command);
+        exec::after_failure(self.name(), command, error)
     }
 
     /// Run with the current arguments and propagate the tool's exit code or terminating signal.

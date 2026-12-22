@@ -226,7 +226,44 @@ def reservation_drops(owner):
     )
 
 
+def returning_exec(mir, abort):
+    # The public caller must hand the same command and the entire returned
+    # error to the verified driver. A fresh errno loses non-OS failures.
+    caller = Body(mir, r"::exec\(_1: &Tool, _2: Command\)")
+    attempt, init, call = caller.site(r"= unix_exec\(", rf"^(_\d+) = unix_exec\({PLACE}\)")
+    error, command = call.groups()
+    assert attempt == "bb0" and f"{command} = &mut _2;" in init
+    name, _, label = caller.site(r"= Tool::name\(", r"^(_\d+) = Tool::name\(copy _1\)")
+    handoff, moves, args = caller.site(
+        r"= after_failure\(", rf"^_0 = after_failure\(copy {label[1]}, {PLACE}, {PLACE}\)"
+    )
+    assert re.search(RETURN, call.string)[1] == name and re.search(RETURN, label.string)[1] == handoff
+    assert forwarded(moves, args[1], "_2") and forwarded(moves, args[2], error)
+    returned = caller.blocks[re.search(RETURN, args.string)[1]][1]
+    assert returned[-1] == "return;" and all(re.fullmatch(r"_\d+ = const false;", s) for s in returned[:-1])
+    caller.check_unwind(attempt, abort, ("_2",))
+    caller.check_unwind(name, abort, (error, "_2"))
+    caller.check_unwind(handoff, abort, ())
+    Body(mir, r"^launch_failed\(").returning(
+        r"(_\d+) = Line::<&OsStr, &std::io::Error>::Exec\(copy _1, copy _2, copy _3\); _\d+ = diagnostic::stderr\(move \1\)",
+        abort=abort,
+    )
+
+
 def supervised_parent(mir, abort):
+    # Bind the Linux child methods to the same handle, request, recipient
+    # and delivered signal that the supervision proof uses.
+    child = r"^process::linux::<impl at .*>::{}\(_1: &mut Supervised<"
+    handle = r"&\(\(\*_1\)\.0: std::process::Child\);"
+    for method, driver in (("wait", "waiting::poll"), ("poll", "probe"), ("reap", "reap")):
+        Body(mir, child.format(method)).returning(
+            rf"(_\d+) = {handle} _0 = {driver}\(copy \1\)", abort=abort)
+    Body(mir, child.format("forward")).returning(
+        rf"(_\d+) = {handle} _5 = child_pid\(copy \1\)",
+        r"(_\d+) = copy \(_3\.0: rustix::process::Signal\); _\d+ = forwarding::send\(move _5, copy _2, move \1\)",
+        abort=abort,
+    )
+
     scope = Body(mir, r"^process::linux::supervise\(_1: &mut Command,")
     launch = scope.call(r"launch::run::<LinuxLaunch>\(copy _\d+, copy _1, copy _2,")
     scope.check_unwind(launch, abort, ())
@@ -828,6 +865,7 @@ def check(path, abort):
     reservation_forwarding(mir)
     terminal_retirement(mir, abort)
     spawn_boundary(mir, abort)
+    returning_exec(mir, abort)
     supervised_parent(mir, abort)
 
     build, _, builder_call, arguments = once(reservation, "<B as FnOnce<", 1)
@@ -945,7 +983,7 @@ def check(path, abort):
     elf_plan_admission(mir)
     direct_producer_admission(mir, abort)
     direct_file_retirement(mir)
-    print(f"{path.name}: parent signal unwind, terminal retirement, reservation, builder, editor, direct file and publication cleanup laws hold")
+    print(f"{path.name}: exec handoff, child dispatch, parent signal unwind, terminal retirement, reservation, builder, editor, direct file and publication cleanup laws hold")
 
 
 def admission_dispatch(mir, abort):

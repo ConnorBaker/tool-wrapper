@@ -242,6 +242,7 @@ verified_modules! {
     direct => "../src/files/direct.rs",
     elf => "../src/artifact/elf.rs",
     entry => "../src/process/entry.rs",
+    exec => "../src/process/exec.rs",
     file_bytes => "../src/file_bytes.rs",
     file_identity => "../src/file_identity.rs",
     group => "../src/process/group.rs",

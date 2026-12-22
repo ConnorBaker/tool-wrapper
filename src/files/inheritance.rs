@@ -305,7 +305,11 @@ fn set_flags<D: DescriptorFlags>(
             crate::native_commit::retain(&old(io).actor(),&before.actor(),&io.actor());
         }
         if !close && reply.is_err() {
-            proof! { project_pass(all,initial,io.table(),io.calls().skip(start),close); }
+            proof! {
+                let calls = io.calls().skip(start);
+                assert(calls[calls.len()-1].1 is Err);
+                project_pass(all,initial,io.table(),calls,close);
+            }
             return reply;
         }
     }

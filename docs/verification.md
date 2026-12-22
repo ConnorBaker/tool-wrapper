@@ -27,7 +27,29 @@ and solver work](#redesign-size) separately.
 | The static shim uses the captured caller state. Lookup failure returns 1, overlay failure returns 127, and success replaces the image. | The [static proof](../proof/exec_runtime.rs) composes the [startup dispatcher](../src/process/entry.rs), the [public forward proof](../proof/public_exec.rs), the [musl literal-path law](../proof/execvp.rs) and [shutdown](../proof/static_exit.rs). The startup cut supplies the original active environment pointer and inherited process frame. The [capture proof](../proof/native_invocation.rs) computes a byte from the query suffix. The startup contract identifies the later load’s source. | [Linked images](../verification/tests/linked-startup.rs) check capture and the AArch64 call to `Tool::forward`. [Kani](../proof/caller_state.rs) checks the restoration mask under symbolic replies and replacement after repeated saves. [Verus](../src/process/caller_hook.rs) rejects swallowing a non-EBADF flag error. [Native traces](../verification/tests/startup_hooks.py) distinguish a lost argument zero and a restore failure that incorrectly reaches the vendor. |
 | Direct exec preserves command settings and hook order. On returning failure it copies the program name before releasing the command and attempts to restore descriptor flags. | [Command construction](../src/process/tool.rs), [installed Unix command assembly](../src/process/command_words.rs) and its [byte and hook law](../proof/command_materialization.rs), [installed exec return](../src/process/entry.rs), [public exec](../proof/public_exec.rs), [libc lookup](../proof/execvp.rs) and [stderr](../proof/native_diagnostic.rs). | Verus rejects changing argument zero or dropping the captured environment before lookup. [GNU and musl fixtures](../verification/tests/exec-lookup.py) distinguish inherited rows during the hook, the override during lookup, and restoration of the original environment pointer on return. [Direct descriptor faults](../verification/tests/descriptor_effects.py) distinguish the slot left enabled after a failed restoration. |
 
+The [installed return path](../src/process/exec.rs) uses the original
+error and the program copied from the returned command. [MIR](../verification/tests/editor-unwind.py)
+rejects substituting a fresh errno in `Tool::exec` under both panic strategies.
+Verus rejects skipping release, inverting the guard, reporting the wrapper
+as the program, replacing a NUL error with `EINVAL` or returning 1.
+
+An independent Verus comparison reconstructed the former ordered events
+from [the new outcome](../proof/public_exec.rs). For the same input,
+returned command, failure and diagnostic presence, exactly one sequence
+satisfies the former event law. Omitting the error identity or whether a
+write was attempted broke uniqueness. The [live process connection](#open-connections)
+remains open.
+
 ### Process lifecycle
+
+The [Linux adapter](../src/process/linux.rs) passes the owned handle
+directly to [waiting](../src/process/waiting.rs) and its Rustix PID to
+[forwarding](../src/process/forwarding.rs). [MIR](../verification/tests/editor-unwind.py)
+checks all three wait entry points and the PID, target and signal sent to
+the forwarding driver. Forcing a process target here fails the compiled
+check. Inside the driver, Verus rejects a process send for a group and
+a group send for PID 1. The [timing and delivery assumptions](io-model.md#wait-and-delivery-effects)
+still apply.
 
 The [group law](design.md#selecting-the-launch-group) applies to the shared
 selector. The [comparison](launch-groups.md) records the proof boundary
@@ -265,7 +287,7 @@ that handoff. Check that changing the handoff can fail the composed proof.
 | Staged command lifetime | Join the mutable capture of the actual std callback with the ordered restoration and File close observations on that command. Pinned Verus rejects a mutable closure capture, including a move capture. [Pinned Verus regression](https://github.com/verus-lang/verus/blob/f823b28ad5034dfc7cd88674241558cf543682e0/source/rust_verify_test/tests/mut_refs_closures.rs#L7-L20) · [Retirement proof](../proof/command_drop.rs) · [Rust drop contract](io-model.md#retiring-a-batch) · [Native descriptor trace](../verification/tests/descriptor_effects.py) |
 | ELF adapter | [Wire admission](../proof/elf_wire_admission.rs) derives the result, policy visit and read prefix from the original bytes for both sources. The [memory borrow](../src/artifact/table_driver.rs) uses the same verified offset calculation in both. The [installed adapter](../src/artifact/object_elf.rs) still needs unbounded composition of descriptor transfers and Rust error projection. Memory reborrows and fixed-width row addresses rely on [standard-library contracts](io-model.md#artifact-source-offsets) and [bounded native evidence](../proof/object_elf.rs). |
 | Adjacent installer | Compose the [installation law](design.md#adjacent-installation) with Bash and utility effects for all admitted histories. Native faults cover selected histories. |
-| Target check | All four [suites](#choice-of-verifier) passed on AArch64 and x86-64 Linux at the rewrite checkpoint, after [group selection](launch-groups.md) and after the [launch pass](launch-lifecycle.md). The [lookup test](../src/files.rs) compares the reported error for a non-UTF-8 name with the filesystem's own reply. [Scratch traces](../verification/tests/process_lifecycle.py) recognize direct `lstat` as well as no-follow `*at` calls. The [package](../nix/package.nix) permits RPATH fixup on both images and forbids store references in both. |
+| Target check | All four [suites](#choice-of-verifier) passed on AArch64 and x86-64 Linux at the rewrite checkpoint and after [group selection](launch-groups.md), [launch](launch-lifecycle.md) and [process interface changes](#process-interfaces). The [lookup test](../src/files.rs) compares the reported error for a non-UTF-8 name with the filesystem's own reply. [Scratch traces](../verification/tests/process_lifecycle.py) recognize direct `lstat` as well as no-follow `*at` calls. The [package](../nix/package.nix) permits RPATH fixup on both images and forbids store references in both. |
 
 ### Obligations by owner
 
@@ -307,10 +329,10 @@ The AArch64 CUDA migration passed eight static adapter tests, all 17 CUDA
 and after group selection changed. This run did not exercise a real 12.6
 toolkit or GPU execution. Neither project's published pin changed.
 
-After the [launch pass](launch-lifecycle.md), the same AArch64 CUDA
-checks passed again. The packaged tujob launcher passed the three stock
+After the [launch pass](launch-lifecycle.md) and the [process changes](#process-interfaces),
+the same AArch64 CUDA checks passed again. The packaged tujob launcher passed the three stock
 fallback cases for byte preservation, a missing builder and an invalid
-launcher option. This pass did not repeat the full tujob workspace tests.
+launcher option. These passes did not repeat the full tujob workspace tests.
 
 ### Redesign size
 
@@ -351,7 +373,7 @@ lines. Across `src/`, `proof/` and `verification/` the net reduction
 was 154 lines.
 
 The [launch pass](launch-lifecycle.md#measurements) starts at `7b26b6bbd7ef`.
-The library now has 8,107 expanded and 6,879 filtered lines. There are
+That version had 8,107 expanded and 6,879 filtered lines. It contained
 30,229 Rust lines in `src/` and 33,160 in `proof/`. The 241-line Rust
 reduction includes the new preparation proof. Checks under `verification/`
 grew by 62 lines, for a net reduction of 179 lines.
@@ -393,6 +415,43 @@ Count nonempty expansion lines whose trimmed text starts with neither
 `#[automatically_derived]`, `macro_rules!` and `const _:` through their closing
 delimiter. Expansion is a source size estimate sensitive to rustc's printer.
 The verifiers consume the original source.
+
+#### Process interfaces
+
+Each row compares a complete tree with `5607a4424451`. The last column
+counts SMT resource units for the whole proof on AArch64 Linux with
+pinned Verus `f823b28` and four threads.
+
+| Change | Rust in `src/` | Rust in `proof/` | Checks | Filtered library | SMT units, millions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Starting tree | 0 | 0 | 0 | 0 | 430.29 |
+| Make the failed descriptor call explicit | +4 | 0 | 0 | 0 | 430.24 |
+| Use one wait driver | −66 | −22 | 0 | −26 | 430.67 |
+| Send directly to the selected recipient | −30 | −38 | 0 | −21 | 430.22 |
+| Combine wait and forwarding | −93 | −60 | 0 | −47 | 430.09 |
+| Remove only the exec call trait, with the descriptor assertion | −23 | 0 | 0 | −13 | 430.24 |
+| Also remove the failure interfaces and event sequence | −77 | −140 | +23 | −37 | 425.78 |
+| Combine all three and check the compiled callers | −170 | −200 | +38 | −84 | 422.78 |
+
+The combined library has 8,023 expanded lines, 6,795 after filtering.
+The process module fell from 1,992 to 1,908. Physical totals are 30,059
+lines under `src/`, 32,960 under `proof/` and 6,772 under `verification/`.
+The net reduction is 332 lines. The [descriptor proof](../src/files/inheritance.rs)
+needed an explicit witness that the last call failed. Without it, the
+exec change alone and the combined change both failed to establish
+`flag_pass`. The assertion leaves expanded Rust unchanged.
+
+The total solver reduction is sensitive to context. The unchanged
+`replay::walk` alone fell from 35.48 to 22.59 million units. The entry,
+exec and diagnostic exit modules together grew from 7.47 to 7.92 million.
+The reason to keep the exec change is the simpler link between the returned
+command, its release and the diagnostic.
+
+The five static AArch64 musl CUDA adapters had 2,276,428 bytes of `.text`
+before the change, 2,270,348 for wait and forwarding alone, 2,276,012
+for exec alone and 2,271,052 combined. The combined files grew from
+4,521,744 to 4,581,000 bytes. In the frontend, the gap between ELF load
+segments grew from 2,932 to 65,464 bytes with 64 KiB alignment.
 
 ## Choice of verifier
 

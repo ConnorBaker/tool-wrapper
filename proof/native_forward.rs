@@ -1,8 +1,8 @@
 //! Interpret the shared forwarding law through Rustix’s Linux kill contract.
 
-use crate::forwarding::{self, Sender};
-use crate::supervision::Target;
+use crate::std_child::number;
 use crate::wake::{self, Observation, Scheduled, Timeline};
+use rustix::process::Pid;
 use vstd::prelude::*;
 
 #[cfg(target_arch = "aarch64")]
@@ -44,47 +44,21 @@ verus! {
                 r == reply(final(self).chronology().last()->Kill_0.raw);
     }
 
-    impl<I: Kernel> Sender for I {
-        type Pid = i32;
-        type Signal = i32;
-
-        closed spec fn pid(child: i32) -> i32 { child }
-
-        closed spec fn attempted(before: &Self, after: &Self, address: i32, signal: i32) -> bool {
-            wake::undisturbed(before,after) && wake::same_configuration(before,after)
-                && attempted(after.chronology(),before.chronology(),address,signal)
-        }
-
-        fn raw_pid(child: i32) -> i32 { child }
-
-        fn process(&mut self, child: i32, signal: i32) {
-            let _ = self.kill(child,signal);
-        }
-
-        fn group(&mut self, child: i32, signal: i32) {
-            let _ = self.kill(-child,signal);
-        }
+    pub(super) fn kill_process<I: Kernel>(io:&mut I, child:Pid, signal:i32) -> (r:Result<(),i32>)
+        requires number(child) > 0,
+        ensures wake::undisturbed(old(io),final(io)), wake::same_configuration(old(io),final(io)),
+            attempted(final(io).chronology(),old(io).chronology(),number(child),signal),
+            r == reply(final(io).chronology().last()->Kill_0.raw),
+    {
+        io.kill(child.as_raw_pid(),signal)
     }
-}
 
-#[verus_spec(r => requires pid > 0,
-    ensures wake::undisturbed(old(io),final(io)), wake::same_configuration(old(io),final(io)),
-        attempted(final(io).chronology(),old(io).chronology(),pid,sig),
-        r == reply(final(io).chronology().last()->Kill_0.raw),
-)]
-pub(super) fn kill_process<I: Kernel>(io: &mut I, pid: i32, sig: i32) -> Result<(), i32> {
-    io.kill(pid, sig)
-}
-
-/// Best-effort dispatch keeps the raw attempt separate from the supervision
-/// outcome, including returning ESRCH and EINTR.
-#[verus_spec(
-    requires child_id > 0,
-    ensures wake::undisturbed(old(io),final(io)), wake::same_configuration(old(io),final(io)), match address(child_id, target) {
-        Some(pid) => attempted(final(io).chronology(), old(io).chronology(), pid, signal),
-        None => final(io).chronology() == old(io).chronology(),
-    },
-)]
-pub(super) fn native_forward<I: Kernel>(io: &mut I, child_id: i32, target: Target, signal: i32) {
-    forwarding::send(io, child_id, target, signal);
+    pub(super) fn kill_process_group<I: Kernel>(io:&mut I, child:Pid, signal:i32) -> (r:Result<(),i32>)
+        requires number(child) > 1,
+        ensures wake::undisturbed(old(io),final(io)), wake::same_configuration(old(io),final(io)),
+            attempted(final(io).chronology(),old(io).chronology(),(-number(child)) as i32,signal),
+            r == reply(final(io).chronology().last()->Kill_0.raw),
+    {
+        io.kill(-child.as_raw_pid(),signal)
+    }
 }

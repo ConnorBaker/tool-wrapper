@@ -12,7 +12,6 @@ use crate::command_words::{self, LauncherArgs};
 use crate::diagnostic::Line;
 use crate::diagnostic_exit::WriteResult;
 use crate::entry;
-use crate::entry::ExecFailure;
 use crate::execvp;
 use crate::execvp::Observed;
 use crate::inheritance::{DescriptorTable, after_exec};
@@ -486,10 +485,9 @@ verus! {
         let (overlay,report,command) = plan.forward_from(kernel,input,Ghost(capture.record().1),Ghost(0));
         let ghost before = overlay.after_exec();
         let ghost receipt = overlay.diagnostic();
-        let ghost code = public_exec::observed_end(&overlay,command@,report);
+        let ghost code = public_exec::observed_end(&overlay,report);
         proof {
             public_exec::Kernel::observe_process(&origin);
-            public_exec::observed_overlay(&overlay,command@,report);
             let restore = if caller::restore_needed(input) { Some(input) } else { None };
             assert(native::plain(&command@,restore)) by {
                 let image = crate::command_runtime::materialization::expected(plan.vendor_bytes(),plan.argv0_bytes(),

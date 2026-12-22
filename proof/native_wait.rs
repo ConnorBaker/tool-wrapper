@@ -1,10 +1,9 @@
 //! Compose Rustix wait receipts and the supervisor’s observation history.
 
 use crate::child::{self, Child, InvalidWait, WaitError, WaitStatus};
-use crate::waiting::{self, Request, WaitIo};
+use crate::waiting::{self, Request};
 use crate::wake::{self, Observation, Schedule, Scheduled, Timeline};
 use crate::{std_child, std_wait};
-use rustix::process::Pid;
 use vstd::prelude::*;
 
 pub(super) use crate::waiting::SUPERVISE_FLAGS as FLAGS;
@@ -181,7 +180,8 @@ verus! {
             -> (r: Reply<Error>)
             requires waiting::bound(child,old(self).owner()),
                 std_wait::observed(std_child::pid(child),request.bits(),request.retries(),attempts@,reply),
-            ensures waiting::observed(old(self),final(self),request,r),
+            ensures waiting::observed(old(self),final(self),request),
+                r == as_error(receipt(last_wait(final(self).chronology()))),
                 received_attempts(old(self).chronology(),final(self).chronology(),attempts@),
                 r == as_error(std_wait::value(reply));
     }
@@ -192,22 +192,6 @@ verus! {
         &&& forall|i:int| 0 <= i < attempts.len() ==> (
             #[trigger] after[before.len() + i] matches Observation::Wait(a)
             && receipt(a) == std_wait::raw_value(attempts[i]))
-    }
-
-    pub(super) struct Waiter<K> {
-        pub(super) kernel: K,
-    }
-
-    impl<K: Kernel> WaitIo for Waiter<K> {
-        type Frame = K;
-        type Error = Error;
-
-        open spec fn timeline(&self) -> K { self.kernel }
-        fn wait(&mut self, pid:Pid, request:Request, child:&std::process::Child) -> Reply<Error> {
-            let mut attempts = Ghost(Seq::empty());
-            let reply = waiting::wait_native(pid,request,child,&mut attempts);
-            self.kernel.waited(child,request,reply,attempts)
-        }
     }
 
     pub(super) open spec fn last_wait(events: Seq<Observation>) -> Attempt {

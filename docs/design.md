@@ -389,8 +389,10 @@ keeps its files for repeated spawn attempts. Each new prepared command supplies
 its own owners. Every command uses the selected program, argument zero and
 argument bytes in order. `forward` supplies the Tool's current words.
 Successful exec replaces the image at the same PID. A returning exec failure
-retains completed hook effects, guards the diagnostic by ignoring `SIGPIPE`
-and returns 127. A failed guard suppresses that diagnostic.
+retains completed hook effects and the original Rust error. Copy the program
+name as Unix bytes before releasing the command. After release, attempt to
+ignore `SIGPIPE`. Only success permits a diagnostic with the wrapper name,
+program and error. Either returning path yields 127.
 
 The [static shim](../src/bin/tool-wrapper.rs) captures argv before one
 `/proc/self/exe` lookup. The absolute target supplies the parent and
@@ -507,8 +509,10 @@ channel alone cannot establish that the vendor ran.
   cleanup ownership once with `WNOHANG`, or block after the termination
   request with no flags. Retry `EINTR` when monitoring or reaping.
   An interrupted ownership probe ends cleanup with its error.
-- Forward to the private group or, in a shared job, the child. In a
-  shared job, skip kernel interrupts, quit and stop broadcasts and poll
+- Forward to the private group or, in a shared job, the child. Skip a group
+  request for PID 1 because Linux interprets `-1` as a broadcast. Make at
+  most one attempt per receipt and continue on a send error. In a shared
+  job, skip kernel interrupts, quit and stop broadcasts and poll
   again before forwarding continue. A user-sent continue in that job needs
   a current child stop. A matching stop request and observed child stop
   require a suspension attempt before the next signal receipt. A live

@@ -5,7 +5,7 @@ use super::{
     supervision, waiting, wake,
 };
 use libc::SIGCHLD;
-use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group};
+use rustix::process::{Signal, WaitOptions, kill_process};
 use std::fs::File;
 use std::io;
 use std::mem::MaybeUninit;
@@ -230,35 +230,6 @@ const _: () = {
     );
 };
 
-struct LinuxWait;
-
-impl waiting::WaitIo for LinuxWait {
-    type Error = io::Error;
-
-    fn wait(&mut self, child: Pid, request: waiting::Request) -> io::Result<Option<(i32, i32)>> {
-        waiting::wait_native(child, request)
-    }
-}
-
-struct LinuxKill;
-
-impl forwarding::Sender for LinuxKill {
-    type Pid = Pid;
-    type Signal = Signal;
-
-    fn raw_pid(child: Pid) -> i32 {
-        child.as_raw_pid()
-    }
-
-    fn process(&mut self, child: Pid, signal: Signal) {
-        let _ = kill_process(child, signal);
-    }
-
-    fn group(&mut self, child: Pid, signal: Signal) {
-        let _ = kill_process_group(child, signal);
-    }
-}
-
 impl supervision::DirectChild for LinuxChild {
     type Signal = Signal;
     type Error = io::Error;
@@ -268,7 +239,7 @@ impl supervision::DirectChild for LinuxChild {
     }
 
     fn wait(&mut self) -> io::Result<child::Child> {
-        waiting::poll(&mut LinuxWait, &self.handle)
+        waiting::poll(&self.handle)
     }
 
     fn receive(&mut self) -> io::Result<wake::Notice<Delivery<Signal>>> {
@@ -280,12 +251,7 @@ impl supervision::DirectChild for LinuxChild {
     }
 
     fn forward(&mut self, target: supervision::Target, delivery: Delivery<Signal>) {
-        forwarding::send(
-            &mut LinuxKill,
-            stdio::child_pid(&self.handle),
-            target,
-            delivery.signal,
-        );
+        forwarding::send(stdio::child_pid(&self.handle), target, delivery.signal);
     }
 
     fn lost_child(error: &io::Error) -> bool {
@@ -297,7 +263,7 @@ impl supervision::DirectChild for LinuxChild {
     }
 
     fn poll(&mut self) -> io::Result<Option<child::WaitStatus>> {
-        waiting::probe(&mut LinuxWait, &self.handle)
+        waiting::probe(&self.handle)
     }
 
     fn terminate(&mut self) -> io::Result<()> {
@@ -305,7 +271,7 @@ impl supervision::DirectChild for LinuxChild {
     }
 
     fn reap(&mut self) -> io::Result<child::WaitStatus> {
-        waiting::reap(&mut LinuxWait, &self.handle)
+        waiting::reap(&self.handle)
     }
 }
 

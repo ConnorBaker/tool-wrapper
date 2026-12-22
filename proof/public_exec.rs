@@ -4,9 +4,7 @@ use crate::caller;
 use crate::command_drop::{self, Receipt};
 use crate::command_runtime::{materialization, native_word};
 use crate::diagnostic::Line;
-use crate::diagnostic_exit::{self, WriteResult};
-use crate::entry::{self, ExecEvent, ExecFailure, Executable};
-use crate::exec_runtime::copy_word;
+use crate::diagnostic_exit::WriteResult;
 use crate::execvp::Observed;
 use crate::inheritance::{self, DescriptorTable, HookTarget, Table};
 use crate::native_commit;
@@ -22,7 +20,9 @@ use crate::public_producer::tool_image;
 use crate::quoting::word_bytes;
 use crate::response_stage::SetFd;
 use crate::staged::{OpenFile, Owners};
+use crate::std_os_str::os_bytes;
 use crate::supervised_command::{self as native, ChildState, End, Failure, InPlace};
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use vstd::{
     atomic::{PAtomicU8, PermissionU8},
@@ -31,8 +31,10 @@ use vstd::{
 
 verus! {
 
-impl Executable for NativeCommand {
-    closed spec fn program(&self) -> Seq<u8> { self.line.program() }
+impl NativeCommand {
+    pub(super) fn get_program(&self) -> (r:&OsStr)
+        ensures os_bytes(r) == self.line.program(),
+    { OsStr::from_bytes(self.program_word()) }
 }
 
 pub(super) open spec fn usable<K: Linux>(io: &K) -> bool {
@@ -85,58 +87,6 @@ pub(super) open spec fn same_process<K:Linux + InPlace>(k:&K) -> bool {
     &&& K::fcntl_target() == k.target() && K::Tail::fcntl_target() == k.target()
 }
 
-pub(super) closed spec fn exec_error<K: Kernel>(before: &K, after: &K, command: &NativeCommand,
-    updated: &NativeCommand, error: K::Error)
-    -> bool {
-    let steps = after.history().skip(before.history().len() as int);
-    &&& same_process(before) && same_process(after)
-    &&& before.history().is_prefix_of(after.history())
-    &&& native::refreshed(*command,*updated,steps)
-    &&& exists|failure: Failure<K::Error>| error == #[trigger] project(failure,K::Error::embedded_nul())
-        && (failure is Nul ==> error.os_errno() is None)
-        && native::in_place(before,after,*command,steps,End::Failure(failure))
-}
-
-// Replacement, unwind and abort do not resume the returning Rust path.
-spec fn stopped<K:Kernel>(before:&K, after:&K, command:&NativeCommand, end:End<K::Error>) -> bool {
-    &&& same_process(before)
-    &&& !(end is Failure) && before.history().is_prefix_of(after.history())
-    &&& native::in_place(before,after,*command,
-        after.history().skip(before.history().len() as int),end)
-}
-
-fn command_exec<K: Kernel>(kernel: &mut K, command: NativeCommand) -> (r: Result<(K::Error,NativeCommand),End<K::Error>>)
-    requires usable(old(kernel)), native::admissible_native(&command),
-    ensures match r {
-        Ok((error,updated)) => {
-            &&& usable(final(kernel))
-            &&& updated.identity@ == command.identity@ && updated.program() == command.program()
-            &&& exec_error(old(kernel),final(kernel),&command,&updated,error)
-        },
-        Err(end) => stopped(old(kernel),final(kernel),&command,end),
-    },
-{
-    let ghost before = *kernel;
-    proof { kernel.observe_process(); }
-    let (end,updated) = native::in_place_exec(command,kernel);
-    match end {
-        End::Failure(failure) => {
-            proof {
-                kernel.returned(before,command,updated,failure);
-                kernel.observe_process();
-                native::retained_command(command,updated,kernel.history().skip(before.history().len() as int));
-            }
-            let error = match failure {
-                Failure::Native(error) => error,
-                Failure::Nul => K::Error::invalid_command(),
-            };
-            proof { assert(error == project(failure,K::Error::embedded_nul())); }
-            Ok((error,updated))
-        },
-        other => Err(other),
-    }
-}
-
 // Destructors can add process effects. The just-completed attempt is
 // fixed, and the observations made up to that point remain available.
 pub(super) open spec fn retained_attempt<K:Linux + InPlace>(before:&K, after:&K) -> bool {
@@ -147,7 +97,7 @@ pub(super) open spec fn retained_attempt<K:Linux + InPlace>(before:&K, after:&K)
     &&& before.frame().1.is_prefix_of(after.frame().1)
 }
 
-pub(super) closed spec fn command_released<K:Kernel>(before:&K, after:&K, cmd:NativeCommand) -> bool {
+pub(super) open spec fn command_released<K:Kernel>(before:&K, after:&K, cmd:NativeCommand) -> bool {
     let start = before.destruction();
     let end = after.destruction();
     &&& same_process(before) && same_process(after)
@@ -162,7 +112,7 @@ pub(super) closed spec fn command_released<K:Kernel>(before:&K, after:&K, cmd:Na
         && after.tail().table() == native_pipes::retire_configured_stdio(table,&cmd)
 }
 
-fn drop_command<K:Kernel>(kernel:&mut K, command:NativeCommand)
+pub(super) fn drop_command<K:Kernel>(kernel:&mut K, command:NativeCommand)
     requires usable(old(kernel)),
     ensures usable(final(kernel)), command_released(old(kernel),final(kernel),command),
 {
@@ -180,194 +130,126 @@ pub(super) open spec fn text<K: FormatError<E>,E>(name: Seq<u8>, program: Seq<u8
     diag::line_text::<K,E>(Line::Exec(name,program,error))
 }
 
-pub(super) struct Overlay<'a, K: Kernel> {
-    name: &'a [u8],
-    kernel: K,
-    trace: Ghost<Seq<ExecEvent<K::Error, NativeCommand>>>,
-    started: Ghost<K>,
-    failed: Ghost<K>,
-    dropped: Ghost<K>,
-    receipt: Ghost<Option<WriteResult>>,
+pub(super) fn launch_failed<K: Kernel>(io:&mut K, name:&OsStr, program:&OsStr, error:&K::Error)
+    -> (r:(WriteResult, Ghost<(Seq<u8>,Seq<u8>,K::Error)>))
+    requires diag::ready(old(io)),
+    ensures diag::stderr_returned(old(io),final(io)), r.1@ == (os_bytes(name),os_bytes(program),*error),
+        diag::printed(old(io),final(io),text::<K,_>(os_bytes(name),os_bytes(program),*error),r.0),
+{
+    let receipt = io.write_line(Line::Exec(name.as_bytes(),program.as_bytes(),error));
+    (receipt,Ghost((os_bytes(name),os_bytes(program),*error)))
 }
 
-impl<'a, K: Kernel> Overlay<'a, K> {
-    pub(super) closed spec fn before_diagnostic(&self) -> K {
-        if self.trace@.len() == 0 { self.kernel } else { self.dropped@ }
+// The drop separates the state left by exec from the one used for the
+// diagnostic. A failed SIGPIPE guard leaves that diagnostic unattempted.
+pub(super) open spec fn reported<K:Kernel>(failed:&K, done:&K, command:NativeCommand,
+    name:Seq<u8>, error:K::Error, observation:(K,Option<WriteResult>)) -> bool {
+    let (retired,receipt) = observation;
+    &&& command_released(failed,&retired,command)
+    &&& usable(&retired)
+    &&& failed.tail().native_calls().is_prefix_of(done.native_calls())
+    &&& done.image().0 == descriptors(native_commit::current_slots(&retired.destruction()))
+    &&& native_invocation::guard_attempt(&retired,done,receipt is Some)
+    &&& match receipt {
+        Some(result) => diag::stderr_after(&retired,done)
+            && diag::printed(&retired,done,text::<K,_>(name,command.line.program(),error),result),
+        None => done.image() == retired.image() && done.frame() == retired.frame()
+            && done.installed() == retired.installed(),
     }
+}
 
-    pub(super) closed spec fn after_exec(&self) -> K {
-        if self.trace@.len() == 0 { self.kernel } else { self.failed@ }
-    }
+pub(super) struct Overlay<'a,K:Kernel> {
+    name: &'a OsStr,
+    kernel: K,
+    started: Ghost<K>,
+    attempted: Ghost<K>,
+    returned: Ghost<Option<(Failure<K::Error>,NativeCommand)>>,
+    observation: Ghost<(K,Option<WriteResult>)>,
+}
 
+impl<K:Kernel> Overlay<'_,K> {
+    pub(super) closed spec fn initial(&self) -> K { self.started@ }
+    pub(super) closed spec fn diagnostic_name(&self) -> Seq<u8> { os_bytes(self.name) }
+    pub(super) closed spec fn after_exec(&self) -> K { self.attempted@ }
+    pub(super) closed spec fn before_diagnostic(&self) -> K { self.observation@.0 }
     pub(super) closed spec fn final_actor(&self) -> K { self.kernel }
-    pub(super) closed spec fn diagnostic(&self) -> Option<WriteResult> { self.receipt@ }
+    pub(super) closed spec fn diagnostic(&self) -> Option<WriteResult> { self.observation@.1 }
+    pub(super) closed spec fn returned(&self) -> Option<(Failure<K::Error>,NativeCommand)> { self.returned@ }
 
     pub(super) fn finish(self) -> (r:K)
-       ensures r == self.final_actor(),
+        ensures r == self.final_actor(),
     { self.kernel }
 
     pub(crate) closed spec fn attempt_steps(&self) -> Seq<native::ExecStep<K::Error>> {
-        let attempt = if self.trace@.len() == 0 { self.kernel } else { self.failed@ };
-        attempt.history().skip(self.started@.history().len() as int)
-    }
-
-    pub(super) closed spec fn phases(&self) -> bool {
-        let n = self.trace@.len();
-        &&& n <= 4
-        &&& (n == 4) == (self.receipt@ is Some)
-        &&& n == 0 ==> self.kernel == self.started@ && usable(&self.kernel)
-        &&& n >= 1 ==> (self.trace@[0] matches ExecEvent::Failed(error, before, after) && {
-            &&& exec_error(&self.started@,&self.failed@,&before,&after,error)
-            &&& before.identity@ == after.identity@
-            &&& before.program() == after.program()
-            &&& n == 1 ==> self.kernel == self.failed@ && usable(&self.kernel)
-            &&& n >= 2 ==> self.trace@[1] == ExecEvent::Released(after,after.program())
-                && command_released(&self.failed@,&self.dropped@,after)
-        })
-        &&& n >= 2 ==> self.failed@.tail().native_calls().is_prefix_of(self.kernel.native_calls())
-            && self.kernel.image().0 == descriptors(native_commit::current_slots(&self.dropped@.destruction()))
-        &&& n == 2 ==> self.kernel == self.dropped@ && usable(&self.kernel)
-        &&& n == 3 ==> (self.trace@[2] matches ExecEvent::ProtectedDiagnostic(guarded) && {
-            &&& self.kernel.frame() == self.dropped@.frame()
-            &&& self.kernel.installed() == self.dropped@.installed()
-            &&& self.kernel.image().0 == self.dropped@.image().0
-            &&& crate::native_invocation::guard_attempt(&self.dropped@,&self.kernel,guarded)
-            &&& guarded ==> diag::ready(&self.kernel)
-            &&& !guarded ==> self.kernel.image() == self.dropped@.image()
-        })
-        &&& n == 4 ==> self.trace@[2] == ExecEvent::ProtectedDiagnostic(true)
-            && crate::native_invocation::guard_attempt(&self.dropped@,&self.kernel,true)
-            && (self.trace@[3] matches ExecEvent::Reported(label, program, error)
-            && (self.receipt@ matches Some(r) && {
-                &&& diag::stderr_after(&self.dropped@,&self.kernel)
-                &&& diag::printed(&self.dropped@,&self.kernel,text::<K,_>(label,program,error),r)
-            }))
-    }
-
-    fn new(name: &'a [u8], kernel: K) -> (r: Self)
-        requires usable(&kernel),
-        ensures r.valid(), r.events().len() == 0, r.diagnostic_name() == name@, r.initial() == kernel,
-    {
-        let ghost initial = kernel;
-        Self { name, kernel, trace: Ghost(Seq::empty()), started: Ghost(initial), failed: Ghost(initial),
-            dropped: Ghost(initial), receipt: Ghost(None) }
+        self.attempted@.history().skip(self.started@.history().len() as int)
     }
 }
 
-pub(super) closed spec fn observed_end<K:Kernel>(io:&Overlay<K>,command:NativeCommand,
-    result:Result<i32,End<K::Error>>) -> End<K::Error>
-{
+pub(super) open spec fn observed_end<K:Kernel>(io:&Overlay<K>,result:Result<i32,End<K::Error>>) -> End<K::Error> {
     match result {
-        Ok(_) => End::Failure(choose|failure:Failure<K::Error>|
-            io.events()[0]->Failed_0 == #[trigger] project(failure,K::Error::embedded_nul())
-            && native::in_place(&io.initial(),&io.after_exec(),command,io.attempt_steps(),End::Failure(failure))),
+        Ok(_) => End::Failure(io.returned()->Some_0.0),
         Err(end) => end,
     }
 }
 
-pub(super) proof fn observed_overlay<K:Kernel>(io:&Overlay<K>, command:NativeCommand,
-    result:Result<i32,End<K::Error>>)
-    requires outcome(io,command,result),
-    ensures {
-        let before = io.initial();
-        let after = io.after_exec();
-        let end = observed_end(io,command,result);
-        &&& native::in_place(&before,&after,command,io.attempt_steps(),end)
-        &&& result is Ok ==> result == Ok(127) && io.phases() && entry::overlay_failure(io.events(),command,io.diagnostic_name())
-            && end is Failure && project(end->Failure_0,K::Error::embedded_nul()) == io.events()[0]->Failed_0
-            && command_released(&after,&io.before_diagnostic(),io.events()[0]->Failed_2)
-            && crate::native_invocation::guard_attempt(&io.before_diagnostic(),&io.final_actor(),io.diagnostic() is Some)
-            && match io.diagnostic() {
-                Some(receipt) => diag::stderr_after(&io.before_diagnostic(),&io.final_actor())
-                    && diag::printed(&io.before_diagnostic(),&io.final_actor(),
-                        text::<K,_>(io.diagnostic_name(),command.program(),io.events()[0]->Failed_0),receipt),
-                None => io.final_actor().image() == io.before_diagnostic().image()
-                    && io.final_actor().frame() == io.before_diagnostic().frame()
-                    && io.final_actor().installed() == io.before_diagnostic().installed(),
+pub(super) open spec fn outcome<K:Kernel>(io:&Overlay<K>,command:NativeCommand,result:Result<i32,End<K::Error>>) -> bool {
+    let before = io.initial();
+    let after = io.after_exec();
+    let steps = io.attempt_steps();
+    &&& same_process(&before) && before.history().is_prefix_of(after.history())
+    &&& native::in_place(&before,&after,command,steps,observed_end(io,result))
+    &&& match result {
+        Ok(code) => {
+            &&& code == 127 && same_process(&after)
+            &&& io.returned() matches Some((failure,updated)) && {
+                let error = project(failure,K::Error::embedded_nul());
+                &&& failure is Nul ==> error.os_errno() is None
+                &&& updated.identity@ == command.identity@ && updated.line.program() == command.line.program()
+                &&& native::refreshed(command,updated,steps)
+                &&& reported(&after,&io.final_actor(),updated,io.diagnostic_name(),error,
+                    (io.before_diagnostic(),io.diagnostic()))
             }
-        &&& result matches Err(stop) ==> end == stop && !(end is Failure) && io.diagnostic() is None && io.final_actor() == after
-    },
-{}
-
-// Only the Ok arm returns an i32 to Rust.
-pub(super) closed spec fn outcome<K:Kernel>(io:&Overlay<K>, command:NativeCommand, result:Result<i32,End<K::Error>>) -> bool {
-    match result {
-        Ok(code) => code == 127 && io.phases() && entry::overlay_failure(io.events(),command,io.name@),
-        Err(end) => io.trace@.len() == 0 && io.receipt@ is None
-            && stopped(&io.started@,&io.kernel,&command,end),
-    }
-}
-
-fn attempt<K:Kernel>(io:&mut Overlay<K>, command:NativeCommand) -> (r:Result<i32,End<K::Error>>)
-    requires old(io).valid(), old(io).events().len() == 0, native::admissible_native(&command),
-    ensures outcome(final(io),command,r), final(io).initial() == old(io).initial(),
-        final(io).name@ == old(io).name@,
-{
-    let ghost before = command;
-    let (error,command) = command_exec(&mut io.kernel, command)?;
-    proof {
-        assert(io.started@ == old(io).kernel);
-        assert(exec_error(&io.started@,&io.kernel,&before,&command,error));
-        io.failed = Ghost(io.kernel);
-        io.trace = Ghost(io.trace@.push(ExecEvent::Failed(error,before,command)));
-        assert(io.phases());
-    }
-    Ok(entry::after_failure(io,command,error))
-}
-
-impl<K: Kernel> ExecFailure for Overlay<'_, K> {
-    type Error = K::Error;
-    type Command = NativeCommand;
-    type Initial = K;
-
-    closed spec fn initial(&self) -> K { self.started@ }
-    closed spec fn valid(&self) -> bool { self.phases() }
-    closed spec fn events(&self) -> Seq<ExecEvent<Self::Error, Self::Command>> { self.trace@ }
-    closed spec fn diagnostic_name(&self) -> Seq<u8> { self.name@ }
-
-    fn release(&mut self, command: Self::Command) -> (program: Vec<u8>) {
-        let ghost before = command;
-        let program = copy_word(command.program_word());
-        drop_command(&mut self.kernel,command);
-        proof {
-            self.dropped = Ghost(self.kernel);
-            self.trace = Ghost(self.trace@.push(ExecEvent::Released(before,program@)));
-        }
-        program
-    }
-
-    fn protect_diagnostic(&mut self) -> (protected: bool) {
-        let protected = diagnostic_exit::protect(&mut self.kernel);
-        proof { self.trace = Ghost(self.trace@.push(ExecEvent::ProtectedDiagnostic(protected))); }
-        protected
-    }
-
-    fn report(&mut self, program: Vec<u8>, error: Self::Error) -> (r: ()) {
-        let ghost guarded = self.kernel;
-        let receipt = self.kernel.write_line(Line::Exec(self.name,program.as_slice(),&error));
-        proof {
-            diag::through_guard(&self.dropped@,&guarded,&self.kernel,text::<K,_>(self.name@,program@,error),receipt);
-            self.receipt = Ghost(Some(receipt));
-            self.trace = Ghost(self.trace@.push(ExecEvent::Reported(self.name@,program@,error)));
-        }
+        },
+        Err(end) => !(end is Failure) && io.returned() is None && io.diagnostic() is None
+            && io.final_actor() == after && io.before_diagnostic() == after,
     }
 }
 
 pub(super) use crate::tool::Tool;
 
 impl Tool {
-    pub(super) fn exec<K: Kernel>(&self, kernel: K, command: NativeCommand)
+    pub(super) fn exec<K: Kernel>(&self, mut kernel: K, command: NativeCommand)
         -> (r: (Overlay<'_, K>, Result<i32,End<K::Error>>, Ghost<NativeCommand>))
         requires usable(&kernel), native::admissible_native(&command),
         ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name_bytes(), r.2@ == command,
             outcome(&r.0,command,r.1),
     {
+        let ghost started = kernel;
         let ghost supplied = command;
-        let mut io = Overlay::new(self.name().as_bytes(),kernel);
-        let result = attempt(&mut io,command);
+        proof { kernel.observe_process(); }
+        let (end,updated) = native::in_place_exec(command,&mut kernel);
+        let ghost attempted = kernel;
+        let mut observation = Ghost((attempted,None));
+        let (result,returned) = match end {
+            End::Failure(failure) => {
+                proof {
+                    kernel.returned(started,supplied,updated,failure);
+                    kernel.observe_process();
+                    native::retained_command(supplied,updated,kernel.history().skip(started.history().len() as int));
+                }
+                let error = match failure {
+                    Failure::Native(error) => error,
+                    Failure::Nul => K::Error::invalid_command(),
+                };
+                let code = crate::exec::after_failure(&mut kernel,&mut observation,self.name(),updated,error);
+                (Ok(code),Ghost(Some((failure,updated))))
+            },
+            other => (Err(other),Ghost(None)),
+        };
+        let io = Overlay { name:self.name(), kernel, started:Ghost(started),
+            attempted:Ghost(attempted), returned, observation };
         (io,result,Ghost(supplied))
     }
-
 }
 
 impl Tool {
@@ -377,7 +259,7 @@ impl Tool {
         requires usable(&kernel), word.id() == permission@.id(),
         ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name_bytes(),
             tool_image(self,Seq::empty(),word_bytes(self.args@),permission@.value(),identity@,&r.2@),
-            r.2@.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
+            r.2@.line.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
     {
         let ghost capture = permission@.value();
         self.forward_from(kernel,native_invocation::load(word,permission),Ghost(capture),identity)
@@ -389,7 +271,7 @@ impl Tool {
         requires usable(&kernel), caller::decodes(capture@,state),
         ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name_bytes(),
             tool_image(self,Seq::empty(),word_bytes(self.args@),capture@,identity@,&r.2@),
-            r.2@.line.restores(state), r.2@.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
+            r.2@.line.restores(state), r.2@.line.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
     {
         let image = materialization::assemble_slice(
             self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,Owners::default(),&self.args,
@@ -411,21 +293,6 @@ impl Tool {
 
 }
 
-// An argument NUL fails before stdio preparation or hook execution. Retain
-// the actual Rust error, even when its display cannot reach stderr.
-proof fn rejected_forward<K:Kernel>(io:&Overlay<K>,cmd:NativeCommand)
-    requires io.phases(), entry::overlay_failure(io.events(),cmd,io.name@), cmd.saw_nul,
-    ensures io.started@ == io.failed@,
-        io.events()[0] matches ExecEvent::Failed(e,_,_) && e == K::Error::embedded_nul() && e.os_errno() is None,
-{
-    let error = io.events()[0]->Failed_0;
-    let steps = io.failed@.history().skip(io.started@.history().len() as int);
-    let failure = choose|failure:Failure<K::Error>| error == #[trigger] project(failure,K::Error::embedded_nul())
-        && (failure is Nul ==> error.os_errno() is None)
-        && native::in_place(&io.started@,&io.failed@,cmd,steps,End::Failure(failure));
-    native::early_nul(&io.started@,&io.failed@,cmd,steps,failure);
-}
-
 // The command receives the selected words and the exact transferred owners.
 pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
     tool:&Tool,args:Vec<Vec<u8>>,owners:Owners<F>,
@@ -439,12 +306,14 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
         &&& cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) }
         &&& match result {
             Ok(code) => {
-                &&& code == 127 && entry::overlay_failure(io.events(),cmd,tool.name_bytes())
+                &&& code == 127
+                &&& io.returned() matches Some((failure,updated))
+                    && reported(&io.after_exec(),&io.final_actor(),updated,tool.name_bytes(),
+                        project(failure,K::Error::embedded_nul()),(io.before_diagnostic(),io.diagnostic()))
                 &&& forall|i:int| 0 <= i < all.len() ==>
                     !io.before_diagnostic().tail().table().contains_key((#[trigger] all[i]).slot())
                 &&& invalid ==> io.attempt_steps().len() == 0
-                    && (io.events()[0] matches ExecEvent::Failed(e,_,_)
-                        && e == K::Error::embedded_nul() && e.os_errno() is None)
+                    && io.returned()->Some_0.0 is Nul && K::Error::embedded_nul().os_errno() is None
             },
             Err(end) => {
                 let image = end->Replaced_0@;
@@ -475,9 +344,11 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
     assert(cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) });
     match result {
         Ok(_) => {
-            if cmd.saw_nul { rejected_forward(io,cmd); }
+            if cmd.saw_nul {
+                native::early_nul(&io.initial(),&io.after_exec(),cmd,io.attempt_steps(),io.returned()->Some_0.0);
+            }
             if all.len()>0 {
-                let updated = io.events()[0]->Failed_2;
+                let updated = io.returned()->Some_0.1;
                 let before = io.after_exec();
                 let after = io.before_diagnostic();
                 native::retained_command(cmd,updated,io.attempt_steps());

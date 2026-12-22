@@ -126,77 +126,6 @@ pub(super) fn run_status<C, I: Startup<C, Complete = i32>>(io: &mut I, callback:
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const LAUNCH_FAILED: i32 = 127;
 
-verus! {
-    pub(super) enum ExecEvent<E, C> {
-        Failed(E, C, C),
-        Released(C, Seq<u8>),
-        ProtectedDiagnostic(bool),
-        Reported(Seq<u8>, Seq<u8>, E),
-    }
-
-    pub(super) open spec fn overlay_failure<E,C: Executable>(events: Seq<ExecEvent<E,C>>, command: C, name: Seq<u8>) -> bool {
-        &&& events.len() >= 3
-        &&& events[0] matches ExecEvent::Failed(error, before, after) && {
-            &&& before == command
-            &&& events[1] == ExecEvent::Released(after, command.program())
-            &&& match events[2] {
-                ExecEvent::ProtectedDiagnostic(true) => events.len() == 4 && events[3] == ExecEvent::Reported(name, command.program(), error),
-                ExecEvent::ProtectedDiagnostic(false) => events.len() == 3,
-                _ => false,
-            }
-        }
-    }
-}
-
-proof_trait! {
-    trait Executable: Sized {
-        spec { spec fn program(&self) -> Seq<u8>; }
-    }
-}
-
-proof_trait! {
-    trait ExecFailure {
-        spec {
-            type Initial;
-            spec fn initial(&self) -> Self::Initial;
-            spec fn valid(&self) -> bool;
-            spec fn events(&self) -> Seq<ExecEvent<Self::Error, Self::Command>>;
-            spec fn diagnostic_name(&self) -> Seq<u8>;
-        }
-        type Error;
-        type Command: Executable;
-
-        fn release(&mut self, command: Self::Command) -> (program: Vec<u8>) {
-            requires old(self).valid(), old(self).events().len() == 1,
-                old(self).events().last() matches ExecEvent::Failed(_, _, cmd) && cmd == command,
-            ensures final(self).valid(), final(self).initial() == old(self).initial(), program@ == command.program(), final(self).diagnostic_name() == old(self).diagnostic_name(),
-                final(self).events() == old(self).events().push(ExecEvent::Released(command,program@)),
-        }
-        fn protect_diagnostic(&mut self) -> (protected: bool) {
-            requires old(self).valid(), old(self).events().len() == 2, old(self).events().last() is Released,
-            ensures final(self).valid(), final(self).initial() == old(self).initial(), final(self).diagnostic_name() == old(self).diagnostic_name(),
-                final(self).events() == old(self).events().push(ExecEvent::ProtectedDiagnostic(protected)),
-        }
-        fn report(&mut self, program: Vec<u8>, error: Self::Error) -> (r: ()) {
-            requires old(self).valid(), old(self).events().len() == 3, old(self).events().last() == ExecEvent::ProtectedDiagnostic(true),
-            ensures final(self).valid(), final(self).diagnostic_name() == old(self).diagnostic_name(), final(self).initial() == old(self).initial(), final(self).events() == old(self).events().push(ExecEvent::Reported(old(self).diagnostic_name(),program@,error)),
-        }
-    }
-}
-
-proof_trait! {
-    trait Exec: ExecFailure {
-        spec {}
-        // A successful exec replaces the calling process. This return is
-        // the failure observation supplied by CommandExt::exec.
-        fn exec(&mut self, command: &mut Self::Command) -> (error: Self::Error) {
-            requires old(self).valid(), old(self).events().len() == 0,
-            ensures final(self).valid(), final(self).initial() == old(self).initial(), final(command).program() == old(command).program(), final(self).diagnostic_name() == old(self).diagnostic_name(),
-                final(self).events() == old(self).events().push(ExecEvent::Failed(error, *old(command), *final(command))),
-        }
-    }
-}
-
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures crate::startup_path::witnessed(r),
@@ -213,33 +142,4 @@ pub(super) fn executable() -> std::io::Result<std::path::PathBuf> {
 ))]
 pub(super) fn unix_exec(command: &mut std::process::Command) -> std::io::Error {
     std::os::unix::process::CommandExt::exec(command)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(code =>
-    requires old(io).valid(), old(io).events().len() == 0,
-    ensures final(io).valid(), final(io).initial() == old(io).initial(), code == LAUNCH_FAILED, overlay_failure(final(io).events(), command, old(io).diagnostic_name()),
-))]
-pub(super) fn overlay<I: Exec>(io: &mut I, mut command: I::Command) -> i32 {
-    let error = io.exec(&mut command);
-    after_failure(io, command, error)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(code =>
-    requires old(io).valid(), old(io).events().len() == 1,
-        old(io).events()[0] matches ExecEvent::Failed(e, before, after)
-            && e == error && after == command && before.program() == command.program(),
-    ensures final(io).valid(), final(io).initial() == old(io).initial(), code == LAUNCH_FAILED,
-        final(io).diagnostic_name() == old(io).diagnostic_name(),
-        overlay_failure(final(io).events(), old(io).events()[0]->Failed_1, old(io).diagnostic_name()),
-))]
-pub(super) fn after_failure<I: ExecFailure>(
-    io: &mut I,
-    command: I::Command,
-    error: I::Error,
-) -> i32 {
-    let program = io.release(command);
-    if io.protect_diagnostic() {
-        io.report(program, error);
-    }
-    LAUNCH_FAILED
 }

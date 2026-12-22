@@ -982,10 +982,14 @@ hook effects use the separate [process model](../proof/supervised_command.rs).
 - The [command builder](../src/process/command_words.rs) samples caller state
   before converting the iterator and registers restoration before the
   owned-input hook. [Prepared arguments](../src/process/tool.rs) transfer
-  their ordered owners into that command. On failure retain the Rust error and copy
-  `Command::get_program` as bytes before dropping the command, callbacks and
-  stdio under the [ownership contract](#retiring-a-batch). Reporting
-  requires a successful [`SIGPIPE` guard](../proof/diagnostic_exit.rs).
+  their ordered owners into that command. The [returning driver](../src/process/exec.rs)
+  retains the Rust error and copies `Command::get_program` into an `OsString`
+  before dropping the command, callbacks and stdio under the
+  [ownership contract](#retiring-a-batch). The [exec proof](../proof/public_exec.rs)
+  relates the state left by exec to the state after command release. From
+  there it checks one [`SIGPIPE` guard](../proof/native_invocation.rs) and
+  a diagnostic attempt exactly when that guard succeeds. A write failure
+  can leave a prefix even though the caller receives 127.
   Hook panics follow Rust's panic mode. [Native invocation cases](../src/process/invocation.rs),
   [failed exec and flag restoration](../verification/tests/descriptor_effects.py)
 

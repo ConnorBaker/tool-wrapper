@@ -142,9 +142,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     fn wait(&mut self) -> Result<child::Child,Error> {
         let ghost start = self.state();
         proof { self.child.waiting_on(); }
-        let mut waiter = wait::Waiter { kernel: self.native.take().unwrap() };
-        let result = crate::waiting::poll(&mut waiter,&self.child.handle);
-        self.native = Some(waiter.kernel);
+        let result = crate::waiting::poll(self.native.as_mut().unwrap(),&self.child.handle);
         let ghost receipt = result;
         proof {
             wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology());
@@ -188,19 +186,9 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     }
 
     fn forward(&mut self, target: Target, delivery: Delivery<i32>) {
-        let pid = self.child.child_id().as_raw_pid();
         let native = self.native.as_mut().unwrap();
         let ghost prior = native.chronology();
-        forward::native_forward(native,pid,target,delivery.signal);
-        proof {
-            let log = native.chronology();
-            match target {
-                Target::Process => assert(forward::attempted(log,prior,pid,delivery.signal)),
-                Target::Group if pid > 1 =>
-                    assert(forward::attempted(log,prior,(-pid) as i32,delivery.signal)),
-                _ => assert(log == prior),
-            }
-        }
+        crate::forwarding::send(native,self.child.child_id(),target,delivery.signal);
         self.pending = Ghost(None);
         self.phase = Ghost(Phase::Forwarded);
         proof {
@@ -215,9 +203,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     fn poll(&mut self) -> Result<Option<WaitStatus>,Error> {
         proof { self.child.waiting_on(); }
-        let mut waiter = wait::Waiter { kernel: self.native.take().unwrap() };
-        let result = crate::waiting::probe(&mut waiter,&self.child.handle);
-        self.native = Some(waiter.kernel);
+        let result = crate::waiting::probe(self.native.as_mut().unwrap(),&self.child.handle);
         self.phase = Ghost(if result == Ok(None) { Phase::Terminate } else { Phase::Cleaned });
         proof {
             wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology());
@@ -226,11 +212,9 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     }
 
     fn terminate(&mut self) -> Result<(),Error> {
-        let id = self.child.child_id().as_raw_pid();
         let native = self.native.as_mut().unwrap();
         let ghost prior = native.chronology();
-        let result = os_result(kill_process(native, id, SIGKILL));
-        proof { assert(forward::attempted(native.chronology(),prior,id,9)); }
+        let result = os_result(kill_process(native,self.child.child_id(),SIGKILL));
         self.phase = Ghost(match result {
             Err(error) if error != Error::Os(ESRCH) => Phase::Cleaned,
             _ => Phase::FinalWait,
@@ -244,9 +228,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     fn reap(&mut self) -> Result<WaitStatus,Error> {
         proof { self.child.waiting_on(); }
-        let mut waiter = wait::Waiter { kernel: self.native.take().unwrap() };
-        let result = crate::waiting::reap(&mut waiter,&self.child.handle);
-        self.native = Some(waiter.kernel);
+        let result = crate::waiting::reap(self.native.as_mut().unwrap(),&self.child.handle);
         self.phase = Ghost(Phase::Cleaned);
         proof {
             wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology());
