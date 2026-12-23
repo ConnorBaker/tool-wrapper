@@ -592,7 +592,7 @@ records the wrapper’s byte observations before that destructor’s effects.
 The matched name
 must remain stable until unlink. Failed unlink leaves its effect uncertain.
 Direct success promises no sync. [Direct editing law](design.md#direct-editing)
-· [Process entry](../src/process.rs) · [Direct editor](../src/files/direct.rs)
+· [Process entry](../src/process.rs) · [Direct editor](../src/files/edit.rs)
 
 ### Editor panic and owned resources
 

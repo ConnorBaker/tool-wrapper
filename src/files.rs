@@ -10,7 +10,6 @@ pub mod direct_close_proof;
 mod native_direct;
 pub use direct::{DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry};
 mod generated;
-mod generated_state;
 pub use generated::{DirectEditError, GeneratedFile, edit_output};
 mod hook;
 use crate::inheritance;

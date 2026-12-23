@@ -1,22 +1,17 @@
 //! Bind direct output lookup, open and unlink to the exact native operands.
 
-use super::direct::Output;
-use super::generated::DirectOutput;
-use crate::artifact::Artifact;
+use super::generated::{output_metadata, unlink_output};
 use crate::file_identity::Entry;
 use rustix::fs::{self, AtFlags, Mode, OFlags, Stat};
 use rustix::io::Errno;
 use rustix::path::Arg;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io;
 use std::ops::Drop;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering::Relaxed};
-
-type Editor = fn(&mut Artifact<'_>) -> io::Result<()>;
 
 static PATH_BYTE: AtomicU8 = AtomicU8::new(0);
 static FD: AtomicI32 = AtomicI32::new(0);
@@ -138,10 +133,7 @@ fn errno() -> i32 {
 fn native_direct_lookup_preserves_entry_or_errno() {
     let path = path();
     let error = errno();
-    let result = <DirectOutput as Output<PathBuf, File, Editor, io::Error>>::lookup(
-        &mut DirectOutput,
-        &path,
-    );
+    let result = output_metadata(&path);
     assert_eq!(ATTEMPT.load(Relaxed), 1);
     match result {
         Ok(Some(entry)) => {
@@ -175,8 +167,7 @@ fn native_direct_open_checks_the_new_descriptor() {
     RETRY.store(retry, Relaxed);
     let inspect_error = if kani::any() { libc::EIO } else { 0 };
     INSPECT_ERROR.store(inspect_error, Relaxed);
-    let result =
-        <DirectOutput as Output<PathBuf, File, Editor, io::Error>>::open(&mut DirectOutput, &path);
+    let result = crate::installed_open::open_generated(&path);
     assert_eq!(
         ATTEMPT.load(Relaxed),
         1 + u8::from(retry) + u8::from(error == 0)
@@ -214,11 +205,7 @@ fn native_direct_unlink_uses_path_while_file_is_borrowed() {
     let fd = kani::any_where(|fd| *fd >= 3);
     // SAFETY: the modeled caller holds this live descriptor through unlink.
     let file = unsafe { File::from_raw_fd(fd) };
-    let result = <DirectOutput as Output<PathBuf, File, Editor, io::Error>>::unlink(
-        &mut DirectOutput,
-        &path,
-        &file,
-    );
+    let result = unlink_output(&path, &file);
     assert_eq!(ATTEMPT.load(Relaxed), 1);
     assert_eq!(file.into_raw_fd(), fd);
     assert_eq!(

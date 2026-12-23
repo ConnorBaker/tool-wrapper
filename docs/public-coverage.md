@@ -50,7 +50,7 @@ connects public behavior to production paths, evidence and open obligations.
 | `RunReport::{restoration_error,into_cli_status}`, `RunOutcome`, `ChildCleanup` | [Launch result](../src/process/launch.rs) and [CLI projection](../proof/report_cli.rs) |
 | `SignalRestoration::{error,into_result}`, `UnrestoredStop` | [Restoration errors](../src/process/signals.rs) and [stopped child](../src/process/supervision.rs) |
 | `WaitStatus` conversions and `exit_status` | [Wait word](../src/process/child.rs) and [signal propagation](../proof/native_exit_signal.rs) |
-| `files::edit_output`, `DirectEditOutcome`, `DirectEditError` | [Producer report, edit and failure priority](../proof/public_producer_direct.rs), [primary error selection](../src/files/generated_state.rs) and native [error formatting tests](../src/files/generated.rs) |
+| `files::edit_output`, `DirectEditOutcome`, `DirectEditError` | [Producer report, edit and failure priority](../proof/public_producer_direct.rs), [primary error selection](../src/files/edit.rs) and native [error formatting tests](../src/files/generated.rs) |
 
 ## Publish feature
 

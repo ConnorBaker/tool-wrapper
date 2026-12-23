@@ -12,9 +12,6 @@ mod proof_macros;
 mod trace;
 
 #[verus_verify]
-#[path = "../src/files/generated_state.rs"]
-mod generated_file;
-#[verus_verify]
 mod public_producer;
 #[verus_verify]
 mod public_values;
@@ -351,75 +348,6 @@ verus! {
     {
         assert(child::WaitStatus(0).cause() == child::Termination::Code(0)) by(compute_only);
     }
-
-    /// A refused report returns intact after the unused editor retires.
-    /// Only a restored zero exit permits another output lookup.
-    proof fn edited_producer<L:signals::SignalIo<Error=E>,P,H,C,E: child::WaitError,Cmd,S>(
-        stage: launch::Stage<L::Mask,E>, watched:L::Mask, io:&L, pipe_error:E,
-        report: launch::Report<E>, run: Option<(Cmd,S,producer::Report<E>)>, log: Seq<direct::Event<P,H,C,E>>,
-        path:P, command:Cmd, scratch:S, editor:C, result:Result<direct::DirectEditOutcome<producer::Report<E>>,direct::DirectEditCause<E>>,
-    )
-        requires direct::produced(log,path,editor,if run is Some { Some(report) } else { None },result),
-            run matches Some(observed) ==> observed == (command,scratch,report)
-                && launch::reported(stage,watched,pipe_error,report,io),
-        ensures (log.len() > 1) == (run is Some),
-            log.len() > 1 ==> {
-                &&& run == Some((command,scratch,report))
-                &&& (log[1] is Lookup) == (report.result() == Ok(child::Outcome::Exited(child::WaitStatus(0))))
-                &&& !(log[1] is Lookup) ==> direct::unused_at(log,1,editor)
-                    && result == Ok(direct::DirectEditOutcome::ProducerReturned(report))
-            },
-            log.len() > 1 && log[1] is Lookup ==> {
-            let selected = match (log[0], log[1]) {
-                (direct::Event::Lookup(_,before), direct::Event::Lookup(_,Ok(Some(after))))
-                    if after.regular && after.links == 1 &&
-                        (direct::initial(before) matches Ok(original) && Some(after.version) != original) => Some(after.version),
-                _ => None,
-            };
-            let admitted = if log.len() <= 2 { None } else { match log[2] {
-                direct::Event::Open(p,Ok((file,entry))) if p == path && entry.regular && entry.links == 1 &&
-                    selected == Some(entry.version) => Some((file,entry.version.size)),
-                _ => None,
-            }};
-            &&& reaped_status(stage,io,report,child::WaitStatus(0))
-            &&& log[1] matches direct::Event::Lookup(name,_) && name == path
-            &&& (log.len() > 2 && log[2] is Open) == (selected is Some)
-            &&& (log.len() > 3 && log[3] is Edit) == (log.len() > 2 && admitted is Some)
-            &&& log.len() > 2 ==> (log[2] matches direct::Event::Open(_,Ok((owner,_))) ==>
-                match log[direct::file_retirement(log)] {
-                    direct::Event::Close(file,_) | direct::Event::Abandon(file,()) => file == owner,
-                    _ => false,
-                })
-            &&& (forall|i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
-                direct::Event::Edit(..) => i == 3,
-                direct::Event::Unlink(..) => i + 2 == log.len(),
-                direct::Event::Abandon(..) => i == direct::file_retirement(log),
-                _ => true,
-            })
-            &&& log.len() > 3 ==> (log[3] matches direct::Event::Edit(file,size,called,_) ==>
-                called == editor && admitted == Some((file,size)))
-            &&& result == Ok(direct::DirectEditOutcome::Edited) ==> log.len() == 5 && (log[3] matches direct::Event::Edit(file,_,_,Ok(Ok(()))) &&
-                (log[4] matches direct::Event::Close(h, Ok(())) && h == file))
-            &&& log.last() matches direct::Event::Close(file,Err(error)) ==> {
-                &&& log.len() == 5 && result == Err(direct::DirectEditCause::CloseFailed(error))
-                &&& log[3] matches direct::Event::Edit(h,_,_,Ok(Ok(()))) && file == h
-            }
-            &&& log.len() > 3 ==> (log[3] matches direct::Event::Edit(_,_,_,Ok(Err(error))) ==> {
-                &&& log.len() >= 6
-                &&& result matches Err(direct::DirectEditCause::EditFailed {error: e, ..}) && e == error
-            })
-            &&& log.len() == 7 ==> (log[5] matches direct::Event::Unlink(p,file,reply) ==> {
-                &&& p == path
-                &&& log[2] matches direct::Event::Open(_,Ok((opened_file,opened))) && file == opened_file &&
-                    (log[4] matches direct::Event::Lookup(name,Ok(Some(current))) && name == path &&
-                        current.regular && current.links == 1 && current.version.identity == opened.version.identity)
-                &&& log[3] matches direct::Event::Edit(h,_,_,Ok(Err(error))) && h == file &&
-                    result == Err(direct::DirectEditCause::EditFailed { error, cleanup: match reply {
-                        Ok(()) => direct::DirectCleanup::Unlinked, Err(e) => direct::DirectCleanup::UnlinkFailed(e),
-                    } })
-            })
-        },
-    {}
 
     /// A rename attempt follows the caller's exact editor and sync on the opened staged file.
     proof fn published_producer<L:signals::SignalIo<Error=E>,P:publication::PublicationPath,D,Cmd,C,H,E:child::WaitError,B:FnOnce(&P)->Result<Cmd,E>>(

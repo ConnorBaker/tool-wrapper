@@ -4,7 +4,7 @@ mod admission;
 #[cfg(feature = "wrapper")]
 mod checked;
 #[cfg(feature = "wrapper")]
-pub(crate) use checked::edit_checked;
+pub(crate) use checked::{Editor, edit_checked};
 mod elf;
 mod metadata;
 mod object_elf;

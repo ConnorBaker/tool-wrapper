@@ -1,18 +1,16 @@
 //! The public direct producer carries one parent through preflight, launch and edit.
 
 use super::{Signals, coordinate};
-use crate::direct::{self, DirectEditCause, DirectEditOutcome, Event, Output, observe};
-use crate::file_identity::{Entry, Version};
-use crate::generated_file::{
-    Error as DirectEditError, Tracked as GeneratedFile, inner, public_result,
-};
+use crate::direct::{self, DirectCleanup, DirectEditCause, DirectEditOutcome};
+use crate::file_identity::{Entry, Version, same_identity};
 use crate::inheritance::{HookTarget as _, captured_bindings};
 use crate::installed_open::{self as installed, description, slot};
 use crate::native_artifact::Kernel as _;
 use crate::native_artifact::{Artifact, Error as FileError};
 use crate::native_commit::Reply;
 use crate::native_commit::{
-    self, Abi, File, borrowed, carrying_close, current_slots, retain, retains, unchanged_slots,
+    self, Abi, File, Observations, borrowed, carrying_close, current_slots, retain, retains,
+    unchanged_slots,
 };
 use crate::native_delivery::{self as delivery, ProcessId};
 use crate::native_direct_output::{self as files, PathIo, direct_lookup};
@@ -36,13 +34,27 @@ use crate::{command_drop, launch, native_child, signals};
 use std::{fs::File as Owner, os::fd::AsRawFd};
 use vstd::prelude::*;
 
+// The proof observes the native byte spelling of each OS path.
+type Path = [u8];
+type PathBuf = Vec<u8>;
+use checked_edit as edit_checked;
+use close_installed as close_output;
+use files::open as open_generated;
+use retire_installed as retire_file;
+
+#[verus_verify]
+#[path = "../src/files/edit.rs"]
+mod edit;
+use edit::{DirectEditError, GeneratedFile, edit_fresh};
+
 verus! {
 
 type Seen = Result<Option<Entry>,i32>;
-type Public = Result<DirectEditOutcome<Report>,DirectEditError<Vec<u8>,FileError>>;
+type Public = Result<DirectEditOutcome<Report>,DirectEditError>;
 type Report = launch::Report<WaitError>;
+type RunReport = Report;
 
-type Observation<C> = Event<Vec<u8>,Owner,C,FileError>;
+
 
 type EditResult = Result<Result<(),FileError>,FileError>;
 
@@ -291,193 +303,133 @@ impl<K:EditIo,C:FnOnce(&[u8])->Decision> Editor for Text<K,C> {
     }
 }
 
-// Every abstract request is a cut of the same actor's native history.
-// Preflight has its own cut because the producer runs before the next lookup.
-#[verifier::prophetic]
-spec fn observed_step<K:PathIo,C:Editor<Io=K>>(target:Target,before:&K,after:&K,event:Observation<C>) -> bool {
-    let abi = target.abi();
-    &&& retains(before,after)
-    &&& match event {
-        Event::Lookup(path,reply) => sampled(target,before,after,path@,reply),
-        Event::Open(path,reply) => files::opened(abi,path@,before,after,reply),
-        Event::Edit(file,size,editor,reply) => native_publication_io::retains(before,after,slot(&file))
-            && edit_observed(abi,before.history(),current_slots(before),after,key(&file),size,editor,reply),
-        Event::Close(file,reply) => files::closed(before,after,target,slot(&file),reply),
-        Event::Abandon(file,()) => {
-            let reply=after.history().last().1;
-            &&& after.history() == before.history().push((files::close_call(abi,slot(&file)),reply))
-            &&& carrying_close(before,after,slot(&file),reply)
-        },
-        Event::Discard(editor,()) => editor.retired(before,after,None),
-        Event::Unlink(path,_,reply) => unchanged_slots(before,after)
-            && exists|raw:Result<(),i32>| #[trigger] os_result(raw) == reply
-                && installed::changed_entry(abi,path@,None,before.history(),after.history(),raw),
-    }
-}
+// The path sample selects a version. The open descriptor, never a later
+// lookup of the name, selects the object passed to the editor and released.
+type Sample = Result<Option<Entry>,FileError>;
+type Change = Result<(),DirectEditCause<FileError>>;
+type Cleanup = DirectCleanup<FileError>;
 
-struct Receipt<K,C> { event:Observation<C>, after:K }
-type Trace<K,C> = Seq<Receipt<K,C>>;
-
-spec fn events<K,C>(trace:Trace<K,C>) -> Seq<Observation<C>> {
-    trace.map_values(|receipt:Receipt<K,C>|receipt.event)
-}
-
-spec fn at<K,C>(scope:(K,Target),trace:Trace<K,C>,cut:int) -> K {
-    if cut == 0 { scope.0 } else { trace[cut-1].after }
-}
-
-#[verifier::prophetic]
-spec fn linked<K:PathIo,C:Editor<Io=K>>(scope:(K,Target),actor:&K,trace:Trace<K,C>,i:int) -> bool {
-    let step=trace[i];
-    let before=at(scope,trace,i);
-    &&& observed_step(scope.1,&before,&step.after,step.event)
-    &&& retains(&step.after,actor)
-}
-
-#[verifier::prophetic]
-#[verifier::opaque]
-spec fn recorded<K:PathIo,C:Editor<Io=K>>(scope:(K,Target),actor:&K,trace:Trace<K,C>) -> bool {
-    &&& *actor == at(scope,trace,trace.len() as int)
-    &&& forall|i:int| 0 <= i < trace.len() ==> #[trigger] linked(scope,actor,trace,i)
-}
-
-#[verifier::spinoff_prover]
-proof fn append<K:PathIo,C:Editor<Io=K>>(
-    scope:(K,Target),prior:&K,actor:&K,trace:Trace<K,C>,event:Observation<C>,
-) -> (next:Trace<K,C>)
-    requires retains(&scope.0,prior), recorded(scope,prior,trace),
-        observed_step(scope.1,prior,actor,event),
-    ensures recorded(scope,actor,next), retains(&scope.0,actor),
-        events(next) == events(trace).push(event), next.last().after == *actor,
-{
-    reveal(recorded);
-    retain(&scope.0,prior,actor);
-    let events = events(trace);
-    let log = events.push(event);
-    let next = trace.push(Receipt {event,after:*actor});
-    assert(self::events(next) =~= log);
-    assert forall|i:int| 0 <= i < next.len() implies #[trigger] linked(scope,actor,next,i) by {
-        if i < trace.len() {
-            assert(next[i] == trace[i] && at(scope,next,i) == at(scope,trace,i));
-            assert(linked(scope,prior,trace,i));
-            retain(&trace[i].after,prior,actor);
-        } else { assert(at(scope,next,i) == *prior); }
-    }
-    next
-}
-
-#[verifier::reject_recursive_types(K)]
-#[verifier::reject_recursive_types(C)]
-struct Native<K:PathIo,C:Editor<Io=K>> {
-    actor:K,
-    target:Target,
-    anchor:Ghost<K>,
-    trace:Ghost<Trace<K,C>>,
-}
-
-impl<K:PathIo,C:Editor<Io=K>> Native<K,C> {
-    spec fn cut(&self) -> (K,Target) { (self.anchor@,self.target) }
-
-    fn new(actor:K,target:Target) -> (r:Self)
-        requires target.abi() == installed::abi(),
-        ensures r.actor == actor, r.target == target, r.active(),
-            r.events().len() == 0, r.cut() == (actor,target),
-    {
-        proof { reveal(recorded); }
-        let ghost anchor = actor;
-        Native { actor, target, anchor:Ghost(anchor), trace:Ghost(Seq::empty()) }
-    }
-
-    fn lookup_path(&mut self,path:&Vec<u8>) -> (r:Result<Option<Entry>,FileError>)
-        requires old(self).active(),
-        ensures final(self).active(), final(self).scope() == old(self).scope(),
-            final(self).target == old(self).target,
-            final(self).events() == old(self).events().push(Event::Lookup(*path,r)),
-            final(self).trace@.last().after == final(self).actor,
-            sampled(old(self).target,&old(self).actor,&final(self).actor,path@,r),
-    {
-        let ghost before = self.actor;
-        let raw = files::lookup_bytes(&mut self.actor,path.as_slice());
-        let reply = os(raw);
-        proof {
-            let next = append(old(self).cut(),&before,&self.actor,self.trace@,Event::Lookup(*path,reply)); self.trace = Ghost(next);
-            assert(sampled(self.target,&before,&self.actor,path@,reply));
-        }
-        reply
-    }
-}
-
-impl<K:PathIo,C:Editor<Io=K>> Output<Vec<u8>,Owner,C,FileError> for Native<K,C> {
-    type Scope = (K,Target);
-
-    closed spec fn events(&self) -> Seq<Observation<C>> { events(self.trace@) }
-    closed spec fn scope(&self) -> Self::Scope { self.cut() }
-    #[verifier::prophetic]
-    closed spec fn active(&self) -> bool {
-        &&& retains(&self.anchor@,&self.actor)
-        &&& self.target.abi() == installed::abi()
-        &&& recorded(self.cut(),&self.actor,self.trace@)
-    }
-
-    fn lookup(&mut self,path:&Vec<u8>) -> (r:Result<Option<Entry>,FileError>) {
-        self.lookup_path(path)
-    }
-
-    fn open(&mut self,path:&Vec<u8>) -> (r:Result<(Owner,Entry),FileError>) {
-        let ghost before = self.actor;
-        let reply = files::open(&mut self.actor,self.target,path.as_slice());
-        proof { let next = append(old(self).cut(),&before,&self.actor,self.trace@,Event::Open(*path,reply)); self.trace = Ghost(next); }
-        reply
-    }
-
-    fn update(&mut self,file:&Owner,size:u64,editor:C) -> (r:Result<Result<(),FileError>,FileError>) {
-        let ghost before = self.actor;
-        let reply = checked_edit(&mut self.actor,self.target.architecture(),file,size,editor);
-        proof { let next = append(old(self).cut(),&before,&self.actor,self.trace@,Event::Edit(*file,size,editor,reply)); self.trace = Ghost(next); }
-        reply
-    }
-
-    fn close(&mut self,file:Owner) -> (r:Result<(),FileError>) {
-        let ghost used = file;
-        let ghost before = self.actor;
-        let reply = close_installed(&mut self.actor,self.target,file);
-        proof { let next = append(old(self).cut(),&before,&self.actor,self.trace@,Event::Close(used,reply)); self.trace = Ghost(next); }
-        reply
-    }
-
-    fn abandon(&mut self,file:Owner) {
-        let ghost before = self.actor;
-        let ghost used = file;
-        retire_installed(&mut self.actor,file);
-        proof { let next = append(old(self).cut(),&before,&self.actor,self.trace@,Event::Abandon(used,())); self.trace = Ghost(next); }
-    }
-
-    fn discard_unused(&mut self,editor:C) {
-        let ghost before = self.actor;
-        editor.discard(&mut self.actor,None);
-        proof { let next = append(old(self).cut(),&before,&self.actor,self.trace@,Event::Discard(editor,())); self.trace = Ghost(next); }
-    }
-
-    fn unlink(&mut self,path:&Vec<u8>,file:&Owner) -> (r:Result<(),FileError>) {
-        let ghost before = self.actor;
-        let reply = os(unlink_installed(&mut self.actor,path.as_slice()));
-        proof { let next = append(old(self).cut(),&before,&self.actor,self.trace@,Event::Unlink(*path,*file,reply)); self.trace = Ghost(next); }
-        reply
-    }
-}
-
-spec fn sampled<K:PathIo>(target:Target,before:&K,after:&K,path:Seq<u8>,
-    observed:Result<Option<Entry>,FileError>) -> bool {
+spec fn sampled<K:PathIo>(target:Target,before:&K,after:&K,path:Seq<u8>,seen:Sample) -> bool {
     &&& retains(before,after) && unchanged_slots(before,after)
-    &&& exists|raw:Seen| #[trigger] os_result(raw) == observed &&
+    &&& exists|raw:Seen| #[trigger] os_result(raw) == seen &&
         direct_lookup(target.abi(),path,after.history().skip(before.history().len() as int),raw)
 }
 
-type Run<K,S> = Option<(Report,ParentRelease<S,K>)>;
-
-spec fn report<K,S>(run:Run<K,S>) -> Option<Report> {
-    if let Some(launch)=run { Some(launch.0) } else { None }
+spec fn abandoned<K:PathIo>(target:Target,before:&K,after:&K,file:Owner) -> bool {
+    let reply = after.history().last().1;
+    &&& retains(before,after)
+    &&& after.history() == before.history().push((files::close_call(target.abi(),slot(&file)),reply))
+    &&& carrying_close(before,after,slot(&file),reply)
+    &&& !has_slot(current_slots(after),slot(&file))
 }
+
+spec fn unlinked<K:PathIo>(target:Target,before:&K,after:&K,path:Seq<u8>,r:Result<(),FileError>) -> bool {
+    &&& unchanged_slots(before,after) && retains(before,after)
+    &&& exists|raw:Result<(),i32>| #[trigger] os_result(raw) == r
+        && installed::changed_entry(target.abi(),path,None,before.history(),after.history(),raw)
+}
+
+// Cleanup depends only on identity and link safety. The edit can have
+// changed size or times. A failed unlink says nothing about name survival.
+spec fn cleaned<K:PathIo>(t:Target,start:&K,end:&K,path:Seq<u8>,entry:Entry,r:Cleanup) -> bool {
+    exists|at:K,seen:Sample| #[trigger] sampled(t,start,&at,path,seen) && match seen {
+        Ok(Some(e)) if e.regular && e.links==1 && e.version.identity==entry.version.identity =>
+            match r {
+                DirectCleanup::Unlinked => unlinked(t,&at,end,path,Ok(())),
+                DirectCleanup::UnlinkFailed(error) => unlinked(t,&at,end,path,Err(error)),
+                _ => false,
+            },
+        _ => at==*end && r == match seen {
+            Err(error) => DirectCleanup::LookupFailed(error),
+            Ok(None) => DirectCleanup::Absent,
+            Ok(Some(_)) => DirectCleanup::Skipped,
+        },
+    }
+}
+
+// The outer error is failed admission, the inner one is the callback's
+// primary error. Only a successful callback makes close errors primary.
+spec fn returned(result:Change) -> Option<Result<(),FileError>> {
+    match result {
+        Ok(()) | Err(DirectEditCause::CloseFailed(_)) => Some(Ok(())),
+        Err(DirectEditCause::EditFailed{error,..}) => Some(Err(error)),
+        _ => None,
+    }
+}
+
+spec fn concluded<K:PathIo>(t:Target,opened:&K,edited:&K,end:&K,path:Seq<u8>,file:Owner,entry:Entry,reply:EditResult,r:Change) -> bool {
+    match reply {
+        Err(e) => abandoned(t,edited,end,file) && r==Err(DirectEditCause::BeforeEdit(e)),
+        Ok(Ok(())) => match r {
+            Ok(()) => files::closed(edited,end,t,slot(&file),Ok(())),
+            Err(DirectEditCause::CloseFailed(e)) => files::closed(edited,end,t,slot(&file),Err(e)),
+            _ => false,
+        },
+        Ok(Err(e)) => r matches Err(DirectEditCause::EditFailed{error,cleanup}) && error==e &&
+            exists|last:K| #[trigger] cleaned(t,edited,&last,path,entry,cleanup)
+                && retains(edited,&last) && native_publication_io::retains(opened,&last,slot(&file))
+                && abandoned(t,&last,end,file),
+    }
+}
+
+#[verifier::prophetic]
+spec fn on_file<C:Editor>(t:Target,opened:&C::Io,end:&C::Io,path:Seq<u8>,file:Owner,entry:Entry,editor:C,r:Change) -> bool {
+    let fd = slot(&file);
+    &&& retains(opened,end) && !has_slot(current_slots(end),fd)
+    &&& exists|edited:C::Io,reply:EditResult|
+        #[trigger] edit_observed(t.abi(),opened.history(),current_slots(opened),&edited,key(&file),entry.version.size,editor,reply)
+        && retains(opened,&edited) && retains(&edited,end) && native_publication_io::retains(opened,&edited,fd)
+        && concluded(t,opened,&edited,end,path,file,entry,reply,r)
+    &&& returned(r) matches Some(value) ==>
+        native_publication_io::invocation(end,editor,key(&file),entry.version,value)
+}
+
+spec fn refused<C:Editor>(start:&C::Io,end:&C::Io,editor:C,r:Change,cause:DirectEditCause<FileError>) -> bool {
+    editor.retired(start,end,None) && retains(start,end) && r==Err(cause)
+}
+
+#[verifier::prophetic]
+spec fn finished<C:Editor>(t:Target,start:&C::Io,end:&C::Io,path:Seq<u8>,prior:Option<Version>,editor:C,r:Change) -> bool {
+    &&& retains(start,end)
+    &&& exists|seen:Sample,at:C::Io| #[trigger] sampled(t,start,&at,path,seen) && retains(&at,end)
+        && match direct::initial(seen) {
+            Err(cause) => refused(&at,end,editor,r,cause),
+            Ok(Some(v)) if prior!=Some(v) => exists|opened:C::Io,answer:Result<(Owner,Entry),FileError>|
+                #[trigger] files::opened(t.abi(),path,&at,&opened,answer) && retains(&at,&opened) && retains(&opened,end)
+                && match answer {
+                    Err(e) => refused(&opened,end,editor,r,DirectEditCause::BeforeEdit(e)),
+                    Ok((file,entry)) => if entry.regular && entry.links==1 && entry.version==v {
+                        on_file(t,&opened,end,path,file,entry,editor,r)
+                    } else {
+                        exists|closed:C::Io| #[trigger] abandoned(t,&opened,&closed,file)
+                            && refused(&closed,end,editor,r,DirectEditCause::ChangedBeforeOpen)
+                    },
+                },
+            Ok(_) => refused(&at,end,editor,r,DirectEditCause::MissingOrUnchanged),
+        }
+}
+
+fn output_metadata<K:PathIo>(actor:&mut K,target:Target,path:&[u8]) -> (r:Sample)
+    requires target.abi()==installed::abi(),
+    ensures sampled(target,old(actor),final(actor),path@,r),
+{
+    os(files::lookup_bytes(actor,path))
+}
+
+fn unlink_output<K:PathIo>(actor:&mut K,target:Target,path:&[u8],file:&Owner) -> (r:Result<(),FileError>)
+    requires target.abi()==installed::abi(),
+    ensures unlinked(target,old(actor),final(actor),path@,r),
+{
+    os(unlink_installed(actor,path))
+}
+
+fn discard_editor<C:Editor>(actor:&mut C::Io,editor:C)
+    ensures retains(old(actor),final(actor)), editor.retired(old(actor),final(actor),None),
+{
+    editor.discard(actor,None)
+}
+
+type Run<K,S> = Option<(Report,ParentRelease<S,K>)>;
 
 spec fn preflight_retired<K:PathIo+command_drop::Runtime,C:Editor<Io=K>>(
     command:NativeCommand,editor:C,before:&K,after:&K,
@@ -502,263 +454,99 @@ spec fn retained_launch<K,S,C,const MUSL:bool>(
             &&& *signals == release.restored && release.diagnostic is None
             &&& report.outcome matches launch::CommandResult::Exited(status) ==>
                 crate::owned_wait_status(release.stage,&release.restored,report,status)
-            &&& !report.authorized() ==> editor.retired(scope,after,None)
         },
         None => *scope == *after && *signals == *caller && preflight_retired(command,editor,preflight,scope),
     }
 }
 
-// Standalone preflight and editing are separate calls. The application can
-// run its producer between them, so only the saved name and version persist.
-impl GeneratedFile<Vec<u8>> {
-    fn new<K:PathIo,C:Editor<Io=K>>(path:Vec<u8>,io:&mut Native<K,C>)
-        -> (r:Result<Self,DirectEditError<Vec<u8>,FileError>>)
-        requires old(io).active(),
-        ensures final(io).active(), final(io).scope() == old(io).scope(), ({
-            let lookup = final(io).events().last();
-            &&& final(io).events() == old(io).events().push(lookup)
-            &&& lookup matches Event::Lookup(name,seen) && name == path
-                && sampled(old(io).target,&old(io).actor,&final(io).actor,path@,seen)
-                && match (r,direct::initial(seen)) {
-                    (Ok(file),Ok(version)) => file.path == path && file.before == version,
-                    (Err(error),Err(cause)) => error.path == path && error.cause == cause,
-                    _ => false,
-                }
-        }),
-    {
-        let sample = io.lookup_path(&path);
-        Self::capture(path,sample)
+type Edit = Result<(),DirectEditError>;
+
+spec fn inner<T>(r:Result<T,DirectEditError>) -> Result<T,DirectEditCause<FileError>> {
+    match r { Ok(value)=>Ok(value), Err(e)=>Err(e.cause) }
+}
+
+spec fn captured(path:PathBuf,seen:Sample,saved:Result<GeneratedFile,DirectEditError>) -> bool {
+    match (saved,direct::initial(seen)) {
+        (Ok(file),Ok(v)) => file.path==path && file.before==v,
+        (Err(e),Err(c)) => e.path==path && e.cause==c,
+        _ => false,
     }
 }
 
-// The close consumes the owner from the actual successful open. Every
-// intervening native observation sees that same description.
-spec fn released_owner<K:PathIo,C>(scope:(K,Target),actor:&K,trace:Trace<K,C>) -> bool {
-    let open = 1int;
-    open < trace.len() ==> (trace[open as int].event matches Event::Open(_,Ok((file,_))) ==> {
-        let begin = &trace[open as int].after;
-        let cut = direct::file_retirement(events(trace));
-        let end = at(scope,trace,cut);
-        &&& borrowed(current_slots(begin),slot(&file),description(&file))
-        &&& native_publication_io::retains(begin,&end,slot(&file))
-        &&& !has_slot(current_slots(&trace[cut].after),slot(&file))
-        &&& retains(&trace[cut].after,actor)
-    })
-}
+impl GeneratedFile {
+    fn rewrite_text<K:EditIo,C:FnOnce(&[u8])->Decision>(self,actor:&mut K,target:Target,rewrite:C) -> (r:Edit)
+        requires target.abi()==installed::abi(), forall|s:&[u8]| #[trigger] rewrite.requires((s,)),
+        ensures r matches Err(e) ==> e.path==self.path,
+            finished(target,old(actor),final(actor),self.path@,self.before,Text(rewrite,Ghost(core::marker::PhantomData)),inner(r)),
+    { edit_fresh(actor,target,self,Text::new(rewrite)) }
 
-#[verifier::spinoff_prover]
-proof fn release_owner<K:PathIo,C:Editor<Io=K>>(
-    scope:(K,Target),actor:&K,trace:Trace<K,C>,path:Vec<u8>,before:Option<Version>,editor:C,result:Result<(),DirectEditCause<FileError>>,
-)
-    requires recorded(scope,actor,trace), direct::finished(events(trace),path,before,editor,result),
-    ensures released_owner(scope,actor,trace),
-{
-    reveal(recorded);
-    let log = events(trace);
-    let open = 1int;
-    if let (true,Event::Open(_,Ok((file,_)))) = (open < trace.len(),trace[open as int].event) {
-        assert(2 < log.len() <= 6);
-        let last = direct::file_retirement(events(trace));
-        let begin = &trace[open as int].after;
-        let end = at(scope,trace,last);
-        assert(linked(scope,actor,trace,open as int));
-        assert(linked(scope,actor,trace,last));
-        if open + 1 < last {
-            let edited = &trace[(open+1) as int].after;
-            assert(linked(scope,actor,trace,(open+1) as int));
-            if open + 2 < last {
-                let checked = &trace[(open+2) as int].after;
-                assert(linked(scope,actor,trace,(open+2) as int));
-                native_publication_io::retain_loan(begin,edited,checked,slot(&file));
-                if open + 3 < last {
-                    assert(linked(scope,actor,trace,(open+3) as int));
-                    native_publication_io::retain_loan(begin,checked,&end,slot(&file));
-                }
-            }
-        }
-        assert(native_publication_io::retains(begin,&end,slot(&file)));
-    }
-}
-
-type Edit = Result<(),DirectEditError<Vec<u8>,FileError>>;
-
-type Edited<K,C> = (Edit,K,Ghost<Trace<K,C>>);
-#[verifier::prophetic]
-spec fn generated_result<K:PathIo,C:Editor<Io=K>>(actor:K,target:Target,generated:GeneratedFile<Vec<u8>>,editor:C,r:Edited<K,C>) -> bool {
-    let trace = r.2@;
-    let events = events(trace);
-    &&& public_result(generated.path,inner(r.0),r.0)
-    &&& direct::finished(events,generated.path,generated.before,editor,inner(r.0))
-    &&& recorded((actor,target),&r.1,trace)
-    &&& released_owner((actor,target),&r.1,trace)
-    &&& retains(&actor,&r.1)
-}
-
-impl GeneratedFile<Vec<u8>> {
-    fn rewrite_text<K:EditIo,C:FnOnce(&[u8])->Decision>(self,actor:K,target:Target,rewrite:C) -> (r:Edited<K,Text<K,C>>)
-        requires target.abi() == installed::abi(), forall|s:&[u8]| #[trigger] rewrite.requires((s,)),
-        ensures generated_result(actor,target,self,Text(rewrite,Ghost(core::marker::PhantomData)),r),
-    { generated_edit(actor,target,self,Text::new(rewrite)) }
-}
-
-fn generated_edit<K:PathIo,C:Editor<Io=K>>(
-    actor:K,target:Target,generated:GeneratedFile<Vec<u8>>,editor:C,
-) -> (r:Edited<K,C>)
-    requires target.abi() == installed::abi(),
-    ensures generated_result(actor,target,generated,editor,r),
-{
-    let mut io = Native::new(actor,target);
-    let result = generated.edit(&mut io,editor);
-    proof {
-        release_owner((actor,target),&io.actor,io.trace@,generated.path,generated.before,editor,inner(result));
-    }
-    (result,io.actor,io.trace)
-}
-
-// Only an acknowledged edit can reach close. Cleanup cannot replace a
-// callback failure and no earlier rejection supplies an editor response.
-spec fn returned<E>(result:Result<(),DirectEditCause<E>>)->Option<Result<(),E>> {
-    match result {
-        Ok(()) | Err(DirectEditCause::CloseFailed(_)) => Some(Ok(())),
-        Err(DirectEditCause::EditFailed{error,..}) => Some(Err(error)),
-        _ => None,
-    }
-}
-
-spec fn promised<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
-    end:&K,events:Seq<Observation<User<K,F>>>,editor:User<K,F>,reply:Option<Result<(),FileError>>,
-) -> bool {
-    &&& reply matches Some(value) ==> events.len()>2 &&
-        (events[2] matches Event::Edit(file,size,user,Ok(r)) && user==editor && r==value &&
-            (events[1] matches Event::Open(_,Ok((f,entry))) && f==file && entry.version.size==size &&
-                borrowed_input(end,editor.1@,key(&file),entry.version,r)))
-    &&& forall|i:int| 0<=i<events.len() ==> (#[trigger] events[i] matches Event::Edit(_,_,c,Ok(r))
-        ==> i==2 && c==editor && reply==Some(r))
-}
-
-#[verifier::spinoff_prover]
-proof fn report_editor<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
-    scope:(K,Target),actor:&K,trace:Trace<K,User<K,F>>,path:Vec<u8>,before:Option<Version>,
-    editor:User<K,F>,result:Result<(),DirectEditCause<FileError>>,
-)
-    requires recorded(scope,actor,trace), direct::finished(events(trace),path,before,editor,result),
-    ensures promised(actor,events(trace),editor,returned(result)),
-{
-    reveal(recorded);
-    let i = 2int;
-    if i<trace.len() {
-        let step = trace[i];
-        let open = trace[i-1];
-        if let Event::Edit(_,_,_,Ok(reply)) = step.event {
-            if let Ok(value) = reply { assert(value == ()); }
-            assert(linked(scope,actor,trace,i) && linked(scope,actor,trace,i-1));
-            if let (Event::Open(_,Ok((_,entry))),Event::Edit(file,size,_,_)) = (open.event,step.event) {
-                native_publication_io::report_invocation(scope.1.abi(),open.after.history(),current_slots(&open.after),
-                    &step.after,actor,editor,key(&file),entry.version,reply);
-            }
-        }
-    }
-}
-
-impl GeneratedFile<Vec<u8>> {
     fn edit_artifact<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
-        self,actor:K,target:Target,f:F,claim:Ghost<Claim<K>>,
-    ) -> (r:Edited<K,User<K,F>>)
-        requires target.abi() == installed::abi(), accepts::<K,F>(f,claim@),
-        ensures generated_result(actor,target,self,User(f,claim),r),
-            promised(&r.1,events(r.2@),User(f,claim),returned(inner(r.0))),
+        self,actor:&mut K,target:Target,f:F,claim:Ghost<Claim<K>>,
+    ) -> (r:Edit)
+        requires target.abi()==installed::abi(), accepts::<K,F>(f,claim@),
+        ensures r matches Err(e) ==> e.path==self.path,
+            finished(target,old(actor),final(actor),self.path@,self.before,User(f,claim),inner(r)),
+            promised(final(actor),claim@,returned(inner(r))),
     {
-        let result=generated_edit(actor,target,self,User::<K,F>::new(f,claim));
-        proof { report_editor((actor,target),&result.1,result.2@,self.path,self.before,User(f,claim),inner(result.0)); }
+        let result = edit_fresh(actor,target,self,User::<K,F>::new(f,claim));
+        proof { report_input(actor,f,claim,returned(inner(result))); }
         result
     }
 }
 
-type Receipts<K,S,C> = (K,Retained<K,S,C>);
-type Preflight<K> = (Vec<u8>,Result<Option<Entry>,FileError>,K);
-type Retained<K,S,C> = Ghost<(Run<K,S>,K,Trace<K,C>,Preflight<K>)>;
-
-spec fn producer_events<K,C>(preflight:Preflight<K>,trace:Trace<K,C>) -> Seq<Observation<C>> {
-    seq![Event::Lookup(preflight.0,preflight.1)] + events(trace)
+proof fn report_input<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
+    actor:&K,f:F,claim:Ghost<Claim<K>>,answer:Option<Result<(),FileError>>,
+)
+    requires answer matches Some(r) ==> exists|file:File,v:Version| #[trigger] native_publication_io::invocation(actor,User(f,claim),file,v,r),
+    ensures promised(actor,claim@,answer),
+{
+    if let Some(r) = answer {
+        let editor = User(f,claim);
+        let (file,v) = choose|file:File,v:Version| #[trigger] native_publication_io::invocation(actor,editor,file,v,r);
+        assert(borrowed_input(actor,claim@,file,v,r));
+    }
 }
+
+spec fn promised<K:EditIo>(end:&K,claim:Claim<K>,reply:Option<Result<(),FileError>>) -> bool {
+    reply matches Some(r) ==> exists|file:File,v:Version| #[trigger] borrowed_input(end,claim,file,v,r)
+}
+
+// A preflight error consumes both captures. Only the reaped zero exit and
+// complete restoration allow a second sample. A refusal preserves the report.
+type Receipt<K,S> = (Public,K,Ghost<(Sample,K,Run<K,S>,K)>);
 
 #[verifier::prophetic]
 closed spec fn observed<K,S,C,const MUSL:bool>(
     initial:&K,command:NativeCommand,editor:C,path:Seq<u8>,caller:&Signals<S,MUSL>,signals:&Signals<S,MUSL>,
-    target:Target,
-    result:Public,retained:Receipts<K,Signals<S,MUSL>,C>,
+    target:Target,out:Receipt<K,Signals<S,MUSL>>,
 ) -> bool
     where K:PathIo+StderrActor<Child=S>,S:native_child::Kernel,C:Editor<Io=K>,
 {
-    let (after,proofs) = retained;
-    let (run,scope,trace,preflight) = proofs@;
+    let (result,end,cuts) = out;
+    let (seen,preflight,run,scope) = cuts@;
     &&& result matches Err(error) ==> error.path@ == path
-    &&& preflight.0@ == path && sampled(target,initial,&preflight.2,path,preflight.1)
-    &&& retained_launch(command,editor,&preflight.2,caller,signals,run,&scope,&after)
-    &&& direct::produced(producer_events(preflight,trace),preflight.0,editor,report(run),inner(result))
-    &&& retains(initial,&after)
-    &&& recorded((scope,target),&after,trace)
-    &&& released_owner((scope,target),&after,trace)
-}
-
-#[verifier::spinoff_prover]
-fn edit_after_native<K,S,P,C,const MUSL:bool>(
-    mut actor:K,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,command:NativeCommand,path:Vec<u8>,editor:C,
-) -> (r:(Public,Receipts<K,Signals<S,MUSL>,C>))
-    where K:PathIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId<Task=K::Task>,C:Editor<Io=K>,
-    requires old(signals).signal_schedule() is Some,
-        crate::native_task::matches_target::<K>(target,MUSL),captured_bindings(command.captures(),actor.table()),
-    ensures observed(&actor,command,editor,path@,old(signals),final(signals),target,r.0,r.1),
-{
-    let ghost initial = actor;
-    proof { initial.stderr_parent_context(); }
-    let seen = os(files::lookup_bytes(&mut actor,path.as_slice()));
-    let ghost preflight = (path,seen,actor);
-    proof { actor.stderr_parent_context(); }
-    let before = match observe(seen) {
-        Ok(before) => before,
-        Err(cause) => {
-            editor.discard(&mut actor,None);
-            let ghost middle = actor;
-            let (after,retired) = command_drop::release(actor,command);
-            proof {
-                reveal(recorded);
-                retain(&preflight.2,&middle,&after);
-                retain(&initial,&preflight.2,&after);
-                assert(command_drop::complete(command.hooks@,retired@.0,middle.table(),retired@.1));
-                assert(preflight_retired(command,editor,&preflight.2,&after));
-            }
-            return (Err(DirectEditError { path, cause }),(after,Ghost((None,after,Seq::empty(),preflight))));
-        },
-    };
-    let (report,release,opened) = native_parent::run_public(actor,command,None,signals,process,target);
-    let mut io = Native::new(opened,target);
-    let raw = direct::edit_produced(&mut io,&path,before,report,editor);
-    let result = match raw {
-        Ok(outcome) => Ok(outcome),
-        Err(cause) => Err(DirectEditError { path, cause }),
-    };
-    proof {
-        let after = io.actor;
-        let log = producer_events(preflight,io.trace@);
-        assert(log[0] == Event::Lookup(path,seen));
-        assert(log.skip(1) =~= events(io.trace@));
-        retain(&initial,&preflight.2,&opened);
-        retain(&initial,&opened,&after);
-        assert(public_result(path,inner(result),result));
-        if report.authorized() {
-            let reply = match inner(result) { Err(e)=>Err(e), Ok(_)=>Ok(()) };
-            release_owner((opened,target),&after,io.trace@,path,before,editor,reply);
-        } else {
-            reveal(recorded);
-            assert(linked((opened,target),&after,io.trace@,0));
-            assert(editor.retired(&opened,&after,None));
-        }
+    &&& sampled(target,initial,&preflight,path,seen) && retains(initial,&end)
+    &&& retained_launch(command,editor,&preflight,caller,signals,run,&scope,&end)
+    &&& match direct::initial(seen) {
+        Err(e) => run is None && inner(result)==Err(e),
+        Ok(before) => run matches Some((report,release)) &&
+            (report.authorized() ==> crate::reaped_status(release.stage,&release.restored,report,crate::child::WaitStatus(0)))
+            && after_producer(target,&scope,&end,path,before,report,editor,result),
     }
-    (result,(io.actor,Ghost((Some((report,release@)),opened,io.trace@,preflight))))
 }
 
-// A declined command and an early file error both preclude an editor call.
+#[verifier::prophetic]
+spec fn after_producer<C:Editor>(target:Target,scope:&C::Io,end:&C::Io,path:Seq<u8>,before:Option<Version>,report:Report,editor:C,result:Public) -> bool {
+    &&& result matches Err(error) ==> error.path@ == path
+    &&& if report.authorized() {
+        match inner(result) {
+            Ok(DirectEditOutcome::Edited) => finished(target,scope,end,path,before,editor,Ok(())),
+            Err(e) => finished(target,scope,end,path,before,editor,Err(e)),
+            _ => false,
+        }
+    } else { editor.retired(scope,end,None) && result == Ok(DirectEditOutcome::ProducerReturned(report)) }
+}
+
 spec fn produced_reply(result:Public)->Option<Result<(),FileError>> {
     match inner(result) {
         Ok(DirectEditOutcome::Edited) => Some(Ok(())),
@@ -767,34 +555,51 @@ spec fn produced_reply(result:Public)->Option<Result<(),FileError>> {
     }
 }
 
+#[verifier::spinoff_prover]
 fn edit_output_native<K,S,P,F,const MUSL:bool>(
-    actor:K,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,command:NativeCommand,
+    mut actor:K,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,command:NativeCommand,
     output:Vec<u8>,f:F,claim:Ghost<Claim<K>>,
-) -> (r:(Public,Receipts<K,Signals<S,MUSL>,User<K,F>>))
+) -> (r:Receipt<K,Signals<S,MUSL>>)
     where K:EditIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId<Task=K::Task>,
         F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>,
     requires old(signals).signal_schedule() is Some,
         crate::native_task::matches_target::<K>(target,MUSL),captured_bindings(command.captures(),actor.table()),
         accepts::<K,F>(f,claim@),
-    ensures observed(&actor,command,User(f,claim),coordinate(command.cwd_bytes(),output@),old(signals),final(signals),target,r.0,r.1),
-        promised(&r.1.0,events(r.1.1@.2),User(f,claim),produced_reply(r.0)),
+    ensures observed(&actor,command,User(f,claim),coordinate(command.cwd_bytes(),output@),old(signals),final(signals),target,r),
+        promised(&r.1,claim@,produced_reply(r.0)),
 {
-    let edit=User::<K,F>::new(f,claim);
+    let ghost initial = actor;
+    proof { initial.stderr_parent_context(); }
     let path = crate::unix_path::output_path(command.get_cwd(), output);
-    let result = edit_after_native(actor, signals, process, target, command, path, edit);
-    proof {
-        let (run,scope,trace,preflight)=result.1.1@;
-        if let Some((report,_)) = run {
-            let log = producer_events(preflight,trace);
-            assert(log.skip(1) =~= events(trace));
-            if report.authorized() {
-                let before=direct::initial(preflight.1)->Ok_0;
-                let reply=match inner(result.0) { Err(e)=>Err(e), Ok(_)=>Ok(()) };
-                report_editor((scope,target),&result.1.0,trace,preflight.0,before,edit,reply);
+    let saved = GeneratedFile::capture(&mut actor,target,path);
+    let ghost preflight = actor;
+    let ghost seen = choose|seen:Sample| sampled(target,&initial,&preflight,path@,seen)
+        && captured(path,seen,saved);
+    proof { actor.stderr_parent_context(); }
+    let file = match saved {
+        Ok(file) => file,
+        Err(error) => {
+            actor.drop_capture(f,None);
+            let ghost middle = actor;
+            let (after,retired) = command_drop::release(actor,command);
+            proof {
+                retain(&preflight,&middle,&after);
+                retain(&initial,&preflight,&after);
+                assert(command_drop::complete(command.hooks@,retired@.0,middle.table(),retired@.1));
+                assert(preflight_retired(command,User(f,claim),&preflight,&after));
             }
-        }
+            return (Err(error),after,Ghost((seen,preflight,None,after)));
+        },
+    };
+    let (report,release,mut actor) = native_parent::run_public(actor,command,None,signals,process,target);
+    let ghost scope = actor;
+    let result = edit::edit_produced(&mut actor,target,file,report,User::new(f,claim));
+    proof {
+        retain(&initial,&preflight,&scope);
+        retain(&initial,&scope,&actor);
+        report_input(&actor,f,claim,produced_reply(result));
     }
-    result
+    (result,actor,Ghost((seen,preflight,Some((report,release@)),scope)))
 }
 
 }

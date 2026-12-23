@@ -78,7 +78,7 @@ macro_rules! proof_trait {
 }
 
 // Each primitive contributes one event containing its arguments and its reply.
-#[cfg(any(verus_keep_ghost, feature = "wrapper"))]
+#[cfg(any(verus_keep_ghost, feature = "publish"))]
 macro_rules! observed_trait {
     (trait $trait:ident <$($parameter:ident),+> observes $event:ident $(scope $(#[$activity:meta])? $active:ident $($retired:ident $finish:ident ($owner:ident))?)? {
         $(fn $fn:ident($($arg:ident: $pass:ident $ty:ty),*) -> $reply:ty => $variant:ident;)*

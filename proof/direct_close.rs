@@ -1,7 +1,6 @@
 //! Check the ownership transfer to Linux close and the interpretation of its reply.
 
-use super::{direct, generated::DirectOutput};
-use std::{fs::File, io, os::fd::FromRawFd, path::PathBuf};
+use std::{fs::File, os::fd::FromRawFd};
 
 unsafe extern "C" {
     fn close_script(fd: i32, raw: i32, errno: i32) -> usize;
@@ -21,11 +20,7 @@ pub fn check() {
     // SAFETY: The modeled slot has one Rust owner and the close boundary
     // consumes it. The harness creates no other File for this slot.
     let file = unsafe { File::from_raw_fd(fd) };
-    type Editor = fn(&mut crate::artifact::Artifact<'_>) -> io::Result<()>;
-    let reply = <DirectOutput as direct::Output<PathBuf, File, Editor, io::Error>>::close(
-        &mut DirectOutput,
-        file,
-    );
+    let reply = crate::installed_open::close_output(file);
     match (failed, errno, reply) {
         (false, _, Ok(())) | (true, libc::EINTR, Ok(())) => (),
         (true, _, Err(error)) => {

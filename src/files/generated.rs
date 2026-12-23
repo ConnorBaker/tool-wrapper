@@ -1,27 +1,24 @@
 //! Track and edit the fresh output of a producer.
 
-use super::generated_state::{Error, Tracked};
 use super::{DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry, direct};
-use crate::artifact::Artifact;
-use crate::file_identity::{Entry, StatusSource, status};
+use crate::artifact::{Artifact, Editor, edit_checked};
+use crate::file_identity::{Entry, StatusSource, Version, same_identity, status};
 use crate::installed_open::{close_output, open_generated, retire_file, unlink_file};
 use crate::process::{RunReport, run_command};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
-use std::io;
+use std::io::{self, Error as FileError};
+use std::mem::drop as discard_editor;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Observe a direct output path before a tool starts and edit the new version.
-///
-/// The final path component must be absent or a regular file with one link.
-/// Keep the output path and its ancestors stable during editing and cleanup.
-/// A relative path requires the working directory to stay the same.
-pub struct GeneratedFile(Tracked<PathBuf>);
+#[path = "edit.rs"]
+mod edit;
+pub use edit::{DirectEditError, GeneratedFile};
 
-fn output_metadata(path: &Path) -> io::Result<Option<Entry>> {
+pub(super) fn output_metadata(path: &Path) -> io::Result<Option<Entry>> {
     match status(StatusSource::Path(None, path.as_os_str().as_bytes(), false)) {
         Ok(entry) => Ok(Some(entry)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -29,43 +26,10 @@ fn output_metadata(path: &Path) -> io::Result<Option<Entry>> {
     }
 }
 
-pub(super) struct DirectOutput;
-
-impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, File, C, io::Error>
-    for DirectOutput
-{
-    fn lookup(&mut self, path: &PathBuf) -> io::Result<Option<Entry>> {
-        output_metadata(path)
-    }
-
-    fn open(&mut self, path: &PathBuf) -> io::Result<(File, Entry)> {
-        open_generated(path)
-    }
-
-    fn update(&mut self, file: &File, size: u64, editor: C) -> io::Result<io::Result<()>> {
-        crate::artifact::edit_checked(file, size, editor)
-    }
-
-    fn close(&mut self, file: File) -> io::Result<()> {
-        close_output(file)
-    }
-
-    fn abandon(&mut self, file: File) {
-        retire_file(file);
-    }
-
-    fn discard_unused(&mut self, editor: C) {
-        drop(editor);
-    }
-
-    fn unlink(&mut self, path: &PathBuf, _open_file: &File) -> io::Result<()> {
-        // Borrow the still-open descriptor so the edited inode stays alive.
-        unlink_file(path.as_os_str().as_bytes())
-    }
+// The edited inode must stay alive through the unlink.
+pub(super) fn unlink_output(path: &Path, _file: &File) -> io::Result<()> {
+    unlink_file(path.as_os_str().as_bytes())
 }
-
-/// The pathname of a failed direct edit and the observations made for that path.
-pub type DirectEditError = Error<PathBuf, io::Error>;
 
 impl fmt::Display for DirectEditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -123,22 +87,12 @@ pub fn edit_output(
         cwd,
         output.into_os_string().into_vec(),
     )));
-    direct::produce(&mut DirectOutput, run_command, command, &path, edit)
-        .map_err(|cause| DirectEditError { path, cause })
+    let file = GeneratedFile::new(path)?;
+    let report = run_command(command, None);
+    edit::edit_produced(file, report, edit)
 }
 
 impl GeneratedFile {
-    /// Record the initial state so an unchanged output can be recognized.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an existing nonregular or multiply linked entry
-    /// or a failed metadata lookup other than a missing path.
-    pub fn new(path: PathBuf) -> Result<Self, DirectEditError> {
-        let sample = output_metadata(&path);
-        Tracked::capture(path, sample).map(Self)
-    }
-
     /// Apply an in-place edit to the generated output.
     ///
     /// # Errors
@@ -160,7 +114,7 @@ impl GeneratedFile {
         self,
         update: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
     ) -> Result<(), DirectEditError> {
-        self.0.edit(&mut DirectOutput, update)
+        edit::edit_fresh(self, update)
     }
 
     /// Rewrite a fresh output if the editor returns replacement bytes.
@@ -396,65 +350,15 @@ mod tests {
         use std::cell::Cell;
 
         struct Capture<'a> {
-            _file: File,
+            output: PathBuf,
+            descriptor: PathBuf,
             retired: &'a Cell<bool>,
         }
 
         impl Drop for Capture<'_> {
             fn drop(&mut self) {
+                assert_eq!(fs::read_link(&self.descriptor).unwrap(), self.output);
                 self.retired.set(true);
-            }
-        }
-
-        struct TruncatedAfterStat<'a>(&'a Cell<bool>);
-
-        impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
-            direct::Output<PathBuf, File, Editor, io::Error> for TruncatedAfterStat<'_>
-        {
-            fn lookup(&mut self, path: &PathBuf) -> io::Result<Option<Entry>> {
-                output_metadata(path)
-            }
-
-            fn open(&mut self, path: &PathBuf) -> io::Result<(File, Entry)> {
-                let (file, entry) =
-                    <DirectOutput as direct::Output<PathBuf, File, Editor, io::Error>>::open(
-                        &mut DirectOutput,
-                        path,
-                    )?;
-                file.set_len(1)?;
-                Ok((file, entry))
-            }
-
-            fn update(
-                &mut self,
-                file: &File,
-                size: u64,
-                editor: Editor,
-            ) -> io::Result<io::Result<()>> {
-                direct::Output::update(&mut DirectOutput, file, size, editor)
-            }
-
-            fn close(&mut self, _: File) -> io::Result<()> {
-                panic!("close after a successful edit")
-            }
-
-            fn abandon(&mut self, file: File) {
-                assert!(
-                    self.0.get(),
-                    "closed output before retiring its unused editor"
-                );
-                <DirectOutput as direct::Output<PathBuf, File, Editor, io::Error>>::abandon(
-                    &mut DirectOutput,
-                    file,
-                );
-            }
-
-            fn discard_unused(&mut self, editor: Editor) {
-                direct::Output::discard_unused(&mut DirectOutput, editor);
-            }
-
-            fn unlink(&mut self, path: &PathBuf, _open_file: &File) -> io::Result<()> {
-                fs::remove_file(path)
             }
         }
 
@@ -463,17 +367,22 @@ mod tests {
         fs::write(&path, b"produced")?;
         File::options().write(true).open(&path)?.set_len(initial)?;
         let retired = Cell::new(false);
+        use std::os::fd::AsRawFd;
+        let (file, entry) = open_generated(&path)?;
+        file.set_len(1)?;
         let capture = Capture {
-            _file: tempfile::tempfile()?,
+            descriptor: format!("/proc/self/fd/{}", file.as_raw_fd()).into(),
+            output: path.clone(),
             retired: &retired,
         };
-        let result = direct::edit(&mut TruncatedAfterStat(&retired), &path, None, move |_| {
+        let result = edit::edit_opened(&path, file, entry, move |_: &mut Artifact<'_>| {
             drop(capture);
             panic!("called editor after the file changed")
         });
         assert!(
             matches!(result, Err(DirectEditCause::BeforeEdit(error)) if error.to_string() == "the artifact length changed before editing")
         );
+        assert!(retired.get());
         assert_eq!(fs::read(path)?, b"p");
         Ok(())
     }

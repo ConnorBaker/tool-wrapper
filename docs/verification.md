@@ -86,27 +86,33 @@ matrix remain outside this experiment.
 
 ### Producer and editor
 
-The [full comparison](producer-editor.md) starts from the shipped
-[producer](../src/files/generated.rs), [edit law](../src/files/direct.rs)
-and [native proof](../proof/public_producer_direct.rs). It retains
-publication, scratch, both CUDA editors and the full Verus root. The
-[obligation inventory](producer-editor.md#what-happened-to-the-proofs)
-separates a removed private interface from lost generality and remaining
-assumptions. The smaller concrete driver on `review/producer-owner`
-still requires a connection between the compiled calls and their native
-proof. Swallowing an error, replacing its filename and narrowing the
-admitted length distinguish three parts of that connection. Keep the
-production contracts and code pending a larger, adequately checked saving.
+[Direct editing](../src/files/edit.rs) uses one record of native effects.
+The [public proof](../proof/public_producer_direct.rs) relates the sample
+before launch, the actual returned report and the second sample on the
+same parent. The [version check](../src/files/direct.rs) must accept the
+whole version observed through the descriptor. `on_file` keeps the same
+open description through admission, callback and any cleanup. `concluded`
+relates the callback reply to the primary error, optional cleanup and final
+release. The path must stay bound between the last lookup and unlink.
+A failed unlink leaves the effect on the name uncertain.
 
-The [direct editor](../src/files/generated.rs) must pass the entire
-opened length to [admission](../src/artifact/admission.rs). The
-[compiler check](../verification/tests/editor-unwind.py) follows the
-installed adapter's three arguments and direct return. Truncating the
-expected length to 32 bits falsely rejects unchanged large files and
-can authorize editing after a shrink of exactly 4 GiB.
-`changed_length_before_editor_leaves_direct_output_in_place` checks
-both the ordinary change and that equal-low-bits case. See the
-[two faulty adapters](producer-editor.md#distinguishing-failures).
+The [earlier comparison](producer-editor.md) retained an additional event
+log. Its general theorem about arbitrary implementations of a private
+file interface no longer applies. The shared Rust now verifies the driver
+for any actor and editor satisfying the native contracts, including
+arbitrary returning byte callbacks with the stated preconditions.
+The [MIR check](../verification/tests/editor-unwind.py) follows the public
+constructor, producer handoff, saved file, editor, full length and report
+in both panic modes. It covers the compiled calls joining the verified
+operations. It does not prove the OS or the compiler.
+
+Five individual changes to production failed Verus. They accepted
+matching inodes with unequal versions, narrowed the length to 32 bits,
+unlinked a different file, reversed file and editor retirement on an open
+mismatch, or inverted the producer decision. The order and width changes
+also failed MIR. The [truncation test](../src/files/generated.rs) caught
+the narrowing when the file shrank by exactly 4 GiB. It checks the live
+descriptor in the unused editor's destructor.
 
 Both output routes now use [one dispatch](../src/artifact/checked.rs) after
 admission. The [native proof](../proof/native_publication_io.rs) uses
@@ -272,7 +278,7 @@ the restoration check allows an invalid edit after a successful child exit.
 decision, including two restoration failures, a boxed primary error and an
 unrestored stop.
 
-The [direct driver](../src/files/direct.rs) and [staged driver](../src/output/reservation.rs)
+The [direct driver](../src/files/edit.rs) and [staged driver](../src/output/reservation.rs)
 hold no scratch lease. Both drop the admitted report before editing and
 return the complete report on refusal. The [direct proof](../proof/public_producer_direct.rs)
 starts at the first lookup. Preflight rejection retires the editor before the
@@ -408,7 +414,7 @@ Neither run identifies a failed assertion.
 
 | Law | Production and proof | Distinguishing evidence |
 | --- | --- | --- |
-| Direct edit requires a new or changed, singly linked regular file matching the sampled entry. Cleanup rechecks identity and preserves the primary error. A rejection before artifact admission drops any opened file before the unused editor. | The [direct driver](../src/files/direct.rs) checks the exact result and cleanup prefix. [Native open and status](../proof/native_direct_output.rs) and the [producer proof](../proof/public_producer_direct.rs) carry the actual opened `File` through cleanup and release its open description. | Verus rejects admission on inode equality alone when the version changed. [Producer effects](../verification/tests/producer_effects.py) distinguish editor, unlink and late close errors. [Kani](../proof/direct_close.rs) checks close results. [MIR](../verification/tests/editor-unwind.py) rejects reversing the pre-admission file and editor drops. [Rust tests](../src/files/generated.rs) check typed errors and diagnostics. |
+| Direct edit requires a new or changed, singly linked regular file matching the sampled entry. Cleanup rechecks identity and preserves the primary error. A rejection before artifact admission drops any opened file before the unused editor. | The [direct driver](../src/files/edit.rs) checks the exact result and cleanup prefix. [Native open and status](../proof/native_direct_output.rs) and the [producer proof](../proof/public_producer_direct.rs) carry the actual opened `File` through cleanup and release its open description. | Verus rejects admission on inode equality alone when the version changed. [Producer effects](../verification/tests/producer_effects.py) distinguish editor, unlink and late close errors. [Kani](../proof/direct_close.rs) checks close results. [MIR](../verification/tests/editor-unwind.py) rejects reversing the pre-admission file and editor drops. [Rust tests](../src/files/generated.rs) check typed errors and diagnostics. |
 | Use the held descriptor for file status and preserve the directory, spelling and follow mode for pathname status. | [Installed metadata](../src/file_identity.rs) records both Rustix calls on the [shared native history](../proof/native_publication_io.rs). | Verus rejects changing the actual follow flag. [Kani direct status](../proof/native_direct.rs) rejects swapping device and inode and checks the other version fields. [Kani destination lookup](../proof/native_publication.rs) checks the directory, name, flags and distinct replies. |
 | Preserve the borrowed descriptor across the metadata and flag checks. Reject a changed length before invoking the editor. | [Artifact admission](../src/artifact/admission.rs) composes actual metadata and [`F_GETFL`](../src/artifact/positioned_file.rs) on the same [descriptor history](../proof/native_publication_io.rs). | Verus rejects dropping the length check or testing a different status bit. [Rust tests](../src/tests.rs) distinguish a size change or a change to append mode through an alias. |
 | Publish after producer and editor admission. Use the coordinates captured at reservation. Preserve the meaning of sync and rename replies, including uncertainty. | [Reservation](../src/output/reservation.rs) captures the coordinates. The [publication driver](../src/output/publication.rs) proves that the first rejecting effect determines the result. The [public proof](../proof/public_publication.rs) and [native owner history](../proof/native_publication_io.rs) derive lookup and rename operands from the admitted staged path. The owner proof derives the same open description at every native cut, including editor effects, and checks reverse-order retirement. | Verus rejects skipping parent close, substituting directory bytes for the basename, and checking the editor's descriptor identity only at entry and exit. [Native faults](../verification/tests/producer_effects.py) and [Kani](../proof/native_publication.rs) distinguish pre-rename failure, unknown rename and unknown durability. |
@@ -693,10 +699,11 @@ The two measures overlap.
 | `408beb4` | 6,035 | 6,597 | 28,910 | 32,877 | 6,819 |
 | `39bed82` | 5,989 | 6,551 | 29,060 | 32,586 | 6,824 |
 | `5dda1ed` | 5,918 | 6,480 | 28,747 | 32,463 | 6,832 |
-| Shared response walk | 5,874 | 6,436 | 28,885 | 31,921 | 6,829 |
+| `d3aaa3d` | 5,874 | 6,436 | 28,885 | 31,921 | 6,829 |
+| Direct file | 5,832 | 6,394 | 28,639 | 31,636 | 6,785 |
 
-Since `a99117f` the filtered wrapper shrank by 1,259 lines. The three
-physical columns went from 76,033 to 67,635 lines, including 522 more
+Since `a99117f` the filtered wrapper shrank by 1,301 lines. The three
+physical columns went from 76,033 to 67,060 lines, including 478 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
 
@@ -805,6 +812,17 @@ and staging at each reply with the whole invariant exposed cost
 isolating the entry reduced the total to 415,214,030. This is still 7.2%
 above `5dda1ed` on the same four-thread setup. The previous proof did
 less work and accepted the three production faults described above.
+
+The [direct file change](#producer-and-editor) saves 42 filtered lines
+in both feature sets and 575 physical lines against `d3aaa3d`. The
+246-line decrease in `src/` includes about 146 fewer lines in Verus
+attributes and proof blocks. The estimate counts the full spans of those
+items, including comments. Separate proofs shrink by 285 lines and checks
+by 44. Both callers use the same API and require no further migration.
+On AArch64 Linux with four verifier threads the direct modules used
+7,257,462 SMT units, down from 9,836,217. Whole-root work fell from
+415,214,030 to 410,498,954. The direct group counts `direct`, the former
+`generated_file`, `native_direct_output` and the `direct_native` subtree.
 
 #### Process interfaces
 

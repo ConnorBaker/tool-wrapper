@@ -586,9 +586,12 @@ rename require a returning editor.
 
 ### Direct editing
 
-[GeneratedFile](../src/files/direct.rs) records absence or a singly linked
+[GeneratedFile](../src/files/edit.rs) records absence or a singly linked
 regular file before production. `edit_output` resolves relative names in the
 command's cwd. Require a new or changed version and a matching opened file.
+If the opened file fails the version check, release it before dropping
+the unused editor. If the subsequent length or flags check fails, drop
+the unused editor while the file is live.
 After successful editing, an interrupted close counts as release. Other
 close errors return `CloseFailed` and keep the path. A rejected open or editor
 admission releases any acquired owner without replacing the primary error.

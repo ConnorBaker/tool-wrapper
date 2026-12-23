@@ -427,21 +427,12 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
             (
                 borrow[2]
                 for borrow in borrows
-                if borrow and re.search(r"\(copy _\d+, copy " + borrow[1] + r",", exit)
+                if borrow and re.search(r"\((?:copy _\d+, )?copy " + borrow[1] + r",", exit)
             ),
             (body.name, "callback file"),
         )
         assert f"debug file => {owner};" in body.body, (body.name, owner)
         drops = (owner,)
-    elif drops == ("path",):
-        # The direct producer borrows the resolved output path and takes
-        # the original command and editor. Only the path remains on unwind.
-        path = unique(re.findall(r"debug path => (_\d+);", body.body), body.name)
-        args = re.search(rf", run_command, {PLACE}, {PLACE}, {PLACE}\) ->", exit)
-        assert args and f"{args[2]} = &{path};" in statements, exit
-        for operand, argument in ((args[1], "_1"), (args[3], "_3")):
-            assert forwarded(statements, operand, argument), exit
-        drops = (path,)
     elif drops in (("reserved",), ("pending",)):
         if drops == ("reserved",):
             owner = unique(
@@ -583,7 +574,7 @@ def output_admission(body, report):
     retire, moves, drop = body.site(
         r"std::mem::drop::<launch::Report<", rf"std::mem::drop::<launch::Report<.*>>\({PLACE}\) ->",
     )
-    assert allowed == retire and moves[-1] == f"{drop[1]} = move {report};"
+    assert allowed == retire and forwarded(moves, drop[1], report)
     return check, re.search(RETURN, drop.string)[1], refused
 
 
@@ -629,8 +620,8 @@ def completion_owners(mir, abort):
 def reservation_forwarding(mir):
     output = Body(mir, r"^output::publish\(")
     _, statements, captures = output.site(
-        r"reservation::produce::<",
-        rf"^_0 = reservation::produce::<.*>\(copy _\d+, copy _\d+, run_command, copy _\d+, {PLACE}, {PLACE}, close_stage\) ->",
+        r"produce::<",
+        rf"^_0 = produce::<.*>\(copy _\d+, copy _\d+, run_command, copy _\d+, {PLACE}, {PLACE}, close_stage\) ->",
     )
     build, editor = captures.groups()
     assert any(re.fullmatch(rf"{build} = {{closure@.*}} {{ command: move _2 }};", line) for line in statements), (output.name, build)
@@ -861,7 +852,7 @@ def check(path, abort):
     input_storage(mir, abort)
     io_payloads(mir, abort)
     staged_rewrite(mir, abort)
-    reservation = Body(mir, r"^reservation::produce\(")
+    reservation = Body(mir, r"^produce\(")
     reserve_block = reservation.call(r"= reservation::reserve::<A>\(")
     returned = reservation.call(r"^return;$")
     reservation_failure(reservation, reserve_block, returned, abort)
@@ -952,39 +943,33 @@ def check(path, abort):
     byte_rewrite_dispatch(mir, abort)
     for signature, call, drops in (
         (r"^output::publish::\{closure#0\}\(", r"\bFnOnce<.*>>::call_once\(", ()),
-        (r"^direct::edit\(", r"\bOutput<P, H, C, E>>::update\(", ("file",)),
+        (r"^edit_opened\(", r"\bedit_checked::<C>\(", ("file",)),
         (PUBLICATION, r"\bPublication<P, H, C, E>>::edit\(", ("file",)),
-        (r"::edit\(_1: GeneratedFile,", r"\bTracked::<PathBuf>::edit::<File,", ()),
-        (r"::edit\(_1: Tracked<P>,", r"\bdirect::edit::<P, H, C,", ("(_1.0: P)",)),
-        (r"::rewrite_text\(_1: GeneratedFile,", r"\bGeneratedFile::edit::<", ()),
+        (r"::rewrite_text\(_1: GeneratedFile,", r"\bgenerated::<impl GeneratedFile>::edit::<", ()),
         (r"::rewrite_text::\{closure#0\}\(", r"::rewrite::<", ()),
         (r"::rewrite\(_1: &mut Storage", r"= file::<C>\(copy _\d+, (?:copy|move) _2\)", ()),
         (r"::rewrite\(_1: &mut Storage", r"= rewrite::borrowed::<C>\(copy _\d+, (?:copy|move) _2\)", ()),
         (r"^rewrite::borrowed\(", r"\brewrite::call::<", ()),
         (r"^rewrite::call\(_1: C, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
-        (r"::update\(_1: &mut DirectOutput,", r"^_0 = edit_checked::<C>\(copy _2, copy _3, (?:copy|move) _4\)", ()),
         (r"::edit\(_1: &mut Filesystem, _2: &File", r"edit_checked::<Editor>\(copy _2, copy _3, (?:copy|move) _4\)", ()),
         (r"::edit_file\(_1: F,", r"= one::<&mut Storage<'_, F>, R, C>\(", ("_5",)),
         (r"^one\(_1: impl FnOnce\(A\) -> R,", r"\bFnOnce<.*>>::call_once\(", ()),
-        (r"::publish\(_1: PendingOutput,", r"\bReserved::<PathBuf, TempDir>::publish::<", ("pending",)),
-        (r"^reservation::produce\(", r"\bReserved::<<A as Reservation>::Path, .*>::publish::<", ("reserved",)),
+        (r"::publish\(_1: PendingOutput,", r"\bReserved::<(?:std::path::)?PathBuf, TempDir>::publish::<", ("pending",)),
+        (r"^produce\(", r"\bReserved::<<A as Reservation>::Path, .*>::publish::<", ("reserved",)),
         (r"::publish\(_1: &Reserved<P, D>,", r"= publication::publish::<P, H, C,", ()),
-        (r"^output::publish\(", r"\breservation::produce::<Filesystem, Filesystem, .*File, .*\}>\(", ()),
-        (r"^direct::produce\(", r"\bedit_produced::<P, H, C,", ()),
-        (r"^edit_produced\(", r"\bdirect::edit::<P, H, C,", ()),
-        (r"^edit_output\(", r"\bdirect::produce::<.*>\(copy _\d+, run_command,", ("path",)),
+        (r"^output::publish\(", r"\bproduce::<Filesystem, Filesystem, .*File, .*\}>\(", ()),
     ):
         boundary(mir, abort, signature, call, drops, file=drops == ("file",))
     admission_dispatch(mir, abort)
     publication_retirement(mir, abort)
     elf_plan_admission(mir)
     direct_producer_admission(mir, abort)
-    direct_file_retirement(mir)
+    direct_file_retirement(mir, abort)
     print(f"{path.name}: exec handoff, child dispatch, parent signal unwind, terminal retirement, reservation, builder, editor, direct file and publication cleanup laws hold")
 
 
 def admission_dispatch(mir, abort):
-    body = Body(mir, r"^edit_checked\(_1: &File, _2: u64, _3: C\)")
+    body = Body(mir, r"^checked::edit_checked\(_1: &File, _2: u64, _3: C\)")
     admit, lines, call = body.site(
         r"admission::admit\(", rf"(_\d+) = admission::admit\(copy _1, {PLACE}\)"
     )
@@ -1042,7 +1027,7 @@ def byte_rewrite_dispatch(mir, abort):
 def elf_plan_admission(mir):
     edit = Body(mir, r"^edit_elf_sections_with_versions\(")
     for gate, effect in (("::check_edit_mode(", "table_driver::admit::<"),
-                         ("elf::prepare(", "sections::edit::<")):
+                         ("elf::prepare(", " = edit::<")):
         _, _, reply = edit.site(re.escape(gate), r"^(_\d+) = ")
         requested = edit.call(re.escape(effect))
         assert list(edit.at(requested, before=(gate,))), (edit.name, effect)
@@ -1056,7 +1041,7 @@ def elf_plan_admission(mir):
     assert f"{call[2]} = &(*_1);" in lines and forwarded(lines, call[3], "_3")
     _, _, plan = edit.site(r"elf::prepare\(", rf"^(_\d+) = elf::prepare\(copy _2, copy {call[1]}\)")
     _, _, branch = edit.site(rf"as Try>::branch\((?:move|copy) {plan[1]}\)", r"^(_\d+) = ")
-    _, lines, apply = edit.site(r"sections::edit::<", rf"^(_\d+) = .+>\(copy _1, copy (_\d+), {PLACE}\)")
+    _, lines, apply = edit.site(r" = edit::<", rf"^(_\d+) = .+>\(copy _1, copy (_\d+), {PLACE}\)")
     assert f"{apply[2]} = &mut _4;" in lines
     selected = apply[3]
     for line in reversed(lines):
@@ -1082,130 +1067,101 @@ def elf_plan_admission(mir):
     }
 
 
-def direct_file_retirement(mir):
-    # The open reply owns the handle until a branch extracts it. Track the
-    # actual handle and original editor through their consuming operations.
-    body = Body(mir, r"^direct::edit\(")
-    assert "debug editor => _4;" in body.body
-    _, _, opening = body.site(r"^_\d+ = .*::open\(copy _1, copy _2\)", r"^(_\d+) = ")
-    pair = "(H, file_identity::Entry)"
-    source = f"((({opening[1]} as Ok).0: {pair}).0: H)"
-    pending = [("bb0", {}, None, None, False, None)]
-    reached = set()
-    visited = set()
-    while pending:
-        block, flags, live, opened, result, editor = pending.pop()
-        state = block, tuple(sorted(flags.items())), live, opened, result, editor
-        if state in visited:
-            continue
-        visited.add(state)
-        cleanup, (*statements, exit) = body.blocks[block]
-        assert not cleanup
-        flags = body.after(statements, flags)
-        for line in statements:
-            if transfer := re.fullmatch(r"(_\d+) = (move|copy) (.+);", line):
-                target, how, operand = transfer.groups()
-                if live == f"({operand}.0: H)":
-                    assert how == "move", ("duplicate open tuple move", block, live)
-                    live = f"({target}.0: H)"
-                elif operand == live:
-                    assert how == "move" or operand.endswith(".0: H)"), ("split live file", block, line)
-                    live = target
-            elif tuple_move := re.fullmatch(r"(_\d+) = \(" + PLACE + r", .+\);", line):
-                if live == tuple_move[2]:
-                    live = f"({tuple_move[1]}.0: H)"
-            elif reply := re.fullmatch(r"(_\d+) = Result::<.*>::Ok\(" + PLACE + r"\);", line):
-                if live == f"({reply[2]}.0: H)":
-                    live = f"((({reply[1]} as Ok).0: {pair}).0: H)"
-        if exit == opening.string:
-            assert opened is None and live is None and editor is None, (block, exit)
-            next_block = re.search(RETURN, exit)[1]
-            pending.extend((next_block, {**flags, opening[1]: reply}, None if reply else source,
-                            reply == 0, result, editor) for reply in (0, 1))
-            continue
-        if "::update(" in exit or "::unlink(" in exit:
-            assert live, ("borrow after release", block, exit)
-            borrow = unique((line.split()[0] for line in statements if line.endswith(f" = &{live};")), exit)
-            assert re.search(rf"(?:copy|move) {borrow}[,)]", exit), (block, exit)
-            if "::update(" in exit:
-                assert editor is None and f"debug file => {live};" in body.body, (block, live)
-                operand = re.search(r", " + PLACE + r"\) ->", exit)[1]
-                assert operand == "_4" or f"{operand} = move _4;" in statements, (block, exit)
-                editor = "update"
-                reached.add("update")
-            else:
-                assert editor == "update", ("unlink before update", block)
-                reached.add("unlink")
-        elif "::lookup(" in exit:
-            assert block == "bb0" or (live and editor == "update"), ("lookup outside editor cleanup", block)
-        elif operation := re.search(r"::(close|abandon)\(copy _1, " + PLACE + r"\)", exit):
-            assert live == operation[2], ("retired wrong file", block, live, exit)
-            if operation[1] == "close":
-                assert editor == "update", ("close before update", block)
-                reached.add("close")
-            else:
-                reached.add("abandon after update" if editor == "update" else "abandon before update")
-            live = None
-        elif discard := re.search(r"::discard_unused\(copy _1, " + PLACE + r"\)", exit):
-            assert not live and editor is None, ("discard before file retirement or after editor consumption", block, exit)
-            assert discard[1] == "_4" or f"{discard[1]} = move _4;" in statements, (block, exit)
-            reached.add({None: "discard without open", False: "discard after failed open", True: "discard after abandon"}[opened])
-            editor = "discard"
-        result |= any(line.startswith("_0 = ") for line in (*statements, exit))
-        assert not re.match(DROP, exit), ("unrecorded direct file or editor drop", block, exit)
-        if exit == "return;":
-            assert result and not live and editor, ("unretired direct file or editor", block, live)
-        if re.fullmatch(LOCAL, exit):
-            flags = body.after((exit,), flags)
-        pending.extend((child, flags, live, opened, result, editor) for child in successors(exit, flags))
-    assert reached == {"update", "unlink", "close", "abandon before update", "abandon after update",
-                       "discard without open", "discard after failed open", "discard after abandon"}, reached
-    discard = Body(mir, r"::discard_unused\(_1: &mut DirectOutput, _2: C\)")
-    entry, _, drop = discard.site(r"std::mem::drop::<C>", r"std::mem::drop::<C>\((?:copy|move) _2\)")
-    assert entry == "bb0" and discard.blocks[re.search(RETURN, drop.string)[1]] == (False, ["return;"])
+def direct_file_retirement(mir, abort):
+    # Tie the two Rust owners at the handoff to the open result and the
+    # original editor. Check *all* returning paths, including refusal.
+    Body(mir, r"::new\(_1: (?:std::path::)?PathBuf\) -> Result<GeneratedFile,").returning(
+        r"_0 = GeneratedFile::capture\(copy _1\)", abort=abort)
+    Body(mir, r"::edit\(_1: GeneratedFile,").returning(
+        r"_0 = edit_fresh::<.*>\(copy _1, copy _2\)", abort=abort)
+    fresh = Body(mir, r"^edit_fresh\(")
+    opened = Body(mir, r"^edit_opened\(")
+    _, _, opening = fresh.site(r"::open_generated\(", rf"^(_\d+) = .*::open_generated\({PLACE}\)")
+    source = f"((({opening[1]} as Ok).0: (std::fs::File, file_identity::Entry)).0: std::fs::File)"
+    _, _, inspect = fresh.site(r"::observe::<", r"^(_\d+) = ")
+    fresh.check_unwind(fresh.call(r"edit_opened::<"), abort, (inspect[1], "(_1.0: std::path::PathBuf)"))
+    for body, routes in (
+        (fresh, {"discard", "fail discard", "open retire discard", "open handoff"}),
+        (opened, {"edit retire", "edit close", "edit lookup retire", "edit lookup unlink retire"}),
+    ):
+        seen = set()
+        pending = [("bb0", {}, ())]
+        while pending:
+            block, flags, trace = pending.pop()
+            cleanup, (*moves, exit) = body.blocks[block]
+            assert not cleanup
+            flags = body.after(moves, flags)
+            if exit == opening.string:
+                entry = re.search(RETURN, exit)[1]
+                pending.extend((entry, {**flags, opening[1]: i}, (*trace, event))
+                               for i, event in enumerate(("open", "fail")))
+                continue
+            if call := re.search(rf"edit_opened::<C>\({PLACE}, {PLACE}, {PLACE}, {PLACE}\)", exit):
+                assert call[1] == opening[2] and forwarded(moves, call[2], source)
+                entry = f"((({opening[1]} as Ok).0: (std::fs::File, file_identity::Entry)).1: file_identity::Entry)"
+                assert f"{call[3]} = copy {entry};" in moves and forwarded(moves, call[4], "_2")
+                trace += ("handoff",)
+            elif call := re.search(rf"std::mem::drop::<C>\({PLACE}\)", exit):
+                assert body is fresh and forwarded(moves, call[1], "_2")
+                trace += ("discard",)
+            elif call := re.search(rf"::(close_output|retire_file)\({PLACE}\)", exit):
+                assert forwarded(moves, call[2], source if body is fresh else "_2")
+                trace += ("close" if call[1] == "close_output" else "retire",)
+            elif call := re.search(rf"::edit_checked::<C>\({PLACE}, {PLACE}, {PLACE}\)", exit):
+                assert f"{call[1]} = &_2;" in moves and forwarded(moves, call[3], "_4")
+                assert f"{call[2]} = copy ((_3.0: file_identity::Version).1: u64);" in moves
+                trace += ("edit",)
+            elif call := re.search(rf"::unlink_output\(copy _1, {PLACE}\)", exit):
+                assert f"{call[1]} = &_2;" in moves
+                trace += ("unlink",)
+            elif "::output_metadata(copy _1)" in exit:
+                trace += ("lookup",)
+            if implicit := re.match(DROP, exit):
+                assert body is fresh and implicit[1] in ("(_1.0: std::path::PathBuf)", inspect[1]), exit
+            if exit == "return;":
+                seen.add(" ".join(trace))
+            if re.fullmatch(LOCAL, exit):
+                flags = body.after((exit,), flags)
+            pending.extend((child, flags, trace) for child in successors(exit, flags))
+        assert seen == routes, (body.name, seen)
 
 
 def direct_producer_admission(mir, abort):
-    produce = Body(mir, r"^direct::produce\(")
-    assert "debug editor => _5;" in produce.body and "debug command => _3;" in produce.body
-    editor = "drop(_5)"
-    command_drop = "drop(_3)"
-    preflight = ("::lookup(", " = direct::observe::")
-    for call in preflight:
-        produce.check_unwind(produce.call(re.escape(call)), abort, ("_5", "_3"))
-
-    run, statements, launch, argument = run_output(produce, "_2")
-    assert f"{argument} = move _3;" in statements
-    produce.check_unwind(run, abort, ("_5",), before=preflight, forbidden=("::from_residual(", editor, command_drop))
-    _, (*moves, call) = produce.blocks[re.search(RETURN, launch.string)[1]]
-    capture = re.search(rf"= edit_produced::<.*>\(.*(?:copy|move) {launch[1]}, {PLACE}\) ->", call)[1]
-    assert capture == "_5" or f"{capture} = move _5;" in moves, call
+    body = Body(mir, r"^edit_output\(")
+    path, file = (unique(re.findall(rf"debug {name} => (_\d+);", body.body), name) for name in ("path", "file"))
+    new, moves, sample = body.site(r"GeneratedFile::new\(", rf"^(_\d+) = GeneratedFile::new\({PLACE}\)")
+    assert forwarded(moves, sample[2], path)
+    body.check_unwind(new, abort, ("_3", "_1"))
+    run, moves, launch = body.site(r" = run_command\(", rf"^(_\d+) = run_command\({PLACE}, {PLACE}\)")
+    _, _, branch = body.site(r"as Try>::branch\(", rf"^(_\d+) = .*as Try>::branch\({PLACE}\)")
+    assert branch[2] == sample[1] and forwarded(moves, launch[2], "_1")
+    restored = unique((line.split()[0] for line in moves if
+                       f" = move (({branch[1]} as Continue).0: files::generated::edit::GeneratedFile);" in line), body.name)
+    assert forwarded(moves, file, restored) and f"{launch[3]} = Option::<&File>::None;" in moves
+    body.check_unwind(run, abort, (file, "_3"), before=("GeneratedFile::new(",), forbidden=("::from_residual(",))
+    resume, moves, handoff = body.site(r"edit_produced::<", rf"^_0 = edit_produced::<.*>\({PLACE}, {PLACE}, {PLACE}\)")
+    assert resume == re.search(RETURN, launch.string)[1]
+    assert all(forwarded(moves, operand, source)
+               for operand, source in zip(handoff.groups(), (file, launch[1], "_3"), strict=True))
+    body.check_unwind(resume, abort, ())
 
     admitted = Body(mir, r"^edit_produced\(")
-    report = "_4"
-    check, allowed, refused = output_admission(admitted, report)
-    assert check == "bb0" and allowed == admitted.call(r"direct::edit::<")
-    discard, moves, drop = admitted.site(r"::discard_unused\(", rf"::discard_unused\(copy _1, {PLACE}\) ->")
-    assert refused == discard and (drop[1] == "_5" or f"{drop[1]} = move _5;" in moves)
-    admitted.check_unwind(discard, abort, (report,), forbidden=("direct::edit::<",))
-    report_block = re.search(RETURN, drop.string)[1]
-    _, moves = admitted.blocks[report_block]
+    check, allowed, refused = output_admission(admitted, "_2")
+    edit, moves, args = admitted.site(r"edit_fresh::<", rf"edit_fresh::<C>\({PLACE}, {PLACE}\)")
+    assert check == "bb0" and allowed == edit and forwarded(moves, args[1], "_1") and forwarded(moves, args[2], "_3")
+    admitted.check_unwind(edit, abort, ())
+    discard, moves, drop = admitted.site(r"std::mem::drop::<C>", rf"std::mem::drop::<C>\({PLACE}\)")
+    assert refused == discard and forwarded(moves, drop[1], "_3")
+    admitted.check_unwind(discard, abort, ("_2", "_1"))
+    _, moves = admitted.blocks[re.search(RETURN, drop.string)[1]]
     formed = unique((line for line in moves if "::ProducerReturned(" in line), admitted.name)
-    operand = re.search(rf"::ProducerReturned\({PLACE}\);", formed)[1]
-    assert operand == report or f"{operand} = move {report};" in moves
+    assert forwarded(moves, re.search(rf"::ProducerReturned\({PLACE}\);", formed)[1], "_2")
 
-    rejected = produce.call(r"::from_residual\(")
-    returned = produce.call(r"^return;")
-    command = produce.call(re.escape(command_drop))
-    forbidden = (RUN, "edit_produced::<")
-    failures = list(produce.at(rejected, before=preflight,
-                               forbidden=(*forbidden, editor, command_drop)))
-    assert failures, (produce.name, "unreachable preflight rejection")
-    for flags in failures:
-        exit = produce.blocks[rejected][1][-1]
-        entry = (re.search(RETURN, exit)[1], flags)
-        assert list(produce.at(command, before=(editor,), forbidden=forbidden, entry=entry))
-        assert list(produce.at(returned, before=(editor, command_drop), forbidden=forbidden, entry=entry))
+    # A failed preflight consumes the editor before releasing the command.
+    failed = re.search(RETURN, sample.string)[1], {**unique(body.at(new), new), sample[1]: 1}
+    forbidden = (" = run_command(", "edit_produced::<")
+    assert list(body.at(body.call(r"^drop\(_1\)"), before=("drop(_3)",), forbidden=forbidden, entry=failed))
+    assert list(body.at(body.call(r"^return;"), before=("drop(_3)", "drop(_1)"), forbidden=forbidden, entry=failed))
 
 
 if __name__ == "__main__":

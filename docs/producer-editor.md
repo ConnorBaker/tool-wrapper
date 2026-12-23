@@ -1,9 +1,14 @@
 # A producer and its editor
 
-**Keep the current implementation.** The smallest candidate that
-preserves the checked error path removes 55 of 6,233 filtered wrapper
-lines. Its net physical reduction across production, proofs, tests and
-the CUDA caller is 162 of 72,092 lines. It gives up a general proof
+This comparison records the earlier private-interface experiments.
+The strongest of those candidates still translated Linux observations
+to a second event sequence. It saved 162 physical lines overall.
+The [current direct editor](verification.md#producer-and-editor) instead
+checks the file and callback against the native observations as they
+occur. The branch results and proof names below refer to the original
+comparison.
+
+CUDA caller is 162 of 72,092 lines. It gives up a general proof
 about a private interface and increases solver work. Those differences
 rule out claiming an equivalent reduction in verification cost.
 
@@ -239,7 +244,7 @@ in the main checkout adds 34 lines to every native run. The local ELF
 proof and compiler check add 65 and nine respectively. These common
 costs and the additional regression bring the two measured trees,
 including all that study material, to 73,479 and 73,317 lines.
-No production reduction has been applied to this checkout.
+None of these branches was merged into production.
 
 ### Decision
 
