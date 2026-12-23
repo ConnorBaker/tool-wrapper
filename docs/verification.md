@@ -133,7 +133,7 @@ postcondition. Skipping the flag test fails the admission law.
 The [whole-file proof](../proof/native_artifact.rs) uses progress of the
 individual operations on their observed transfers. Removing the evidence
 for resize breaks the proof that a successful replacement has the requested
-bytes. A separate success assertion at resize was unnecessary.
+bytes. The resize contract supplies descriptor identity and the resulting image along with the syscall receipt.
 
 ### Staged publication
 
@@ -874,22 +874,44 @@ The two measures overlap.
 | `c1cc223` | 5,657 | 6,183 | 27,743 | 29,685 | 6,835 |
 | `7f35c04` | 5,657 | 6,160 | 27,724 | 29,175 | 6,805 |
 | `037a83d` | 5,624 | 6,127 | 27,536 | 29,087 | 6,805 |
-| Scratch cursor | 5,604 | 6,107 | 27,499 | 29,098 | 6,805 |
+| `f06b4b5` | 5,602 | 6,105 | 27,499 | 29,098 | 6,805 |
+| `bdc7da6` | 5,502 | 6,005 | 27,238 | 28,772 | 6,813 |
 
-Since `a99117f` the filtered wrapper shrank by 1,529 lines. The three
-physical columns went from 76,033 to 63,402 lines, including 498 more
-lines of checks under `verification/`. Most of that reduction predates
-`721355b`.
+Since `a99117f` the filtered wrapper shrank by 1,631 lines. The three
+physical columns went from 76,033 to 62,823 lines, including 506 more
+lines of checks under `verification/`.
 
-Since `ce9d036` the three directories shrank by 7,233 of 70,635 lines
-(10.2%). Source fell by 2,560 lines and separate proofs by 4,706. Checks
-grew by 33. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 103,705 lines (6.52% smaller). The caller
+Since `ce9d036` the three directories shrank by 7,812 of 70,635 lines
+(11.1%). Source fell by 2,821 lines and separate proofs by 5,032. Checks
+grew by 41. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
+in both rows gives 110,938 and 103,126 lines (7.04% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 17,002 (3.6%).
+and the filtered wrapper, the total fell from 17,631 to 16,900 (4.1%).
 The savings in staged publication do not contribute to that last measure.
+
+The [file-only API](#file-only-artifact-editing) removes a second
+backing with different allocation, lifetime, resize and error rules.
+Neither pinned caller constructed it. Rebuilding `ce9d036`, `037a83d`,
+`f06b4b5` and `bdc7da6` together corrected the earlier scratch counts
+by two lines. Both filtered features fell by 100 lines in the file change.
+The 261-line source reduction includes about 138 fewer lines of inline
+verification and 20 more test lines. The estimate counts complete Verus
+and proof macro blocks, ghost declarations and verification attributes
+in changed files. The remaining 143 lines include Rust, imports and
+comments. Within `proof/` the Verus files shrank by 346 lines and Kani
+grew by 20. The compiled checks grew by eight, for a net saving of 579
+physical lines across the three directories.
+
+The four-thread AArch64 proof used 368,191,663 solver units at `f06b4b5`,
+362,988,079 with only the constructor change, and 380,441,295 with the
+file-only API and shared range methods. The last version spends 3.3%
+more than the starting point. Modeling all symbolic reads with a queue
+of owned blocks took over 30 GiB in one model-checking process. The
+[separate window and layout checks](#file-only-artifact-editing) keep
+the large count cases and check the actual transfer order on the
+overlapping layout. Verus connects them for arbitrary admitted images.
 
 In the signal pass the first concrete adapter retained a second sequence
 of libc receipts and saved 32 physical lines. Keeping the original operands
