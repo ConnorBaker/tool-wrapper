@@ -4,7 +4,7 @@
 use super::model::gnu_expansion as gnu_visit;
 #[cfg(verus_keep_ghost)]
 use super::{
-    chronology::{self as order, FrameEnd},
+    chronology::{self as order, End, Work},
     model::{self, Address, Words},
     observations::{self as obs, History, Reply, Shape},
     render,
@@ -485,7 +485,6 @@ verus! {
             word, replacement: match result { Ok(Some(word)) => Some(word@), _ => None },
         })
     }
-
 }
 
 proof_trait! {
@@ -650,7 +649,6 @@ verus! {
         &&& before.input_origin is Some && after.input_origin == before.input_origin
         &&& after.reports(result)
     }
-
 }
 
 verus! {
@@ -714,11 +712,11 @@ verus! {
         &&& {
             let original = Frame::words(root);
             let log = progress.history.skip(first.len() as int);
-            if progress.fault is Some { order::walk_prefix(first,log,here,original,FrameEnd::Cut) }
+            if progress.fault is Some { order::walk_prefix(log,here,original,End::Cut) }
             else if let Ok(ControlFlow::Continue(Some(PreparedArgs{args,..}))) = output {
-                order::walk_prefix(first,log,here,original,FrameEnd::At(original.len() as int,crate::quoting::word_bytes(args@)))
+                order::walk_prefix(log,here,original,End::At(original.len() as int,crate::quoting::word_bytes(args@)))
             } else {
-                exists|words:Words| #[trigger] order::walk_prefix(first,log,here,original,FrameEnd::At(original.len() as int,words))
+                exists|words:Words| #[trigger] order::walk_prefix(log,here,original,End::At(original.len() as int,words))
             }
         }
         &&& obs::keys(progress.history).no_duplicates()
@@ -781,18 +779,13 @@ pub(super) fn session<I: Traversal>(
         if traversed is Ok {
             let here = occurrence::<I>(&root,depth as nat);
             let before = initial.progress().history;
-            assert(order::walk_prefix(before,after.progress().history.skip(before.len() as int),here,
-                Frame::words(&root),FrameEnd::At(Frame::words(&root).len() as int,revised)));
+            assert(order::walk_prefix(after.progress().history.skip(before.len() as int),here,
+                Frame::words(&root),End::At(Frame::words(&root).len() as int,revised)));
         }
         *actual = Ghost((after,end@));
         assert(concluded(&root,depth as nat,initial,actual@,output));
     }
     output
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (word, true),))]
-fn changed<W>(word: W) -> (W, bool) {
-    (word, true)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -807,9 +800,9 @@ fn changed<W>(word: W) -> (W, bool) {
         &&& traversal_result(old(io).progress(), final(io).progress(), r)
         &&& I::gnu() ==> gnu_visit::visit_fold(final(io).progress().history.skip(old(io).progress().history.len() as int),
             at,Frame::words(old(frame)),r is Ok)
-        &&& order::walk_prefix(old(io).progress().history,final(io).progress().history.skip(old(io).progress().history.len() as int),
+        &&& order::walk_prefix(final(io).progress().history.skip(old(io).progress().history.len() as int),
             occurrence::<I>(old(frame),depth as nat),Frame::words(old(frame)),
-            if r is Ok { FrameEnd::At(Frame::words(old(frame)).len() as int,Frame::words(final(frame))) } else { FrameEnd::Cut })
+            if r is Ok { End::At(Frame::words(old(frame)).len() as int,Frame::words(final(frame))) } else { End::Cut })
         &&& Frame::address(final(frame)) == at && Frame::opened(final(frame)) == Frame::opened(old(frame))
         &&& Frame::path(final(frame)) == Frame::path(old(frame))
         &&& obs::keys(final(io).progress().history).no_duplicates()
@@ -817,6 +810,7 @@ fn changed<W>(word: W) -> (W, bool) {
         &&& r matches Ok(edited) ==> {
             let log=final(io).progress().history;
             &&& edited ==> final(frame).args is Owned
+            &&& Frame::words(final(frame)).len() == Frame::words(old(frame)).len()
             &&& gnu_rewrite::<I>() ==> gnu_visit::rewrite_fold(
                 final(io).progress().history.skip(old(io).progress().history.len() as int),at,Frame::words(final(frame)),depth as nat)
             &&& obs::admissible(log,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word))
@@ -839,6 +833,7 @@ pub(super) fn walk<I: Traversal>(
         let ghost child_input = Frame::opened(frame);
         let ghost region = obs::group_suffix(at,0);
         let ghost original = Frame::words(frame);
+        let ghost work = Work::Frame(original);
         let ghost first=io.progress().history;
         let ghost base=first.len() as int;
         let ghost here=occurrence::<I>(frame,depth as nat);
@@ -852,8 +847,8 @@ pub(super) fn walk<I: Traversal>(
         gnu_visit::empty_frame(at,Some(depth as nat));
         assert(original.take(0) =~= Words::empty());
         assert(io.progress().history.skip(base) =~= Seq::<Reply>::empty());
-        assert(order::walk_prefix(first,Seq::<Reply>::empty(),here,original,FrameEnd::At(0,original))) by {
-            reveal(order::walk_prefix);
+        assert(order::segment(Seq::<Reply>::empty(),here,work,End::At(0,original))) by {
+            reveal(order::segment);
         }
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -872,7 +867,8 @@ pub(super) fn walk<I: Traversal>(
             obs::keys(io.progress().history).no_duplicates(),
             I::file_relative() ==> (Frame::path(frame) matches Some(path) ==> super::load::absolute_path(path)),
             here == occurrence::<I>(frame,depth as nat),
-            order::walk_prefix(first,io.progress().history.skip(base),here,original,FrameEnd::At(index as int,Frame::words(frame))),
+            work == Work::Frame(original),
+            order::segment(io.progress().history.skip(base),here,work,End::At(index as int,Frame::words(frame))),
             obs::grows(old(io).progress().history,io.progress().history,region),
             obs::fresh(io.progress().history,obs::group_suffix(at,index as int)),
             Frame::words(frame).skip(index as int) == original.skip(index as int),
@@ -888,6 +884,7 @@ pub(super) fn walk<I: Traversal>(
         proof_decl! {
             let ghost start = index as int;
             let ghost before_words = Frame::words(frame);
+            let ghost progress_at = End::At(start,before_words);
             let ghost prior = io.progress().history;
             let ghost untouched = obs::group_suffix(at,start);
             let ghost group_key = (at,obs::Site::Group(start));
@@ -922,7 +919,7 @@ pub(super) fn walk<I: Traversal>(
                         gnu_visit::quiet(seq![entry],at,start,original[start]);
                         gnu_visit::extend(prior.skip(base),seq![entry],at,original,start,None,false);
                     }
-                    append_group(first,prior,begun,here,original,start,before_words,FrameEnd::Cut);
+                    order::append(first,prior,begun,here,work,progress_at,End::Cut);
                 }
             }
             let (next, Group { prefix, kind, .. }) = grouped?;
@@ -955,7 +952,7 @@ pub(super) fn walk<I: Traversal>(
                         order::step_suffix(prior,begun,progress,base);
                         assert(progress.skip(prior.len() as int) =~= seq![entry,progress.last()]);
                         if checked is Err {
-                            append_group(first,prior,progress,here,original,start,before_words,FrameEnd::Cut);
+                            order::append(first,prior,progress,here,work,progress_at,End::Cut);
                         }
                         if I::gnu() {
                             let part=seq![entry,progress.last()];
@@ -967,16 +964,15 @@ pub(super) fn walk<I: Traversal>(
                         obs::combine(old(io).progress().history,begun,progress,region,word);
                         obs::preserve_fresh(begun,progress,word,later,later);
                     }
-                    let replacement = checked?.map(changed);
+                    let replacement = checked?;
+                    did_edit |= replacement.is_some();
                     proof! {
                         let log=io.progress().history;
                         assert(begun.push(log.last()) =~= log);
                         let body=|k:obs::Key| k == word_key;
                         render::preserve_missed(begun,log,at,base,body);
-                        assert(render::group_edit(log,log.skip(prior.len() as int))
-                            == match &replacement { Some((word,_)) => Some((next-1,word@)), None => None });
                         if gnu_rewrite::<I>() {
-                            let actual=match &replacement { Some((word,_)) => word@, None => original[start] };
+                            let actual=match &replacement { Some(word) => word@, None => original[start] };
                             let last=log.last();
                             let part=log.skip(prior.len() as int);
                             assert(part =~= seq![entry]+seq![last]);
@@ -1005,7 +1001,8 @@ pub(super) fn walk<I: Traversal>(
                         assert(item =~= seq![entry]+progress.skip(begun.len() as int));
                         assert(item[0]==entry && item.skip(1)=~=progress.skip(begun.len() as int));
                         if !complete {
-                            append_group(first,prior,progress,here,original,start,before_words,FrameEnd::Cut);
+                            assert(order::segment(item.skip(1),here,Work::Fields(start,paths@),End::Cut));
+                            order::append(first,prior,progress,here,work,progress_at,End::Cut);
                         }
                         order::step_suffix(prior,begun,progress,base);
                         if I::gnu() {
@@ -1026,7 +1023,7 @@ pub(super) fn walk<I: Traversal>(
                         if gnu_rewrite::<I>() {
                             let log=io.progress().history;
                             let body=log.skip(begun.len() as int);
-                            let edit=render::ledger_file_edits(log,at,start,paths@);
+                            let edit=paths::meaning(selection);
                             let actual=seq![b'@']+edit.replacement().unwrap_or(paths@);
                             assert(prefix@ =~= seq![b'@']);
                             assert(log.skip(prior.len() as int) =~= seq![entry]+body);
@@ -1037,35 +1034,29 @@ pub(super) fn walk<I: Traversal>(
                         assert(obs::edited(io.progress().history.skip(base)) == (was_edited || selection is Stage));
                     }
                     invalid_rebase |= missed_here;
-                    let edited = matches!(selection, paths::PathEdit::Stage(_));
-                    let replacement = match selection {
+                    did_edit |= matches!(selection, paths::PathEdit::Stage(_));
+                    match selection {
                         paths::PathEdit::Keep => None,
                         paths::PathEdit::Stage(word) | paths::PathEdit::Rebase(word) => {
-                            Some((prefixed(prefix, word), edited))
+                            Some(prefixed(prefix, word))
                         }
-                    };
-                    proof! {
-                        let log=io.progress().history;
-                        assert(render::group_edit(log,log.skip(prior.len() as int))
-                            == match &replacement { Some((word,_)) => Some((next-1,word@)), None => None });
                     }
-                    replacement
                 }
             };
             (next, replacement)
         };
         proof! {
             obs::preserve_source(prior,io.progress().history,root_words,at);
-            assert(obs::edited(io.progress().history.skip(base)) == (was_edited || replacement matches Some((_,true))));
+            assert(obs::edited(io.progress().history.skip(base)) == did_edit);
         }
         proof_decl! {
             let ghost actual=match &replacement {
-                Some((word,_)) => before_words.update((next-1) as int,word@),
+                Some(word) => before_words.update((next-1) as int,word@),
                 None => before_words,
             };
         }
         proof! {
-            append_group(first,prior,io.progress().history,here,original,start,before_words,FrameEnd::At(next as int,actual));
+            order::append(first,prior,io.progress().history,here,work,progress_at,End::At(next as int,actual));
             assert forall|i:int| next <= i < len implies #[trigger] actual[i]==original[i] by {
                 assert(before_words[i]==before_words.skip(start)[i-start]);
                 assert(original[i]==original.skip(start)[i-start]);
@@ -1088,9 +1079,8 @@ pub(super) fn walk<I: Traversal>(
             }
         }
         index = next;
-        if let Some((word, edited)) = replacement {
+        if let Some(word) = replacement {
             replace_word(&mut frame.args, index - 1, word);
-            did_edit |= edited;
         }
     }
     if did_edit && invalid_rebase {
@@ -1103,7 +1093,7 @@ pub(super) fn walk<I: Traversal>(
             }
             assert(group_end(log,at));
             missed_completed_frame(log,io.progress().root_words,at,original,Frame::words(frame),scope);
-            order::closed_then_cut(first,log.skip(base),here,original,index as int,Frame::words(frame));
+            order::completed(log.skip(base),here,original,Frame::words(frame));
         }
         return Err(io.reject(Rejection::InvalidFrame(frame)));
     }
@@ -1135,21 +1125,5 @@ verus! {
             &&& obs::edited(log.skip(entered))
             &&& !render::missed(log,at,entered)
         }
-    }
-
-    proof fn append_group(first:History,prior:History,after:History,here:order::Occurrence,
-        original:Words,index:int,words:Words,end:FrameEnd)
-        requires prefix(first,prior), prefix(prior,after),
-            order::walk_prefix(first,prior.skip(first.len() as int),here,original,FrameEnd::At(index,words)),
-            order::group_tail(prior,after.skip(prior.len() as int),here,original.len(),index,end.cursor()),
-            end matches FrameEnd::At(_,revised) ==> revised == render::group_output(after,after.skip(prior.len() as int),words),
-        ensures order::walk_prefix(first,after.skip(first.len() as int),here,original,end),
-    {
-        let left=prior.skip(first.len() as int);
-        let item=after.skip(prior.len() as int);
-        assert(first+left =~= prior);
-        assert(after.skip(first.len() as int) =~= left+item);
-        assert(first+(left+item) =~= after);
-        order::append_walk(first,left,item,here,original,index,words,end);
     }
 }

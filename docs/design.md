@@ -355,10 +355,12 @@ flowchart TD
 The reply ledger records the depth-first prefix, including completed siblings
 and the group or field where traversal stopped. A field's raw scan cursor
 identifies its encode reply. Its span start identifies the child it actually
-entered. A completed group updates the final slot of its interval and
-preserves the other words. The erased proof carries that result forward
-when closing the group. The ordered replies also give the callback trace
-without a second sequence of visits.
+entered. A field contributes its splice to that operand in scan order. An
+unencodable optional rebase leaves the operand intact and records the
+refusal. A completed group updates the final slot of its interval and
+preserves the other words. The [same rule](../src/response/chronology.rs)
+joins each completed prefix to its next group or field. The ordered replies
+also give the callback trace without a second sequence of visits.
 
 ## Commands
 

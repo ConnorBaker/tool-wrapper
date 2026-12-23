@@ -32,8 +32,7 @@ use {
         &&& replay::traversal_result(old(io).progress(), final(io).progress(), r)
         &&& I::gnu() ==> gnu_visit::visit_group(final(io).progress().history.skip(old(io).progress().history.len() as int),
             Frame::address(parent),group as int,seq![b'@']+field.filename(input@),r is Ok)
-        &&& order::child_visit(old(io).progress().history,
-            final(io).progress().history.skip(old(io).progress().history.len() as int),
+        &&& order::child_visit(final(io).progress().history.skip(old(io).progress().history.len() as int),
             replay::occurrence::<I>(parent,depth as nat),
             group as int,field.span.start as int,field.filename(input@),
             match r { Ok(value) => Some(super::paths::meaning(value)), Err(_) => None })
@@ -103,7 +102,7 @@ pub(super) fn visit<I: Traversal>(
         proof! {
             let suffix = io.progress().history.skip(prior_state.history.len() as int);
             assert(suffix =~= Seq::<Reply>::empty());
-            assert(order::child_visit(prior_state.history,suffix,here,group as int,field.span.start as int,spelling,None)) by {
+            assert(order::child_visit(suffix,here,group as int,field.span.start as int,spelling,None)) by {
                 reveal(order::child_visit);
             }
             gnu_visit::quiet(suffix,Frame::address(parent),group as int,operand);
@@ -122,7 +121,7 @@ pub(super) fn visit<I: Traversal>(
         if loaded is Err {
             assert(suffix[0] == Reply::Read(at,path@,None));
             gnu_visit::quiet(suffix,parent_address,group as int,operand);
-            assert(order::child_visit(prior_state.history,suffix,here,group as int,field.span.start as int,spelling,None)) by {
+            assert(order::child_visit(suffix,here,group as int,field.span.start as int,spelling,None)) by {
                 reveal(order::child_visit);
             }
         }
@@ -160,8 +159,8 @@ pub(super) fn visit<I: Traversal>(
         assert(suffix[0] == Reply::Read(at,path@,Some(data)));
         assert(super::load::opened(data,here.relative,path@));
         assert(append =~= entered+body);
-        assert(order::walk_prefix(entered,body,child_here,original_args,
-            if result is Ok { order::FrameEnd::At(original_args.len() as int,Frame::words(&child)) } else { order::FrameEnd::Cut }));
+        assert(order::walk_prefix(body,child_here,original_args,
+            if result is Ok { order::End::At(original_args.len() as int,Frame::words(&child)) } else { order::End::Cut }));
         if I::gnu() {
             assert(at =~= parent_address.push((group as int,0)));
             assert(path@ == spelling && operand.skip(1) =~= spelling);
@@ -188,7 +187,7 @@ pub(super) fn visit<I: Traversal>(
             let choice = if result is Ok {
                 Some(super::paths::unchanged(super::paths::rebase_value(rebased)))
             } else { None };
-            let end = if result is Ok { order::FrameEnd::At(original_args.len() as int,Frame::words(&child)) } else { order::FrameEnd::Cut };
+            let end = if result is Ok { order::End::At(original_args.len() as int,Frame::words(&child)) } else { order::End::Cut };
             close_visit(prior_state.history,entered.last(),body,None,here,child_here,
                 group as int,field.span.start as int,spelling,data,end,choice);
         }
@@ -246,7 +245,7 @@ pub(super) fn visit<I: Traversal>(
         let choice = match &staged { Ok(path) => Some(PathEdit::Stage(path@)), Err(_) => None };
         close_visit(prior_state.history,entered.last(),body,Some(reply),here,child_here,
             group as int,field.span.start as int,spelling,data,
-            order::FrameEnd::At(original_args.len() as int,rewritten),choice);
+            order::End::At(original_args.len() as int,rewritten),choice);
     }
     Ok(PathEdit::Stage(staged?))
 }
@@ -259,8 +258,8 @@ verus! {
             entered.last() matches Reply::Read(at,_,Some(data)) && at==child.at && data==input,
             child.source==Some(input.source), obs::origin(entered,child.at)==child.source,
             obs::grows(entered,log,obs::group_suffix(child.at,0)),
-            order::walk_prefix(entered,log.skip(entered.len() as int),child,input.prepared,
-                order::FrameEnd::At(input.prepared.len() as int,words)),
+            order::walk_prefix(log.skip(entered.len() as int),child,input.prepared,
+                order::End::At(input.prepared.len() as int,words)),
             obs::edited(log.skip(entered.len() as int)),
             !render::missed(log,child.at,entered.len() as int),
         ensures replay::staged_arguments(log,entered.len() as int,child.at,input.source,words,
@@ -275,18 +274,19 @@ verus! {
     #[verifier::spinoff_prover]
     proof fn close_visit(before:History, read:Reply, body:History, stage:Option<Reply>,
         here:order::Occurrence, child:order::Occurrence, group:int, start:int, spelling:Seq<u8>,
-        input:super::load::Input, end:order::FrameEnd, choice:Option<PathEdit<Seq<u8>>>)
+        input:super::load::Input, end:order::End, choice:Option<PathEdit<Seq<u8>>>)
         requires here.depth>0,
             child==(order::Occurrence { at:here.at.push((group,start)),source:Some(input.source),
                 depth:(here.depth-1) as nat,..here }),
             read==Reply::Read(child.at, super::paths::resolved(super::paths::directory(here.relative,here.source),spelling),Some(input)),
             super::load::opened(input,here.relative,read->Read_1),
-            order::walk_prefix(before.push(read),body,child,input.prepared,end),
-            end is Cut || (end matches order::FrameEnd::At(cursor,_) && cursor == input.prepared.len()),
+            order::walk_prefix(body,child,input.prepared,end),
+            end is Cut || (end matches order::End::At(cursor,_) && cursor == input.prepared.len()),
+            end matches order::End::At(_,revised) ==> revised.len() == input.prepared.len(),
             stage is Some ==> obs::edited(body) && !render::missed(before.push(read)+body,child.at,(before.len()+1) as int),
             match stage {
                 Some(Reply::Stage(reg)) => reg.address==child.at && reg.depth==child.depth
-                    && end==order::FrameEnd::At(input.prepared.len() as int,reg.image.words)
+                    && end==order::End::At(input.prepared.len() as int,reg.image.words)
                     && choice==Some(PathEdit::Stage(reg.image.path)),
                 Some(Reply::FailedStage(at)) => at==child.at && end is At && choice is None,
                 Some(_) => false,
@@ -298,7 +298,7 @@ verus! {
                         else { !obs::edited(body) && choice==Some(super::paths::unchanged(rebased)) }
                 },
             },
-        ensures order::child_visit(before,match stage { Some(reply) => seq![read]+body+seq![reply], None => seq![read]+body },
+        ensures order::child_visit(match stage { Some(reply) => seq![read]+body+seq![reply], None => seq![read]+body },
             here,group,start,spelling,choice),
     {
         reveal(order::child_visit);
@@ -310,10 +310,13 @@ verus! {
             let visit=seq![read]+body;
             assert(visit[0]==read && visit.subrange(1,visit.len() as int) =~= body);
         }
-        if let order::FrameEnd::At(cursor,revised) = end {
-            if !(stage matches Some(Reply::Stage(_))) {
-                order::forget_words(before.push(read),body,child,input.prepared,cursor,revised);
+        if stage is Some {
+            assert forall|i:int| 0<=i<body.len() implies !render::refused(#[trigger] body[i],child.at) by {
+                assert((before.push(read)+body)[before.len()+1+i] == body[i]);
             }
+        }
+        if let order::End::At(cursor,revised) = end {
+            order::completed(body,child,input.prepared,revised);
         }
     }
 }

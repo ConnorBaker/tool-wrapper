@@ -37,9 +37,8 @@ pub(super) proof fn step_suffix(before:History,middle:History,after:History,base
     obs::edited_join(middle.skip(before.len() as int),after.skip(middle.len() as int));
 }
 
-/// A frontier on one exact chronological interval.
-pub(super) enum End { At(int), Done, Cut }
-
+// Both loops concatenate complete items, followed by at most one interrupted
+// item. Only the entry words or operand and this occurrence's replies matter.
 pub(super) struct Occurrence {
     pub(super) at: Address,
     pub(super) source: Option<Seq<u8>>,
@@ -47,124 +46,127 @@ pub(super) struct Occurrence {
     pub(super) relative: bool,
 }
 
-/// A successful frame prefix carries the words derived from its completed groups.
-pub(super) enum FrameEnd { At(int, Words), Complete(int), Cut }
+pub(super) type Edit = PathEdit<Seq<u8>>;
+pub(super) enum Work { Frame(Words), Fields(int, Seq<u8>) }
+pub(super) enum End { At(int, Words), Scan(int, Edit), Done(Edit), Cut }
 
-impl FrameEnd {
-    pub(super) open spec fn cursor(self) -> End {
-        match self { Self::At(index, _) | Self::Complete(index) => End::At(index), Self::Cut => End::Cut }
+impl Work {
+    pub(super) open spec fn start(self) -> End {
+        match self {
+            Work::Frame(words) => End::At(0,words),
+            Work::Fields(..) => End::Scan(0,PathEdit::Keep),
+        }
     }
 }
 
-#[verifier::opaque]
-pub(super) open spec fn walk_prefix(before: History, log: History, here: Occurrence, original: Words, end: FrameEnd) -> bool
-    decreases log.len(), 7int,
-{
-    if log.len() == 0 { end == FrameEnd::At(0, original) || end == FrameEnd::Complete(0) || end is Cut }
-    else {
-        exists|witness: (int, Words)| 0 <= witness.0 < log.len() && (#[trigger] log[witness.0]) is Group
-            && group_step(before, log, here, original, end, witness.0, witness.1)
-    }
-}
-
-pub(super) open spec fn group_step(before: History, log: History, here: Occurrence, original: Words, end: FrameEnd, split: int, prior: Words) -> bool
-    decreases log.len(), 6int,
-{
-    &&& 0 <= split < log.len()
-    &&& log[split] matches Reply::Group(_, index, _)
-    &&& group_tail(before + log.take(split), log.skip(split), here, original.len(), index, end.cursor())
-    &&& walk_prefix(before, log.take(split), here, original, FrameEnd::At(index, prior))
-    &&& match end {
-        FrameEnd::At(_, revised) => revised == render::group_output(before + log, log.skip(split), prior),
-        FrameEnd::Complete(_) | FrameEnd::Cut => true,
-    }
-}
-
-pub(super) open spec fn group_tail(before: History, log: History, here: Occurrence, width: nat, index: int, end: End) -> bool
+pub(super) open spec fn segment(log: History, here: Occurrence, work: Work, end: End) -> bool
     decreases log.len(), 5int,
 {
-    &&& log.len() > 0 && 0 <= index < width
-    &&& log[0] matches Reply::Group(at, i, choice)
-    &&& at == here.at && i == index
-    &&& match choice {
-        None => end is Cut && log.len() == 1,
-        Some((next, _, shape)) => index < next <= width && (end == End::At(next) || end is Cut)
-            && match shape {
-                Shape::Word => (end is Cut && log.len() == 1)
-                    || (log.len() == 2 && (log[1] matches Reply::Word(address, word_index, _)
-                        && address == here.at && word_index == index)),
-                Shape::Fields(input, _) => fields_prefix(before.push(log[0]), log.skip(1), here, index, input,
-                    if end is Cut { End::Cut } else { End::Done }),
-            },
+    if log.len() == 0 { end == work.start() || end is Cut }
+    else {
+        exists|w:(int,End)| 0 <= w.0 < log.len() && ((#[trigger] log[w.0]) is Group || log[w.0] is Field)
+            && split(log,here,work,end,w.0,w.1)
     }
 }
 
 #[verifier::opaque]
-pub(super) open spec fn fields_prefix(
-    before: History, log: History, here: Occurrence, group: int, input: Seq<u8>, end: End,
-) -> bool
+pub(super) open spec fn split(log: History, here: Occurrence, work: Work, end: End, at: int, prior: End) -> bool
     decreases log.len(), 4int,
 {
-    if log.len() == 0 { end == End::At(0) || end is Cut }
-    else {
-        exists|split: int| 0 <= split < log.len() && (#[trigger] log[split]) is Field && scan_step(before, log, here, group, input, end, split)
-    }
+    &&& 0 <= at < log.len()
+    &&& segment(log.take(at),here,work,prior)
+    &&& item(log.skip(at),here,work,prior,end)
 }
 
-pub(super) open spec fn scan_step(before: History, log: History, here: Occurrence, group: int, input: Seq<u8>, end: End, split: int) -> bool
+pub(super) open spec fn item(log: History, here: Occurrence, work: Work, prior: End, end: End) -> bool
     decreases log.len(), 3int,
 {
-    &&& 0 <= split < log.len()
-    &&& log[split] matches Reply::Field(_, _, cursor, _)
-    &&& fields_prefix(before, log.take(split), here, group, input, End::At(cursor))
-    &&& scan_tail(before + log.take(split), log.skip(split), here, group, input, cursor, end)
-}
-
-pub(super) open spec fn scan_tail(
-    before: History, log: History, here: Occurrence, group: int, input: Seq<u8>, cursor: int, end: End,
-) -> bool
-    decreases log.len(), 2int,
-{
-    &&& log.len() > 0 && 0 <= cursor <= input.len()
-    &&& log[0] matches Reply::Field(at, index, raw, answer)
-    &&& at == here.at && index == group && raw == cursor
-    &&& match answer {
-        Ok(None) => (end is Done || end is Cut) && log.len() == 1,
-        Ok(Some(field)) if field.valid(cursor, input.len()) =>
-            (end == End::At(field.next as int) || end is Cut)
-            && field_tail(before.push(log[0]), log.skip(1), here, group, cursor,
-                field.span.start as int, field.filename(input), end is Cut),
-        _ => end is Cut && log.len() == 1,
+    &&& log.len() > 0
+    &&& match (work,prior) {
+        (Work::Frame(words),End::At(i,previous)) => {
+            &&& 0 <= i < words.len()
+            &&& log[0] matches Reply::Group(at, index, choice)
+            &&& at == here.at && i == index
+            &&& match choice {
+                None => end is Cut && log.len() == 1,
+                Some((next,prefix,shape)) => i < next <= words.len() && match shape {
+                    Shape::Word => (end is Cut && log.len() == 1)
+                        || (log.len() == 2 && (log[1] matches Reply::Word(place,j,call)
+                            && place == at && j == i && (end is Cut ||
+                                end == group_result(previous,next,prefix,call.replacement)))),
+                    Shape::Fields(input,_) => {
+                        let fields=Work::Fields(i,input);
+                        if end is Cut { segment(log.skip(1),here,fields,End::Cut) }
+                        else { exists|edit:Edit| segment(log.skip(1),here,fields,End::Done(edit))
+                            && end == group_result(previous,next,prefix,#[trigger] edit.replacement()) }
+                    },
+                },
+            }
+        },
+        (Work::Fields(group,input),End::Scan(cursor,previous)) => {
+            &&& 0 <= cursor <= input.len()
+            &&& log[0] matches Reply::Field(at,index,raw,answer)
+            &&& at == here.at && index == group && raw == cursor
+            &&& match answer {
+                Ok(None) => (end == End::Done(previous) || end is Cut) && log.len() == 1,
+                Ok(Some(field)) if field.valid(cursor,input.len()) =>
+                    field_tail(log.skip(1),here,group,input,cursor,field,previous,end),
+                _ => end is Cut && log.len() == 1,
+            }
+        },
+        _ => false,
     }
 }
 
-// Encode uses the scan's raw cursor. The child address uses the span start.
-// A different address or cursor leaves the reply inside the child interval.
+// A group replaces only the final slot it consumed.
+pub(super) open spec fn group_result(previous:Words,next:int,prefix:Seq<u8>,value:Option<Seq<u8>>) -> End {
+    End::At(next,match value { Some(bytes) => previous.update(next-1,prefix+bytes), None => previous })
+}
+
+// The raw cursor binds the Encode. The span binds the child and its
+// replacement range. Nothing inside that child can edit the parent operand.
 #[verifier::opaque]
-pub(super) open spec fn field_tail(
-    before: History, log: History, here: Occurrence, group: int, cursor: int, start: int, spelling: Seq<u8>, cut: bool,
-) -> bool
-    decreases log.len(), 1int,
+pub(super) open spec fn field_tail(log:History,here:Occurrence,group:int,input:Seq<u8>,cursor:int,
+    field:super::bounds::IncludeField,previous:Edit,end:End) -> bool
+    decreases log.len(), 2int,
 {
+    let start=field.span.start as int;
+    let spelling=field.filename(input);
     match log.last() {
         Reply::Encode(at, index, raw, path, value)
             if log.len() > 0 && at == here.at && index == group && raw == cursor => {
                 let child = log.drop_last();
                 let staged = render::staged_at(child, here.at.push((group, start)), path);
                 let decision = if staged { PathEdit::Stage(path) } else { PathEdit::Rebase(path) };
-                child_visit(before, child, here, group, start, spelling, Some(decision))
-                    && (cut || !staged || value is Some)
+                let edit = previous.commit(input,start,field.span.end as int,value,staged);
+                child_visit(child,here,group,start,spelling,Some(decision))
+                    && (end is Cut || ((!staged || value is Some) && end == End::Scan(field.next as int,edit)))
             },
-        _ => (cut && child_visit(before, log, here, group, start, spelling, None))
-            || child_visit(before, log, here, group, start, spelling, Some(PathEdit::Keep)),
+        _ => (end is Cut && child_visit(log,here,group,start,spelling,None))
+            || ((end is Cut || end == End::Scan(field.next as int,previous))
+                && child_visit(log,here,group,start,spelling,Some(PathEdit::Keep))),
     }
+}
+
+// A completed frame can still fail the deferred rebase check.
+pub(super) open spec fn walk_prefix(log:History,here:Occurrence,original:Words,end:End) -> bool
+{
+    segment(log,here,Work::Frame(original),end) ||
+        (end is Cut && complete(log,here,original))
+}
+
+#[verifier::opaque]
+pub(super) open spec fn complete(log:History,here:Occurrence,original:Words) -> bool
+    decreases log.len(), 6int,
+{
+    exists|words:Words| #[trigger] words.len() == original.len() && segment(log,here,Work::Frame(original),End::At(original.len() as int,words))
 }
 
 #[verifier::opaque]
 pub(super) open spec fn child_visit(
-    before: History, log: History, here: Occurrence, group: int, start: int, spelling: Seq<u8>, decision: Option<PathEdit<Seq<u8>>>,
+    log: History, here: Occurrence, group: int, start: int, spelling: Seq<u8>, decision: Option<PathEdit<Seq<u8>>>,
 ) -> bool
-    decreases log.len(), 0int,
+    decreases log.len(), 1int,
 {
     if log.len() == 0 { decision is None && here.depth == 0 }
     else if here.depth == 0 { false }
@@ -181,21 +183,19 @@ pub(super) open spec fn child_visit(
                     let stage = log.len() > 1 && log.last().key() == (at, obs::Site::Stage);
                     let body = log.subrange(1, log.len() as int - (if stage { 1int } else { 0int }));
                     let changed = obs::edited(body);
-                    let child_before = before.push(log[0]);
-                    let child_log = child_before + body;
-                    let complete = walk_prefix(child_before, body, child, input.prepared, FrameEnd::Complete(input.prepared.len() as int));
+                    let complete = complete(body,child,input.prepared);
                     &&& load::opened(input, here.relative, requested)
                     &&& if stage {
-                        &&& changed && !render::missed(child_log,at,child_before.len() as int)
+                        &&& changed && !render::missed(body,at,0)
                         &&& match log.last() {
                             Reply::FailedStage(_) => decision is None && complete,
                             Reply::Stage(reg) => decision == Some(PathEdit::Stage(reg.image.path))
-                                && reg.depth == child.depth && walk_prefix(child_before, body, child, input.prepared,
-                                    FrameEnd::At(input.prepared.len() as int, reg.image.words)),
+                                && reg.depth == child.depth && segment(body, child, Work::Frame(input.prepared),
+                                    End::At(input.prepared.len() as int, reg.image.words)),
                             _ => false,
                         }
                     } else if decision is None {
-                        walk_prefix(child_before, body, child, input.prepared, FrameEnd::Cut)
+                        complete || segment(body, child, Work::Frame(input.prepared), End::Cut)
                     } else {
                         complete && !changed
                             && decision == Some(paths::unchanged(rebased))
@@ -211,102 +211,35 @@ pub(super) open spec fn ledger_closed(log: History, start: int, at: Address, ori
     depth: nat, cwd: bool, revised: Words) -> bool {
     &&& 0 <= start <= log.len()
     &&& obs::grows(log.take(start), log, obs::group_suffix(at, 0))
-    &&& walk_prefix(log.take(start), log.skip(start), Occurrence {
+    &&& walk_prefix(log.skip(start), Occurrence {
         at, source: obs::origin(log.take(start), at), depth, relative: !cwd,
-    }, original, FrameEnd::At(original.len() as int, revised))
+    }, original, End::At(original.len() as int, revised))
 }
 
-pub(super) proof fn append_walk(before: History, previous: History, item: History, here: Occurrence,
-    original: Words, index: int, prior: Words, end: FrameEnd)
-    requires walk_prefix(before, previous, here, original, FrameEnd::At(index, prior)),
-        group_tail(before + previous, item, here, original.len(), index, end.cursor()),
-        end matches FrameEnd::At(_, words) ==> words == render::group_output(before + (previous + item), item, prior),
-    ensures walk_prefix(before, previous + item, here, original, end),
+pub(super) proof fn completed(log:History,here:Occurrence,original:Words,words:Words)
+    requires words.len()==original.len(), segment(log,here,Work::Frame(original),End::At(original.len() as int,words)),
+    ensures complete(log,here,original),
 {
-    reveal(walk_prefix);
-    let combined = previous + item;
-    let split = previous.len() as int;
-    assert(combined.take(split) =~= previous);
-    assert(combined.skip(split) =~= item);
-    assert(combined[split] == item[0]);
-    assert(combined[split] is Group);
-    assert(exists|candidate: (int, Words)| 0 <= candidate.0 < combined.len() && (#[trigger] combined[candidate.0]) is Group
-        && group_step(before, combined, here, original, end, candidate.0, candidate.1)) by {
-        let witness = (split, prior);
-        assert(0 <= witness.0 < combined.len() && combined[witness.0] is Group);
-        assert(group_step(before, combined, here, original, end, witness.0, witness.1));
-    }
+    reveal(complete);
 }
 
-pub(super) proof fn append_fields(
-    before: History, previous: History, item: History, here: Occurrence, group: int, input: Seq<u8>, cursor: int, end: End,
-)
-    requires fields_prefix(before, previous, here, group, input, End::At(cursor)),
-        scan_tail(before + previous, item, here, group, input, cursor, end),
-    ensures fields_prefix(before, previous + item, here, group, input, end),
+pub(super) proof fn append(first:History,before:History,after:History,here:Occurrence,work:Work,prior:End,end:End)
+    requires super::replay::prefix(first,before), super::replay::prefix(before,after),
+        segment(before.skip(first.len() as int),here,work,prior),
+        item(after.skip(before.len() as int),here,work,prior,end),
+    ensures segment(after.skip(first.len() as int),here,work,end),
 {
-    reveal(fields_prefix);
-    let combined = previous + item;
-    let split = previous.len() as int;
-    assert(combined.take(split) =~= previous);
-    assert(combined.skip(split) =~= item);
-    assert(combined[split] == item[0]);
-    assert(scan_step(before, combined, here, group, input, end, split));
-    assert(exists|i: int| 0 <= i < combined.len() && (#[trigger] combined[i]) is Field && scan_step(before, combined, here, group, input, end, i));
-}
-
-// A rejected rebase occurs after the structural terminal scan.
-proof fn done_then_cut(before: History, log: History, here: Occurrence, group: int, input: Seq<u8>)
-    requires fields_prefix(before, log, here, group, input, End::Done),
-    ensures fields_prefix(before, log, here, group, input, End::Cut),
-{
-    reveal(fields_prefix);
-    assert(log.len() > 0);
-    assert(exists|i: int| 0 <= i < log.len() && (#[trigger] log[i]) is Field && scan_step(before, log, here, group, input, End::Done, i));
-    let split = choose|i: int| 0 <= i < log.len() && (#[trigger] log[i]) is Field && scan_step(before, log, here, group, input, End::Done, i);
-    assert(scan_step(before, log, here, group, input, End::Cut, split));
-    assert(exists|i: int| 0 <= i < log.len() && (#[trigger] log[i]) is Field && scan_step(before, log, here, group, input, End::Cut, i));
-}
-
-pub(super) proof fn forget_words(before: History, log: History, here: Occurrence, original: Words, index: int, revised: Words)
-    requires walk_prefix(before, log, here, original, FrameEnd::At(index, revised)),
-    ensures walk_prefix(before, log, here, original, FrameEnd::Complete(index)),
-{
-    reveal(walk_prefix);
-    if log.len() > 0 {
-        let witness = choose|witness: (int, Words)| 0 <= witness.0 < log.len() && (#[trigger] log[witness.0]) is Group
-            && group_step(before, log, here, original, FrameEnd::At(index, revised), witness.0, witness.1);
-        assert(group_step(before, log, here, original, FrameEnd::Complete(index), witness.0, witness.1));
-        assert(exists|witness: (int, Words)| 0 <= witness.0 < log.len() && (#[trigger] log[witness.0]) is Group
-            && group_step(before, log, here, original, FrameEnd::Complete(index), witness.0, witness.1));
-    }
-}
-
-pub(super) proof fn closed_then_cut(before: History, log: History, here: Occurrence, original: Words, index: int, revised: Words)
-    requires walk_prefix(before, log, here, original, FrameEnd::At(index, revised)),
-    ensures walk_prefix(before, log, here, original, FrameEnd::Cut),
-{
-    reveal(walk_prefix);
-    if log.len() > 0 {
-        let complete = FrameEnd::At(index, revised);
-        let (split, prior) = choose|witness: (int, Words)| 0 <= witness.0 < log.len() && (#[trigger] log[witness.0]) is Group
-            && group_step(before, log, here, original, complete, witness.0, witness.1);
-        assert(group_step(before, log, here, original, complete, split, prior));
-        let item = log.skip(split);
-        let prefix = before + log.take(split);
-        let group = log[split]->Group_1;
-        assert(item[0] == log[split]);
-        assert(group_tail(prefix,item,here,original.len(),group,End::At(index)));
-        if let Reply::Group(_, _, Some((_, _, Shape::Fields(input, _)))) = item[0] {
-            reveal(fields_prefix);
-            assert(fields_prefix(prefix.push(item[0]),item.skip(1),here,group,input,End::Done));
-            done_then_cut(prefix.push(item[0]), item.skip(1), here, group, input);
-        }
-        assert(group_tail(prefix, item, here, original.len(), group, End::Cut));
-        assert(group_step(before, log, here, original, FrameEnd::Cut, split, prior));
-        assert(exists|witness: (int, Words)| 0 <= witness.0 < log.len() && (#[trigger] log[witness.0]) is Group
-            && group_step(before, log, here, original, FrameEnd::Cut, witness.0, witness.1));
-    }
+    reveal(split);
+    let log=after.skip(first.len() as int);
+    let at=before.len()-first.len();
+    assert(log.take(at) =~= before.skip(first.len() as int));
+    assert(log.skip(at) =~= after.skip(before.len() as int));
+    assert(log[at]==log.skip(at)[0]);
+    assert(split(log,here,work,end,at,prior));
+    let w=(at,prior);
+    assert(split(log,here,work,end,w.0,w.1));
+    assert(exists|w:(int,End)| 0 <= w.0 < log.len() && ((#[trigger] log[w.0]) is Group || log[w.0] is Field)
+        && split(log,here,work,end,w.0,w.1));
 }
 
 }
