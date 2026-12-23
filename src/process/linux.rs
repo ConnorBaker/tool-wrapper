@@ -20,10 +20,8 @@ mod producer_runner;
 
 pub(super) fn supervise(command: &mut Command, lease: Option<&File>) -> RunReport {
     launch::run(
-        &mut LinuxLaunch,
         command,
         lease,
-        &mut LinuxSignalIo,
         rustix::process::getpid().as_raw_pid(),
         &watched_signals(),
     )
@@ -55,65 +53,34 @@ pub(super) fn watched_signals() -> libc::sigset_t {
     }
 }
 
-struct LinuxLaunch;
+pub(super) use group::configure;
 
-impl launch::Parent for LinuxLaunch {
-    type Mask = libc::sigset_t;
-    type Action = libc::sigaction;
-    type Child = LinuxChild;
-    type Command = Command;
-    type Error = io::Error;
-    type Signals = LinuxSignalIo;
-
-    fn select_group(&mut self) -> group::Group {
-        group::choose()
-    }
-
-    fn configure(&mut self, command: &mut Command, group: group::Group) {
-        group::configure(command, group);
-    }
-
-    fn attach_lease(&mut self, command: &mut Command, file: &File) -> io::Result<()> {
-        crate::inheritance::attach_lease(&mut crate::files::LinuxDescriptors, command, file)
-    }
-
-    fn install(
-        &mut self,
-        command: &mut Command,
-        setup: launch::ChildSetup<Self::Mask, Self::Action>,
-    ) {
-        // SAFETY: the hook owns its copies of the saved signal state and uses
-        // only the parent-death prctl, getppid, signal-state syscalls and _exit.
-        unsafe { child_hook::install(command, setup, || LinuxSignalIo) }
-    }
-
-    fn spawn(
-        &mut self,
-        command: &mut Command,
-        watched: &Self::Mask,
-        _: &mut Self::Signals,
-    ) -> io::Result<Self::Child> {
-        Ok(stdio::admit(stdio::spawn(command)?, watched))
-    }
-
-    fn pipe_error() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "supervision requires caller-owned stdout and stderr redirections",
-        )
-    }
-
-    fn release_child(
-        &mut self,
-        child: Self::Child,
-        _: &mut Self::Signals,
-    ) -> Option<UnrestoredStop<io::Error>> {
-        drop(child.handle);
-        child.unrestored_stop
-    }
+pub(super) fn install(
+    command: &mut Command,
+    setup: launch::ChildSetup<libc::sigset_t, libc::sigaction>,
+) {
+    // SAFETY: the hook owns its copies of the saved signal state and uses
+    // only the parent-death prctl, getppid, signal-state syscalls and _exit.
+    unsafe { child_hook::install(command, setup, || LinuxSignalIo) }
 }
 
-struct LinuxSignalIo;
+pub(super) fn spawn(command: &mut Command, watched: &libc::sigset_t) -> io::Result<LinuxChild> {
+    Ok(stdio::admit(stdio::spawn(command)?, watched))
+}
+
+pub(super) fn pipe_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "supervision requires caller-owned stdout and stderr redirections",
+    )
+}
+
+pub(super) fn release(child: LinuxChild) -> Option<UnrestoredStop<io::Error>> {
+    drop(child.handle);
+    child.unrestored_stop
+}
+
+pub(super) struct LinuxSignalIo;
 
 /// Exercise both verified drivers with the native signal adapter.
 #[cfg(kani)]
@@ -210,7 +177,7 @@ fn check_errno(result: libc::c_int) -> Result<(), i32> {
     }
 }
 
-type LinuxChild = stdio::Supervised<libc::sigset_t, io::Error>;
+pub(super) type LinuxChild = stdio::Supervised<libc::sigset_t, io::Error>;
 
 impl child::WaitError for io::Error {
     fn invalid(reason: child::InvalidWait) -> Self {

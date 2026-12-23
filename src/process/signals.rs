@@ -136,17 +136,14 @@ verus! {
         change.pending.difference(change.after).difference(change.pending.difference(change.before))
     }
 
-    pub(super) enum Phase<Mask, Child, Error> {
-        Setup(Mask),
-        BlockFailed(Error),
-        Blocked(Mask),
-        SetupFailed(Mask, Error),
-        // The parent saved this pair before spawn. The child inherits a copy.
-        Ready(Mask, Child),
-        Supervising,
-        RollbackAttempted(Mask, Error, Result<(),Error>),
-        ChildRestoreAttempted(Mask, Child, Result<(), Error>),
-        RestoreAttempted(Mask, Child, Result<(), Error>, Result<(), Error>),
+    // A view of a single native receipt. An unrelated operation cannot
+    // establish that a watched mask or the saved disposition was used.
+    pub(super) enum Reply<M,A,E> {
+        Block(M,Result<M,E>),
+        Default(Result<A,E>),
+        Reinstall(A,Result<(),E>),
+        SetMask(M,Result<(),E>),
+        Other,
     }
 }
 
@@ -162,8 +159,6 @@ macro_rules! one_call {
             let event = after.observations().last();
             &&& before.observations().is_prefix_of(after.observations())
             &&& after.observations().len() == before.observations().len()+1
-            &&& after.starting_phase() == before.starting_phase()
-            &&& Self::replay(before.starting_phase(),before.observations()) == before.phase()
             &&& Self::mask_cut(event) == (before.child_observation().0,after.child_observation().0)
             &&& before.signal_schedule() == Some(Self::schedule_cut(event).0)
             &&& after.signal_schedule() == Some(Self::schedule_cut(event).1)
@@ -181,10 +176,7 @@ proof_trait! {
             spec fn start(event:Self::Event) -> nat;
             spec fn recorded(event:Self::Event,prior:Seq<Observation>,log:Seq<Observation>) -> bool;
             spec fn observations(&self) -> Seq<Self::Event>;
-            spec fn starting_phase(&self) -> Phase<Self::Mask, Self::Child, Self::Error>;
-            spec fn replay(start:Phase<Self::Mask,Self::Child,Self::Error>, events:Seq<Self::Event>)
-                -> Phase<Self::Mask,Self::Child,Self::Error>;
-            spec fn phase(&self) -> Phase<Self::Mask, Self::Child, Self::Error>;
+            spec fn reply(event:Self::Event) -> Reply<Self::Mask,Self::Child,Self::Error>;
             // Effective mask bits, as interpreted by the calling thread's ABI.
             spec fn members(mask: Self::Mask) -> ISet<i32>;
             spec fn restorable(entry:Mask) -> ISet<i32>;
@@ -203,12 +195,9 @@ proof_trait! {
         type Error;
 
         fn block(&mut self, watched: &Self::Mask) -> (result: Result<Self::Mask, Self::Error>) {
-            requires old(self).phase() == Phase::Setup(*watched),
+            requires old(self).signal_schedule() is Some,
             ensures one_call!(self),
-                final(self).phase() == match result {
-                Ok(mask) => Phase::Blocked(mask),
-                Err(error) => Phase::BlockFailed(error),
-            },
+                Self::reply(final(self).observations().last()) == Reply::Block(*watched,result),
                 final(self).child_observation().1 == old(self).child_observation().1,
                 result is Err ==> final(self).child_observation().0 == old(self).child_observation().0,
                 result matches Ok(saved) ==> Self::members(saved) == Self::restorable(old(self).child_observation().0),
@@ -219,12 +208,9 @@ proof_trait! {
         }
 
         fn default_child(&mut self) -> (result: Result<Self::Child, Self::Error>) {
-            requires old(self).phase() is Blocked,
+            requires old(self).signal_schedule() is Some,
             ensures one_call!(self),
-                final(self).phase() == match result {
-                Ok(child) => Phase::Ready(old(self).phase()->Blocked_0, child),
-                Err(error) => Phase::SetupFailed(old(self).phase()->Blocked_0, error),
-            },
+                Self::reply(final(self).observations().last()) == Reply::Default(result),
                 final(self).child_observation().0 == old(self).child_observation().0,
                 match result {
                     Ok(saved) => saved == Self::saved_child(old(self).child_observation().1)
@@ -236,33 +222,26 @@ proof_trait! {
         }
 
         fn restore_child(&mut self, child: &Self::Child) -> (result: Result<(), Self::Error>) {
-            requires old(self).phase() matches Phase::Ready(_, saved) && saved == *child,
+            requires old(self).signal_schedule() is Some,
             ensures one_call!(self),
+                Self::reply(final(self).observations().last()) == Reply::Reinstall(*child,result),
                 can_wait(old(self).child_observation()) ==> final(self).chronology().len() >= 1
                     && wake::at_action(old(self).signal_schedule()->Some_0,final(self).chronology().last()),
                 final(self).child_observation().1 == if result is Ok {
                     Self::installed_child(*child)
                 } else { old(self).child_observation().1 },
-                final(self).phase() == Phase::ChildRestoreAttempted(old(self).phase()->Ready_0, *child, result),
         }
 
         fn restore_mask(&mut self, mask: &Self::Mask) -> (result: Result<(), Self::Error>) {
-            requires match old(self).phase() {
-                Phase::SetupFailed(saved, _) | Phase::ChildRestoreAttempted(saved, _, _) => saved == *mask,
-                _ => false,
-            },
+            requires old(self).signal_schedule() is Some,
             ensures one_call!(self),
+                Self::reply(final(self).observations().last()) == Reply::SetMask(*mask,result),
                 final(self).chronology() == old(self).chronology().push(final(self).chronology().last()),
                 Self::mask_effect(final(self).observations().last()) matches Some(change) ==>
                     change.after == Self::members(*mask) && change.after == final(self).child_observation().0.members(),
                 Self::mask_effect(final(self).observations().last()) is Some <==> result is Ok,
                 final(self).child_observation().1 == old(self).child_observation().1,
                 result is Err ==> final(self).child_observation().0 == old(self).child_observation().0,
-                final(self).phase() == match old(self).phase() {
-                Phase::SetupFailed(saved, error) => Phase::RollbackAttempted(saved, error, result),
-                Phase::ChildRestoreAttempted(mask, saved, child) => Phase::RestoreAttempted(mask, saved, child, result),
-                _ => old(self).phase(),
-            },
         }
     }
 }
@@ -299,14 +278,9 @@ verus! {
         }
     }
 
-    pub(super) open spec fn phase_at<S: SignalIo>(io:&S, cut:int) -> Phase<S::Mask,S::Child,S::Error> {
-        S::replay(io.starting_phase(),io.observations().take(cut))
-    }
-
     pub(super) open spec fn extended<S: SignalIo>(before:&S, after:&S, count:nat) -> bool {
         &&& before.observations().is_prefix_of(after.observations())
         &&& after.observations().len() == before.observations().len() + count
-        &&& after.starting_phase() == before.starting_phase()
     }
 
     pub(super) proof fn chain<S: SignalIo>(before:&S, cut:&S, after:&S, left:nat, right:nat)
@@ -324,6 +298,7 @@ verus! {
         let block = S::mask_cut(io.observations()[at]);
         let install = S::mask_cut(io.observations()[at+1]);
         &&& 2 <= count <= io.observations().len()
+        &&& S::reply(io.observations()[at]) == Reply::Block(watched,Ok(saved))
         &&& S::members(saved) == S::restorable(block.0)
         &&& block.1.members() == block.0.members().union(S::members(watched))
         &&& block.1 == install.0 && install.1 == install.0
@@ -362,10 +337,18 @@ verus! {
         &&& mask.1 == io.child_observation().0
     }
 
-    pub(super) open spec fn restoration<M, A, E>(phase: Phase<M,A,E>, mask: M, action: A) -> Option<SignalRestoration<E>> {
-        match phase {
-            Phase::RestoreAttempted(m, a, disposition, mask_result) if m == mask && a == action =>
-                Some(SignalRestoration::Attempted { disposition, mask: mask_result }),
+    pub(super) open spec fn saved_pair<S:SignalIo>(io:&S, cut:int, mask:S::Mask, action:S::Child) -> bool {
+        let calls = io.observations();
+        &&& 2 <= cut <= calls.len()
+        &&& S::reply(calls[cut-2]) matches Reply::Block(_, Ok(saved)) && saved == mask
+        &&& S::reply(calls[cut-1]) == Reply::Default(Ok(action))
+    }
+
+    pub(super) open spec fn restoration<S:SignalIo>(io:&S, mask:S::Mask, action:S::Child) -> Option<SignalRestoration<S::Error>> {
+        let calls = io.observations();
+        match (S::reply(calls[calls.len()-2]), S::reply(calls.last())) {
+            (Reply::Reinstall(a, disposition), Reply::SetMask(m, result)) if calls.len() >= 2 && m == mask && a == action =>
+                Some(SignalRestoration::Attempted { disposition, mask:result }),
             _ => None,
         }
     }
@@ -386,7 +369,7 @@ verus! {
             SignalRestoration::Unchanged | SignalRestoration::Rollback { .. } => final_action == original,
             SignalRestoration::Attempted { .. } => {
                 let saved = S::saved_child(original);
-                &&& io.phase() matches Phase::RestoreAttempted(_,action,_,_) && action == saved
+                &&& S::reply(io.observations()[io.observations().len()-2]) matches Reply::Reinstall(action,_) && action == saved
                 &&& restore_action::<S>(S::default_disposition(),final_action,saved,result)
             },
         }
@@ -395,16 +378,13 @@ verus! {
     pub(super) open spec fn mask_boundary<S: SignalIo>(io: &S, saved: S::Mask) -> bool {
         let set = S::members(saved);
         let cut = S::mask_cut(io.observations().last());
-        let result = match io.phase() {
-            Phase::RestoreAttempted(mask, _, _, result) if mask == saved => Some(result),
-            Phase::RollbackAttempted(mask, _, result) if mask == saved => Some(result),
-            _ => None,
-        };
-        &&& result is Some
+        let reply = S::reply(io.observations().last());
+        let result = reply->SetMask_1;
+        &&& reply is SetMask && reply->SetMask_0 == saved
         &&& cut.1 == io.child_observation().0
         &&& match S::mask_effect(io.observations().last()) {
-            None => result->Some_0 is Err && cut.1 == cut.0,
-            Some(change) => result->Some_0 is Ok && change.after == set && cut.1.members() == set &&
+            None => result is Err && cut.1 == cut.0,
+            Some(change) => result is Ok && change.after == set && cut.1.members() == set &&
                 forall|signal: i32| #[trigger] newly_eligible(change).contains(signal) ==
                     (change.pending.contains(signal) && change.before.contains(signal) && !set.contains(signal)),
         }
@@ -417,7 +397,7 @@ verus! {
     pub(super) open spec fn prepared<S:SignalIo>(before:&S,after:&S,watched:S::Mask,mask:S::Mask,child:S::Child)->bool {
         &&& contiguous(before,after)
         &&& entry_mask(after,2) == before.child_observation().0
-        &&& extended(before,after,2) && after.phase() == Phase::Ready(mask,child)
+        &&& extended(before,after,2) && saved_pair(after,after.observations().len() as int,mask,child)
         &&& after.child_observation().0.members() =~= before.child_observation().0.members().union(S::members(watched))
         &&& child == S::saved_child(before.child_observation().1)
         &&& after.child_observation().1 == S::default_disposition()
@@ -426,26 +406,37 @@ verus! {
         &&& after.signal_schedule() == Some(S::schedule_cut(after.observations().last()).1)
         &&& ready_mask(after,after.observations().len() as int) == Some(after.child_observation().0.members())
     }
+
+    pub(super) open spec fn setup_failed<S:SignalIo>(
+        before:&S, after:&S, watched:S::Mask, error:S::Error, r:SignalRestoration<S::Error>,
+    ) -> bool {
+        let calls = after.observations();
+        let i = before.observations().len() as int;
+        &&& after.child_observation().1 == before.child_observation().1
+        &&& match r {
+            SignalRestoration::Unchanged => extended(before,after,1)
+                && S::reply(calls[i]) == Reply::Block(watched,Err(error))
+                && after.child_observation().0 == before.child_observation().0,
+            SignalRestoration::Rollback { mask } => {
+                let saved = S::reply(calls.last())->SetMask_0;
+                &&& extended(before,after,3) && saved_from(after,saved,watched,3)
+                &&& S::reply(calls[i+1]) == Reply::Default(Err(error))
+                &&& S::reply(calls[i+2]) == Reply::SetMask(saved,mask)
+                &&& mask_boundary(after,saved) && restored_from(after,S::mask_cut(calls[i]).1.members())
+            },
+            _ => false,
+        }
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).phase() == Phase::Setup(*watched),
-    ensures contiguous(old(io),final(io)),
+    requires old(io).signal_schedule() is Some,
+    ensures contiguous(old(io),final(io)), final(io).signal_schedule() is Some,
         entry_mask(final(io),(final(io).observations().len()-old(io).observations().len()) as nat) == old(io).child_observation().0,
         match result {
-        Ok((mask, child)) => prepared(old(io),final(io),*watched,mask,child),
-        Err((error, SignalRestoration::Unchanged)) => extended(old(io),final(io),1)
-            && final(io).phase() == Phase::BlockFailed(error)
-            && final(io).child_observation() == old(io).child_observation(),
-        Err((error, SignalRestoration::Rollback { mask })) =>
-            final(io).child_observation().1 == old(io).child_observation().1
-            && extended(old(io),final(io),3) && (final(io).phase() matches Phase::RollbackAttempted(saved, original, rollback) &&
-                original == error && rollback == mask && mask_boundary(final(io), saved)
-                && saved_from(final(io),saved,*watched,3)
-                && restored_from(final(io),S::mask_cut(final(io).observations()[(final(io).observations().len()-3) as int]).1.members())
-                && phase_at(final(io),(final(io).observations().len() - 1) as int) == Phase::SetupFailed(saved,error)),
-        _ => false,
-    },
+            Ok((mask, child)) => prepared(old(io),final(io),*watched,mask,child),
+            Err((error, r)) => setup_failed(old(io),final(io),*watched,error,r),
+        },
 ))]
 pub(super) fn block<S: SignalIo>(
     io: &mut S,
@@ -488,13 +479,13 @@ verus! {
         &&& before.signal_schedule() == Some(restore_schedule(after))
         &&& can_wait(before.child_observation()) ==> restoring(after)
         &&& restore_action::<S>(before.child_observation().1,after.child_observation().1,child,report)
-        &&& mask_boundary(after,mask) && restoration(after.phase(),mask,child) == Some(report)
-        &&& phase_at(after,before.observations().len() as int) == before.phase()
+        &&& mask_boundary(after,mask) && restoration(after,mask,child) == Some(report)
+        &&& after.signal_schedule() is Some
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).phase() == Phase::Ready(*mask, *child),
+    requires old(io).signal_schedule() is Some,
     ensures restored(old(io),final(io),*mask,*child,result),
 ))]
 pub(super) fn restore<S: SignalIo>(

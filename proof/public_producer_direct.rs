@@ -706,7 +706,7 @@ fn edit_after_native<K,S,P,C,const MUSL:bool>(
     mut actor:K,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,command:NativeCommand,path:Vec<u8>,editor:C,
 ) -> (r:(Public,Receipts<K,Signals<S,MUSL>,C>))
     where K:PathIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId<Task=K::Task>,C:Editor<Io=K>,
-    requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+    requires old(signals).signal_schedule() is Some,
         crate::native_task::matches_target::<K>(target,MUSL),captured_bindings(command.captures(),actor.table()),
     ensures observed(&actor,command,editor,path@,old(signals),final(signals),target,r.0,r.1),
 {
@@ -773,7 +773,7 @@ fn edit_output_native<K,S,P,F,const MUSL:bool>(
 ) -> (r:(Public,Receipts<K,Signals<S,MUSL>,User<K,F>>))
     where K:EditIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId<Task=K::Task>,
         F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>,
-    requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+    requires old(signals).signal_schedule() is Some,
         crate::native_task::matches_target::<K>(target,MUSL),captured_bindings(command.captures(),actor.table()),
         accepts::<K,F>(f,claim@),
     ensures observed(&actor,command,User(f,claim),coordinate(command.cwd_bytes(),output@),old(signals),final(signals),target,r.0,r.1),

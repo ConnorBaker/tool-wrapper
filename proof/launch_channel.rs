@@ -153,19 +153,19 @@ spec fn waited(trace:Seq<Event>, start:Seq<Event>, pid:i32, status:i32) -> bool 
 // The dependency enters here after preparation and SIGPIPE reset. Check
 // only the wrapper-owned callback prefix and the saved-state supervisor.
 #[verifier::spinoff_prover]
-fn run_child_hooks<C:CallerHooks,D:crate::launch::ParentDeath<Error=i32>,
+fn run_child_hooks<C:CallerHooks,
     S:crate::signals::SignalIo<Error=i32,Mask=crate::native_delivery::Mask,Child=crate::native_signals::Action>,
 >(
     command:native_pipes::Command, child:C, writer:u32,
     setup:&crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>,
-    death:&mut D, signals:&mut S,
+    sampled:&mut Ghost<Option<std::io::Result<Option<i32>>>>, signals:&mut S,
 ) -> (r:(native_pipes::Command,C,Ghost<Seq<Effect>>,Option<Result<crate::launch::ChildStep,i32>>))
     requires writer >= 3, child.table().contains_key(writer),
         !(child.errno_state() is Pending), command.hooks@.len() > 0,
         command.hooks@.last() == native_pipes::CommandHook::Supervisor(*setup),
         native_parent::owns_prefix(&command,child.table().remove(writer)),
-        old(death).phase() is BeforeRegistration,
-        old(signals).phase() == crate::signals::Phase::Ready(setup.saved().1,setup.saved().2),
+        old(sampled)@ is None,
+        old(signals).signal_schedule() is Some,
     ensures r.0.fork_fields() == command.fork_fields(), r.1.pid() == child.pid(),
         hook_frame(&child,&r.1,r.2@,writer),
         native_parent::restore_history(command.fork_fields().1,r.2@,r.1.image()),
@@ -174,16 +174,23 @@ fn run_child_hooks<C:CallerHooks,D:crate::launch::ParentDeath<Error=i32>,
         match r.3 {
             None => r.2@.last() matches Effect::Hook(_,_,_,_,Err(e)) &&
                 supervised_command::hook_run(r.2@,(command.hooks@.len()-1) as usize,Err(e))
-                && *final(death) == *old(death) && *final(signals) == *old(signals),
+                && final(sampled)@ is None && *final(signals) == *old(signals),
             Some(step) => supervised_command::hook_run(r.2@,(command.hooks@.len()-1) as usize,Ok(()))
-                && crate::launch::child_reply(setup,final(death).phase(),final(signals).phase()) == Some(step)
-                && crate::launch::observed_parent(final(death)),
+                && (final(sampled)@ matches Some(parent) && crate::linux_hook_abi::registered_parent(parent)
+                && crate::launch::child_reply(setup,match parent {
+                    Ok(pid) => Ok(pid), Err(error) => Err(crate::std_command::errno(&error)->Some_0),
+                },final(signals)) == Some(step)),
         },
 {
     proof { native_parent::outside_prefix(&command,child.table().remove(writer),writer); }
     child.observe_restore_frame();
     let (prefix,command,child,hooks) = native_parent::run_native_hooks::<_,true>(command,child,Ghost(Some(writer)));
-    let step = if prefix.is_ok() { Some(crate::launch::before_exec(death,signals,setup)) } else { None };
+    let step = if prefix.is_ok() {
+        let parent = crate::child_hook::registered_parent();
+        *sampled = Ghost(Some(parent));
+        let observed = match parent { Ok(pid) => Ok(pid), Err(error) => Err(error.raw_os_error().unwrap()) };
+        Some(crate::launch::before_exec(observed,signals,setup))
+    } else { None };
     (command,child,hooks,step)
 }
 
@@ -505,6 +512,7 @@ pub(super) closed spec fn delivered(channel:Channel,errno:i32) -> bool {
         && (#[trigger] log[i] matches Event::Receive(fd,0,Ok(8),Some(bytes)) && fd == reader && packet(bytes,errno))
 }
 
+#[verifier::spinoff_prover]
 proof fn paired_reply(channel:Channel, observation:ChildObservation, origin:ForkOrigin, result:Outcome)
     requires paired(channel), channel.child == Some(observation), channel.origin() == Some(origin),
         launch_trace(channel.begin,channel.end,LaunchSide::Parent(result)),
@@ -654,6 +662,7 @@ pub(super) proof fn reported_child<K:native_parent::ForkTimeline,S:SignalIo<Mask
 // A returning preparation failure belongs to the launch even when std
 // returned no Child. Identify its native reply before the child drops
 // stream owners. Only the private channel is observed through delivery.
+#[verifier::spinoff_prover]
 pub(crate) proof fn failed_preparation<K,S,C>(
     before:&K, command:&native_pipes::Command, lease:Option<native_pipes::Lease>,
     release:&native_parent::ParentRelease<S,K>, prior:&S, report:crate::launch::Report<crate::native_wait::Error>, after:&K,

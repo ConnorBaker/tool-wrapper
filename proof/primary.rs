@@ -396,6 +396,7 @@ pub(super) open spec fn wait_only(a:Admission,log:Log,i:int)->bool {
         }
 }
 
+#[verifier::spinoff_prover]
 proof fn only_waits(a:Admission,r:reap::Completed<wait::Error>,log:Log,end:wake::Schedule,
     stop:Option<UnrestoredStop<wait::Error>>,i:int)
     requires a.pid>0, supervision::accounted(a,r,log,end,stop), a.first<=i<log.len(), reached_waitability(a,log,i),

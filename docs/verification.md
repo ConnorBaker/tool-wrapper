@@ -180,6 +180,30 @@ separates redundant statements from necessary connections between observations.
 | Wait on the owned PID and consume at most one terminal word. Preserve the supervision error through cleanup. | The [installed wait driver](../src/process/waiting.rs) checks the Rustix PID, flags, retry policy, status bits and errno. The [Rustix contract](../proof/std_wait.rs) records each attempt. The [wait observer](../proof/native_wait.rs) places those replies on the child timeline. [Cleanup](../src/process/reap.rs) composes these results under the [progress contract](io-model.md#wait-and-delivery-effects). The [launch law](../src/process/launch.rs) checks that cleanup against the interval from child admission to the first signal restoration call. | Verus rejects changing the wait PID or request, clearing the core-dump bit, or substituting a different cleanup result at release. [Native faults](../verification/tests/process_lifecycle.py) distinguish interrupted probes from blocking retries and check the kill and wait targets. |
 | Keep the primary result and restoration report. A launch error and child exit 127 have distinct reports. Editing requires a zero terminal word and successful restoration. | The [launch law](../src/process/launch.rs) checks the wait result, cleanup and unrestored stop from the returned report against that interval. Its final schedule and signal mask come from the first restoration receipt. The [producer driver](../src/process/producer.rs) and [exit interpreter](../src/process/completion.rs) use that same report. A returning [signal operation](../src/process/linux.rs) has `Infallible` as its termination type. The [signal proof](../proof/native_exit_signal.rs) also allows termination at reset, unblock or raise. [Public composition](../proof/public_producer.rs) · [CLI proof](../proof/report_cli.rs) | [Native reports](../src/process/tests.rs) distinguish the two 127 cases. [Kani](../proof/completion_kani.rs) rejects retiring the callback before releasing scratch when restoration fails after exit zero. [Exit harnesses](../proof/exit_status.rs) check re-raise and fallback. Verus rejects raising the signal after a failed unblock. |
 
+#### Launch and signal returns
+
+The [launch driver](../src/process/launch.rs) chooses the process group and
+attaches the lease directly. The [Linux parent proof](../proof/native_parent.rs)
+uses the same session law through command retirement. The
+[installed callback](../src/process/linux/child_hook.rs) and the
+[forked hook sequence](../proof/launch_channel.rs) call the same Rustix
+registration and parent query. The [compiled check](../verification/tests/editor-unwind.py)
+places the query on the success edge of registration, checks the saved
+pair at installation, and follows the unwind guard through child release.
+
+[Signal replies](../proof/native_signals.rs) are read from the native
+receipts. Setup must save the actual mask and disposition. Failure to
+install the default disposition permits only a mask rollback. The child
+and the returning parent both restore the saved disposition before the
+mask. The [exit driver](../src/process/completion.rs) supplies the cuts
+used in the [native termination law](../proof/native_exit_signal.rs).
+Delivery during reset or unblock can end the history before a send.
+Verus rejected forcing a separate process group, restoring the mask first
+and omitting the send after admission. The [signal ABI](io-model.md#signal-abi-and-fork) and the
+live child state at callback dispatch remain premises. The
+[unwind check](io-model.md#parent-signal-restoration-during-unwinding)
+covers Rust cleanup separately.
+
 #### Child release
 
 [Release](../src/process/launch.rs) requires the actual result of
@@ -656,10 +680,11 @@ The two measures overlap.
 | `81e918c` | 6,099 | 6,661 | 29,072 | 33,030 | 6,812 |
 | `0c38e00` | 6,099 | 6,661 | 29,045 | 33,030 | 6,812 |
 | `408beb4` | 6,035 | 6,597 | 28,910 | 32,877 | 6,819 |
-| ELF entry points | 5,989 | 6,551 | 29,060 | 32,586 | 6,824 |
+| `39bed82` | 5,989 | 6,551 | 29,060 | 32,586 | 6,824 |
+| Launch and signal returns | 5,918 | 6,480 | 28,747 | 32,463 | 6,832 |
 
-Since `a99117f` the filtered wrapper shrank by 1,144 lines. The three
-physical columns went from 76,033 to 68,470 lines, including 517 more
+Since `a99117f` the filtered wrapper shrank by 1,215 lines. The three
+physical columns went from 76,033 to 68,042 lines, including 525 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
 
@@ -741,6 +766,15 @@ The filtered CUDA library remained at 1,115 lines and the combined tujob
 and tujob-core libraries at 10,283. Selected client tests,
 the 37 predicted outcomes and the fixture workflows passed on AArch64
 Linux. These runs exercise the wrappers with controlled producers.
+
+The [launch and signal changes](#launch-and-signal-returns) save 71
+filtered lines. Source shrank by 313 lines, separate proofs by 123 and
+compiled checks grew by eight. The public API and caller sources are
+unchanged. The first combined proof used 398,300,706 resource units.
+Isolating five proofs of launch, child preparation, routing and waits
+brought that to 387,154,698 on the same four-thread setup, 0.7% above
+the previous tree. Isolating only the three largest direct improvements
+cost 391,728,585 because subsequent proofs shared different solver state.
 
 #### Process interfaces
 

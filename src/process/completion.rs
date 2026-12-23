@@ -8,6 +8,11 @@ use super::{
     launch::{CommandResult, Report},
 };
 #[cfg(verus_keep_ghost)]
+use crate::{
+    native_delivery::admitted,
+    native_exit_signal::{self as exit, Selected},
+};
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 verus! {
@@ -40,47 +45,43 @@ verus! {
         open spec fn possible() -> bool { true }
     }
 
-    pub(super) enum ExitPhase {
-        Ready,
-        Reset(i32),
-        Unblocked(i32),
-        Refused(i32),
-        Raised(i32),
-        TerminatedOnReset(i32),
-        TerminatedOnUnblock(i32),
-        TerminatedOnRaise(i32),
-    }
 }
 
+// Each call either returns or cuts off this thread's history at delivery.
+// The return path must establish the native history, including any libc
+// mask changes, directly from these observations.
 proof_trait! {
     pub(crate) trait ExitIo {
         spec {
-            spec fn phase(&self) -> ExitPhase;
-            spec fn step(&self, before: &Self) -> bool;
+            type Native: exit::Boundary;
+            spec fn native(&self) -> Self::Native;
         }
-
         type Terminated: TerminalReceipt;
 
         fn reset(&mut self, signal: i32) -> (r: Result<(),Self::Terminated>) {
-            requires 1 <= signal < 127, old(self).phase() is Ready,
-            ensures final(self).phase() == if r is Ok { ExitPhase::Reset(signal) } else { ExitPhase::TerminatedOnReset(signal) },
-                final(self).step(old(self)), r is Err ==> Self::Terminated::possible(),
+            requires 1 <= signal < 127,
+            ensures r is Err ==> Self::Terminated::possible(),
+                r is Err ==> admitted(old(self).native().libc(),signal),
+                if r is Ok {
+                    exit::reset_effect(&old(self).native(),&final(self).native(),signal,true,true)
+                    || exit::reset_effect(&old(self).native(),&final(self).native(),signal,false,true)
+                } else { exit::reset_reply(&old(self).native(),&final(self).native(),signal,None) },
         }
 
         fn unblock(&mut self, signal: i32) -> (r: Result<bool,Self::Terminated>) {
-            requires 1 <= signal < 127, old(self).phase() == ExitPhase::Reset(signal),
-            ensures final(self).phase() == match r {
-                    Ok(true) => ExitPhase::Unblocked(signal),
-                    Ok(false) => ExitPhase::Refused(signal),
-                    Err(_) => ExitPhase::TerminatedOnUnblock(signal),
-                },
-                final(self).step(old(self)), r is Err ==> Self::Terminated::possible(),
+            requires 1 <= signal < 127,
+            ensures r is Err ==> Self::Terminated::possible(),
+                if admitted(old(self).native().libc(),signal) {
+                    &&& r != Ok(false) && exit::fixed(&old(self).native(),&final(self).native())
+                    &&& exit::unblock_effect(&old(self).native(),&final(self).native(),signal,r is Ok)
+                } else { r == Ok(false) && old(self).native() == final(self).native() },
         }
 
         fn raise(&mut self, signal: i32) -> (r: Result<(),Self::Terminated>) {
-            requires 1 <= signal < 127, old(self).phase() == ExitPhase::Unblocked(signal),
-            ensures final(self).phase() == if r is Ok { ExitPhase::Raised(signal) } else { ExitPhase::TerminatedOnRaise(signal) },
-                final(self).step(old(self)), r is Err ==> Self::Terminated::possible(),
+            requires admitted(old(self).native().libc(),signal),
+            ensures r is Err ==> Self::Terminated::possible(),
+                exit::raise_effect(&old(self).native(),&final(self).native(),signal,true,r is Ok)
+                    || exit::raise_effect(&old(self).native(),&final(self).native(),signal,false,r is Ok),
         }
     }
 }
@@ -94,42 +95,6 @@ verus! {
         }
     }
 
-    pub(super) open spec fn exit_phase(status: WaitStatus, phase: ExitPhase) -> bool {
-        match status.cause() {
-            Termination::Signal(s) => phase == ExitPhase::Raised(s) || phase == ExitPhase::Refused(s),
-            _ => phase is Ready,
-        }
-    }
-
-    pub(super) open spec fn signal_path<I: ExitIo>(before: &I, reset: &I, mask: &I, after: &I, n: i32) -> bool {
-        &&& reset.phase() == ExitPhase::Reset(n) && reset.step(before)
-        &&& mask.step(reset)
-        &&& (mask.phase() == ExitPhase::Refused(n) && *mask == *after
-            || mask.phase() == ExitPhase::Unblocked(n) && after.phase() == ExitPhase::Raised(n) && after.step(mask))
-    }
-
-    pub(super) open spec fn exit_path<I: ExitIo>(status: WaitStatus, before: &I, after: &I) -> bool {
-        match status.cause() {
-            Termination::Signal(n) => exists|reset: I, mask: I| signal_path(before,&reset,&mask,after,n),
-            _ => *before == *after,
-        }
-    }
-    pub(super) open spec fn terminal_path<I: ExitIo>(before: &I, reset: &I, mask: &I, after: &I, n: i32) -> bool {
-        match after.phase() {
-            ExitPhase::TerminatedOnReset(s) => s == n && after.step(before),
-            ExitPhase::TerminatedOnUnblock(s) => s == n && reset.phase() == ExitPhase::Reset(n)
-                && reset.step(before) && after.step(reset),
-            ExitPhase::TerminatedOnRaise(s) => s == n && reset.phase() == ExitPhase::Reset(n)
-                && reset.step(before) && mask.phase() == ExitPhase::Unblocked(n)
-                && mask.step(reset) && after.step(mask),
-            _ => false,
-        }
-    }
-
-    pub(super) open spec fn terminal_exit_path<I:ExitIo>(status:WaitStatus,before:&I,after:&I)->bool {
-        status.cause() matches Termination::Signal(n) &&
-            exists|reset:I,mask:I| #[trigger] terminal_path(before,&reset,&mask,after,n)
-    }
 }
 
 // Decide the returning code before entry into the signal boundary. A
@@ -141,15 +106,11 @@ pub(super) enum ExitDirective {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).phase() is Ready,
-    ensures match directive {
-        ExitDirective::Code(code) => r == Ok(code) && *final(io) == *old(io),
-        ExitDirective::Wait(status) => match r {
-            Ok(code) => code == returning_code(status) && exit_phase(status,final(io).phase())
-                && exit_path(status,old(io),final(io)),
-            Err(_) => terminal_exit_path(status,old(io),final(io)) && I::Terminated::possible(),
+    ensures r is Err ==> I::Terminated::possible(),
+        match directive {
+            ExitDirective::Code(code) => r == Ok(code) && *final(io) == *old(io),
+            ExitDirective::Wait(status) => exit::projection(&old(io).native(),&final(io).native(),status,r.ok()),
         },
-    },
 ))]
 pub(super) fn apply<I: ExitIo>(io: &mut I, directive: ExitDirective) -> Result<i32, I::Terminated> {
     let status = match directive {
@@ -158,27 +119,27 @@ pub(super) fn apply<I: ExitIo>(io: &mut I, directive: ExitDirective) -> Result<i
     };
     match status.termination() {
         Termination::Signal(signal) => {
-            proof_decl! { let ghost beginning = *io; }
+            proof_decl! { let ghost beginning = io.native(); }
             let reset = io.reset(signal);
             proof! {
-                if reset is Err { assert(terminal_path(&beginning,io,io,io,signal)); }
+                if reset is Err { exit::conclude(&beginning,&io.native(),&io.native(),&io.native(),status,signal,false); }
             }
             reset?;
-            proof_decl! { let ghost reset_done = *io; }
+            proof_decl! { let ghost reset_done = io.native(); }
             let admitted = io.unblock(signal);
             proof! {
-                if admitted is Err { assert(terminal_path(&beginning,&reset_done,io,io,signal)); }
+                if admitted is Err { exit::conclude(&beginning,&reset_done,&io.native(),&io.native(),status,signal,false); }
             }
             let admitted = admitted?;
-            proof_decl! { let ghost mask = *io; }
+            proof_decl! { let ghost mask = io.native(); }
             if admitted {
                 let raised = io.raise(signal);
                 proof! {
-                    if raised is Err { assert(terminal_path(&beginning,&reset_done,&mask,io,signal)); }
+                    if raised is Err { exit::conclude(&beginning,&reset_done,&mask,&io.native(),status,signal,false); }
                 }
                 raised?;
             }
-            proof! { assert(signal_path(&beginning,&reset_done,&mask,io,signal)); }
+            proof! { exit::conclude(&beginning,&reset_done,&mask,&io.native(),status,signal,true); }
             Ok(128 + signal)
         }
         Termination::Code(code) => Ok(i32::from(code)),
@@ -187,11 +148,10 @@ pub(super) fn apply<I: ExitIo>(io: &mut I, directive: ExitDirective) -> Result<i
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).phase() is Ready,
     ensures match directive {
         ExitDirective::Code(code) => r == code && *final(io) == *old(io),
         ExitDirective::Wait(status) => r == returning_code(status)
-            && exit_phase(status,final(io).phase()) && exit_path(status,old(io),final(io)),
+            && exit::projection(&old(io).native(),&final(io).native(),status,Some(r)),
     },
 ))]
 pub(super) fn returning<I: ExitIo<Terminated = Returned>>(

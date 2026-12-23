@@ -1232,6 +1232,7 @@ fn release_child<K: LaunchKernel, M>(
                 && after.allocated == before.allocated + allocated_pipes(ours)
         },
 )]
+#[verifier::spinoff_prover]
 fn launch_adapter<K: LaunchKernel<Error = crate::native_wait::Error>, M: Copy>(
     io: &mut Guarded<K>,
     command: &mut Command,

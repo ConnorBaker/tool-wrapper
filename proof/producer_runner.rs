@@ -1,7 +1,6 @@
 //! Observe the command handoff at the entry to the Verus-checked launch driver.
 
-use super::{LinuxLaunch, watched_signals};
-use crate::inheritance::HookTarget;
+use super::watched_signals;
 use crate::process::{
     ChildCleanup, RunOutcome, SignalRestoration, UnrestoredStop, child, exec, launch, run_command,
     run_command_report,
@@ -84,30 +83,15 @@ fn watched() -> libc::sigset_t {
     unsafe { std::mem::transmute(bytes) }
 }
 
-trait Observe: launch::Parent {
-    fn unrestored_stop() -> Option<UnrestoredStop<Self::Error>>;
-    fn cleanup() -> ChildCleanup<Self::Error>;
-    fn restoration() -> SignalRestoration<Self::Error>;
-    fn observed(
-        &mut self,
-        command: &mut Self::Command,
-        lease: Option<&<Self::Command as HookTarget>::File>,
-        pid: i32,
-        mask: &Self::Mask,
-    ) -> launch::CommandResult<Self::Error>;
-}
-
-fn launch_model<P: Observe>(
-    parent: &mut P,
-    command: &mut P::Command,
-    lease: Option<&<P::Command as HookTarget>::File>,
-    _: &mut P::Signals,
+fn launch_model(
+    command: &mut Command,
+    lease: Option<&File>,
     pid: i32,
-    mask: &P::Mask,
-) -> launch::Report<P::Error> {
+    mask: &libc::sigset_t,
+) -> launch::Report<io::Error> {
     launch::Report {
-        outcome: parent.observed(command, lease, pid, mask),
-        restoration: P::restoration(),
+        outcome: observed(command, lease, pid, mask),
+        restoration: restoration(),
     }
 }
 
@@ -119,70 +103,67 @@ fn reply(errno: i32) -> io::Result<()> {
     }
 }
 
-impl Observe for LinuxLaunch {
-    fn unrestored_stop() -> Option<UnrestoredStop<io::Error>> {
-        let signal = STOP_SIGNAL.load(Relaxed);
-        (signal != 0).then(|| UnrestoredStop {
-            signal,
-            error: io::Error::from_raw_os_error(STOP_ERRNO.load(Relaxed)),
-        })
+fn unrestored_stop() -> Option<UnrestoredStop<io::Error>> {
+    let signal = STOP_SIGNAL.load(Relaxed);
+    (signal != 0).then(|| UnrestoredStop {
+        signal,
+        error: io::Error::from_raw_os_error(STOP_ERRNO.load(Relaxed)),
+    })
+}
+fn cleanup() -> ChildCleanup<io::Error> {
+    let word = CLEANUP_WORD.load(Relaxed);
+    match CLEANUP.load(Relaxed) {
+        1 => ChildCleanup::Reaped(child::WaitStatus(word)),
+        2 => ChildCleanup::OwnershipLost,
+        3 => ChildCleanup::ProbeFailed(io::Error::from_raw_os_error(word)),
+        4 => ChildCleanup::KillFailed(io::Error::from_raw_os_error(word)),
+        _ => ChildCleanup::WaitFailed(io::Error::from_raw_os_error(word)),
     }
-    fn cleanup() -> ChildCleanup<io::Error> {
-        let word = CLEANUP_WORD.load(Relaxed);
-        match CLEANUP.load(Relaxed) {
-            1 => ChildCleanup::Reaped(child::WaitStatus(word)),
-            2 => ChildCleanup::OwnershipLost,
-            3 => ChildCleanup::ProbeFailed(io::Error::from_raw_os_error(word)),
-            4 => ChildCleanup::KillFailed(io::Error::from_raw_os_error(word)),
-            _ => ChildCleanup::WaitFailed(io::Error::from_raw_os_error(word)),
-        }
-    }
+}
 
-    fn restoration() -> SignalRestoration<io::Error> {
-        match RESTORATION.load(Relaxed) {
-            0 => SignalRestoration::Unchanged,
-            1 => SignalRestoration::Rollback {
-                mask: reply(MASK_ERRNO.load(Relaxed)),
-            },
-            _ => SignalRestoration::Attempted {
-                disposition: reply(ACTION_ERRNO.load(Relaxed)),
-                mask: reply(MASK_ERRNO.load(Relaxed)),
-            },
-        }
+fn restoration() -> SignalRestoration<io::Error> {
+    match RESTORATION.load(Relaxed) {
+        0 => SignalRestoration::Unchanged,
+        1 => SignalRestoration::Rollback {
+            mask: reply(MASK_ERRNO.load(Relaxed)),
+        },
+        _ => SignalRestoration::Attempted {
+            disposition: reply(ACTION_ERRNO.load(Relaxed)),
+            mask: reply(MASK_ERRNO.load(Relaxed)),
+        },
     }
-    fn observed(
-        &mut self,
-        command: &mut Command,
-        lease: Option<&File>,
-        pid: i32,
-        mask: &libc::sigset_t,
-    ) -> RunOutcome {
-        assert_eq!(CALLS.fetch_add(1, Relaxed), 0);
-        assert!(pid > 0);
-        assert_eq!(pid, PID.load(Relaxed));
-        let index = usize::from(INDEX.load(Relaxed));
-        assert!(index < size_of::<libc::sigset_t>());
-        // SAFETY: watched initializes the complete mask and selects an in-bounds offset.
-        let actual = unsafe { *std::ptr::from_ref(mask).cast::<u8>().add(index) };
-        assert_eq!(actual, BYTE.load(Relaxed));
-        assert_eq!(
-            lease.map(AsRawFd::as_raw_fd).unwrap_or(-1),
-            LEASE.load(Relaxed)
-        );
-        assert_eq!(directory(command), DIR.load(Relaxed));
-        command.current_dir("!");
-        DIR.store(directory(command), Relaxed);
-        let word = WORD.load(Relaxed);
-        match TAG.load(Relaxed) {
-            0 => RunOutcome::SupervisionFailed {
-                error: error(word),
-                cleanup: Self::cleanup(),
-                unrestored_stop: Self::unrestored_stop(),
-            },
-            1 => RunOutcome::LaunchFailed(error(word)),
-            2 => RunOutcome::Exited(child::WaitStatus(word)),
-            _ => RunOutcome::SetupFailed(error(word)),
-        }
+}
+fn observed(
+    command: &mut Command,
+    lease: Option<&File>,
+    pid: i32,
+    mask: &libc::sigset_t,
+) -> RunOutcome {
+    assert_eq!(CALLS.fetch_add(1, Relaxed), 0);
+    assert!(pid > 0);
+    assert_eq!(pid, PID.load(Relaxed));
+    let index = usize::from(INDEX.load(Relaxed));
+    assert!(index < size_of::<libc::sigset_t>());
+    // SAFETY: watched initializes the complete mask and selects an in-bounds offset.
+    let actual = unsafe { *std::ptr::from_ref(mask).cast::<u8>().add(index) };
+    assert_eq!(actual, BYTE.load(Relaxed));
+    assert_eq!(
+        lease.map(AsRawFd::as_raw_fd).unwrap_or(-1),
+        LEASE.load(Relaxed)
+    );
+    assert_eq!(directory(command), DIR.load(Relaxed));
+    command.current_dir("!");
+    DIR.store(directory(command), Relaxed);
+    let word = WORD.load(Relaxed);
+    match TAG.load(Relaxed) {
+        0 => RunOutcome::SupervisionFailed {
+            error: error(word),
+            cleanup: cleanup(),
+            unrestored_stop: unrestored_stop(),
+        },
+        1 => RunOutcome::LaunchFailed(error(word)),
+        2 => RunOutcome::Exited(child::WaitStatus(word)),
+        _ => RunOutcome::SetupFailed(error(word)),
     }
 }
 

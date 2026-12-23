@@ -6,7 +6,7 @@ use crate::native_wait::Error;
 pub(super) use crate::raw_sigaction::Action;
 use crate::raw_sigaction::{Kernel, Restorer, default_action};
 use crate::raw_signals::{effective, saved as saved_member_set};
-use crate::signals::{self, KernelAction, MaskChange, Phase, SignalIo};
+use crate::signals::{self, KernelAction, MaskChange, Reply, SignalIo};
 use crate::wake::{Observation, Schedule, Scheduled};
 use crate::{raw_sigaction, raw_signals};
 use vstd::{iset::ISet, prelude::*};
@@ -98,47 +98,9 @@ proof fn place(target:Target,call:Call,prior:Seq<Observation>,log:Seq<Observatio
     }
 }
 
-type Stage = Phase<Mask, Action, Error>;
-
-spec fn replay(target:Target,start:Stage,calls:Seq<Call>) -> Stage
-    decreases calls.len()
-{
-    if calls.len() == 0 { start } else {
-        let step = calls.last();
-        let prior = replay(target,start,calls.drop_last());
-        match (prior,step.input,step.raw) {
-            (Phase::Setup(watched),Input::Mask(input),Observation::Mask(request,_,_))
-                if watched == input && request.how == 0 && request.copy_previous =>
-                    match step.returned_mask(target) { Ok(mask) => Phase::Blocked(mask), Err(e) => Phase::BlockFailed(e) },
-            (Phase::Blocked(mask),Input::Action(action),Observation::Action(request,_,_))
-                if action == raw_sigaction::default_input() && request.signal == 17 && request.collect =>
-                    match step.returned_action(target) { Ok(child) => Phase::Ready(mask,child), Err(e) => Phase::SetupFailed(mask,e) },
-            (Phase::Ready(mask,child),Input::Action(input),Observation::Action(request,_,_))
-                if child == input && request.signal == 17 && !request.collect =>
-                    Phase::ChildRestoreAttempted(mask,child,step.report()),
-            (Phase::SetupFailed(mask,e),Input::Mask(input),Observation::Mask(request,_,_))
-                if mask == input && request.how == 2 && !request.copy_previous =>
-                    Phase::RollbackAttempted(mask,e,step.report()),
-            (Phase::ChildRestoreAttempted(mask,child,r),Input::Mask(input),Observation::Mask(request,_,_))
-                if mask == input && request.how == 2 && !request.copy_previous =>
-                    Phase::RestoreAttempted(mask,child,r,step.report()),
-            _ => prior,
-        }
-    }
-}
-
-proof fn never_lends(target:Target,start:Stage,calls:Seq<Call>)
-    requires !(start is Supervising),
-    ensures !(replay(target,start,calls) is Supervising),
-    decreases calls.len(),
-{
-    if calls.len() > 0 { never_lends(target,start,calls.drop_last()); }
-}
-
 pub(super) struct LinuxSignalIo<K:Kernel,const MUSL:bool> {
     native: Option<K>,
     calls: Ghost<Seq<Call>>,
-    watched: Ghost<Mask>,
 }
 
 impl<K:Kernel,const MUSL:bool> LinuxSignalIo<K,MUSL> {
@@ -151,11 +113,11 @@ impl<K:Kernel,const MUSL:bool> LinuxSignalIo<K,MUSL> {
         if MUSL { Target::Musl(crate::native_task::HOST) } else { Target::Gnu(crate::native_task::HOST) }
     }
 
-    pub(super) fn new(native:K, Ghost(watched):Ghost<Mask>) -> (io:Self)
-        ensures io.phase() == Phase::Setup(watched), io.chronology() == native.chronology(),
+    pub(super) fn new(native:K) -> (io:Self)
+        ensures io.signal_schedule() is Some, io.observations().len() == 0, io.chronology() == native.chronology(),
             io.child_observation() == signals::child_observation(&native),
     {
-        Self { native:Some(native),calls:Ghost(Seq::empty()),watched:Ghost(watched) }
+        Self { native:Some(native),calls:Ghost(Seq::empty()) }
     }
     pub(super) closed spec fn signal_actor(&self) -> Option<K> { self.native }
 
@@ -170,10 +132,9 @@ impl<K:Kernel,const MUSL:bool> LinuxSignalIo<K,MUSL> {
     {}
 
     pub(super) fn lend(&mut self) -> (native:K)
-        requires !(old(self).phase() is Supervising),
-        ensures final(self).phase() is Supervising, *final(self) == old(self).with_actor(None),
+        requires old(self).signal_schedule() is Some,
+        ensures *final(self) == old(self).with_actor(None),
             signals::extended(old(self),final(self),0),
-            signals::phase_at(final(self),final(self).observations().len() as int) == old(self).phase(),
             signals::child_observation(&native) == old(self).child_observation(),
             old(self).signal_actor() == Some(native),
             old(self).chronology() == native.chronology(),
@@ -181,23 +142,17 @@ impl<K:Kernel,const MUSL:bool> LinuxSignalIo<K,MUSL> {
             old(self).signal_schedule() == Some(native.schedule()),
             final(self).signal_schedule() is None,
     {
-        proof { assert(self.calls@.take(self.calls@.len() as int) =~= self.calls@); }
         self.native.take().unwrap()
     }
 
     pub(super) fn resume(&mut self,native:K)
-        requires old(self).phase() is Supervising,
+        requires old(self).signal_schedule() is None,
         ensures *final(self) == old(self).with_actor(Some(native)), signals::extended(old(self),final(self),0),
-            final(self).phase() == signals::phase_at(old(self),old(self).observations().len() as int),
             final(self).child_observation() == signals::child_observation(&native),
             final(self).signal_actor() == Some(native),
             final(self).chronology() == native.chronology(),
             final(self).signal_schedule() == Some(native.schedule()),
     {
-        proof {
-            never_lends(Self::linked(),self.starting_phase(),self.calls@);
-            assert(self.native is None);
-        }
         self.native = Some(native);
     }
 }
@@ -214,10 +169,19 @@ impl<K:Kernel,const MUSL:bool> SignalIo for LinuxSignalIo<K,MUSL> {
         observed(crate::native_task::linked(MUSL),call,prior,log)
     }
     closed spec fn observations(&self) -> Seq<Call> { self.calls@ }
-    closed spec fn starting_phase(&self) -> Stage { Phase::Setup(self.watched@) }
-    closed spec fn replay(start:Stage,events:Seq<Call>) -> Stage { replay(Self::linked(),start,events) }
-    closed spec fn phase(&self) -> Stage {
-        if self.native is Some { replay(Self::linked(),self.starting_phase(),self.calls@) } else { Phase::Supervising }
+    closed spec fn reply(call:Call) -> Reply<Mask,Action,Error> {
+        match (call.input,call.raw) {
+            (Input::Mask(m),Observation::Mask(r,_,_)) if r.how == 0 && r.copy_previous =>
+                Reply::Block(m,call.returned_mask(Self::linked())),
+            (Input::Action(a),Observation::Action(r,_,_))
+                if r.signal == 17 && r.collect && a == raw_sigaction::default_input() =>
+                Reply::Default(call.returned_action(Self::linked())),
+            (Input::Action(a),Observation::Action(r,_,_)) if r.signal == 17 && !r.collect =>
+                Reply::Reinstall(a,call.report()),
+            (Input::Mask(m),Observation::Mask(r,_,_)) if r.how == 2 && !r.copy_previous =>
+                Reply::SetMask(m,call.report()),
+            _ => Reply::Other,
+        }
     }
     closed spec fn members(mask:Mask) -> ISet<i32> { effective(mask.members(),MUSL) }
     open spec fn restorable(entry:Mask) -> ISet<i32> { effective(saved_member_set(entry.members(),MUSL),MUSL) }
@@ -243,7 +207,6 @@ impl<K:Kernel,const MUSL:bool> SignalIo for LinuxSignalIo<K,MUSL> {
         let ghost call = receipt(&start,native,Input::Mask(*watched));
         proof { place(Self::linked(),call,start.chronology(),native.chronology()); }
         self.calls = Ghost(self.calls@.push(call));
-        proof { assert(self.calls@.drop_last() =~= old(self).calls@); }
         match reply { Ok(mask) => Ok(mask.unwrap()), Err(e) => Err(Error::Os(e)) }
     }
 
@@ -257,7 +220,6 @@ impl<K:Kernel,const MUSL:bool> SignalIo for LinuxSignalIo<K,MUSL> {
         proof { place(Self::linked(),call,start.chronology(),native.chronology()); }
         self.calls = Ghost(self.calls@.push(call));
         proof {
-            assert(self.calls@.drop_last() =~= old(self).calls@);
             assert(applied(false,raw_sigaction::default_input()).flags & 3u64 == 0) by(compute_only);
             assert(applied(true,raw_sigaction::default_input()).flags & 3u64 == 0) by(compute_only);
         }
@@ -272,7 +234,6 @@ impl<K:Kernel,const MUSL:bool> SignalIo for LinuxSignalIo<K,MUSL> {
         let ghost call = receipt(&start,native,Input::Action(*child));
         proof { place(Self::linked(),call,start.chronology(),native.chronology()); }
         self.calls = Ghost(self.calls@.push(call));
-        proof { assert(self.calls@.drop_last() =~= old(self).calls@); }
         match reply { Ok(_) => Ok(()), Err(e) => Err(Error::Os(e)) }
     }
 
@@ -285,7 +246,6 @@ impl<K:Kernel,const MUSL:bool> SignalIo for LinuxSignalIo<K,MUSL> {
         let ghost call = receipt(&start,native,Input::Mask(*mask));
         proof { place(Self::linked(),call,start.chronology(),native.chronology()); }
         self.calls = Ghost(self.calls@.push(call));
-        proof { assert(self.calls@.drop_last() =~= old(self).calls@); }
         match reply { Ok(_) => Ok(()), Err(e) => Err(Error::Os(e)) }
     }
 }
@@ -305,7 +265,7 @@ pub(super) proof fn watches_child<K:Kernel,const MUSL:bool>()
 fn round_trip<K:Kernel,const MUSL:bool>(kernel:K,watched:&Mask)
     -> (Result<(),Error>,signals::SignalRestoration<Error>)
 {
-    let mut io = LinuxSignalIo::<K,MUSL>::new(kernel,Ghost(*watched));
+    let mut io = LinuxSignalIo::<K,MUSL>::new(kernel);
     match signals::block(&mut io,watched) {
         Err((error,restoration)) => (Err(error),restoration),
         Ok((mask,action)) => (Ok(()),signals::restore(&mut io,&mask,&action)),

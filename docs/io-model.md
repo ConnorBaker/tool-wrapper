@@ -951,10 +951,10 @@ first fails. The report keeps both results. Unmasking can deliver pending
 signals before return. Earlier arrivals, consumption and discarded
 notifications keep their effects.
 
-Successful setup arms a scope guard that borrows the saved pair and the
-calling thread's signal adapter. The regular restoration disarms it after
-both attempts return. On unwind, any owned child handle drops first. Its
-drop leaves killing and waiting to explicit operations. An armed guard
+Successful setup arms a scope guard that borrows the saved pair. After
+both restoration attempts return, the caller consumes the guard with
+`mem::forget` so the pair is restored once. On unwind, any owned child
+handle drops first. Its drop leaves killing and waiting to explicit operations. An armed guard
 retries both restoration attempts and discards their replies. A panic
 before arming can leave setup effects. A second panic escaping cleanup
 aborts. The [compiled drop edges](../verification/tests/editor-unwind.py)

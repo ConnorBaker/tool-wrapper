@@ -134,7 +134,7 @@ verus! {
         where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+Boundary,
         requires callback.callable(), holds_owner(&original@.0,scratch), separate::<K>(&original@.1,scratch), release_spelling(scratch),
             supervised(&original@.0,&original@.2,original@.1,scratch,Some(name),report,release@,&actor),
-            *old(signals)==release@.restored, !(old(signals).phase() is Supervising), old(exit)@ is None,
+            *old(signals)==release@.restored, old(signals).signal_schedule() is Some, old(exit)@ is None,
         ensures settled(&original@.0,&original@.2,original@.1,scratch,name,callback,final(signals),final(exit)@,r),
     {
         proof {
@@ -156,7 +156,7 @@ verus! {
         name:&[u8], exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, complete:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
         where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+Boundary, P:ProcessId<Task=K::Task>,
-        requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+        requires old(signals).signal_schedule() is Some,
             crate::native_task::matches_target::<K>(target,MUSL),
             files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
             separate::<K>(&command,scratch), release_spelling(scratch), complete.callable(),
@@ -293,7 +293,7 @@ verus! {
         ) -> (r:(NativeRun<K,Signals<S,MUSL>,EmptyCompletion>,Ghost<NativeCommand>))
             where K:StderrActor<Child=S>+CallbackEffects<EmptyCompletion>, S:native_child::Kernel+Boundary,
                 P:ProcessId<Task=K::Task>,
-            requires old(signals).phase() == signals::Phase::Setup(delivery::watched_mask()),
+            requires old(signals).signal_schedule() is Some,
                 crate::native_task::matches_target::<K>(target,MUSL), old(exit)@ is None,
                 word.id() == old(permission)@.id(),
 

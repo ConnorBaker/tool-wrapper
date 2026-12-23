@@ -44,6 +44,16 @@ pub(super) open spec fn kill_reply(reply: io::Result<()>) -> bool {
     exists|raw: rustix::io::Result<()>| pdeathsig_reply(9,raw) && #[trigger] reported(raw,reply)
 }
 
+pub(super) open spec fn registered_parent(reply:io::Result<Option<i32>>) -> bool {
+    match reply {
+        Err(e) => kill_reply(Err(e)) && io_errno(&e) is Some,
+        Ok(pid) => kill_reply(Ok(())) && match pid {
+            Some(n) => n > 0 && ppid_at_query(n),
+            None => ppid_at_query(0),
+        },
+    }
+}
+
 // A namespace-relative sample at the observed query. Its lifetime ends
 // at that observation, and zero also permits an invisible parent.
 #[verus::trusted]

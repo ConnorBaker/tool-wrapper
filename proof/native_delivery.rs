@@ -257,7 +257,7 @@ verus! {
         }
     }
 
-    fn watched_signals(libc: Libc) -> (r:Mask)
+    pub(super) fn watched_signals(libc: Libc) -> (r:Mask)
         ensures r == watched_mask(), r.members() == watched(),
     {
         let mut set = Mask { word: 0 };
@@ -335,10 +335,6 @@ pub(super) fn receive_signal<I: Receiver>(io: &mut I, watched_set: &Mask) -> Rec
     receipt
 }
 
-use crate::inheritance::{HookTarget, Table};
-use crate::launch::{self, Parent, Report, Stage};
-use crate::signals::{self, SignalIo};
-
 verus! {
 
 pub(super) open spec fn getpid_opcode(arch: Abi) -> u32 {
@@ -352,29 +348,6 @@ pub(super) trait ProcessId: crate::native_task::Participant {
     fn caller_pid(&mut self) -> (r: i32)
         ensures r == old(self).caller(), r > 0,
             final(self).queries() == old(self).queries().push(getpid_opcode(old(self).target().abi()));
-}
-
-pub(super) fn run_command<P, S, K>(
-    parent: &mut P, mut command: P::Command, lease: Option<&<P::Command as HookTarget>::File>,
-    signals: &mut S, kernel: &mut K, target:Target,
-) -> (r: (Report<P::Error>,P::Command))
-    where P: Parent<Mask = Mask, Signals = S>,
-        S: SignalIo<Mask = Mask, Child = P::Action, Error = P::Error>,
-        K: ProcessId,
-    requires target == old(kernel).target(),
-        old(parent).stage() is Initial,
-        old(signals).phase() == signals::Phase::Setup(watched_mask()), P::watches(watched_mask()),
-        S::members(watched_mask()).contains(17),
-        crate::inheritance::captured_bindings(command.captures(),old(parent).actor().table()),
-    ensures launch::session(old(parent),final(parent),&command,&r.1,lease,
-            old(signals),final(signals),old(kernel).caller(),watched_mask(),r.0),
-        final(kernel).queries() == old(kernel).queries().push(getpid_opcode(target.abi())),
-{
-    let libc = match target { Target::Gnu(_) => Libc::Gnu, Target::Musl(_) => Libc::Musl };
-    let pid = kernel.caller_pid();
-    let watched = watched_signals(libc);
-    let report = launch::run(parent,&mut command,lease,signals,pid,&watched);
-    (report,command)
 }
 
 }

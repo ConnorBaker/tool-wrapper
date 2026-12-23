@@ -301,6 +301,7 @@ pub(super) proof fn supervised<S:SignalIo<Mask=signals::Mask,Error=wait::Error>>
 
 // Consume just the public session postcondition, including the actual
 // report, caller signal history and original admission for this attempt.
+#[verifier::spinoff_prover]
 pub(super) proof fn caller<S:SignalKernel,K:crate::native_pipes::native_parent::ForkTimeline,const MUSL:bool>(
     before:&K, command:&crate::native_pipes::Command, leased:bool, prior:&LinuxSignalIo<S,MUSL>,
     release:&crate::native_pipes::native_parent::ParentRelease<LinuxSignalIo<S,MUSL>,K>, report:Report<wait::Error>, j:int)

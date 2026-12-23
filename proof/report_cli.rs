@@ -80,7 +80,7 @@ verus! {
     ) -> (r:(CliResult<Error>,RestoredExit<S,MUSL>,Ghost<(Report<Error>,ParentRelease<Frame<S,MUSL>,K>,K,ReportLaunchFailure<K,Error>)>))
         where K:StderrActor<Child=S>, K::Stderr:WriteLine<Error>,
             S:native_child::Kernel+Boundary, P:ProcessId<Task=K::Task>,
-        requires io.signals.phase() == signals::Phase::Setup(delivery::watched_mask()), io.exit@ is None,
+        requires io.signals.signal_schedule() is Some, io.exit@ is None,
             files::captured_bindings(command.captures(),pipes.table()), crate::native_task::matches_target::<K>(target,MUSL),
         ensures ({
             let (report,release,retired,diagnostic) = r.2@;
@@ -96,7 +96,7 @@ verus! {
         }),
     {
         let (report,release,retired) = native_parent::run_public(pipes,command,lease,&mut io.signals,process,target);
-        assert(!(io.signals.phase() is Supervising)) by { reveal(crate::launch::signal_reported); }
+        assert(io.signals.signal_schedule() is Some) by { reveal(crate::launch::signal_reported); }
         let mut diagnostic = ReportLaunchFailure { writer:retired, attempt:Ghost(None) };
         let ghost before = diagnostic;
         let write = |output:&mut ReportLaunchFailure<K,Error>, error:&Error|

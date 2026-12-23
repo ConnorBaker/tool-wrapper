@@ -5,14 +5,31 @@ use super::child::WaitStatus;
 use super::child::{Outcome, WaitError};
 use super::entry::LAUNCH_FAILED;
 use super::group;
+#[cfg(not(verus_keep_ghost))]
+use super::linux::{self as parent, LinuxSignalIo, pipe_error};
 use super::reap::{self, ChildCleanup};
 use super::signals::{self, SignalIo, SignalRestoration, UnrestoredStop};
-use super::supervision::{self, DirectChild};
-use crate::inheritance::HookTarget;
+use super::supervision;
+use crate::inheritance;
 #[cfg(verus_keep_ghost)]
-use crate::inheritance::{self, OpenFile, Table};
+use crate::inheritance::{HookTarget, OpenFile, Table};
 #[cfg(verus_keep_ghost)]
 use crate::native_stdio_guard::{last_channel, last_origin};
+#[cfg(verus_keep_ghost)]
+use crate::{
+    native_child::pipe_error,
+    native_pipes::{
+        Command as Program, Lease,
+        native_parent::{self as parent, ForkTimeline, LinuxLaunch},
+    },
+    native_signals::{Action, LinuxSignalIo},
+    native_wait::Error,
+    signals::Mask,
+};
+#[cfg(not(verus_keep_ghost))]
+use libc::{sigaction as Action, sigset_t as Mask};
+#[cfg(not(verus_keep_ghost))]
+use std::{fs::File as Lease, io::Error, process::Command as Program};
 use std::{io, os::unix::process::CommandExt, process::Command};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -43,7 +60,7 @@ pub(super) struct ChildSetup<M, A> {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<M, A> ChildSetup<M, A> {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires old(signals).phase() == signals::Phase::Ready(self.saved().1,self.saved().2),
+        requires old(signals).signal_schedule() is Some,
         ensures signals::restored(old(signals),final(signals),self.saved().1,self.saved().2,r),
     ))]
     pub(super) fn restore<S: SignalIo<Mask = M, Child = A>>(
@@ -68,78 +85,37 @@ pub(super) enum ChildStep {
 }
 
 verus! {
-    pub(super) enum ChildPhase<E> {
-        BeforeRegistration,
-        Registered(Result<(), E>),
-        Rechecked(Option<i32>),
-    }
-
-    pub(super) open spec fn child_reply<M,A,E>(
-        setup: &ChildSetup<M,A>, death: ChildPhase<E>, signals: signals::Phase<M,A,E>,
-    ) -> Option<Result<ChildStep,E>> {
-        match death {
-            ChildPhase::Registered(Err(error)) => Some(Err(error)),
-            ChildPhase::Rechecked(pid) if pid != Some(setup.saved().0) =>
-                Some(Ok(ChildStep::Exit(LAUNCH_FAILED))),
-            ChildPhase::Rechecked(_) => match signals::restoration(signals, setup.saved().1, setup.saved().2) {
+    pub(super) open spec fn child_reply<S:SignalIo>(
+        setup:&ChildSetup<S::Mask,S::Child>, parent:Result<Option<i32>,S::Error>, io:&S,
+    ) -> Option<Result<ChildStep,S::Error>> {
+        match parent {
+            Err(error) => Some(Err(error)),
+            Ok(pid) if pid != Some(setup.saved().0) => Some(Ok(ChildStep::Exit(LAUNCH_FAILED))),
+            Ok(_) => match signals::restoration(io,setup.saved().1,setup.saved().2) {
                 Some(report) => Some(match report.first() {
                     Ok(()) => Ok(ChildStep::Exec),
                     Err(error) => Err(error),
                 }),
                 None => None,
             },
-            _ => None,
-        }
-    }
-}
-
-proof_trait! {
-    trait ParentDeath {
-        spec {
-            spec fn phase(&self) -> ChildPhase<Self::Error>;
-            spec fn armed(reply: Result<(),Self::Error>) -> bool;
-            spec fn sampled(pid: Option<i32>) -> bool;
-        }
-        type Error;
-        fn arm_kill(&mut self) -> (r: Result<(),Self::Error>) {
-            requires old(self).phase() is BeforeRegistration,
-            ensures final(self).phase() == ChildPhase::Registered(r), Self::armed(r),
-        }
-        fn parent(&mut self) -> (pid: Option<i32>) {
-            requires old(self).phase() == ChildPhase::Registered(Ok(())),
-            ensures final(self).phase() == ChildPhase::Rechecked(pid), Self::sampled(pid),
-        }
-    }
-}
-
-verus! {
-    pub(super) open spec fn observed_parent<D:ParentDeath>(death: &D) -> bool {
-        match death.phase() {
-            ChildPhase::Registered(reply) => reply is Err && D::armed(reply),
-            ChildPhase::Rechecked(pid) => D::armed(Ok(())) && D::sampled(pid),
-            _ => false,
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(death).phase() is BeforeRegistration,
-        old(signals).phase() == signals::Phase::Ready(setup.saved().1, setup.saved().2),
-    ensures child_reply(setup, final(death).phase(), final(signals).phase()) == Some(r),
-        observed_parent(final(death)),
-        match final(death).phase() {
-            ChildPhase::Rechecked(pid) if pid == Some(setup.saved().0) =>
-                signals::mask_boundary(final(signals), setup.saved().1),
-            _ => *final(signals) == *old(signals),
-        }
+    requires old(signals).signal_schedule() is Some,
+    ensures child_reply(setup,parent,final(signals)) == Some(r),
+        if parent == Ok(Some(setup.saved().0)) {
+            signals::restored(old(signals),final(signals),setup.saved().1,setup.saved().2,
+                signals::restoration(final(signals),setup.saved().1,setup.saved().2)->Some_0)
+        } else { *final(signals) == *old(signals) },
 ))]
-pub(super) fn before_exec<D: ParentDeath, S: SignalIo<Error = D::Error>>(
-    death: &mut D,
+pub(super) fn before_exec<S: SignalIo>(
+    parent: Result<Option<i32>, S::Error>,
     signals: &mut S,
     setup: &ChildSetup<S::Mask, S::Child>,
-) -> Result<ChildStep, D::Error> {
-    death.arm_kill()?;
-    if death.parent() != Some(setup.parent) {
+) -> Result<ChildStep, S::Error> {
+    if parent? != Some(setup.parent) {
         return Ok(ChildStep::Exit(LAUNCH_FAILED));
     }
     setup.restore(signals).into_result()?;
@@ -196,9 +172,7 @@ pub struct Report<E> {
 verus! {
     pub(super) enum Stage<M,E> {
         Initial,
-        Configured(group::Group),
         LeaseFailed(group::Group, E),
-        Armed(group::Group),
         Failed(E),
         Spawned(supervision::Admission, M),
     }
@@ -247,7 +221,6 @@ verus! {
                     Err((error,_)) => admission.pipes() != (false,false) ==> error == pipe_error && stop is None,
                 }
             },
-            _ => false,
         }
     }
     pub(super) open spec fn group_report<K: crate::native_group::Observed,M,E>(
@@ -261,7 +234,7 @@ verus! {
                 &&& crate::native_commit::retains(&cut,after)
                 &&& configured == Some(choice.configured())
                 &&& match stage {
-                    Stage::Configured(group) | Stage::LeaseFailed(group,_) | Stage::Armed(group) => group == choice,
+                    Stage::LeaseFailed(group,_) => group == choice,
                     Stage::Spawned(admission,_) => admission.group == choice,
                     _ => true,
                 }
@@ -307,199 +280,19 @@ verus! {
             SignalRestoration::Rollback { .. } => 3,
             SignalRestoration::Attempted { .. } => 4,
         };
+        &&& io.signal_schedule() is Some
         &&& signals::extended(prior,io,steps)
         &&& signals::entry_mask(io,steps) == prior.child_observation().0
         &&& signal_history(prior,io,stage)
         &&& signals::returned_child(prior,io,r.restoration)
         &&& if stage is Initial {
-            r.outcome matches CommandResult::SetupFailed(e) && match r.restoration {
-                SignalRestoration::Unchanged => io.phase() == signals::Phase::BlockFailed(e)
-                    && io.observations().len() >= 1 && io.child_observation().0 == signals::entry_mask(io,1),
-                SignalRestoration::Rollback { mask } => io.phase() matches signals::Phase::RollbackAttempted(saved, original, rollback)
-                    && original == e && rollback == mask && signals::mask_boundary(io, saved)
-                    && signals::saved_from(io,saved,watched,3)
-                    && signals::restored_from(io,S::mask_cut(io.observations()[(io.observations().len()-3) as int]).1.members())
-                    && signals::phase_at(io,(io.observations().len() - 1) as int) == signals::Phase::SetupFailed(saved,e),
-                _ => false,
-            }
+            r.outcome matches CommandResult::SetupFailed(e) && signals::setup_failed(prior,io,watched,e,r.restoration)
         } else {
             &&& notifications(io,stage)
             &&& signals::restored_from(io,signals::entry_mask(io,2).members())
-            &&& exists|mask:S::Mask, action:S::Child| #[trigger] signals::restoration(io.phase(), mask, action) == Some(r.restoration)
+            &&& exists|mask:S::Mask, action:S::Child| #[trigger] signals::restoration(io, mask, action) == Some(r.restoration)
                 && signals::mask_boundary(io, mask) && signals::saved_from(io,mask,watched,4)
-                && signals::phase_at(io,(io.observations().len() - 2) as int) == signals::Phase::Ready(mask,action)
-        }
-    }
-}
-
-proof_trait! {
-    trait Parent {
-        spec {
-            type Actor: crate::native_group::Observed<Error=Self::Error> + crate::native_pipes::Linux;
-            spec fn actor(&self) -> Self::Actor;
-            spec fn has_nul(command:&Self::Command) -> bool;
-            spec fn streams(command:&Self::Command) -> crate::native_pipes::Streams;
-            spec fn before_supervisor(command:&Self::Command) -> <Self::Command as HookTarget>::Image;
-            spec fn forked_image(&self) -> Option<(<Self::Command as HookTarget>::Image,ChildSetup<Self::Mask,Self::Action>)>;
-            spec fn stage(&self) -> Stage<Self::Mask,Self::Error>;
-            spec fn pipe_diagnostic() -> Self::Error;
-            spec fn watches(mask: Self::Mask) -> bool;
-            spec fn holds(&self, admission: supervision::Admission) -> bool;
-            spec fn lease_denied(before: &Self::Actor, after: &Self::Actor, slot: u32, error: Self::Error) -> bool;
-            spec fn supervisor(command: &Self::Command) -> Option<ChildSetup<Self::Mask,Self::Action>>;
-        }
-        type Mask: Copy;
-        type Action: Copy;
-        type Child: DirectChild<Error = Self::Error>;
-        type Command: HookTarget;
-        type Error: super::child::WaitError;
-        type Signals: SignalIo<Mask = Self::Mask, Child = Self::Action, Error = Self::Error>;
-
-        fn select_group(&mut self) -> (r: group::Group) {
-            requires old(self).stage() is Initial,
-            ensures crate::native_group::selected(&old(self).actor(),&final(self).actor(),r),
-                final(self).stage() == old(self).stage(),
-                final(self).actor().table() == old(self).actor().table(),
-                r matches group::Group::Shared(pgid) ==> pgid > 0,
-        }
-        fn configure(&mut self, command: &mut Self::Command, group: group::Group) -> (r: ()) {
-            requires old(self).stage() is Initial,
-            ensures crate::native_stdio_guard::same_launches(&old(self).actor(),&final(self).actor()),
-                final(command).rejects_input() == old(command).rejects_input(),
-                Self::streams(final(command)) == Self::streams(old(command)),
-                final(self).actor() == old(self).actor(),
-                final(command).invocation() == (old(command).invocation().0,Some(group.configured())),
-                final(command).image() == old(command).image(),
-                final(command).registrations() == old(command).registrations(),
-                final(command).captures() == old(command).captures(),
-                final(self).stage() == Stage::Configured(group),
-        }
-        fn attach_lease(&mut self, command: &mut Self::Command, file: &<Self::Command as HookTarget>::File)
-            -> (r: Result<(),Self::Error>) {
-            requires old(self).stage() is Configured,
-            ensures crate::native_stdio_guard::same_launches(&old(self).actor(),&final(self).actor()),
-                final(command).rejects_input() == old(command).rejects_input(),
-                Self::streams(final(command)) == Self::streams(old(command)),
-                crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
-                final(command).invocation() == old(command).invocation(),
-                match r {
-                    Ok(()) => final(self).stage() == old(self).stage()
-                        && inheritance::lease_capture(*file,old(command).captures(),final(command).captures())
-                        && final(command).image() == inheritance::supplied_image(old(command),final(command),true)
-                        && inheritance::appended::<Self::Command>(old(command).registrations(),
-                            final(command).registrations(),final(command).captures().last())
-                        && inheritance::duplicated_table::<<Self::Command as HookTarget>::File,Self::Error>(
-                            old(self).actor().table(),final(self).actor().table(),file,Ok(final(command).captures().last()[0])),
-                    Err(error) => *final(command) == *old(command) && final(self).actor().table() == old(self).actor().table()
-                        && Self::lease_denied(&old(self).actor(),&final(self).actor(),file.slot(),error)
-                        && final(self).stage() == Stage::LeaseFailed(old(self).stage()->Configured_0,error),
-                },
-        }
-        fn install(&mut self, command: &mut Self::Command, setup: ChildSetup<Self::Mask,Self::Action>) -> (r: ()) {
-            requires old(self).stage() matches Stage::Configured(group)
-                    && old(command).invocation().1 == Some(group.configured()),
-            ensures final(self).actor() == old(self).actor(),
-                final(command).rejects_input() == old(command).rejects_input(),
-                Self::streams(final(command)) == Self::streams(old(command)),
-                final(command).invocation() == old(command).invocation(),
-                final(command).captures() == old(command).captures(),
-                Self::supervisor(final(command)) == Some(setup), final(self).actor().table() == old(self).actor().table(),
-                Self::before_supervisor(final(command)) == old(command).image(),
-                final(command).registrations().len() > 0,
-                final(command).registrations().drop_last() == old(command).registrations(),
-                final(self).stage() == Stage::Armed(old(self).stage()->Configured_0),
-        }
-        fn spawn(&mut self, command: &mut Self::Command, watched: &Self::Mask,
-            signals: &mut Self::Signals,
-        ) -> (r: Result<Self::Child,Self::Error>) {
-            requires old(self).stage() matches Stage::Armed(group)
-                    && old(command).invocation().1 == Some(group.configured()),
-                Self::supervisor(old(command)) matches Some(setup)
-                    && old(signals).phase() == signals::Phase::Ready(setup.saved().1,setup.saved().2),
-                Self::watches(*watched), signals::can_wait(old(signals).child_observation()),
-            ensures crate::native_pipes::stream_setup(&old(self).actor(),&final(self).actor(),
-                    Self::streams(old(command)),old(command).rejects_input(),match r {
-                        Ok(child) => Ok(admitted_streams(child.state().admission)), Err(e) => Err(e) }),
-                crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
-                Self::streams(final(command)) == Self::streams(old(command)),
-                final(command).invocation() == old(command).invocation(),
-                final(command).captures() == old(command).captures(),
-                final(command).registrations() == old(command).registrations(),
-                Self::supervisor(final(command)) == Self::supervisor(old(command)),
-                Self::before_supervisor(final(command)) == Self::before_supervisor(old(command)),
-                r is Ok ==> !old(command).rejects_input(),
-                r is Ok ==> crate::native_stdio_guard::born(&old(self).actor(),&final(self).actor()),
-                crate::native_stdio_guard::born(&old(self).actor(),&final(self).actor()) ==> {
-                    let setup = Self::supervisor(old(command))->Some_0;
-                    &&& final(self).forked_image() == Some((Self::before_supervisor(old(command)),setup))
-                    &&& last_origin(&final(self).actor())->Some_0.1.0 == old(command).invocation()
-                },
-                final(self).stage() == match r {
-                    Ok(child) => Stage::Spawned(child.state().admission, *watched),
-                    Err(e) => Stage::Failed(e),
-                },
-                old(signals).signal_schedule() matches Some(prior) && match r {
-                    Ok(child) => crate::wake::pending_after_spawn(prior,child.state().admission.start,true),
-                    Err(_) => final(signals).signal_schedule() matches Some(next)
-                        && crate::wake::pending_after_spawn(prior,next,false),
-                },
-                r matches Ok(child) ==> child.state().admission.pid > 0
-                    && child.state().admission.group == old(self).stage()->Armed_0
-                    && child.state().admission.sigchld == old(signals).child_observation().1
-                    && child.state().admission.target == crate::native_task::Current::target(&final(self).actor())
-                    && final(self).holds(child.state().admission)
-                    && (last_channel(&final(self).actor()).mask() matches Some(mask)
-                        && mask.entry.members() == old(signals).child_observation().0.members())
-                    && crate::native_stdio_guard::handoff(&old(self).actor(),&final(self).actor(),
-                        Ok((child.state().admission.handle,child.state().admission.pid)),
-                        old(signals).child_observation().0.members(),child.calling_mask())
-                    && parent_without_peers(final(self).actor().table(),child.state().admission.peers) == old(self).actor().table()
-                    && (last_origin(&final(self).actor()) matches Some(origin)
-                        && origin.0 == (child.state().admission.handle,child.state().admission.pid)
-                        && inheritance::retains(old(self).actor().table(),origin.2))
-                    && child.consistent() && supervision::ready(child.state(),child.chronology())
-                    && child.state().admission.start == child.schedule()
-                    && child.chronology() == old(signals).chronology()
-                    && final(signals).phase() is Supervising
-                    && signals::extended(old(signals),final(signals),0)
-                    && signals::phase_at(final(signals),final(signals).observations().len() as int) == old(signals).phase(),
-                r matches Err(error) ==> final(self).actor().table() == old(self).actor().table()
-                    && signals::can_wait(final(signals).child_observation())
-                    && final(signals).child_observation().1 == old(signals).child_observation().1
-                    && final(signals).chronology() == old(signals).chronology()
-                    && crate::native_stdio_guard::setup_error(&old(self).actor(),&final(self).actor(),
-                        error,old(command).rejects_input() && Self::has_nul(final(command)))
-                    && crate::native_stdio_guard::handoff(&old(self).actor(),&final(self).actor(),Err(error),
-                        old(signals).child_observation().0.members(),final(signals).child_observation().0.members())
-                    && signals::extended(old(signals),final(signals),0)
-                    && final(signals).phase() == old(signals).phase(),
-        }
-        fn pipe_error() -> (r: Self::Error) {
-            ensures r == Self::pipe_diagnostic(), r != Self::Error::os(10),
-        }
-        fn release_child(&mut self, child: Self::Child, signals: &mut Self::Signals,
-            #[cfg(verus_keep_ghost)] completed: Ghost<reap::Completed<Self::Error>>)
-            -> (r: Option<UnrestoredStop<Self::Error>>) {
-            requires old(self).stage() matches Stage::Spawned(admission, _) && admission == child.state().admission,
-                old(signals).phase() is Supervising,
-                old(self).holds(child.state().admission), child.consistent(),
-                supervision::accounted(child.state().admission,completed@,
-                    child.chronology(),child.schedule(),child.state().unrestored_stop),
-            ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
-                crate::native_stdio_guard::same_launches(&old(self).actor(),&final(self).actor()),
-                r == child.state().unrestored_stop,
-                final(self).forked_image() == old(self).forked_image(),
-                signals::extended(old(signals),final(signals),0),
-                final(signals).phase() == signals::phase_at(old(signals),old(signals).observations().len() as int),
-                final(signals).child_observation().0.members() == child.calling_mask(),
-                final(signals).chronology() == child.chronology(),
-                final(signals).signal_schedule() == Some(child.schedule()),
-                crate::wake::may_drain(child.state().admission.first,child.chronology())
-                    || crate::wake::undrained(child.state().admission.start,child.schedule()),
-                signals::can_wait(final(signals).child_observation()),
-                final(signals).child_observation().1 == child.state().admission.sigchld,
-                final(self).actor().table() == parent_without_peers(old(self).actor().table(),child.state().admission.peers),
-                final(self).stage() == old(self).stage(),
+                && signals::saved_pair(io,(io.observations().len()-2) as int,mask,action)
         }
     }
 }
@@ -541,25 +334,24 @@ verus! {
         }
     }
 
-    pub(super) open spec fn lease_report<P: Parent>(
-        before: &P, after: &P, original: &P::Command, command: &P::Command,
-        lease: Option<&<P::Command as HookTarget>::File>, report: Report<P::Error>,
+    pub(super) open spec fn lease_report<K:ForkTimeline>(
+        before: &LinuxLaunch<K>, after: &LinuxLaunch<K>, original: &Program, command: &Program,
+        lease: Option<&Lease>, report: Report<Error>,
     ) -> bool {
-        let stage = after.stage();
-        &&& registrations(original,command,lease is Some,stage)
-        &&& placement(before.actor().table(),after.actor().table(),original,command,
+        let stage = after.stage@;
+        &&& placement(before.pipes.kernel.table(),after.pipes.kernel.table(),original,command,
             match lease { Some(file) => Some(*file), None => None },stage)
         &&& stage is Initial ==> *command == *original
         &&& stage matches Stage::LeaseFailed(group,error) ==> {
             &&& command.image() == original.image()
-            &&& lease matches Some(file) && exists|cut:P::Actor|
-                #[trigger] crate::native_group::selected(&before.actor(),&cut,group)
-                && P::lease_denied(&cut,&after.actor(),file.slot(),error)
+            &&& lease matches Some(file) && exists|cut:K|
+                #[trigger] crate::native_group::selected(&before.pipes.kernel,&cut,group)
+                && parent::lease_denied(&cut,&after.pipes.kernel,file.slot(),error)
             &&& report.result() == Ok(Outcome::LaunchFailed(error))
         }
         &&& stage matches Stage::Spawned(admission,_) ==> {
-            let table = last_origin(&after.actor())->Some_0.2;
-            &&& last_origin(&after.actor()) matches Some(origin) && origin.0 == (admission.handle,admission.pid)
+            let table = last_origin(&after.pipes.kernel)->Some_0.2;
+            &&& last_origin(&after.pipes.kernel) matches Some(origin) && origin.0 == (admission.handle,admission.pid)
             &&& inheritance::captured_bindings(command.captures(),table)
             &&& match lease {
                 Some(file) => {
@@ -629,7 +421,7 @@ verus! {
     pub(super) open spec fn captured<S:SignalIo>(setup:ChildSetup<S::Mask,S::Child>, parent:i32, io:&S) -> bool {
         let (pid,mask,action) = setup.saved();
         &&& pid == parent
-        &&& signals::phase_at(io,(io.observations().len()-2) as int) == signals::Phase::Ready(mask,action)
+        &&& signals::saved_pair(io,(io.observations().len()-2) as int,mask,action)
     }
 
     pub(super) open spec fn admitted_streams(admission:supervision::Admission) -> crate::native_pipes::Admitted {
@@ -670,55 +462,60 @@ verus! {
 
     // One contract from the caller's command to its final report. The
     // pinned entry adapters supply these same operands at each boundary.
-    pub(super) open spec fn session<P:Parent>(
-        before:&P, after:&P, original:&P::Command, command:&P::Command,
-        lease:Option<&<P::Command as HookTarget>::File>, prior:&P::Signals, signals:&P::Signals,
-        parent:i32, watched:P::Mask, report:Report<P::Error>,
+    pub(super) open spec fn session<K:ForkTimeline,S:SignalIo<Mask=Mask,Child=Action,Error=Error>>(
+        before:&K, after:&K, stage:Stage<Mask,Error>, original:&Program, command:&Program,
+        leased:bool, prior:&S, signals:&S, parent:i32, watched:Mask, report:Report<Error>,
     ) -> bool {
-        let stage = after.stage();
-        &&& reported(stage,watched,P::pipe_diagnostic(),report,signals)
-        &&& channel_result(&before.actor(),&after.actor(),stage)
-        &&& stream_report(&before.actor(),&after.actor(),P::streams(original),original.rejects_input(),stage)
-        &&& P::streams(original) == P::streams(command)
+        &&& registrations(original,command,leased,stage)
+        &&& reported(stage,watched,Error::ImplicitPipes,report,signals)
+        &&& channel_result(before,after,stage)
+        &&& stream_report(before,after,original.stdio(),original.rejects_input(),stage)
+        &&& original.stdio() == command.stdio()
         &&& command.invocation().0 == original.invocation().0
         &&& stage is Failed || stage is Spawned ==> {
-            &&& P::supervisor(command) matches Some(setup) && captured(setup,parent,signals)
-            &&& P::before_supervisor(command) == inheritance::supplied_image(original,command,lease is Some)
+            &&& parent::supervisor(command) matches Some(setup) && captured(setup,parent,signals)
+            &&& parent::before_supervisor(command.fork_fields()) == inheritance::supplied_image(original,command,leased)
         }
         &&& stage is Spawned ==> !original.rejects_input()
-        &&& stage matches Stage::Spawned(admission,_) ==> admission.target == crate::native_task::Current::target(&after.actor())
-        &&& lease_report(before,after,original,command,lease,report)
-        &&& crate::native_commit::retains(&before.actor(),&after.actor())
+        &&& stage matches Stage::Spawned(admission,_) ==> admission.target == crate::native_task::Current::target(after)
+        &&& crate::native_commit::retains(before,after)
         &&& signal_reported(stage,prior,signals,report,watched)
         &&& stage matches Stage::Failed(error) ==>
-            crate::native_stdio_guard::setup_error(&before.actor(),&after.actor(),error,original.rejects_input() && P::has_nul(command))
-        &&& rejection_mask(&before.actor(),&after.actor(),stage,signals)
-        &&& stage is Spawned ==> crate::native_stdio_guard::born(&before.actor(),&after.actor())
-        &&& crate::native_stdio_guard::born(&before.actor(),&after.actor())
-            ==> (after.forked_image() matches Some((image,setup)) && P::supervisor(command) == Some(setup)
-                && last_origin(&after.actor())->Some_0.1.0 == command.invocation()
-                && image == inheritance::supplied_image(original,command,lease is Some) && captured(setup,parent,signals))
-        &&& stage is Spawned ==> (last_channel(&after.actor()).mask() matches Some(mask)
+            crate::native_stdio_guard::setup_error(before,after,error,original.rejects_input() && command.saw_nul)
+        &&& rejection_mask(before,after,stage,signals)
+        &&& stage is Spawned ==> crate::native_stdio_guard::born(before,after)
+        &&& crate::native_stdio_guard::born(before,after)
+            ==> (parent::forked_image(after) matches Some((image,setup)) && parent::supervisor(command) == Some(setup)
+                && last_origin(after)->Some_0.1.0 == command.invocation()
+                && image == inheritance::supplied_image(original,command,leased) && captured(setup,parent,signals))
+        &&& stage is Spawned ==> (last_channel(after).mask() matches Some(mask)
             && signals::ready_mask(signals,(signals.observations().len()-2) as int) == Some(mask.entry.members()))
-        &&& group_report(&before.actor(),&after.actor(),stage,command.invocation().1)
+        &&& group_report(before,after,stage,command.invocation().1)
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).stage() is Initial,
-        old(signals).phase() == signals::Phase::Setup(*watched), P::watches(*watched),
-        P::Signals::members(*watched).contains(17),
-        inheritance::captured_bindings(old(command).captures(),old(io).actor().table()),
-    ensures session(old(io),final(io),old(command),final(command),lease,old(signals),final(signals),parent,*watched,r),
+    requires old(io).stage@ is Initial,
+        old(signals).signal_schedule() is Some, watched.members() == crate::native_delivery::watched(),
+        LinuxSignalIo::<K::Child,MUSL>::members(*watched).contains(17),
+        inheritance::captured_bindings(old(command).captures(),old(io).pipes.kernel.table()),
+    ensures lease_report(old(io),final(io),old(command),final(command),lease,r),
+        session(&old(io).pipes.kernel,&final(io).pipes.kernel,final(io).stage@,old(command),final(command),
+            lease is Some,old(signals),final(signals),parent,*watched,r),
 ))]
-pub(super) fn run<P: Parent>(
-    io: &mut P,
-    command: &mut P::Command,
-    lease: Option<&<P::Command as HookTarget>::File>,
-    signals: &mut P::Signals,
+pub(super) fn run<
+    #[cfg(verus_keep_ghost)] K: ForkTimeline,
+    #[cfg(verus_keep_ghost)] const MUSL: bool,
+>(
+    #[cfg(verus_keep_ghost)] io: &mut LinuxLaunch<K>,
+    command: &mut Program,
+    lease: Option<&Lease>,
+    #[cfg(verus_keep_ghost)] signals: &mut LinuxSignalIo<K::Child, MUSL>,
     parent: i32,
-    watched: &P::Mask,
-) -> Report<P::Error> {
+    watched: &Mask,
+) -> Report<Error> {
+    #[cfg(not(verus_keep_ghost))]
+    let signals = &mut LinuxSignalIo;
     let (mask, action) = match signals::block(signals, watched) {
         Ok(saved) => saved,
         Err((e, restoration)) => {
@@ -740,9 +537,11 @@ pub(super) fn run<P: Parent>(
         action,
     };
     run_blocked(
+        #[cfg(verus_keep_ghost)]
         io,
         command,
         lease,
+        #[cfg(verus_keep_ghost)]
         signals,
         setup,
         watched,
@@ -754,94 +553,101 @@ pub(super) fn run<P: Parent>(
 // An escaping unwind retries the saved pair after retiring any local child.
 // Returning supervision uses the same saved pair and keeps both replies.
 #[cfg(not(verus_keep_ghost))]
-struct RestoreOnUnwind<'a, S: SignalIo> {
-    setup: &'a ChildSetup<S::Mask, S::Child>,
-    signals: &'a mut S,
-    armed: bool,
-}
+struct RestoreOnUnwind<'a>(&'a ChildSetup<Mask, Action>);
 
 #[cfg(not(verus_keep_ghost))]
-impl<S: SignalIo> Drop for RestoreOnUnwind<'_, S> {
+impl Drop for RestoreOnUnwind<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = self.setup.restore(self.signals);
-        }
+        let _ = self.0.restore(&mut LinuxSignalIo);
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).stage() is Initial, P::watches(*watched),
-        P::Signals::members(*watched).contains(17),
-        inheritance::captured_bindings(old(command).captures(),old(io).actor().table()),
+    requires old(io).stage@ is Initial, watched.members() == crate::native_delivery::watched(),
+        LinuxSignalIo::<K::Child,MUSL>::members(*watched).contains(17),
+        inheritance::captured_bindings(old(command).captures(),old(io).pipes.kernel.table()),
         signals::prepared(&prior@,old(signals),*watched,setup.saved().1,setup.saved().2),
-    ensures session(old(io),final(io),old(command),final(command),lease,&prior@,final(signals),setup.saved().0,*watched,r),
+    ensures lease_report(old(io),final(io),old(command),final(command),lease,r),
+        session(&old(io).pipes.kernel,&final(io).pipes.kernel,final(io).stage@,old(command),final(command),
+            lease is Some,&prior@,final(signals),setup.saved().0,*watched,r),
 ))]
 #[inline]
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
-fn run_blocked<P: Parent>(
-    io: &mut P,
-    command: &mut P::Command,
-    lease: Option<&<P::Command as HookTarget>::File>,
-    signals: &mut P::Signals,
-    setup: ChildSetup<P::Mask, P::Action>,
-    watched: &P::Mask,
-    #[cfg(verus_keep_ghost)] prior: Ghost<P::Signals>,
-) -> Report<P::Error> {
+fn run_blocked<
+    #[cfg(verus_keep_ghost)] K: ForkTimeline,
+    #[cfg(verus_keep_ghost)] const MUSL: bool,
+>(
+    #[cfg(verus_keep_ghost)] io: &mut LinuxLaunch<K>,
+    command: &mut Program,
+    lease: Option<&Lease>,
+    #[cfg(verus_keep_ghost)] signals: &mut LinuxSignalIo<K::Child, MUSL>,
+    setup: ChildSetup<Mask, Action>,
+    watched: &Mask,
+    #[cfg(verus_keep_ghost)] prior: Ghost<LinuxSignalIo<K::Child, MUSL>>,
+) -> Report<Error> {
     proof_decl! { let ghost blocked = *signals; }
     #[cfg(not(verus_keep_ghost))]
-    let mut guard = RestoreOnUnwind {
-        setup: &setup,
-        signals,
-        armed: true,
-    };
+    let guard = RestoreOnUnwind(&setup);
     #[cfg(not(verus_keep_ghost))]
-    let signals = &mut *guard.signals;
+    let signals = &mut LinuxSignalIo;
     #[cfg(all(test, not(verus_keep_ghost)))]
     super::linux::tests::unwind_after_protect();
-    let group = io.select_group();
-    proof_decl! { let ghost selected = io.actor(); }
-    io.configure(command, group);
+    let group = with_actor!((&mut io.pipes.kernel), group::choose());
+    proof! { old(io).pipes.kernel.descriptor_cut(); io.pipes.kernel.descriptor_cut(); }
+    proof_decl! { let ghost selected = io.pipes.kernel; }
+    parent::configure(command, group);
     let attached = match lease {
-        Some(file) => io.attach_lease(command, file),
+        Some(file) => inheritance::attach_lease(
+            #[cfg(verus_keep_ghost)]
+            &mut io.pipes,
+            #[cfg(not(verus_keep_ghost))]
+            &mut crate::files::LinuxDescriptors,
+            command,
+            file,
+        ),
         None => Ok(()),
     };
     proof_decl! {
-        let ghost attached_actor = io.actor();
+        let ghost attached_actor = io.pipes.kernel;
     }
     proof! {
         if let Some(file) = lease {
             if attached is Ok {
-                inheritance::duplicate_capture::<<P::Command as HookTarget>::File,P::Error>(
-                    old(command).captures(),command.captures().last(),old(io).actor().table(),attached_actor.table(),file);
+                inheritance::duplicate_capture::<Lease,Error>(
+                    old(command).captures(),command.captures().last(),old(io).pipes.kernel.table(),attached_actor.table(),file);
             }
         }
     }
     let started = match attached {
         Ok(()) => {
-            io.install(command, setup);
-            io.spawn(command, watched, signals)
+            parent::install(command, setup);
+            with_actor!(
+                (io, signals, verus_exec_expr!(Ghost(group))),
+                parent::spawn(command, watched)
+            )
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            proof! { io.stage = Ghost(Stage::LeaseFailed(group,error)); }
+            Err(error)
+        }
     };
     proof! {
-        crate::native_commit::retain(&selected,&attached_actor,&io.actor());
-        crate::native_commit::retain(&old(io).actor(),&selected,&attached_actor);
+        crate::native_commit::retain(&selected,&attached_actor,&io.pipes.kernel);
+        crate::native_commit::retain(&old(io).pipes.kernel,&selected,&attached_actor);
         if started is Ok {
-            inheritance::preserve_captures(command.captures(),attached_actor.table(),last_origin(&io.actor())->Some_0.2);
+            inheritance::preserve_captures(command.captures(),attached_actor.table(),last_origin(&io.pipes.kernel)->Some_0.2);
         }
     }
     proof_decl! {
-        let ghost started_actor = io.actor();
+        let ghost started_actor = io.pipes.kernel;
     }
     let outcome = match started {
         Err(error) => CommandResult::LaunchFailed(error),
         Ok(mut child) => {
-            let completed = supervision::account(&mut child, group.shared(), P::pipe_error);
-            let stop = io.release_child(
-                child,
-                signals,
-                #[cfg(verus_keep_ghost)]
-                verus_exec_expr!(Ghost(completed)),
+            let completed = supervision::account(&mut child, group.shared(), pipe_error);
+            let stop = with_actor!(
+                (io, signals, verus_exec_expr!(Ghost(completed))),
+                parent::release(child)
             );
             after_supervision(completed, stop)
         }
@@ -849,19 +655,17 @@ fn run_blocked<P: Parent>(
     proof_decl! { let ghost before_restoring = *signals; }
     let restoration = setup.restore(signals);
     #[cfg(not(verus_keep_ghost))]
-    {
-        guard.armed = false;
-    }
+    std::mem::forget(guard);
     proof! {
-        crate::native_commit::retain(&selected,&started_actor,&io.actor());
-        setup_prefix(&prior@,&blocked,&before_restoring,signals,setup.saved().1,*watched,io.stage());
-        assert(signal_reported(io.stage(),&prior@,signals,Report {outcome,restoration},*watched)) by {
+        crate::native_commit::retain(&selected,&started_actor,&io.pipes.kernel);
+        setup_prefix(&prior@,&blocked,&before_restoring,signals,setup.saved().1,*watched,io.stage@);
+        assert(signal_reported(io.stage@,&prior@,signals,Report {outcome,restoration},*watched)) by {
             reveal(signal_reported);
-            assert(notifications(signals,io.stage()));
+            assert(notifications(signals,io.stage@));
         }
-        crate::native_commit::retain(&old(io).actor(),&selected,&io.actor());
+        crate::native_commit::retain(&old(io).pipes.kernel,&selected,&io.pipes.kernel);
         reveal(crate::native_stdio_guard::routed);
-        assert(stream_report(&old(io).actor(),&io.actor(),P::streams(old(command)),old(command).rejects_input(),io.stage()))
+        assert(stream_report(&old(io).pipes.kernel,&io.pipes.kernel,old(command).stdio(),old(command).rejects_input(),io.stage@))
             by { reveal(stream_report); }
     }
     Report {

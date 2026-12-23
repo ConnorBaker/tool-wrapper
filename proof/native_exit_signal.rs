@@ -1,7 +1,7 @@
 //! Effects of the public wait-status signal path on the participating thread.
 
 use crate::child::{Termination, WaitStatus};
-use crate::completion::{self, ExitIo, ExitPhase};
+use crate::completion::{self, ExitIo};
 use crate::native_commit::Abi;
 use crate::native_delivery::{self as abi, Libc, Mask};
 use crate::native_task::Current;
@@ -493,119 +493,40 @@ pub(super) open spec fn projection<K:Boundary>(a:&K,z:&K,status:WaitStatus,r:Opt
     }
 }
 
-struct Exit<K: Boundary> {
-    native: K,
-    phase: Ghost<ExitPhase>,
-}
-
-impl<K:Boundary> ExitIo for Exit<K> {
+impl<K:Boundary> ExitIo for K {
+    type Native = K;
     type Terminated = ();
-
-    closed spec fn phase(&self) -> ExitPhase {
-        if self.phase@ matches ExitPhase::Unblocked(n) && !abi::admitted(self.native.libc(),n) {
-            ExitPhase::Ready
-        } else {
-            self.phase@
-        }
-    }
-
-    closed spec fn step(&self,before:&Self) -> bool {
-        let a = &before.native;
-        let b = &self.native;
-        match self.phase@ {
-            ExitPhase::Reset(n) => reset_effect(a,b,n,true,true) || reset_effect(a,b,n,false,true),
-            ExitPhase::TerminatedOnReset(n) => reset_reply(a,b,n,None),
-            ExitPhase::Refused(n) => !abi::admitted(a.libc(),n) && *a == *b,
-            ExitPhase::Unblocked(n) => abi::admitted(a.libc(),n) && fixed(a,b) && unblock_effect(a,b,n,true),
-            ExitPhase::TerminatedOnUnblock(n) => abi::admitted(a.libc(),n) && fixed(a,b) && unblock_effect(a,b,n,false),
-            ExitPhase::Raised(n) => raise_effect(a,b,n,true,true) || raise_effect(a,b,n,false,true),
-            ExitPhase::TerminatedOnRaise(n) => raise_effect(a,b,n,true,false) || raise_effect(a,b,n,false,false),
-            _ => false,
-        }
-    }
+    open spec fn native(&self) -> K { *self }
 
     fn reset(&mut self,signal:i32)->Result<(),()> {
-        if self.native.reset_default(signal).is_some() {
-            self.phase=Ghost(ExitPhase::Reset(signal));
-            Ok(())
-        } else {
-            self.phase=Ghost(ExitPhase::TerminatedOnReset(signal));
-            Err(())
-        }
+        if self.reset_default(signal).is_some() { Ok(()) } else { Err(()) }
     }
 
     fn unblock(&mut self,signal:i32)->Result<bool,()> {
         let mut mask = Mask { word:0 };
-        let target = self.native.linux_target();
-        let libc = match target {
+        let libc = match self.linux_target() {
             crate::native_fcntl::Target::Gnu(_) => Libc::Gnu,
             crate::native_fcntl::Target::Musl(_) => Libc::Musl,
         };
-        if !abi::add_if_admitted(libc,&mut mask,signal) {
-            self.phase=Ghost(ExitPhase::Refused(signal));
-            return Ok(false);
-        }
-        if self.native.unblock_exit(signal).is_some() {
-            self.phase=Ghost(ExitPhase::Unblocked(signal));
-            Ok(true)
-        } else {
-            self.phase=Ghost(ExitPhase::TerminatedOnUnblock(signal));
-            Err(())
-        }
+        if !abi::add_if_admitted(libc,&mut mask,signal) { return Ok(false); }
+        if self.unblock_exit(signal).is_some() { Ok(true) } else { Err(()) }
     }
 
     fn raise(&mut self,signal:i32)->Result<(),()> {
-        // The prior shared-driver stage admits the signal before sending.
-        if self.native.raise_exit(signal).is_some() {
-            self.phase=Ghost(ExitPhase::Raised(signal));
-            Ok(())
-        } else {
-            self.phase=Ghost(ExitPhase::TerminatedOnRaise(signal));
-            Err(())
-        }
+        if self.raise_exit(signal).is_some() { Ok(()) } else { Err(()) }
     }
 }
 
-proof fn compose<K:Boundary>(a:&Exit<K>,z:&Exit<K>,status:WaitStatus,result:Result<i32,()>)
-    requires result matches Ok(code) ==> completion::exit_path(status,a,z)
-            && completion::exit_phase(status,z.phase()) && code == completion::returning_code(status),
-        result is Err ==> completion::terminal_exit_path(status,a,z),
-    ensures projection(&a.native,&z.native,status,match result {Ok(x)=>Some(x),Err(_)=>None}),
+// The driver supplies the actual cuts. If delivery terminates the thread,
+// later cuts coincide with that last observation.
+pub(crate) proof fn conclude<K:Boundary>(a:&K,b:&K,c:&K,z:&K,status:WaitStatus,n:i32,returned:bool)
+    requires status.cause() == Termination::Signal(n), 1 <= n < 127,
+        propagation(a,b,c,z,n,returned),
+    ensures projection(a,z,status,if returned { Some((128+n) as i32) } else { None }),
 {
-    let low = status.0 as u8;
-    assert((low & 127u8) <= 127u8) by (bit_vector);
-    match status.cause() {
-        Termination::Signal(n) => {
-            assert(1<=n<127);
-            if result is Ok {
-                let (b,c)=choose|b:Exit<K>,c:Exit<K>| completion::signal_path(a,&b,&c,z,n);
-                assert(propagation(&a.native,&b.native,&c.native,&z.native,n,true));
-                assert(witnessed(&a.native,&z.native,n,true));
-                explain_fallback(status,&a.native,&z.native);
-            } else {
-                let (b,c)=choose|b:Exit<K>,c:Exit<K>| completion::terminal_path(a,&b,&c,z,n);
-                if z.phase() == ExitPhase::TerminatedOnReset(n) {
-                    assert(propagation(&a.native,&z.native,&z.native,&z.native,n,false));
-                    assert(witnessed(&a.native,&z.native,n,false));
-                    first_delivery(&a.native,&z.native,&z.native,&z.native,n);
-                } else if z.phase() == ExitPhase::TerminatedOnUnblock(n) {
-                    assert(propagation(&a.native,&b.native,&z.native,&z.native,n,false));
-                    assert(witnessed(&a.native,&z.native,n,false));
-                    first_delivery(&a.native,&b.native,&z.native,&z.native,n);
-                } else {
-                    assert(c.native != z.native) by {
-                        let log = z.native.chronology();
-                        let prior = c.native.chronology();
-                        assert(log.len() > prior.len());
-                    };
-                    assert(propagation(&a.native,&b.native,&c.native,&z.native,n,false));
-                    assert(witnessed(&a.native,&z.native,n,false));
-                    first_delivery(&a.native,&b.native,&c.native,&z.native,n);
-                }
-            }
-        },
-        _ => {},
-    }
+    assert(witnessed(a,z,n,returned));
+    if returned { explain_fallback(status,a,z); }
+    else { first_delivery(a,b,c,z,n); }
 }
 
 pub(super) type Frame<K,const MUSL:bool> = native_signals::LinuxSignalIo<K,MUSL>;
@@ -622,7 +543,7 @@ pub(super) open spec fn propagated<K:Boundary,const MUSL:bool>(
     &&& returning_cut(&prior,&before,status)
     &&& projection(&before,&after,status,r)
     &&& if r is Some {
-        live.phase() == restored.phase() && live.signal_actor() == Some(after)
+        live.signal_actor() == Some(after)
     } else {
         live.signal_actor() is None
     }
@@ -643,7 +564,7 @@ pub(super) open spec fn resolved<K:Boundary,E,const MUSL:bool>(
 pub(super) fn apply<K:Boundary,E,const MUSL:bool>(
     directive:Result<completion::ExitDirective,E>, signals:&mut Frame<K,MUSL>, receipt:&mut Ghost<Receipt<K>>,
 ) -> (r:CliResult<E>)
-    requires !(old(signals).phase() is Supervising), old(receipt)@ is None,
+    requires old(signals).signal_schedule() is Some, old(receipt)@ is None,
     ensures resolved(directive,old(signals),final(signals),final(receipt)@,r),
 {
     let directive = directive?;
@@ -656,16 +577,12 @@ pub(super) fn apply<K:Boundary,E,const MUSL:bool>(
     if let Some(status) = status {
         native.observe_return(status);
     }
-    let mut exit = Exit { native, phase:Ghost(ExitPhase::Ready) };
-    let ghost before = exit;
-    let result = completion::apply(&mut exit,directive);
-    if let Some(status) = status {
-        proof { compose(&before,&exit,status,result); }
-        *receipt = Ghost(Some((before.native,exit.native)));
-    }
+    let ghost before = native;
+    let result = completion::apply(&mut native,directive);
+    if status.is_some() { *receipt = Ghost(Some((before,native))); }
     if result.is_ok() {
-        let ghost returned = exit.native;
-        signals.resume(exit.native);
+        let ghost returned = native;
+        signals.resume(native);
         proof {
             signals::chain(old(signals),&lent,signals,0,0);
             if status is None { Frame::actor_round_trip(old(signals),&lent,signals,returned); }

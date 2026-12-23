@@ -62,10 +62,9 @@ class Body:
         flags = before.copy()
         for statement in statements:
             if not (assign := re.fullmatch(LOCAL, statement)):
-                # The callers check the rewritten length and the guard's
-                # disarm separately. Neither write changes a tracked local.
+                # Writing through a reference does not set a local drop flag.
                 assert re.fullmatch(
-                    r"(?:\(\*_\d+\)|\(\(\*_1\)\.1: u64\)) = (?:copy|move) _\d+;|\(_\d+\.2: bool\) = const false;",
+                    r"(?:\(\*_\d+\)|\(\(\*_1\)\.1: u64\)) = (?:copy|move) _\d+;",
                     statement,
                 ), statement
                 continue
@@ -264,8 +263,18 @@ def supervised_parent(mir, abort):
         abort=abort,
     )
 
+    # The namespace-relative check follows successful registration.
+    parent = Body(mir, r"^registered_parent\(\)")
+    arm, _, call = parent.site(r"set_parent_process_death_signal\(", r"(_\d+) = set_parent_process_death_signal\(")
+    assert arm == "bb0"
+    cut = re.search(RETURN, call.string)[1]
+    query = parent.call(r"rustix::process::getppid\(\)")
+    assert list(parent.at(query, entry=(cut, {call[1]: 0})))
+    assert not list(parent.at(query, entry=(cut, {call[1]: 1})))
+    assert list(parent.at(parent.call(r"^return;$"), before=("getppid()",), entry=(cut, {call[1]: 0})))
+
     scope = Body(mir, r"^process::linux::supervise\(_1: &mut Command,")
-    launch = scope.call(r"launch::run::<LinuxLaunch>\(copy _\d+, copy _1, copy _2,")
+    launch = scope.call(r"launch::run\(copy _1, copy _2,")
     scope.check_unwind(launch, abort, ())
 
     # Both callers transfer the original command to the same owner. An
@@ -346,61 +355,61 @@ def supervised_parent(mir, abort):
             driver.check_unwind_edge(exit, flags, abort, (receipt,) if effects else (receipt, "_5"))
     assert list(driver.at(driver.call(r"^return;$"), before=(retire_effect,)))
 
-    preparation = Body(mir, r"^launch::run\(_1: &mut P,")
-    block_signal = "block::<<P as Parent>::Signals>("
+    preparation = Body(mir, r"^launch::run\(_1: &mut Command,")
+    block_signal = "block::<LinuxSignalIo>("
     block_call = re.escape(block_signal)
-    block, _, observed = preparation.site(block_call, rf"^(_\d+) = {block_call}copy _4, copy _6\) ->")
+    block, _, observed = preparation.site(block_call, rf"^(_\d+) = {block_call}copy _\d+, copy _4\) ->")
     bridge, lines, setup = preparation.site(
-        r"run_blocked::<P>\(", r"^_0 = run_blocked::<P>\(copy _1, copy _2, copy _3, copy _4, copy (_\d+), copy _6\) ->"
+        r"run_blocked\(", r"^_0 = run_blocked\(copy _1, copy _2, copy (_\d+), copy _4\) ->"
     )
     saved = unique((line for line in lines if f"({observed[1]} as Ok)" in line), observed.string)
     values = re.match(r"(_\d+) = ", saved)[1]
     fields = re.fullmatch(
-        rf"{setup[1]} = ChildSetup::.* \{{ parent: copy _5, mask: copy (_\d+), action: copy (_\d+) \}};", lines[-1]
+        rf"{setup[1]} = ChildSetup::.* \{{ parent: copy _3, mask: copy (_\d+), action: copy (_\d+) \}};", lines[-1]
     )
     for index, local in enumerate(fields.groups()):
         assert any(line.startswith(f"{local} = copy ({values}.{index}:") for line in lines), lines
     preparation.check_unwind(block, abort, ())
     preparation.check_unwind(bridge, abort, (), before=(block_signal,))
 
-    driver = Body(mir, r"^run_blocked\(_1: &mut P,")
+    driver = Body(mir, r"^run_blocked\(_1: &mut Command,")
     guard = unique(re.findall(r"debug guard => (_\d+);", driver.body), "caller restoration guard")
     first = driver.blocks["bb0"][1]
     init = unique((line for line in first if line.startswith(f"{guard} = ")), guard)
-    armed = re.fullmatch(
-        rf"{guard} = RestoreOnUnwind::<.*> \{{ setup: copy (_\d+), signals: copy _4, armed: const true \}};", init
-    )
-    assert armed and f"{armed[1]} = &_5;" in first[:first.index(init)], init
-    signals = unique(re.findall(rf"(_\d+) = no_retag copy \({guard}\.1: &mut .*?\);", driver.body), guard)
+    saved = re.fullmatch(rf"{guard} = RestoreOnUnwind::<'_>\(copy (_\d+)\);", init)
+    assert saved and f"{saved[1]} = &_3;" in first[:first.index(init)], init
+    # The group and the hook receive the original command and saved pair.
+    choose, _, selection = driver.site(r" = choose\(", r"(_\d+) = choose\(\)")
+    configure = driver.call(rf" = configure\(copy _1, copy {selection[1]}\)")
+    install = driver.call(r"process::linux::install\(copy _1, copy _3\)")
+    spawn = driver.call(r"process::linux::spawn\(copy _1, copy _4\)")
+    for block in (choose, configure, install, spawn):
+        driver.check_unwind(block, abort, (guard,))
     child = unique(re.findall(r"debug child => (_\d+);", driver.body), "supervised child owner")
     account, _, operands = driver.site(r"\baccount::<", r"\(copy (_\d+), move _\d+,")
     group = driver.call(r"process::group::Group::shared\(")
     assert f"{operands[1]} = &mut {child};" in driver.blocks[group][1], operands.string
+    assert f"::shared(copy {selection[1]})" in driver.blocks[group][1][-1]
     for block in (group, account):
         driver.check_unwind(block, abort, (child, guard))
 
     restore, lines, ordinary = driver.site(
-        r"ChildSetup::<.*>::restore::<<P as Parent>::Signals>\(",
-        rf"::restore::<<P as Parent>::Signals>\({PLACE}, copy {signals}\)",
+        r"ChildSetup::<.*>::restore::<LinuxSignalIo>\(",
+        rf"::restore::<LinuxSignalIo>\({PLACE}, copy _\d+\)",
     )
-    assert f"{ordinary[1]} = &_5;" in lines, ordinary.string
+    assert f"{ordinary[1]} = &_3;" in lines, ordinary.string
     outcome = unique(re.findall(r"debug outcome => (_\d+);", driver.body), "primary outcome owner")
     driver.check_unwind(restore, abort, (outcome, guard))
-    disarm = f"({guard}.2: bool) = const false;"
-    assert [line for _, lines in driver.blocks.values() for line in lines
-            if line.startswith(f"({guard}.2: bool) = ")] == [disarm]
-    normal = driver.call(rf"^drop\({guard}\)")
-    assert re.search(RETURN, ordinary.string)[1] == normal and disarm in driver.blocks[normal][1]
-    assert list(driver.at(normal, before=("::restore::<<P as Parent>::Signals>(",)))
+    normal, lines, disarm = driver.site(r"forget::<RestoreOnUnwind", rf"forget::<RestoreOnUnwind<'_>>\({PLACE}\)")
+    assert re.search(RETURN, ordinary.string)[1] == normal and forwarded(lines, disarm[1], guard)
+    assert list(driver.at(normal, before=("::restore::<LinuxSignalIo>(",)))
+    assert not any(not cleanup and re.match(rf"drop\({guard}\)", lines[-1])
+                   for cleanup, lines in driver.blocks.values())
 
-    guard_drop = Body(mir, r"::drop\(_1: &mut RestoreOnUnwind<'_, S>\)")
-    first = guard_drop.blocks["bb0"][1]
-    flag = re.fullmatch(r"(_\d+) = copy \(\(\*_1\)\.2: bool\);", first[0])[1]
-    disabled, enabled = (tuple(successors(first[-1], {flag: value}))[0] for value in (0, 1))
-    restoring, lines, call = guard_drop.site(r"::restore::<S>\(", rf"::restore::<S>\({PLACE}, {PLACE}\)")
-    assert enabled == restoring and guard_drop.blocks[disabled] == (False, ["return;"])
+    guard_drop = Body(mir, r"::drop\(_1: &mut RestoreOnUnwind<'_>\)")
+    restoring, lines, call = guard_drop.site(r"::restore::<LinuxSignalIo>\(", rf"::restore::<LinuxSignalIo>\({PLACE}, {PLACE}\)")
+    assert restoring == "bb0"
     assert any(line.startswith(f"{call[1]} = no_retag copy ((*_1).0: &") for line in lines)
-    assert f"{call[2]} = no_retag copy ((*_1).1: &mut S);" in lines
     guard_drop.check_unwind_edge(call.string, {}, abort, ())
 
 
@@ -641,7 +650,7 @@ def run_output(body, receiver):
 def spawn_boundary(mir, abort):
     # The guard observes a modeled command under Verus. Check what the
     # installed launcher passes to std and how it retires a placeholder.
-    Body(mir, r"::spawn\(_1: &mut LinuxLaunch,").site(r"stdio::spawn\(", r"stdio::spawn\(copy _2\)")
+    Body(mir, r"^process::linux::spawn\(_1: &mut Command,").site(r"stdio::spawn\(", r"stdio::spawn\(copy _1\)")
     Body(mir, r"^stdio::spawn\(_1: &mut Command\)").returning(
         r"_0 = protect\(copy _1, const 0_u32\)", abort=abort)
     guard = Body(mir, r"^protect\(_1: &mut Command, _2: u32\)")
@@ -657,7 +666,6 @@ def spawn_boundary(mir, abort):
 def terminal_retirement(mir, abort):
     # The Linux probes and the Verus observer share the driver. Check the
     # actual calls and their projections on both sides of the File drop.
-    Body(mir, r"::select_group\(_1: &mut LinuxLaunch\)").returning(r"_0 = choose\(\)", abort=abort)
     Body(mir, r"^process::group::process_group\(\)").returning(r"_0 = libc::getpgrp\(\)", abort=True)
     Body(mir, r"^foreground_group\(_1: &File\)").returning(
         r"_3 = rustix::termios::tcgetpgrp::<&File>\(copy _1\)",

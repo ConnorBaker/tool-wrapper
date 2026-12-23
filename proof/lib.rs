@@ -316,14 +316,14 @@ verus! {
 
     /// A returning application that passes through run_then's result. The inputs
     /// are the postconditions of the actual launch, completion and entry drivers.
-    proof fn supervised_process<P:launch::Parent<Error=E>,L,T,C,K,E:child::WaitError>(
-        stage: launch::Stage<P::Mask,E>, watched: P::Mask, io:&P::Signals,
+    proof fn supervised_process<P:signals::SignalIo<Error=E>,L,T,C,K,E:child::WaitError>(
+        stage: launch::Stage<P::Mask,E>, watched: P::Mask, io:&P, pipe_error:E,
         report: launch::Report<E>, outcome: Result<child::Outcome<E>,E>,
         entry: Seq<entry::Event<L,T,C,E>>, callback: C, byte: u8,
         state: completion::CompletionState<K,E>, completed_callback: K, directive:Result<completion::ExitDirective,E>, forwarded: Result<i32,E>,
     )
         requires
-            launch::reported(stage,watched,P::pipe_diagnostic(),report,io), outcome == report.result(),
+            launch::reported(stage,watched,pipe_error,report,io), outcome == report.result(),
             producer::finished(outcome,state,completed_callback,directive),
             forwarded == match directive {
                 Err(error) => Err(error),
@@ -354,14 +354,14 @@ verus! {
 
     /// A refused report returns intact after the unused editor retires.
     /// Only a restored zero exit permits another output lookup.
-    proof fn edited_producer<L:launch::Parent<Error=E>,P,H,C,E: child::WaitError,Cmd,S>(
-        stage: launch::Stage<L::Mask,E>, watched:L::Mask, io:&L::Signals,
+    proof fn edited_producer<L:signals::SignalIo<Error=E>,P,H,C,E: child::WaitError,Cmd,S>(
+        stage: launch::Stage<L::Mask,E>, watched:L::Mask, io:&L, pipe_error:E,
         report: launch::Report<E>, run: Option<(Cmd,S,producer::Report<E>)>, log: Seq<direct::Event<P,H,C,E>>,
         path:P, command:Cmd, scratch:S, editor:C, result:Result<direct::DirectEditOutcome<producer::Report<E>>,direct::DirectEditCause<E>>,
     )
         requires direct::produced(log,path,editor,if run is Some { Some(report) } else { None },result),
             run matches Some(observed) ==> observed == (command,scratch,report)
-                && launch::reported(stage,watched,L::pipe_diagnostic(),report,io),
+                && launch::reported(stage,watched,pipe_error,report,io),
         ensures (log.len() > 1) == (run is Some),
             log.len() > 1 ==> {
                 &&& run == Some((command,scratch,report))
@@ -422,14 +422,14 @@ verus! {
     {}
 
     /// A rename attempt follows the caller's exact editor and sync on the opened staged file.
-    proof fn published_producer<L:launch::Parent<Error=E>,P:publication::PublicationPath,D,Cmd,C,H,E:child::WaitError,B:FnOnce(&P)->Result<Cmd,E>>(
-        stage: launch::Stage<L::Mask,E>, watched:L::Mask, io:&L::Signals,
+    proof fn published_producer<L:signals::SignalIo<Error=E>,P:publication::PublicationPath,D,Cmd,C,H,E:child::WaitError,B:FnOnce(&P)->Result<Cmd,E>>(
+        stage: launch::Stage<L::Mask,E>, watched:L::Mask, io:&L, pipe_error:E,
         report: launch::Report<E>, target:reservation::ReservationResult<P,D,E>, build:B, editor:C,
         run:Option<(Cmd,producer::Report<E>)>,
         log:Seq<publication::Event<P,H,C,E>>, result:Result<publication::PublishOutcome<producer::Report<E>>,publication::PublicationError<E>>,
     )
         requires reservation::performed(target,build,editor,run,log,result),
-            run matches Some((_,observed)) ==> observed == report && launch::reported(stage,watched,L::pipe_diagnostic(),report,io),
+            run matches Some((_,observed)) ==> observed == report && launch::reported(stage,watched,pipe_error,report,io),
         ensures log.len() > 0 ==> (target matches Ok(reserved) && {
             &&& reaped_status(stage,io,report,child::WaitStatus(0))
             &&& run matches Some((command,observed)) && observed == report &&
