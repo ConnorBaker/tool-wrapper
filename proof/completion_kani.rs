@@ -53,23 +53,28 @@ impl completion::ExitIo for &Trace<'_> {
     }
 }
 
-impl<C: FnOnce() -> Result<i32, u8>> entry::Startup<C> for &Trace<'_> {
-    type Launch = ();
-    type Tool = ();
-    type Error = u8;
-    type Complete = i32;
-    fn resolve(&mut self) -> Result<(), u8> {
-        Ok(())
-    }
-    fn prepare(&mut self, (): ()) -> Result<(), u8> {
-        Ok(())
-    }
-    fn invoke(&mut self, callback: C, (): ()) -> Result<i32, u8> {
-        callback()
-    }
+impl entry::Report<u8> for &Trace<'_> {
     fn report(&mut self, error: u8) {
         self(Event::Report(error));
     }
+}
+
+#[kani::proof]
+fn startup_selects_one_adapter_or_reports_the_original_error() {
+    let prepared = kani::any::<Result<u8, u8>>();
+    let reply = kani::any::<Result<i32, u8>>();
+    let mut called = None;
+    let error = Cell::new(None);
+    let mut trace: &Trace<'_> = &|event| assert!(error.replace(Some(event)).is_none());
+    let byte = entry::run_status(&mut trace, prepared, |tool| {
+        assert!(error.get().is_none());
+        called = Some(tool);
+        reply
+    });
+    assert_eq!(called, prepared.ok());
+    let expected = prepared.and(reply);
+    assert_eq!(error.get(), expected.err().map(Event::Report));
+    assert_eq!(byte, expected.unwrap_or(1) as u8);
 }
 
 impl child::WaitError for u8 {
@@ -105,7 +110,7 @@ fn observe(
             mask,
         },
     };
-    let byte = entry::run_status(&mut startup, || {
+    let byte = entry::run_status(&mut startup, Ok(()), |()| {
         producer::retire_command(
             (),
             OnDrop(trace, CommandDropped),

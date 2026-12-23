@@ -910,38 +910,22 @@ impl<'b> Code<'_, 'b> {
         });
         self.a64_branch(call + 8, 0x94000000, drop_tool.address());
         let status = call + 12;
-        let epilogue = if let Some(merge) = self.a64_branch_target(status + 4, 0x14000000) {
-            assert!(start + 4 <= merge && merge + 16 <= end);
-            self.a64_words(status, &[0x52800fe0]); // mov w0, #127
-            self.a64_words(merge - 4, &[0x52800020]); // mov w0, #1
-            merge
-        } else {
-            assert!(status + 12 <= end);
-            let merge = self.a64_branch_target(status + 8, 0x14000000).unwrap();
-            assert!(start + 4 <= merge && merge + 36 <= end);
-            let value = self.a64(status) & 31;
-            let clear = self.a64(merge + 4) & 31;
-            let set = self.a64(merge + 8) & 31;
-            let shift = self.a64(merge + 12) & 31;
-            assert!([value, clear, set, shift].into_iter().all(|r| r != 31));
-            assert!(value != clear && value != set && value != shift && clear != set);
+        let merge = self.a64_branch_target(status + 4, 0x14000000).unwrap();
+        assert!(start + 16 <= merge && merge + 28 <= end);
+        self.a64_words(status, &[0x52800ff3]); // mov w19, #127
+        let stderr = self.role(SymbolKind::Text, |s| {
+            s.ends_with("_12tool_wrapper10diagnostic6stderr")
+        });
+        self.a64_branch(merge - 16, 0x94000000, stderr.address());
+        self.a64_words(merge - 4, &[0x52800033, 0x92800000]); // w19 = 1, x0 = -1
 
-            // Packed result: low bit selects the status at bit 8 (startup)
-            // or bit 32 (exec). Check each reaching value and the shared use.
-            self.a64_words(status, &[0xd2802000 | value, 0xf2c00fe0 | value]);
-            self.a64_words(
-                merge - 4,
-                &[
-                    0x52802020 | value,                          // mov wV, #0x101
-                    0x7200001f | value << 5,                     // tst wV, #1
-                    0x52800400 | clear,                          // mov wC, #32
-                    0x52800100 | set,                            // mov wS, #8
-                    0x9a801000 | clear << 16 | set << 5 | shift, // csel xT, xS, xC, ne
-                    0x9ac02400 | shift << 16 | value << 5,       // lsr x0, xV, xT
-                ],
-            );
-            merge + 20
-        };
+        // Both paths retire the empty launcher slot. The -1 sentinel takes
+        // the immediate return, preserving w19 without freeing storage.
+        let cleanup = self.a64_branch_target(merge + 4, 0x94000000).unwrap();
+        self.a64_words(cleanup, &[0xa9bf7bfd, 0x910003fd, 0xb100041f, 0x54000060]);
+        self.a64_words(cleanup + 24, &[0xa8c17bfd, 0xd65f03c0]);
+        self.a64_words(merge + 8, &[0x2a1303e0]); // mov w0, w19
+        let epilogue = merge + 12;
 
         // The common epilogue preserves the terminal byte in w0.
         let reserve = self.a64(start + 8);

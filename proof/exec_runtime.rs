@@ -1,21 +1,19 @@
 //! Refine the pinned Rust exec tail for the packaged pass-through command.
 
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
 use vstd::prelude::*;
 
-use crate::arguments::{self, sampled_words};
+use crate::arguments::sampled_words;
 use crate::caller::{self, CallerState};
 use crate::child::WaitError;
 use crate::command_runtime::nul_free;
-use crate::command_words::{self, LauncherArgs};
 use crate::diagnostic::Line;
 use crate::diagnostic_exit::WriteResult;
 use crate::entry;
 use crate::execvp;
 use crate::execvp::Observed;
 use crate::inheritance::{DescriptorTable, after_exec};
-use crate::library_entry::{self, Error as StartupError};
+use crate::library_entry::Error as StartupError;
 use crate::musl_startup::{WORD, runtime_ready, startup_stdio};
 use crate::native_arguments::{self as raw, Memory, Saved, byte_words};
 use crate::native_commit::{self, Abi};
@@ -166,7 +164,7 @@ verus! {
 
     enum RunOutcome {
         Transferred,
-        StartupFailed(u8, Ghost<StartupError<()>>, WriteResult),
+        StartupFailed(u8, Ghost<StartupError>, WriteResult),
         ExecFailed(i32, Ghost<i32>, Ghost<Option<WriteResult>>),
     }
 
@@ -308,100 +306,27 @@ verus! {
         }
     }
 
-    type Arguments = (Option<Vec<u8>>, Vec<Vec<u8>>);
-    type InstalledPath = Result<PathBuf,i32>;
-    type StartupLaunch = (Option<Vec<u8>>, LauncherArgs);
-    type StartupEvent = entry::Event<StartupLaunch,Tool,(),StartupError<()>,Tool>;
-
-    struct PackagedStartup<K> {
+    struct Startup<K> {
         kernel: K,
-        source: Option<(Arguments,InstalledPath)>,
-        frame: Ghost<(K,Arguments,InstalledPath)>,
-        events: Ghost<Seq<StartupEvent>>,
         receipt: Option<WriteResult>,
     }
 
-    spec fn startup_line<K:WriteLine<StartupError<()>>>(error:StartupError<()>) -> Seq<u8> {
+    spec fn startup_line<K:WriteLine<StartupError>>(error:StartupError) -> Seq<u8> {
         diag::line_text::<K,_>(Line::Startup(b"tool"@,error))
     }
 
-    spec fn admitted_event(source:(Arguments,InstalledPath), event:StartupEvent) -> bool {
-        match event {
-            entry::Event::Resolved(result) => match source.1 {
-                Err(error) => result == Err(StartupError::Executable(error)),
-                Ok(path) => result matches Ok((first,launch)) && first == source.0.0
-                    && launch.path == path && launch.arguments == source.0.1 && launch.options.len() == 0,
-            },
-            entry::Event::Prepared((first,launch), result) =>
-                library_entry::named_tool(&launch.path,None,first,launch.options@,launch.arguments@,result),
-            entry::Event::Called(tool,(),result) => result == Ok(tool),
-            entry::Event::Reported(_) => true,
-        }
-    }
+    impl<K:WriteLine<StartupError>> entry::Report<StartupError> for Startup<K> {
+        closed spec fn ready(&self) -> bool { diag::ready(&self.kernel) }
 
-    impl<K:WriteLine<StartupError<()>>> entry::Startup<()> for PackagedStartup<K> {
-        type Frame = (K,Arguments,InstalledPath);
-        type Launch = StartupLaunch;
-        type Tool = Tool;
-        type Error = StartupError<()>;
-        // The callback is an overlay continuation. A successful image transfer
-        // never delivers a returning adapter status.
-        type Complete = Tool;
-
-        closed spec fn frame(&self) -> Self::Frame { self.frame@ }
-        closed spec fn events(&self) -> Seq<StartupEvent> { self.events@ }
-
-        closed spec fn ready(&self) -> bool {
-            let (before,words,path) = self.frame@;
-            &&& diag::ready(&before)
-            &&& self.events@.len() == 0 ==> self.source == Some((words,path))
-            &&& forall|i:int| 0 <= i < self.events@.len() ==> admitted_event((words,path),#[trigger] self.events@[i])
-            &&& match self.receipt {
-                None => self.kernel == before && !(self.events@.len() > 0 && self.events@.last() is Reported),
-                Some(receipt) => self.events@.len() > 0 &&
-                    (self.events@.last() matches entry::Event::Reported(failure)
-                    && self.kernel.pipe_calls() == before.pipe_calls()
-                    && diag::stderr_after(&before,&self.kernel)
-                    && diag::printed(&before,&self.kernel,startup_line::<K>(failure),receipt)),
-            }
+        closed spec fn reported(&self,after:&Self,error:StartupError) -> bool {
+            &&& after.kernel.pipe_calls() == self.kernel.pipe_calls()
+            &&& diag::stderr_after(&self.kernel,&after.kernel)
+            &&& after.receipt matches Some(receipt) &&
+                diag::printed(&self.kernel,&after.kernel,startup_line::<K>(error),receipt)
         }
 
-        #[verifier::prophetic]
-        closed spec fn callable(callback:()) -> bool { true }
-        #[verifier::prophetic]
-        closed spec fn called(callback:(), tool:Tool, result:Result<Tool,StartupError<()>>) -> bool {
-            result == Ok(tool)
-        }
-
-        fn resolve(&mut self) -> (result:Result<StartupLaunch,StartupError<()>>) {
-            let ((first,words),path) = self.source.take().unwrap();
-            let mut lookup = Ghost(None);
-            let result = match command_words::launch::<(),_>(command_words::Mode::Standalone(None),words,
-                move || -> (r:InstalledPath) ensures r == path { path }, &mut lookup) {
-                Ok(Some(launch)) => Ok((first,launch)),
-                Ok(None) => Err(StartupError::LauncherOperand),
-                Err(error) => Err(StartupError::Executable(error)),
-            };
-            self.events = Ghost(self.events@.push(entry::Event::Resolved(result)));
-            result
-        }
-
-        fn prepare(&mut self, launch:StartupLaunch) -> (result:Result<Tool,StartupError<()>>) {
-            let ghost input = launch;
-            let (first,launch) = launch;
-            let result = library_entry::prepare::<()>(&launch.path,None,first,launch.options,launch.arguments);
-            self.events = Ghost(self.events@.push(entry::Event::Prepared(input,result)));
-            result
-        }
-
-        fn invoke(&mut self, ():(), tool:Tool) -> (result:Result<Tool,StartupError<()>>) {
-            self.events = Ghost(self.events@.push(entry::Event::Called(tool,(),Ok(tool))));
-            Ok(tool)
-        }
-
-        fn report(&mut self, failure:StartupError<()>) {
+        fn report(&mut self, failure:StartupError) {
             self.receipt = Some(self.kernel.write_line(Line::Startup(b"tool",&failure)));
-            self.events = Ghost(self.events@.push(entry::Event::Reported(failure)));
         }
     }
 
@@ -420,31 +345,28 @@ verus! {
         let ghost mut seen = Observations { capture:(initial,capture.record()),runtime:kernel,
             caller:None,before:kernel };
         let ghost words = sampled_words();
-        let captured = arguments::capture();
-        let (path, observed) = startup_path::read_installed();
-        let ghost reply = startup_path::reply(path);
-        kernel.record_self_link(observed,Ghost(reply));
-        let ghost (first,arguments) = captured;
-        let ghost executable = path;
-        assert(kernel.self_links().skip(initial.self_links().len() as int) =~= observed@);
-        let mut startup = PackagedStartup {
-            kernel,
-            source:Some((captured,path)),
-            frame:Ghost((kernel,captured,path)),
-            events:Ghost(Seq::empty()),
-            receipt:None,
-        };
-        proof { seen.before = startup.kernel; }
-        let result = entry::run(&mut startup,());
-        let ghost events = startup.events@;
+        let mut inputs = Ghost(arbitrary());
+        let (_,prepared) = entry::prepare(entry::Invocation::Standalone(None),&mut inputs);
+        let ghost (first,arguments,source) = inputs@;
+        let ghost executable = source->Standalone_0;
+        let ghost observed = startup_path::observation(executable);
+        kernel.record_self_link(Ghost(observed),Ghost(observed.last().2));
+        assert(kernel.self_links().skip(initial.self_links().len() as int) =~= observed);
+        proof { seen.before = kernel; }
+        let mut startup = Startup { kernel,receipt:None };
+        let mut callback = Ghost(arbitrary());
+        // The packaged adapter continues to exec. It need not return a status.
+        let result = entry::run(&mut startup,prepared,
+            |plan:Tool| -> (r:Result<Option<Tool>,StartupError>) ensures r == Ok(Some(plan)) { Ok(Some(plan)) },
+            None,&mut callback);
         let kernel = startup.kernel;
         let plan = match result {
-            Ok(plan) => plan,
-            Err(status) => {
+            Some(plan) => plan,
+            None => {
                 let receipt = startup.receipt.unwrap();
-                let ghost failure = events.last()->Reported_0;
+                let ghost failure = callback@->Err_0;
                 proof { K::startup_error_spelling(failure); }
-                return (kernel,RunOutcome::StartupFailed(status,Ghost(failure),receipt),Ghost(seen));
+                return (kernel,RunOutcome::StartupFailed(entry::STARTUP_FAILED,Ghost(failure),receipt),Ghost(seen));
             },
         };
         proof {
@@ -568,7 +490,7 @@ verus! {
         spec fn decimal(errno:i32) -> Seq<u8>;
     }
 
-    spec fn startup_spelling<K:OsSpelling + FormatError<StartupError<()>>>(error:StartupError<()>) -> bool {
+    spec fn startup_spelling<K:OsSpelling + FormatError<StartupError>>(error:StartupError) -> bool {
         &&& K::lossy(b"tool"@) == b"tool"@
         &&& match error {
             StartupError::Executable(e) => K::display(error)
@@ -580,10 +502,10 @@ verus! {
 
     // Native views of the selected command refer to the same task and cuts.
     // Neither observation supplies the command's argument or failure policy.
-    trait PackagedProcess: KernelExec + ReadLink + WriteLine<StartupError<()>> + OsSpelling
+    trait PackagedProcess: KernelExec + ReadLink + WriteLine<StartupError> + OsSpelling
         + static_exit::Linux + public_exec::Kernel
     {
-        proof fn startup_error_spelling(error:StartupError<()>)
+        proof fn startup_error_spelling(error:StartupError)
             requires error is Executable || error is InvalidName,
             ensures startup_spelling::<Self>(error);
 

@@ -63,10 +63,6 @@ verus! {
         }
     }
 
-    pub(super) open spec fn reply(result: Result<PathBuf,i32>) -> Result<Seq<u8>,i32> {
-        match result { Ok(path) => Ok(path_bytes(&path)), Err(e) => Err(e) }
-    }
-
     #[verus::trusted]
     pub uninterp spec fn procfs_operand<P>(path:P) -> bool;
 
@@ -80,18 +76,6 @@ verus! {
     pub assume_specification<P:AsRef<Path>>[fs::read_link::<P>](path:P) -> (r: Result<PathBuf,io::Error>)
         requires procfs_operand(path),
         ensures witnessed(r);
-
-    pub(super) fn read_installed() -> (r: (Result<PathBuf,i32>, Ghost<Seq<Lookup<i32>>>))
-        ensures resolution(r.1@,b"/proc/self/exe"@,target(),reply(r.0)),
-    {
-        let result = crate::entry::executable();
-        let seen = Ghost(observation(result));
-        let reply = match result {
-            Ok(path) => Ok(path),
-            Err(error) => Err(error.raw_os_error().unwrap()),
-        };
-        (reply,seen)
-    }
 
     // Derive the adjacent basename and directory from the same Unix bytes
     // as the library entry. A lookup can succeed without a filename.

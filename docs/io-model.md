@@ -668,9 +668,10 @@ at initialized addresses. Both entry proofs consume those same bytes.
 [Pinned Unix argument source](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/args/unix.rs#L21-L62)
 
 Standalone [entry](design.md#entry-and-transfer) uses a complete
-`/proc/self/exe` target or its errno. The [resolver](../src/process/command_words.rs)
-takes the [installed lookup](../src/process/entry.rs) as a one-shot
-callback. Launcher mode skips that lookup even on an invalid operand. The
+`/proc/self/exe` target or its errno. The [entry driver](../src/process/entry.rs)
+reads that link directly in the standalone arm. Launcher mode uses the
+[operand partition](../src/process/command_words.rs) and skips the
+lookup even on an invalid operand. The
 [std contract](../proof/startup_path.rs) relates its actual reply to the
 observed read-link calls, including growth after a full buffer. It assumes
 successful allocation and a target stable during the query. An accepted

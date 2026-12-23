@@ -3,124 +3,190 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-verus! {
-    pub(super) enum Event<L, T, C, E, A = i32> {
-        Resolved(Result<L, E>),
-        Prepared(L, Result<T, E>),
-        Called(T, C, Result<A, E>),
-        Reported(E),
-    }
+use super::{
+    arguments,
+    command_words::{self, LauncherArgs},
+    tool::Tool,
+};
+#[cfg(verus_keep_ghost)]
+use crate::library_entry::{self as law, Error, invalid_name, missing_operand, os};
+#[cfg(not(verus_keep_ghost))]
+use std::convert::identity as os;
+use std::{io, os::unix::ffi::OsStrExt, path::PathBuf};
 
-    pub(super) open spec fn dispatched<L,T,C,E,A>(events: Seq<Event<L,T,C,E,A>>, used: int, result: Result<A,E>, outcome: Result<A,u8>) -> bool {
-        match result {
-            Ok(value) => events.len() == used && outcome == Ok(value),
-            Err(error) => events.len() == used + 1 && events[used] == Event::Reported(error) && outcome == Err(1),
-        }
-    }
-
-    pub(super) open spec fn selected<L, T, C, E, A>(
-        events: Seq<Event<L, T, C, E, A>>, callback: C, outcome: Result<A,u8>,
-    ) -> bool {
-        &&& events.len() >= 2
-        &&& events[0] matches Event::Resolved(resolved) && match resolved {
-            Err(error) => dispatched(events, 1, Err(error), outcome),
-            Ok(launch) => events[1] matches Event::Prepared(input, prepared) && input == launch && match prepared {
-                Err(error) => dispatched(events, 2, Err(error), outcome),
-                Ok(tool) => events.len() >= 3 && (events[2] matches Event::Called(input, used, result)
-                    && input == tool && used == callback && dispatched(events, 3, result, outcome)),
-            },
-        }
-    }
-
-    pub(super) open spec fn byte(outcome: Result<i32,u8>) -> u8 {
-        match outcome { Ok(code) => code as u8, Err(code) => code }
-    }
-
-    pub(super) open spec fn returned<L,T,C,E>(events: Seq<Event<L,T,C,E>>, callback: C, status: u8) -> bool {
-        exists|outcome:Result<i32,u8>| #![trigger selected(events,callback,outcome)]
-            selected(events,callback,outcome) && status == byte(outcome)
-    }
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn invalid_name() -> io::Error {
+    io::Error::other("invalid installed wrapper name")
 }
 
-proof_trait! {
-    trait Startup<C> {
-        spec {
-            type Frame;
-            spec fn ready(&self) -> bool;
-            #[verifier::prophetic]
-            spec fn callable(callback: C) -> bool;
-            #[verifier::prophetic]
-            spec fn called(callback: C, tool: Self::Tool, result: Result<Self::Complete,Self::Error>) -> bool;
-            spec fn frame(&self) -> Self::Frame;
-            spec fn events(&self) -> Seq<Event<Self::Launch, Self::Tool, C, Self::Error, Self::Complete>>;
-        }
-        type Launch;
-        type Tool;
-        type Error;
-        type Complete;
-        fn resolve(&mut self) -> (r: Result<Self::Launch, Self::Error>) {
-            requires old(self).ready(), old(self).events().len() == 0,
-            ensures final(self).ready(), final(self).frame() == old(self).frame(), final(self).events() == old(self).events().push(Event::Resolved(r)),
-        }
-        fn prepare(&mut self, launch: Self::Launch) -> (r: Result<Self::Tool, Self::Error>) {
-            requires old(self).ready(), old(self).events().len() == 1, old(self).events().last() == Event::Resolved(Ok(launch)),
-            ensures final(self).ready(), final(self).frame() == old(self).frame(), final(self).events() == old(self).events().push(Event::Prepared(launch, r)),
-        }
-        fn invoke(&mut self, callback: C, tool: Self::Tool) -> (r: Result<Self::Complete, Self::Error>) {
-            requires old(self).ready(), Self::callable(callback), old(self).events().len() == 2, old(self).events().last() matches Event::Prepared(_, Ok(value)) && value == tool,
-            ensures final(self).ready(), final(self).frame() == old(self).frame(), final(self).events() == old(self).events().push(Event::Called(tool, callback, r)),
-                Self::called(callback,tool,r),
-        }
-        fn report(&mut self, error: Self::Error) -> (r: ()) {
-            requires old(self).ready(),
-                (old(self).events().len() == 1 && old(self).events().last() == Event::Resolved(Err(error)))
-                || (old(self).events().len() == 2 && (old(self).events().last() matches Event::Prepared(_, Err(e)) && e == error))
-                || (old(self).events().len() == 3 && (old(self).events().last() matches Event::Called(_, _, Err(e)) && e == error)),
-            ensures final(self).ready(), final(self).frame() == old(self).frame(), final(self).events() == old(self).events().push(Event::Reported(error)),
+#[cfg(not(verus_keep_ghost))]
+fn missing_operand() -> io::Error {
+    io::Error::other("expected an absolute launcher path")
+}
+
+#[cfg(verus_keep_ghost)]
+type StartupError = Error;
+#[cfg(not(verus_keep_ghost))]
+type StartupError = io::Error;
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum Invocation {
+    Standalone(Option<&'static str>),
+    Launcher,
+}
+
+impl Invocation {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures law::view_name(r) == law::explicit(self),))]
+    fn name(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Standalone(Some(name)) => Some(name.as_bytes()),
+            _ => None,
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).ready(), old(io).events().len() == 0, I::callable(callback),
-    ensures final(io).ready(), final(io).frame() == old(io).frame(),
-        selected(final(io).events(), callback, r),
-        final(io).events().len() > 2 ==> match final(io).events()[2] {
-            Event::Called(tool,c,result) => I::called(c,tool,result),
-            _ => true,
+    ensures law::prepared(mode,final(observed)@,r),
+))]
+pub(super) fn prepare(
+    mode: Invocation,
+    #[cfg(verus_keep_ghost)] observed: &mut Ghost<law::Inputs>,
+) -> (Option<PathBuf>, Result<Tool, StartupError>) {
+    let (first, args) = arguments::capture();
+    let launch = match mode {
+        Invocation::Standalone(_) => {
+            let path = executable();
+            proof! { *observed = Ghost((first,args,law::Source::Standalone(path))); }
+            let path = match path {
+                Ok(path) => path,
+                Err(error) => return (None, Err(os(error))),
+            };
+            LauncherArgs {
+                path,
+                options: Vec::new(),
+                arguments: args,
+            }
+        }
+        Invocation::Launcher => {
+            let selected = command_words::launcher(args);
+            proof! { *observed = Ghost((first,args,law::Source::Launcher(selected))); }
+            let Some(launch) = selected else {
+                return (None, Err(missing_operand()));
+            };
+            launch
+        }
+    };
+    let tool = Tool::named(
+        launch.path.as_path(),
+        mode.name(),
+        first,
+        launch.options,
+        launch.arguments,
+    );
+    let launcher = match mode {
+        Invocation::Launcher => Some(launch.path),
+        Invocation::Standalone(_) => None,
+    };
+    (launcher, tool.ok_or_else(invalid_name))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r@ == law::diagnostic_label(mode,*launcher),
+))]
+pub(super) fn label(mode: Invocation, launcher: &Option<PathBuf>) -> &[u8] {
+    let basename = match launcher {
+        Some(path) => crate::unix_path::file_name(path.as_path().as_os_str().as_bytes()),
+        None => None,
+    };
+    match basename {
+        Some(name) => name,
+        None => mode.name().unwrap_or(b"tool"),
+    }
+}
+
+proof_trait! {
+    trait Report<E> {
+        spec {
+            spec fn ready(&self) -> bool;
+            spec fn reported(&self, after:&Self, error:E) -> bool;
+        }
+        fn report(&mut self, error:E) -> (r:()) {
+            requires old(self).ready(),
+            ensures old(self).reported(final(self),error),
+        }
+    }
+}
+
+verus! {
+    pub(super) open spec fn completed<I:Report<E>,E,A>(
+        before:&I, after:&I, result:Result<A,E>, failure:A, output:A,
+    ) -> bool {
+        match result {
+            Ok(value) => before == after && output == value,
+            Err(error) => before.reported(after,error) && output == failure,
+        }
+    }
+
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) const STARTUP_FAILED: u8 = 1;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(io).ready(), tool matches Ok(t) ==> wrapper.requires((t,)),
+    ensures completed(old(io),final(io),final(result)@,failure,r),
+        match tool {
+            Err(error) => final(result)@ == Err(error),
+            Ok(t) => wrapper.ensures((t,),final(result)@),
         },
 ))]
-#[inline]
-pub(super) fn run<C, I: Startup<C>>(io: &mut I, callback: C) -> Result<I::Complete, u8> {
-    let result = match io.resolve() {
-        Ok(launch) => match io.prepare(launch) {
-            Ok(tool) => io.invoke(callback, tool),
-            Err(error) => Err(error),
-        },
+pub(super) fn run<T, E, A, I: Report<E>>(
+    io: &mut I,
+    tool: Result<T, E>,
+    wrapper: impl FnOnce(T) -> Result<A, E>,
+    failure: A,
+    #[cfg(verus_keep_ghost)] result: &mut Ghost<Result<A, E>>,
+) -> A {
+    let reply = match tool {
+        Ok(tool) => wrapper(tool),
         Err(error) => Err(error),
     };
-    match result {
-        Ok(value) => Ok(value),
+    proof! { *result = Ghost(reply); }
+    match reply {
+        Ok(value) => value,
         Err(error) => {
             io.report(error);
-            Err(1)
+            failure
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(status =>
-    requires old(io).ready(), old(io).events().len() == 0, I::callable(callback),
-    ensures final(io).ready(), final(io).frame() == old(io).frame(), returned(final(io).events(), callback, status),
-        final(io).events().len() > 2 ==> match final(io).events()[2] {
-            Event::Called(tool,c,result) => I::called(c,tool,result),
-            _ => true,
+    requires old(io).ready(), tool matches Ok(t) ==> wrapper.requires((t,)),
+    ensures match final(result)@ {
+            Ok(code) => *final(io) == *old(io) && status == code as u8,
+            Err(e) => old(io).reported(final(io),e) && status == 1,
+        },
+        match tool {
+            Err(error) => final(result)@ == Err(error),
+            Ok(t) => wrapper.ensures((t,),final(result)@),
         },
 ))]
-pub(super) fn run_status<C, I: Startup<C, Complete = i32>>(io: &mut I, callback: C) -> u8 {
-    match run(io, callback) {
-        Ok(value) => value as u8,
-        Err(code) => code,
-    }
+pub(super) fn run_status<T, E, I: Report<E>>(
+    io: &mut I,
+    tool: Result<T, E>,
+    wrapper: impl FnOnce(T) -> Result<i32, E>,
+    #[cfg(verus_keep_ghost)] result: &mut Ghost<Result<i32, E>>,
+) -> u8 {
+    run(
+        io,
+        tool,
+        wrapper,
+        i32::from(STARTUP_FAILED),
+        #[cfg(verus_keep_ghost)]
+        result,
+    ) as u8
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]

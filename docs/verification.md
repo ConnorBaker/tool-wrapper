@@ -171,7 +171,7 @@ survives a crash.
 
 | Law | Production and proof | Distinguishing evidence |
 | --- | --- | --- |
-| Preserve original Unix argument bytes and select the adjacent executable. A launcher error attempts one diagnostic and returns 1. | Both proofs call the installed [argument cursor](../src/process/arguments.rs) and [Tool constructor](../src/process/tool.rs). The [shared resolver](../src/process/command_words.rs) keeps the actual standalone lookup reply. The [entry proof](../proof/library_entry.rs) recovers the read-link history from that reply and requires an empty history for launcher mode. | Verus rejects a skipped argument, a relative launcher or an executable lookup in launcher mode. [Traced invocations](../verification/tests/supervision.py) reject a procfs executable lookup for either a valid or an invalid launcher operand. [Compiled launcher](../verification/tests/launcher-entry.rs) exercises a supplied argument zero, non-UTF-8 operands, adapter errors and absent descriptors. |
+| Preserve original Unix argument bytes and select the adjacent executable. A launcher error attempts one diagnostic and returns 1. | [Preparation](../src/process/entry.rs) reads the [argument cursor](../src/process/arguments.rs) and constructs the [Tool](../src/process/tool.rs). The [library](../proof/library_entry.rs) and [static](../proof/exec_runtime.rs) proofs consume either the standalone lookup or the [launcher partition](../src/process/command_words.rs). Only the error path samples the diagnostic writer. | Verus and the compiled launcher reject dropping argument zero or losing the launcher's diagnostic basename. [Kani](../proof/completion_kani.rs) checks callback selection, error identity and status for arbitrary preparation and adapter replies. It rejects skipping the diagnostic. [Traced invocations](../verification/tests/supervision.py) reject a procfs executable lookup for either a valid or an invalid launcher operand. [Compiled launcher](../verification/tests/launcher-entry.rs) exercises a supplied argument zero, non-UTF-8 operands, adapter errors and absent descriptors. |
 | The static shim uses the captured caller state. Lookup failure returns 1, overlay failure returns 127, and success replaces the image. | The [static proof](../proof/exec_runtime.rs) composes the [startup dispatcher](../src/process/entry.rs), the [public forward proof](../proof/public_exec.rs), the [musl literal-path law](../proof/execvp.rs) and [shutdown](../proof/static_exit.rs). The startup cut supplies the original active environment pointer and inherited process frame. The [capture proof](../proof/native_invocation.rs) computes a byte from the query suffix. The startup contract identifies the later load’s source. | [Linked images](../verification/tests/linked-startup.rs) check capture and the AArch64 call to `Tool::forward`. [Kani](../proof/caller_state.rs) checks the restoration mask under symbolic replies and replacement after repeated saves. [Verus](../src/process/caller_hook.rs) rejects swallowing a non-EBADF flag error. [Native traces](../verification/tests/startup_hooks.py) distinguish a lost argument zero and a restore failure that incorrectly reaches the vendor. |
 | Direct exec preserves command settings and hook order. On returning failure it copies the program name before releasing the command and attempts to restore descriptor flags. | [Command construction](../src/process/tool.rs), [installed Unix command assembly](../src/process/command_words.rs) and its [byte and hook law](../proof/command_runtime.rs), [installed exec return](../src/process/entry.rs), [public exec](../proof/public_exec.rs), [libc lookup](../proof/execvp.rs) and [stderr](../proof/native_diagnostic.rs). | Verus rejects changing argument zero or dropping the captured environment before lookup. [GNU and musl fixtures](../verification/tests/exec-lookup.py) distinguish inherited rows during the hook, the override during lookup, and restoration of the original environment pointer on return. [Direct descriptor faults](../verification/tests/descriptor_effects.py) distinguish the slot left enabled after a failed restoration. |
 
@@ -785,21 +785,22 @@ The two measures overlap.
 | `2497550` | 5,801 | 6,327 | 28,233 | 31,065 | 6,808 |
 | `dd7575b` | 5,792 | 6,318 | 28,240 | 30,905 | 6,808 |
 | `8c2ce8a` | 5,715 | 6,241 | 27,930 | 30,490 | 6,833 |
-| Shared command assembly and setup | 5,708 | 6,234 | 27,929 | 29,944 | 6,852 |
+| `a5dffb3` | 5,708 | 6,234 | 27,929 | 29,944 | 6,852 |
+| Shared entry | 5,674 | 6,200 | 27,855 | 29,707 | 6,836 |
 
-Since `a99117f` the filtered wrapper shrank by 1,425 lines. The three
-physical columns went from 76,033 to 64,725 lines, including 545 more
+Since `a99117f` the filtered wrapper shrank by 1,459 lines. The three
+physical columns went from 76,033 to 64,398 lines, including 529 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
 
-Since `ce9d036` the three directories shrank by 5,910 of 70,635 lines
-(8.4%). Source fell by 2,130 lines and separate proofs by 3,860. Checks
-grew by 80. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 105,028 lines (5.3% smaller). The caller
+Since `ce9d036` the three directories shrank by 6,237 of 70,635 lines
+(8.8%). Source fell by 2,204 lines and separate proofs by 4,097. Checks
+grew by 64. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
+in both rows gives 110,938 and 104,701 lines (5.6% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 17,106 (3.0%).
+and the filtered wrapper, the total fell from 17,631 to 17,072 (3.2%).
 The savings in staged publication do not contribute to that last measure.
 
 In the signal pass the first concrete adapter retained a second sequence
@@ -977,6 +978,20 @@ the Unix command's NUL flag brought the total to 381,805,642. The
 baseline was 380,130,480. An opaque view of the builder used 379,296,235
 but added a projection and increased costs in unrelated functions,
 including diagnostic rendering. The shared proof uses the command directly.
+
+The [entry driver](#entry-and-execution) saves 34 filtered lines, 74
+source lines including about 45 of inline verification, and 237 under
+`proof/` including the additional Kani case. The two proofs used to build
+separate adapters for resolution, preparation, callback and reporting.
+They now use the same first three operations. Diagnostic observations
+differ because an arbitrary adapter can redirect stderr before returning.
+The library assumes that the public shim forwards the invocation and
+adapter and converts the returned byte to `ExitCode`. Native launcher
+tests check that connection. The [linked AArch64 check](../verification/tests/linked-startup.rs)
+follows the two status values through cleanup of the empty launcher slot
+to the return register. Changing startup failure from 1 to 2 failed both
+that check and the status proof. The linked check shrank by 16 lines.
+With four threads on AArch64, Verus used 378,783,341 solver units against 381,805,642 at `a5dffb3`.
 
 #### Process interfaces
 

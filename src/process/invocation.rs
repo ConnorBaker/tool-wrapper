@@ -1,6 +1,7 @@
 pub(super) use super::caller_hook::ignore_sigpipe;
-use super::{Arguments, CallerState, Tool, arguments, caller, command_words};
-use command_words::LauncherArgs;
+#[cfg(test)]
+use super::command_words;
+use super::{CallerState, Tool, caller, entry};
 use libc::SIGPIPE;
 use std::ffi::OsStr;
 use std::io;
@@ -76,66 +77,26 @@ pub fn caller_state() -> CallerState {
 }
 
 #[doc(hidden)]
-pub type Invocation = command_words::Mode<&'static str>;
+pub use entry::Invocation;
 
 #[doc(hidden)]
 pub fn wrapper_main(
     invocation: Invocation,
     wrapper: impl FnOnce(Tool) -> io::Result<i32>,
 ) -> ExitCode {
-    let mut startup = Startup {
-        invocation,
-        launcher: None,
-    };
-    ExitCode::from(super::entry::run_status(&mut startup, wrapper))
+    let (launcher, tool) = entry::prepare(invocation);
+    ExitCode::from(entry::run_status(
+        &mut Diagnostic(invocation, launcher),
+        tool,
+        wrapper,
+    ))
 }
 
-fn invalid_name() -> io::Error {
-    io::Error::other("invalid installed wrapper name")
-}
+struct Diagnostic(entry::Invocation, Option<PathBuf>);
 
-struct Startup {
-    invocation: Invocation,
-    // Retain the original executable path for diagnostics after a launcher
-    // resolves, including when building the Tool from that launch fails.
-    launcher: Option<PathBuf>,
-}
-
-impl<C: FnOnce(Tool) -> io::Result<i32>> super::entry::Startup<C> for Startup {
-    type Launch = (Option<Vec<u8>>, LauncherArgs);
-    type Tool = Tool;
-    type Error = io::Error;
-    type Complete = i32;
-
-    fn resolve(&mut self) -> io::Result<Self::Launch> {
-        let (argv0, args) = arguments::capture();
-        resolve_launch(self.invocation, args).map(|launch| (argv0, launch))
-    }
-
-    fn prepare(&mut self, (argv0, launch): Self::Launch) -> io::Result<Tool> {
-        let tool = Tool::named(
-            launch.path.as_path(),
-            self.invocation.name().map(str::as_bytes),
-            argv0,
-            launch.options,
-            launch.arguments,
-        )
-        .ok_or_else(invalid_name);
-        command_words::remember_launcher(self.invocation, &mut self.launcher, launch.path);
-        tool
-    }
-
-    fn invoke(&mut self, wrapper: C, tool: Tool) -> io::Result<i32> {
-        wrapper(tool)
-    }
-
+impl entry::Report<io::Error> for Diagnostic {
     fn report(&mut self, error: io::Error) {
-        let label = command_words::diagnostic_label(
-            self.invocation.name().map(str::as_bytes),
-            self.launcher
-                .as_ref()
-                .map(|path| path.as_os_str().as_bytes()),
-        );
+        let label = entry::label(self.0, &self.1);
         crate::diagnostic::stderr(crate::diagnostic::Line::Startup(
             OsStr::from_bytes(label),
             &error,
@@ -143,13 +104,9 @@ impl<C: FnOnce(Tool) -> io::Result<i32>> super::entry::Startup<C> for Startup {
     }
 }
 
-fn resolve_launch(invocation: Invocation, args: Arguments) -> io::Result<LauncherArgs> {
-    command_words::launch(invocation, args, super::entry::executable)?
-        .ok_or_else(|| io::Error::other("expected an absolute launcher path"))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::entry::invalid_name;
     use super::*;
     use crate::files::{InputFiles, same_file};
     use crate::process::PreparedArgs;
@@ -379,21 +336,15 @@ mod tests {
             b"/.//",
             b"/name//../",
         ] {
-            assert!(
-                resolve_launch(Invocation::Launcher, vec![b"--opt".to_vec(), path.to_vec()])
-                    .is_err()
-            );
+            assert!(command_words::launcher(vec![b"--opt".to_vec(), path.to_vec()]).is_none());
         }
         for path in [b"/non\xff".as_slice(), b"//bin///tool/./"] {
-            let found = resolve_launch(
-                Invocation::Launcher,
-                vec![
-                    b"--\xff".to_vec(),
-                    path.to_vec(),
-                    Vec::new(),
-                    b"--\xfa".to_vec(),
-                ],
-            )
+            let found = command_words::launcher(vec![
+                b"--\xff".to_vec(),
+                path.to_vec(),
+                Vec::new(),
+                b"--\xfa".to_vec(),
+            ])
             .unwrap();
             assert_eq!(found.path.as_os_str().as_bytes(), path);
             assert_eq!(found.options, [b"--\xff".to_vec()]);

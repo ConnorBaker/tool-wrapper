@@ -54,62 +54,6 @@ pub(super) struct LauncherArgs {
     pub arguments: Vec<Vec<u8>>,
 }
 
-#[doc(hidden)]
-#[derive(Clone, Copy)]
-pub enum Mode<N> {
-    Standalone(Option<N>),
-    Launcher,
-}
-
-impl<N> Mode<N> {
-    #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(explicit), open))]
-    #[cfg_attr(verus_keep_ghost, verus_spec(returns self.explicit()))]
-    pub(super) fn name(self) -> Option<N> {
-        match self {
-            Self::Standalone(name) => name,
-            Self::Launcher => None,
-        }
-    }
-}
-
-// Only standalone startup consults procfs. A missing launcher operand
-// is distinct from an operating-system error resolving the executable.
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires mode is Standalone ==> executable.requires(()),
-    ensures match mode {
-        Mode::Standalone(_) => final(lookup)@ matches Some(reply) && executable.ensures((),reply) &&
-            match reply {
-                Ok(path) => r matches Ok(Some(launch)) && launch.path == path &&
-                    launch.options.len() == 0 && launch.arguments == args,
-                Err(e) => r == Err(e),
-            },
-        Mode::Launcher => final(lookup)@ is None &&
-            (r matches Ok(launch) && launcher_arguments(byte_words(args@),launch)),
-    },
-))]
-pub(super) fn launch<N, E>(
-    mode: Mode<N>,
-    args: Vec<Vec<u8>>,
-    executable: impl FnOnce() -> Result<PathBuf, E>,
-    #[cfg(verus_keep_ghost)] lookup: &mut Ghost<Option<Result<PathBuf, E>>>,
-) -> Result<Option<LauncherArgs>, E> {
-    match mode {
-        Mode::Standalone(_) => {
-            let reply = executable();
-            proof! { *lookup = Ghost(Some(reply)); }
-            Ok(Some(LauncherArgs {
-                path: reply?,
-                options: Vec::new(),
-                arguments: args,
-            }))
-        }
-        Mode::Launcher => {
-            proof! { *lookup = Ghost(None); }
-            Ok(launcher(args))
-        }
-    }
-}
-
 verus! {
     pub(super) open spec fn launcher_option(word: Seq<u8>) -> bool {
         word.len() >= 2 && word[0] == b'-' && word[1] == b'-'
@@ -135,7 +79,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures launcher_arguments(byte_words(input@), r),))]
-fn launcher(input: Vec<Vec<u8>>) -> Option<LauncherArgs> {
+pub(super) fn launcher(input: Vec<Vec<u8>>) -> Option<LauncherArgs> {
     let mut options = input;
     let i = options.iter().position({
         #[cfg_attr(verus_keep_ghost, verus_spec(r: bool => ensures r == !launcher_option(word@),))]
@@ -322,41 +266,6 @@ verus! {
             (Some(_),Some(parent)) => parent,
             _ => location,
         }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == label(
-    explicit, match launcher { Some(p) => name_bytes(p@), None => None },
-),))]
-pub(super) fn diagnostic_label<'a>(
-    explicit: Option<&'a [u8]>,
-    launcher: Option<&'a [u8]>,
-) -> &'a [u8] {
-    let basename = match launcher {
-        Some(path) => file_name(path),
-        None => None,
-    };
-    match basename {
-        Some(name) => name,
-        None => explicit.unwrap_or(b"tool"),
-    }
-}
-
-verus! {
-    pub(super) open spec fn label(name: Option<&[u8]>, basename: Option<Seq<u8>>) -> Seq<u8> {
-        match basename {
-            Some(name) => name,
-            None => match name { Some(name) => name@, None => b"tool"@ },
-        }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(
-    ensures *final(slot) == if mode is Launcher { Some(path) } else { *old(slot) },
-))]
-pub(super) fn remember_launcher<N>(mode: Mode<N>, slot: &mut Option<PathBuf>, path: PathBuf) {
-    if matches!(mode, Mode::Launcher) {
-        *slot = Some(path);
     }
 }
 

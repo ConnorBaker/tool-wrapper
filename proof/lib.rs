@@ -315,10 +315,10 @@ verus! {
 
     /// A returning application that passes through run_then's result. The inputs
     /// are the postconditions of the actual launch, completion and entry drivers.
-    proof fn supervised_process<P:raw_sigaction::Kernel,const MUSL:bool,L,T,C,K,E:child::WaitError>(
+    proof fn supervised_process<P:raw_sigaction::Kernel,const MUSL:bool,K,E:child::WaitError,I:entry::Report<E>>(
         stage: launch::Stage<signals::Mask,E>, watched: signals::Mask, io:&native_signals::LinuxSignalIo<P,MUSL>, pipe_error:E,
         report: launch::Report<E>, outcome: Result<child::Outcome<E>,E>,
-        entry: Seq<entry::Event<L,T,C,E>>, callback: C, byte: u8,
+        before:&I, after:&I, projected:i32, byte:u8,
         state: completion::CompletionState<K,E>, completed_callback: K, directive:Result<completion::ExitDirective,E>, forwarded: Result<i32,E>,
     )
         requires
@@ -329,13 +329,12 @@ verus! {
                 Ok(completion::ExitDirective::Code(code)) => Ok(code),
                 Ok(completion::ExitDirective::Wait(status)) => Ok(completion::returning_code(status)),
             },
-            entry::returned(entry, callback, byte), entry.len() >= 3,
-            entry[2] matches entry::Event::Called(_, _, r) && r == forwarded,
+            entry::completed(before,after,forwarded,1i32,projected), byte == projected as u8,
         ensures
             forall|error:E| (#[trigger] report.cli_error(error)
                 || state == completion::CompletionState::Completed(completed_callback,Err(error)))
-                == (byte == 1 && entry.len() == 4 && entry[3] == entry::Event::Reported(error)),
-            report.outcome is LaunchFailed ==> byte == 127 && entry.len() == 3,
+                == (byte == 1 && forwarded == Err(error) && before.reported(after,error)),
+            report.outcome is LaunchFailed ==> byte == 127 && before == after && forwarded == Ok(127),
             byte == match outcome {
                 Ok(child::Outcome::LaunchFailed(_)) => entry::LAUNCH_FAILED as u8,
                 Ok(child::Outcome::Exited(status)) if !(state matches completion::CompletionState::Completed(_,Err(_))) =>
