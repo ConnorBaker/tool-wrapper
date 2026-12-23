@@ -970,20 +970,30 @@ The two measures overlap.
 | `bdc7da6` | 5,502 | 6,005 | 27,238 | 28,772 | 6,813 |
 | `f5c35f8` | 5,425 | 5,928 | 27,036 | 28,686 | 6,813 |
 | `acae098` | 5,369 | 5,872 | 26,953 | 28,338 | 6,787 |
+| `99e6687` | 5,368 | 5,871 | 26,956 | 28,245 | 6,812 |
 
-Since `a99117f` the filtered wrapper shrank by 1,764 lines. The three
-physical columns went from 76,033 to 62,078 lines, including 480 more
+Since `a99117f` the filtered wrapper shrank by 1,765 lines. The three
+physical columns went from 76,033 to 62,013 lines, including 505 more
 lines of checks under `verification/`.
 
-Since `ce9d036` the three directories shrank by 8,557 of 70,635 lines
-(12.1%). Source fell by 3,106 lines and separate proofs by 5,466. Checks
-grew by 15. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 102,381 lines (7.7% smaller). The caller
+Since `ce9d036` the three directories shrank by 8,622 of 70,635 lines
+(12.2%). Source fell by 3,103 lines and separate proofs by 5,559. Checks
+grew by 40. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
+in both rows gives 110,938 and 102,316 lines (7.8% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 16,767 (4.9%).
+and the filtered wrapper, the total fell from 17,631 to 16,766 (4.9%).
 The savings in staged publication do not contribute to that last measure.
+
+The [private lease change](#staged-command-lifetime) removes one
+vector and one callback registration per leased launch. The filtered
+library shrinks by one line. Source grows by three lines, including
+about eight more inline proof lines and one more test line. Separate
+proofs shrink by 93 and the checks grow by 25, for 65 fewer physical
+lines. Four-thread AArch64 Verus work fell from 381,273,701 to 374,001,337
+solver units. Both pinned callers passed the 37 selected tests, 37
+predictions and workflow checks with unchanged sources.
 
 The scratch changes from `f374faf` to `acae098` saved 56 filtered lines
 and 457 physical lines. Source fell by 83 lines, including about six
