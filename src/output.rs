@@ -2,9 +2,7 @@
 
 use crate::artifact::Artifact;
 use crate::file_identity::{Entry, StatusSource, status};
-use crate::installed_open::{
-    OPEN_DIRECTORY, OPEN_GENERATED, open_file, rename_file, retire_file, sync_file,
-};
+use crate::installed_open::{open_file, rename_file, retire_file, sync_file};
 use crate::process::{RunReport, run_command};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
@@ -89,7 +87,7 @@ impl PendingOutput {
         self,
         edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
     ) -> PublishReport<()> {
-        let (outcome, unused) = self.0.publish(&mut Filesystem, edit);
+        let (outcome, unused) = publication::publish(&self.0.staged, self.0.mode, edit);
         drop(unused);
         publication::remove_attempt(outcome, close_stage(self.0._directory))
     }
@@ -117,7 +115,6 @@ pub fn publish(
     edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
 ) -> PublishReport<PublishOutcome> {
     reservation::produce(
-        &mut Filesystem,
         &mut Filesystem,
         run_command,
         destination.as_os_str().as_bytes(),
@@ -234,54 +231,20 @@ impl reservation::Reservation for Filesystem {
     }
 }
 
-impl<Editor: FnOnce(&mut Artifact<'_>) -> io::Result<()>>
-    publication::Publication<PathBuf, File, Editor, io::Error> for Filesystem
-{
-    fn open(&mut self, path: &PathBuf) -> io::Result<File> {
-        open_file(path, OPEN_GENERATED)
-    }
+fn open_bytes(path: &[u8], flags: rustix::fs::OFlags) -> io::Result<File> {
+    open_file(Path::new(OsStr::from_bytes(path)), flags)
+}
 
-    fn retire(&mut self, file: File) {
-        retire_file(file);
-    }
+fn inspect_file(file: &File) -> io::Result<Entry> {
+    status(StatusSource::Descriptor(file))
+}
 
-    fn stat(&mut self, file: &File) -> io::Result<Entry> {
-        status(StatusSource::Descriptor(file))
-    }
+fn recheck_stage(path: &[u8]) -> Lookup<Entry, io::Error> {
+    lookup(status(StatusSource::Path(None, path, false)))
+}
 
-    fn edit(&mut self, file: &File, size: u64, edit: Editor) -> io::Result<io::Result<()>> {
-        crate::artifact::edit_checked(file, size, edit)
-    }
-
-    fn sync(&mut self, file: &File) -> io::Result<()> {
-        sync_file(file)
-    }
-
-    fn lookup(&mut self, path: &PathBuf) -> Lookup<Entry, io::Error> {
-        lookup(status(StatusSource::Path(
-            None,
-            path.as_os_str().as_bytes(),
-            false,
-        )))
-    }
-
-    fn parent(&mut self, directory: &[u8]) -> io::Result<File> {
-        open_file(Path::new(OsStr::from_bytes(directory)), OPEN_DIRECTORY)
-    }
-
-    fn destination(&mut self, parent: &File, name: &[u8]) -> Lookup<bool, io::Error> {
-        lookup(status(StatusSource::Path(Some(parent), name, false)).map(Entry::is_regular))
-    }
-
-    fn rename(
-        &mut self,
-        from: &PathBuf,
-        parent: &File,
-        name: &[u8],
-        exclusive: bool,
-    ) -> io::Result<()> {
-        rename_file(from.as_os_str().as_bytes(), parent, name, exclusive)
-    }
+fn check_name(parent: &File, name: &[u8]) -> Lookup<bool, io::Error> {
+    lookup(status(StatusSource::Path(Some(parent), name, false)).map(Entry::is_regular))
 }
 
 #[cfg(test)]

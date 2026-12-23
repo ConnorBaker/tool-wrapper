@@ -74,6 +74,8 @@ mod native_direct_output;
 mod installed_open;
 #[verus_verify]
 mod native_publication_io;
+#[verus_verify]
+mod publication_commit;
 
 #[path = "../src/process/forwarding.rs"]
 mod forwarding;
@@ -349,58 +351,29 @@ verus! {
         assert(child::WaitStatus(0).cause() == child::Termination::Code(0)) by(compute_only);
     }
 
-    /// A rename attempt follows the caller's exact editor and sync on the opened staged file.
-    proof fn published_producer<L:signals::SignalIo<Error=E>,P:publication::PublicationPath,D,Cmd,C,H,E:child::WaitError,B:FnOnce(&P)->Result<Cmd,E>>(
-        stage: launch::Stage<L::Mask,E>, watched:L::Mask, io:&L, pipe_error:E,
-        report: launch::Report<E>, target:reservation::ReservationResult<P,D,E>, build:B, editor:C,
-        run:Option<(Cmd,producer::Report<E>)>,
-        log:Seq<publication::Event<P,H,C,E>>, result:Result<publication::PublishOutcome<producer::Report<E>>,publication::PublicationError<E>>,
+    /// Even when opening fails locally without issuing a syscall, entering
+    /// publication requires successful supervision of the precise command.
+    proof fn published_producer<L:signals::SignalIo<Error=W>,P:publication::PublicationPath,D,Cmd,
+        C:native_publication_io::Editor,W:child::WaitError,B:FnOnce(&P)->Result<Cmd,native_artifact::Error>>(
+        stage:launch::Stage<L::Mask,W>,watched:L::Mask,io:&L,pipe_error:W,report:launch::Report<W>,
+        target:reservation::ReservationResult<P,D,native_artifact::Error>,build:B,editor:C,
+        run:Option<(Cmd,producer::Report<W>)>,start:&C::Io,end:&C::Io,
+        result:Result<publication::PublishOutcome<producer::Report<W>>,publication::PublicationError<native_artifact::Error>>,
     )
-        requires reservation::performed(target,build,editor,run,log,result),
-            run matches Some((_,observed)) ==> observed == report && launch::reported(stage,watched,pipe_error,report,io),
-        ensures log.len() > 0 ==> (target matches Ok(reserved) && {
+        requires reservation::performed(target,build,editor,run,start,end,result),
+            run matches Some((_,observed)) ==> observed==report && launch::reported(stage,watched,pipe_error,report,io),
+        ensures if run is Some && report.authorized() {
             &&& reaped_status(stage,io,report,child::WaitStatus(0))
-            &&& run matches Some((command,observed)) && observed == report &&
-                build.ensures((reserved.staged.path_value(),),Ok(command)) && report.result() == Ok(child::Outcome::Exited(child::WaitStatus(0)))
-            &&& log[0] matches publication::Event::Open(p,_) && p == *reserved.staged.path_value()
-            &&& log.len() > 1 && (log[1] matches publication::Event::Stat(_,Ok(entry)) && entry.regular && entry.links == 1)
-                ==> log.len() > 2
-            &&& log.len() > 2 ==> (log[2] matches publication::Event::Edit(_,_,_,Ok(Ok(())))) ==> log.len() > 3
-            &&& log.len() > 6 && (log[6] matches publication::Event::Destination(_,_,seen) && publication::authorized(reserved.mode,seen) is Ok)
-                ==> log.len() > 7
-            &&& (forall|i:int| 0 <= i < log.len() && (#[trigger] log[i]) is Rename ==> i == 7)
-            &&& log.len() > 2 ==> (match log[2] {
-                publication::Event::Edit(_,_,_,Err(e)) => log.len() == 3 &&
-                    result == Err(publication::PublicationError::NotPublished(
-                        publication::UnpublishedCause::Io(publication::PublicationOperation::PrepareArtifact,e))),
-                publication::Event::Edit(_,_,_,Ok(Err(e))) => log.len() == 3 &&
-                    result == Err(publication::PublicationError::NotPublished(
-                        publication::UnpublishedCause::Io(publication::PublicationOperation::EditArtifact,e))),
-                _ => true,
-            })
-            &&& result == Ok(publication::PublishOutcome::PublishedDurably) ==> (log.len() == 9 && (log.last() matches publication::Event::Sync(_,Ok(()))))
-            &&& log.len() > 7 ==> (log[7] matches publication::Event::Rename(from,parent,name,exclusive,r) && {
-                &&& from == *reserved.staged.path_value() && exclusive == (reserved.mode is Create)
-                &&& name == reserved.staged.destination().1 &&
-                    log[5] == publication::Event::Parent(reserved.staged.destination().0,Ok(parent))
-                &&& log[0] matches publication::Event::Open(_,Ok(file)) && {
-                    &&& log[1] matches publication::Event::Stat(h,Ok(opened)) && h == file && {
-                        &&& opened.regular && opened.links == 1
-                        &&& log[2] == publication::Event::Edit(file,opened.version.size,editor,Ok(Ok(())))
-                        &&& log[4] matches publication::Event::Lookup(p,publication::Lookup::Present(current)) &&
-                            p == from && current.regular && current.links == 1 && current.version.identity == opened.version.identity
-                    }
-                    &&& log[3] == publication::Event::Sync(file,Ok(()))
-                    &&& log[6] matches publication::Event::Destination(dir,p,seen) && dir == parent && p == name &&
-                        publication::authorized(reserved.mode,seen) is Ok
-                }
-                &&& match r {
-                    Err(e) => log.len() == 8 && result == Err(publication::PublicationError::PublicationUnknown(e)),
-                    Ok(()) => log.len() == 9 && (log[8] matches publication::Event::Sync(dir,sync) && dir == parent &&
-                        result == match sync { Ok(()) => Ok(publication::PublishOutcome::PublishedDurably), Err(e) => Err(publication::PublicationError::PublishedDurabilityUnknown(e)) }),
-                }
-            })
-        }),
+            &&& report.result()==Ok(child::Outcome::Exited(child::WaitStatus(0)))
+            &&& target matches Ok(reserved) && run matches Some((command,_))
+                && build.ensures((reserved.staged.path_value(),),Ok(command))
+                && publication_commit::published(start,end,reserved.staged.path_value().bytes(),
+                    reserved.staged.destination(),reserved.mode,editor,match result { Err(e)=>Err(e), _=>Ok(()) })
+        } else {
+            &&& *start==*end
+            &&& run is Some ==> result==Ok(publication::PublishOutcome::ProducerReturned(report))
+            &&& run is None ==> (result matches Err(publication::PublicationError::NotPublished(_)))
+        },
     {}
 
     /// Rendering accepts arbitrary bytes. The GNU decoder rejects them

@@ -627,6 +627,15 @@ Read `PublishReport.outcome` first. A declined producer gives
 Check `cleanup` independently. A returning call reports the removal attempt
 after every successful reservation.
 
+The [publisher](../src/output/publication.rs) borrows one open file for
+inspection, editing and sync. Its [proof](../proof/publication_commit.rs)
+follows those operations on the native descriptor history. Only the
+interval from the destination lookup to retirement of the parent can
+contain the publisher's rename. The editor can have effects of its own.
+A failed rename leaves all three outcomes possible for this installation.
+A failed directory sync after a successful rename allows visibility with
+or without durability.
+
 ## Adjacent installation
 
 The [setup hook](../nix/install-adjacent-wrapper.sh) keeps the vendor public

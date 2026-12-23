@@ -56,5 +56,5 @@ connects public behavior to production paths, evidence and open obligations.
 
 | API | What to check |
 | --- | --- |
-| `PendingOutput::{path,publish}`, `output::publish` | [Reservation, edit and producer admission](../proof/public_publication.rs) and [parent supervision](../proof/native_parent.rs) |
-| `PublishReport`, `PublishOutcome`, `PublishError`, `PublicationOperation`, `UnpublishedCause`, `StagingCleanup` | [Report and error projection](../proof/public_publication.rs), [native sync, rename and cleanup effects](../proof/native_publication_io.rs) |
+| `PendingOutput::{path,publish}`, `output::publish` | [Reservation and producer admission](../src/output/reservation.rs), [publisher](../src/output/publication.rs) and [parent supervision](../proof/native_parent.rs) |
+| `PublishReport`, `PublishOutcome`, `PublishError`, `PublicationOperation`, `UnpublishedCause`, `StagingCleanup` | [Report and error projection](../proof/public_publication.rs), [native sync and rename effects](../proof/publication_commit.rs), [cleanup](../proof/native_reservation.rs) |

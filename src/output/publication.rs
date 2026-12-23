@@ -224,46 +224,6 @@ proof_trait! {
 }
 
 verus! {
-    pub(super) open spec fn reject<T,E>(reply:Result<T,PublicationError<E>>) -> Option<Result<(),PublicationError<E>>> {
-        match reply { Ok(_) => None, Err(error) => Some(Err(error)) }
-    }
-
-    // A publication ends at its first rejecting observation or at the
-    // directory sync after acknowledged rename.
-    pub(super) open spec fn terminal<P,H,C,E>(event:Event<P,H,C,E>,entry:Entry,i:int,mode:RenameMode)
-        -> Option<Result<(),PublicationError<E>>>
-    {
-        match event {
-            Event::Open(_,r) => reject(io_result(OpenStagedFile,r)),
-            Event::Stat(_,Ok(entry)) if !entry.regular || entry.links != 1 => Some(Err(NotPublished(InvalidStaged))),
-            Event::Stat(_,r) => reject(io_result(InspectStagedFile,r)),
-            Event::Edit(_,_,_,Err(e)) => Some(Err(NotPublished(Io(PrepareArtifact,e)))),
-            Event::Edit(_,_,_,Ok(r)) => reject(io_result(EditArtifact,r)),
-            Event::Sync(_,r) if i == 8 => Some(match r {
-                Ok(()) => Ok(()), Err(e) => Err(PublishedDurabilityUnknown(e)),
-            }),
-            Event::Sync(_,r) => reject(io_result(SyncStagedFile,r)),
-            Event::Lookup(_,seen) => reject(staged_ok(entry,seen)),
-            Event::Parent(_,r) => reject(io_result(OpenDestinationDirectory,r)),
-            Event::Destination(_,_,seen) => reject(authorized(mode,seen)),
-            Event::Rename(_,_,_,_,r) => match r { Ok(()) => None, Err(e) => Some(Err(PublicationUnknown(e))) },
-        }
-    }
-
-    pub(super) open spec fn finished<P,H,C,E>(log:Seq<Event<P,H,C,E>>,staged:P,dest:Destination,mode:RenameMode,editor:C,
-        result:Result<(),PublicationError<E>>) -> bool {
-        &&& log.len() > 0
-        &&& owner_operands(log) && commit_coordinates(log,staged,dest,mode)
-        &&& log.len() > 2 ==> (log[1] matches Event::Stat(_,Ok(entry))
-            && log[2] matches Event::Edit(_,size,callback,_) && size == entry.version.size && callback == editor)
-        &&& forall|i:int| 0 <= i < log.len() ==> {
-            terminal(#[trigger] log[i],log[1]->Stat_1->Ok_0,i,mode)
-                == if i + 1 == log.len() { Some(result) } else { None }
-        }
-    }
-}
-
-verus! {
     /// Possible outcomes for this invocation, allowing the filesystem to do more than it acknowledged.
     pub(super) enum ArtifactState { Uninstalled, Visible, Durable }
 
@@ -276,76 +236,6 @@ verus! {
         }
     }
 
-    pub(super) open spec fn observations<P,H,C,E>(log: Seq<Event<P,H,C,E>>, world: ArtifactState) -> bool {
-        &&& (forall|i:int| 0 <= i < log.len() ==> !((#[trigger] log[i]) is Rename)) ==> world is Uninstalled
-        &&& forall|i:int| 0 <= i < log.len() ==> ((#[trigger] log[i]) matches Event::Rename(_,parent,_,_,Ok(())) ==> {
-            &&& !(world is Uninstalled)
-            &&& forall|j:int| i < j < log.len() ==> ((#[trigger] log[j]) matches Event::Sync(dir,Ok(())) && dir == parent) ==> world is Durable
-        })
-    }
-
-    pub(super) open spec fn released<P,H,C,E>(log:Seq<Event<P,H,C,E>>) -> Seq<H> {
-        match (log.len() > 0,log[0]) {
-            (true,Event::Open(_,Ok(file))) => match (log.len() > 5,log[5]) {
-                (true,Event::Parent(_,Ok(dir))) => seq![dir,file],
-                _ => seq![file],
-            },
-            _ => Seq::empty(),
-        }
-    }
-
-    // The staged and parent owners are acquired in different phases. An
-    // error may end either phase, leaving only its successful acquisitions.
-    pub(super) open spec fn owner_operands<P,H,C,E>(log:Seq<Event<P,H,C,E>>) -> bool {
-        &&& log.len() <= 9
-        &&& forall|i:int| 0 <= i < log.len() ==> match i as u8 {
-            0 => (#[trigger] log[i]) is Open,
-            1 => log[0] matches Event::Open(_,Ok(file)) && log[i] matches Event::Stat(f,_) && f == file,
-            2 => log[0] matches Event::Open(_,Ok(file)) && log[i] matches Event::Edit(f,_,_,_) && f == file,
-            3 => log[0] matches Event::Open(_,Ok(file)) && log[i] matches Event::Sync(f,_) && f == file,
-            4 => log[i] is Lookup,
-            5 => log[i] is Parent,
-            6 => log[5] matches Event::Parent(_,Ok(dir)) && log[i] matches Event::Destination(f,_,_) && f == dir,
-            7 => log[5] matches Event::Parent(_,Ok(dir)) && log[i] matches Event::Rename(_,f,_,_,_) && f == dir,
-            _ => log[5] matches Event::Parent(_,Ok(dir)) && log[i] matches Event::Sync(f,_) && f == dir,
-        }
-    }
-
-    pub(super) proof fn owner_operand_prefix<P,H,C,E>(log:Seq<Event<P,H,C,E>>, prefix:Seq<Event<P,H,C,E>>)
-        requires owner_operands(log), prefix.len() <= log.len(),
-            forall|i:int| 0 <= i < prefix.len() ==> #[trigger] prefix[i] == log[i],
-        ensures owner_operands(prefix),
-    {}
-
-    // Project the reserved coordinates and mode independently of acquired owners.
-    pub(super) open spec fn commit_coordinates<P,H,C,E>(log:Seq<Event<P,H,C,E>>,
-        staged:P, dest:Destination, mode:RenameMode,
-    ) -> bool {
-        let (directory,name) = dest;
-        &&& log.len() > 0 ==> log[0]->Open_0 == staged
-        &&& log.len() > 4 ==> log[4]->Lookup_0 == staged
-        &&& log.len() > 5 ==> component(name) && log[5]->Parent_0 == directory
-        &&& log.len() > 6 ==> log[6]->Destination_1 == name
-        &&& log.len() > 7 ==> log[7]->Rename_0 == staged && log[7]->Rename_2 == name
-            && log[7]->Rename_3 == (mode is Create)
-    }
-
-    /// Interpret the acknowledged commit effects independently of the returned report.
-    pub(super) proof fn publication_knowledge<P,H,C,E>(log: Seq<Event<P,H,C,E>>, staged:P, dest:Destination,
-        mode:RenameMode, editor:C, result:Result<(),PublicationError<E>>, world:ArtifactState)
-        requires finished(log,staged,dest,mode,editor,result),
-        ensures permits(result,world) == observations(log,world),
-    {
-        let rename = log.len() - if log.len() > 0 && log.last() is Rename { 1int } else { 2int };
-        assert(forall|i:int| 0 <= i < log.len() && (#[trigger] log[i]) is Rename ==> i == rename);
-        if rename >= 0 && log[rename] is Rename {
-            if let Event::Rename(_,parent,_,_,Ok(())) = log[rename] {
-                assert((log.last() matches Event::Sync(dir,Ok(())) && dir == parent) == (result is Ok));
-            }
-        } else {
-            assert(forall|i:int| 0 <= i < log.len() ==> !((#[trigger] log[i]) is Rename));
-        }
-    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(destination_ok), open))]
@@ -412,19 +302,6 @@ pub(super) fn check_staged<E>(
     }
 }
 
-observed_trait! {
-    trait Publication<P,H,C,E> observes Event scope #[verifier::prophetic] active retired seal (H) {
-        fn open(path: borrowed P) -> Result<H,E> => Open;
-        fn stat(file: borrowed H) -> Result<Entry,E> => Stat;
-        fn edit(file: borrowed H, size: owned u64, editor: owned C) -> Result<Result<(),E>,E> => Edit;
-        fn sync(file: borrowed H) -> Result<(),E> => Sync;
-        fn lookup(path: borrowed P) -> Lookup<Entry,E> => Lookup;
-        fn parent(path: bytes [u8]) -> Result<H,E> => Parent;
-        fn destination(parent: borrowed H, name: bytes [u8]) -> Lookup<bool,E> => Destination;
-        fn rename(from: borrowed P, parent: borrowed H, name: bytes [u8], exclusive: owned bool) -> Result<(),E> => Rename;
-    }
-}
-
 #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(io_result), open))]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r == io_result(operation,observation),
@@ -439,78 +316,172 @@ pub(super) fn io<T, E>(
     }
 }
 
-verus! {
-    pub(super) open spec fn unused_editor<P,H,C,E>(log:Seq<Event<P,H,C,E>>, editor:C) -> Option<C> {
-        if log.len() < 3 { Some(editor) } else { None }
-    }
-}
+use crate::installed_open::{OPEN_DIRECTORY, OPEN_GENERATED};
+#[cfg(verus_keep_ghost)]
+use crate::{
+    installed_open::{description, slot},
+    native_artifact::Error,
+    native_commit::{Observations, borrowed, current_slots, retain, retains},
+    native_direct_output::PathIo,
+    native_publication_io::{
+        self as lending, Editor, checked_edit as edit_checked,
+        installed_files::{open_installed as open_bytes, retire_installed as retire_file},
+    },
+    native_task::HOST,
+    publication_commit::*,
+};
+use std::fs::File;
+#[cfg(not(verus_keep_ghost))]
+use {
+    super::{
+        check_name, inspect_file, open_bytes, recheck_stage, rename_file, retire_file, sync_file,
+    },
+    crate::artifact::{Editor, edit_checked},
+    std::io::Error,
+};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(fs).active(), old(fs).events().len() == 0,
-    ensures finished(final(fs).events(),*stage.path_value(),stage.destination(),mode,editor,r.0),
-        r.1 == unused_editor(final(fs).events(),editor),
-        owner_operands(final(fs).events()),
-        final(fs).retired(), final(fs).scope() == old(fs).scope(),
-        final(fs).releases() == released(final(fs).events()).map_values(|owner:H| I::owner_key(&owner)),
+    ensures retains(old(actor),final(actor)),
+        published(old(actor),final(actor),stage.path_value().bytes(),stage.destination(),mode,editor,r.0),
+        r.1 == unused(editor,r.0), crate::public_publication::edited(final(actor),editor,crate::public_publication::editor_result(r.0)),
 ))]
-pub(super) fn publish<P: PublicationPath, H, C, E, I: Publication<P, H, C, E>>(
-    fs: &mut I,
+pub(super) fn publish<P: PublicationPath, C: Editor>(
+    #[cfg(verus_keep_ghost)] actor: &mut C::Io,
     stage: &Staged<P>,
     mode: RenameMode,
     editor: C,
-) -> (Result<(), PublicationError<E>>, Option<C>) {
-    let staged = stage.path();
+) -> (Result<(), PublicationError<Error>>, Option<C>) {
+    proof! { reveal(published); }
+    let path = stage.path().as_bytes();
     let (directory, name) = stage.parts();
-    let report = 'open: {
-        let file = match io(OpenStagedFile, fs.open(staged)) {
-            Ok(file) => file,
-            Err(error) => break 'open (Err(error), Some(editor)),
-        };
-        let report = 'staged: {
-            let entry = match io(InspectStagedFile, fs.stat(&file)) {
-                Ok(entry) if entry.regular && entry.links == 1 => entry,
-                Ok(_) => break 'staged (Err(NotPublished(InvalidStaged)), Some(editor)),
-                Err(error) => break 'staged (Err(error), Some(editor)),
-            };
-            let outcome = 'edited: {
-                match fs.edit(&file, entry.version.size, editor) {
-                    Err(error) => break 'edited Err(NotPublished(Io(PrepareArtifact, error))),
-                    Ok(Err(error)) => break 'edited Err(NotPublished(Io(EditArtifact, error))),
-                    Ok(Ok(())) => (),
-                }
-                if let Err(error) = io(SyncStagedFile, fs.sync(&file)) {
-                    break 'edited Err(error);
-                }
-                if let Err(error) = check_staged(entry, fs.lookup(staged)) {
-                    break 'edited Err(error);
-                }
-                let parent = match io(OpenDestinationDirectory, fs.parent(directory)) {
-                    Ok(parent) => parent,
-                    Err(error) => break 'edited Err(error),
-                };
-                let report = 'commit: {
-                    if let Err(error) = authorize_destination(mode, fs.destination(&parent, name)) {
-                        break 'commit Err(error);
-                    }
-                    if let Err(error) =
-                        fs.rename(staged, &parent, name, matches!(mode, RenameMode::Create))
-                    {
-                        break 'commit Err(PublicationUnknown(error));
-                    }
-                    match fs.sync(&parent) {
-                        Ok(()) => Ok(()),
-                        Err(error) => Err(PublishedDurabilityUnknown(error)),
-                    }
-                };
-                fs.retire(parent);
-                report
-            };
-            (outcome, None)
-        };
-        fs.retire(file);
-        report
+    let answer = with_actor!(actor, open_bytes(path, OPEN_GENERATED));
+    proof_decl! { let ghost opened = *actor; }
+    proof! { assert(acquired(old(actor),actor,path@,false,answer)); }
+    let file = match answer {
+        Err(e) => return (Err(NotPublished(Io(OpenStagedFile, e))), Some(editor)),
+        Ok(file) => file,
     };
-    #[cfg(verus_keep_ghost)]
-    fs.seal();
-    report
+    proof! { use_type_invariant(stage); stage.admitted_coordinates(); }
+    let read = with_actor!(actor, inspect_file(&file));
+    proof_decl! { let ghost at = *actor; }
+    let result = match read {
+        Err(e) => (Err(NotPublished(Io(InspectStagedFile, e))), Some(editor)),
+        Ok(entry) if !entry.regular || entry.links != 1 => {
+            (Err(NotPublished(InvalidStaged)), Some(editor))
+        }
+        Ok(entry) => {
+            let reply = with_actor!(
+                (actor, HOST),
+                edit_checked(&file, entry.version.size, editor)
+            );
+            proof_decl! { let ghost edited = *actor; }
+            let result = match reply {
+                Err(e) => Err(NotPublished(Io(PrepareArtifact, e))),
+                Ok(Err(e)) => Err(NotPublished(Io(EditArtifact, e))),
+                Ok(Ok(())) => {
+                    with_actor!(actor, prepare(path, directory, name, mode, &file, entry))
+                }
+            };
+            proof! {
+                retain(&at,&edited,actor);
+                if let Ok(r) = reply {
+                    if let Ok(value) = r { assert(value == ()); }
+                    lending::report_invocation(HOST,at.history(),current_slots(&at),&edited,actor,editor,lending::key(&file),entry.version,r);
+                }
+                lending::retain_loan(&at,&edited,actor,slot(&file));
+            }
+            (result, None)
+        }
+    };
+    proof_decl! { let ghost done = *actor; }
+    with_actor!(actor, retire_file(file));
+    proof! {
+        archive(&done,actor,editor,crate::public_publication::editor_result(result.0));
+        retain(&opened,&at,&done);
+        retain(&opened,&done,actor);
+        retain(old(actor),&opened,actor);
+        lending::retain_loan(&opened,&at,&done,slot(&file));
+        assert(file_scope(&opened,&done,path@,(directory@,name@),mode,file,editor,result.0,result.1));
+    }
+    result
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires !path@.contains(0u8), !name@.contains(0u8),
+        borrowed(current_slots(old(actor)),slot(file),description(file)),
+    ensures prepared(old(actor),final(actor),path@,(directory@,name@),mode,*file,entry,r),
+))]
+fn prepare<#[cfg(verus_keep_ghost)] K: PathIo>(
+    #[cfg(verus_keep_ghost)] actor: &mut K,
+    path: &[u8],
+    directory: &[u8],
+    name: &[u8],
+    mode: RenameMode,
+    file: &File,
+    entry: Entry,
+) -> Result<(), PublicationError<Error>> {
+    proof! { reveal(parent_scope); }
+    io(SyncStagedFile, with_actor!(actor, sync_file(file)))?;
+    proof_decl! { let ghost wrote = *actor; }
+    let seen = with_actor!(actor, recheck_stage(path));
+    proof_decl! { let ghost checked = *actor; }
+    proof! { stable_chain(old(actor),&wrote,actor); }
+    check_staged(entry, seen)?;
+    let answer = with_actor!(actor, open_bytes(directory, OPEN_DIRECTORY));
+    proof_decl! { let ghost opened = *actor; }
+    proof! {
+        assert(acquired(&checked,&opened,directory@,true,answer));
+        directory_loan(&checked,&opened,directory@,file,answer);
+    }
+    let result = match answer {
+        Err(e) => Err(NotPublished(Io(OpenDestinationDirectory, e))),
+        Ok(parent) => {
+            let report = with_actor!(actor, install(path, &parent, name, mode));
+            proof_decl! { let ghost done = *actor; }
+            with_actor!(actor, retire_file(parent));
+            proof! {
+                retire_parent(&checked,&opened,&done,actor,file,&parent,path@,(directory@,name@),mode,report);
+            }
+            report
+        }
+    };
+    proof! {
+        retain(old(actor),&checked,actor);
+        lending::retain_loan(old(actor),&checked,actor,slot(file));
+    }
+    result
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires !path@.contains(0u8), !name@.contains(0u8),
+    ensures installed_at(old(actor),final(actor),path@,*parent,name@,mode,r),
+))]
+fn install<#[cfg(verus_keep_ghost)] K: PathIo>(
+    #[cfg(verus_keep_ghost)] actor: &mut K,
+    path: &[u8],
+    parent: &File,
+    name: &[u8],
+    mode: RenameMode,
+) -> Result<(), PublicationError<Error>> {
+    let seen = with_actor!(actor, check_name(parent, name));
+    proof_decl! { let ghost checked = *actor; }
+    authorize_destination(mode, seen)?;
+    let rename = with_actor!(
+        actor,
+        rename_file(path, parent, name, matches!(mode, RenameMode::Create))
+    );
+    proof_decl! { let ghost moved = *actor; }
+    proof! {
+        stable_chain(old(actor),&checked,actor);
+        assert(renamed(&checked,&moved,path@,*parent,name@,mode,rename));
+    }
+    if let Err(error) = rename {
+        return Err(PublicationUnknown(error));
+    }
+    let sync = with_actor!(actor, sync_file(parent));
+    proof! { stable_chain(old(actor),&moved,actor); }
+    match sync {
+        Ok(()) => Ok(()),
+        Err(error) => Err(PublishedDurabilityUnknown(error)),
+    }
 }

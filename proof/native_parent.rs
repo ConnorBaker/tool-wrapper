@@ -12,7 +12,6 @@ use crate::native_invocation::{self, Linux as Invocation};
 use crate::native_stdio_guard::{last_channel, last_origin};
 use crate::native_task::Current;
 use crate::native_wait::Error;
-use crate::publication::Publication;
 use crate::signals::{self, SignalIo, SignalState};
 use crate::supervision::{self, DirectChild};
 use crate::wake::{self, Schedule, Scheduled, Timeline, pending_after_spawn};
@@ -1071,7 +1070,7 @@ pub(crate) fn run_public<K,S,P,const MUSL:bool>(
     result
 }
 type StagedRun<K,V,C,S> = (Report<Error>,ParentRelease<S,K>,
-    public_publication::EnteredStage<K,V,C>,public_publication::CompletedStage<K,V,C>);
+    public_publication::EnteredStage<K,V,C>,public_publication::CompletedStage<K,C>);
 #[verifier::prophetic]
 spec fn publication_entry<K,V,C,S>(
     before:&K, prior:&S, built:(Reserved<V,TempDir>,Command), editor:C, target:crate::native_fcntl::Target,
@@ -1080,14 +1079,12 @@ spec fn publication_entry<K,V,C,S>(
     where K:ForkTimeline+command_drop::Runtime+crate::native_direct_output::PathIo, V:crate::publication::PublicationPath,
         C:crate::native_publication_io::Editor<Io=K>, S:SignalIo<Mask=Mask,Child=Action,Error=Error>,
 {
-    use crate::native_publication_io::Native;
-    let (reserved,edit,native) = *stage;
-    &&& reserved == built.0 && edit == editor
-    &&& native.events().len() == 0 && native.active() && native.libc_target() == target
-    &&& native.scope() == Native::<K,V,C>::start_scope(&native.actor(),target)
-    &&& native.actor().table() == crate::native_directory::descriptors(crate::native_commit::current_slots(&native.actor()))
-    &&& release.returned(before,&built.1,None,prior,report,&native.actor())
+    let (reserved,edit,native,libc) = *stage;
+    &&& reserved==built.0 && edit==editor && libc==target && target.abi()==crate::installed_open::abi()
+    &&& native.table() == crate::native_directory::descriptors(crate::native_commit::current_slots(&native))
+    &&& release.returned(before,&built.1,None,prior,report,&native)
     &&& release.diagnosed::<Silent>(None)
+    &&& report.authorized() ==> crate::reaped_status(release.stage,&release.restored,report,crate::child::WaitStatus(0))
     &&& !(release.stage is LeaseFailed)
 }
 #[verifier::prophetic]
@@ -1101,7 +1098,7 @@ spec fn completed_release<K,V,C,S>(before:&K,prior:&S,signals:&S,built:(Reserved
     let (report,release,entry,finished) = receipt;
     &&& publication_entry(before,prior,built,editor,target,&entry,report,release) && *signals == release.restored
     &&& public_publication::staged_completion(report,&entry,result,after,finished)
-    &&& public_publication::edited(after,finished.0.events(),editor,public_publication::reported_edit(result))
+    &&& public_publication::edited(after,editor,public_publication::reported_edit(result))
     &&& crate::native_commit::retains(&release.retiring,after)
 }
 fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
@@ -1116,9 +1113,8 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
         files::captured_bindings(built.1.captures(),actor.table()),
         crate::native_task::matches_target::<K>(target,MUSL),
     ensures publication_entry(&actor,old(signals),built,editor,target,&r.1,r.0,r.2@), *final(signals) == r.2@.restored,
-        crate::native_commit::retains(&actor,&r.1.2.actor()),
+        crate::native_commit::retains(&actor,&r.1.2),
 {
-    use crate::native_publication_io::Native;
     let (reserved,command) = built;
     let ghost before = actor;
     let (report,receipt,actor) = run_command(actor,command,None,signals,process,target,Silent,None);
@@ -1126,7 +1122,7 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
         actor.descriptor_cut();
         crate::native_commit::retain(&before,&receipt@.retiring,&actor);
     }
-    (report,(reserved,editor,Native::new(actor,target)),receipt)
+    (report,(reserved,editor,actor,target),receipt)
 }
 fn run_built_stage<K,S,P,V,C,const MUSL:bool>(
     actor:K, built:(Reserved<V,TempDir>,Command), editor:C,
@@ -1149,8 +1145,8 @@ fn run_built_stage<K,S,P,V,C,const MUSL:bool>(
     let ghost entry = stage;
     let (result,after,finished) = public_publication::finish_observed_stage(report,stage);
     proof {
-        crate::native_commit::retain(&before,&entry.2.actor(),&after);
-        crate::native_commit::retain(&receipt@.retiring,&entry.2.actor(),&after);
+        crate::native_commit::retain(&before,&entry.2,&after);
+        crate::native_commit::retain(&receipt@.retiring,&entry.2,&after);
     }
     (result,after,Ghost((report,receipt@,entry,finished@)))
 }
@@ -1177,9 +1173,7 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
         public_publication::builder_domain::<D,F,K,B>(input@,target,build),
     ensures ({
         let (prepared_at,prepared,ran) = r.2@;
-        &&& public_publication::edited(&r.1,match ran {
-            Some(receipt) => receipt.3.0.events(), None => Seq::empty(),
-        },editor,public_publication::reported_edit(r.0))
+        &&& public_publication::edited(&r.1,editor,public_publication::reported_edit(r.0))
         &&& public_publication::preparation_returned(input@,target,&r.3,&r.4,build,&actor,&prepared_at,prepared)
         &&& crate::native_commit::retains(&actor,&prepared_at)
         &&& crate::native_commit::retains(&actor,&r.1)

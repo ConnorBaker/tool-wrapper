@@ -128,6 +128,34 @@ individual operations on their observed transfers. Removing the evidence
 for resize breaks the proof that a successful replacement has the requested
 bytes. A separate success assertion at resize was unnecessary.
 
+### Staged publication
+
+The [production publisher](../src/output/publication.rs) takes a reserved
+path and an editor. The [producer law](../proof/lib.rs) requires the
+command built for that path to have exited with a zero wait word and both
+signal restorations to have succeeded. This holds even when the first
+open fails locally. The [native entry](../proof/native_parent.rs) ties
+the report to the same child and returns the surviving descriptor table.
+
+The [publication proof](../proof/publication_commit.rs) uses that history
+directly. It checks the size, editor result, staged identity and the
+lifetime of both open descriptions. Before the final lookup each
+publication failure returns `NotPublished`. From that lookup until the parent closes,
+`publication_knowledge` derives the possible installation states from
+the native replies. The interval excludes the editor’s own
+operations. The [public proof](../proof/public_publication.rs)
+keeps the callback and cleanup results separate. The former theorem about
+arbitrary implementations of the private publication trait is retired.
+The [filesystem assumptions](io-model.md#staged-output) still apply.
+
+Six separate production edits failed Verus. They treated a failed rename
+as a successful installation, hid a failed sync, reversed create-only
+mode, accepted the wrong inode, truncated the callback length or inverted
+the producer gate. The last two also failed the [compiled checks](../verification/tests/editor-unwind.py).
+Dropping the refused editor before directory cleanup failed those checks.
+The compiled checks follow the borrowed files and the editor between
+functions. They leave the native operations subject to their contracts.
+
 ### Entry and execution
 
 | Law | Production and proof | Distinguishing evidence |
@@ -417,7 +445,7 @@ Neither run identifies a failed assertion.
 | Direct edit requires a new or changed, singly linked regular file matching the sampled entry. Cleanup rechecks identity and preserves the primary error. A rejection before artifact admission drops any opened file before the unused editor. | The [direct driver](../src/files/edit.rs) checks the exact result and cleanup prefix. [Native open and status](../proof/native_direct_output.rs) and the [producer proof](../proof/public_producer_direct.rs) carry the actual opened `File` through cleanup and release its open description. | Verus rejects admission on inode equality alone when the version changed. [Producer effects](../verification/tests/producer_effects.py) distinguish editor, unlink and late close errors. [Kani](../proof/direct_close.rs) checks close results. [MIR](../verification/tests/editor-unwind.py) rejects reversing the pre-admission file and editor drops. [Rust tests](../src/files/generated.rs) check typed errors and diagnostics. |
 | Use the held descriptor for file status and preserve the directory, spelling and follow mode for pathname status. | [Installed metadata](../src/file_identity.rs) records both Rustix calls on the [shared native history](../proof/native_publication_io.rs). | Verus rejects changing the actual follow flag. [Kani direct status](../proof/native_direct.rs) rejects swapping device and inode and checks the other version fields. [Kani destination lookup](../proof/native_publication.rs) checks the directory, name, flags and distinct replies. |
 | Preserve the borrowed descriptor across the metadata and flag checks. Reject a changed length before invoking the editor. | [Artifact admission](../src/artifact/admission.rs) composes actual metadata and [`F_GETFL`](../src/artifact/positioned_file.rs) on the same [descriptor history](../proof/native_publication_io.rs). | Verus rejects dropping the length check or testing a different status bit. [Rust tests](../src/tests.rs) distinguish a size change or a change to append mode through an alias. |
-| Publish after producer and editor admission. Use the coordinates captured at reservation. Preserve the meaning of sync and rename replies, including uncertainty. | [Reservation](../src/output/reservation.rs) captures the coordinates. The [publication driver](../src/output/publication.rs) proves that the first rejecting effect determines the result. The [public proof](../proof/public_publication.rs) and [native owner history](../proof/native_publication_io.rs) derive lookup and rename operands from the admitted staged path. The owner proof derives the same open description at every native cut, including editor effects, and checks reverse-order retirement. | Verus rejects skipping parent close, substituting directory bytes for the basename, and checking the editor's descriptor identity only at entry and exit. [Native faults](../verification/tests/producer_effects.py) and [Kani](../proof/native_publication.rs) distinguish pre-rename failure, unknown rename and unknown durability. |
+| Publish after producer and editor admission. Use the coordinates captured at reservation. Preserve the meaning of sync and rename replies, including uncertainty. | [Reservation](../src/output/reservation.rs) captures the coordinates. The [publication driver](../src/output/publication.rs) checks the [native history](../proof/publication_commit.rs), from file admission through reverse-order retirement. | [Verus and MIR controls](#staged-publication) distinguish incorrect reports, operands and lifetimes. [Native faults](../verification/tests/producer_effects.py) and [Kani](../proof/native_publication.rs) distinguish pre-rename failure, unknown rename and unknown durability. |
 | Retire the reserved directory after the preceding publication or caller effects. Keep the original cleanup result and any partially removed subtree. | [Installed TempDir close](../src/output/directory.rs) consumes the real owner. [Reservation cleanup](../proof/native_reservation.rs) projects its returning observation onto the same native history, preserving prior slots. Implicit rollback uses the [pinned Drop contract](io-model.md#staged-output). | Verus rejects replacing a cleanup error with success. [Producer effects](../verification/tests/producer_effects.py) distinguish descriptor retirement before recursive removal. |
 | A scratch lease binds the resolved path, lock and marker. Release rechecks the binding and reports the first removal failure. | [Acquisition](../src/scratch/acquire.rs), [native observation contracts](../proof/scratch_acquire.rs), [preparation](../src/scratch/prepare.rs), [release](../src/scratch/cleanup.rs), [lease proof](../proof/scratch_lease.rs) and [ID framing](../src/scratch/stable_id.rs). [Installed entry clearing](../src/scratch/cursor.rs) reads the returned entry's type and uses its same path for the selected removal. The ordered live-stream and retirement connection remains in the [ReadDirectory contract](../proof/scratch_acquire.rs). | Verus rejects a substituted removal path and a wrong removal branch. [Native preparation faults](../verification/tests/process_lifecycle.py) distinguish a successful unlink prefix before the returned recursive error. Verus and the [native permission handoff](../src/scratch.rs) reject reuse of the pre-lock sample. The native rebinding test distinguishes a symlink from the held description. Other lease cases distinguish unmarked contents and a competing holder. Stable IDs can collide. |
 
@@ -700,10 +728,11 @@ The two measures overlap.
 | `39bed82` | 5,989 | 6,551 | 29,060 | 32,586 | 6,824 |
 | `5dda1ed` | 5,918 | 6,480 | 28,747 | 32,463 | 6,832 |
 | `d3aaa3d` | 5,874 | 6,436 | 28,885 | 31,921 | 6,829 |
-| Direct file | 5,832 | 6,394 | 28,639 | 31,636 | 6,785 |
+| `001f281` | 5,832 | 6,394 | 28,639 | 31,636 | 6,785 |
+| Staged publication | 5,832 | 6,358 | 28,463 | 31,144 | 6,797 |
 
 Since `a99117f` the filtered wrapper shrank by 1,301 lines. The three
-physical columns went from 76,033 to 67,060 lines, including 478 more
+physical columns went from 76,033 to 66,404 lines, including 490 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
 
@@ -823,6 +852,16 @@ On AArch64 Linux with four verifier threads the direct modules used
 7,257,462 SMT units, down from 9,836,217. Whole-root work fell from
 415,214,030 to 410,498,954. The direct group counts `direct`, the former
 `generated_file`, `native_direct_output` and the `direct_native` subtree.
+
+The [staged change](#staged-publication) saves 36 filtered lines with
+`publish` and none with `wrapper`. Against `001f281`, source falls by
+176 lines, including about 97 in Verus attributes and proof blocks.
+Separate proofs fall by 492 lines and compiled checks grow by 12, saving
+656 lines overall. Neither examined client uses staged publication.
+On the same four-thread setup the modules named for publication plus
+`reservation` used 9,705,917 SMT units, down from 24,429,851. Whole-root
+work fell from 410,498,954 to 397,764,647. These counts include the new
+native knowledge proof. The old interface and its event replay are gone.
 
 #### Process interfaces
 

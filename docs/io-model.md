@@ -557,7 +557,8 @@ before a syscall. These operations preserve every descriptor slot.
 [Publisher](../src/output/publication.rs)
 · [Installed file operations](../src/files/open.rs)
 · [Installed status](../src/file_identity.rs)
-· [Native actor](../proof/native_publication_io.rs)
+· [Editor and native operations](../proof/native_publication_io.rs)
+· [Publication and its possible effects](../proof/publication_commit.rs)
 · [Rust `File::sync_all`](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/fs.rs#L774-L776) · [Unix sync](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/fs/unix.rs#L1264-L1276)
 
 On return, retire the acquired parent before the staged file. The native
@@ -574,7 +575,7 @@ Keep the parent and staged entry bound to their intended objects. Durability
 assumes a preexisting durable parent and storage that honors successful
 syncs. Writers must report their own errors, which a later open and sync can
 miss. Later writers can replace the result.
-[Descriptor retirement](../proof/native_publication_io.rs)
+[Descriptor retirement](../proof/publication_commit.rs)
 · [Cleanup report](../proof/public_publication.rs)
 
 The native fixture distinguishes candidate spelling, mode, retries,

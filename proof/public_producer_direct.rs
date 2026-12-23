@@ -197,16 +197,6 @@ spec fn borrowed_input<K:EditIo>(end:&K,claim:Claim<K>,file:File,version:Version
         && retains(&at,end) && describes(current_slots(&at),file.descriptor,version.identity)
 }
 
-proof fn staged_editor<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>,P:crate::publication::PublicationPath>(
-    end:&K,log:Seq<crate::publication::Event<P,std::fs::File,User<K,F>,FileError>>,editor:User<K,F>,reply:Option<Result<(),FileError>>,
-)
-    requires crate::public_publication::edited(end,log,editor,reply),
-    ensures reply matches Some(r) ==> log.len()>2 &&
-        (log[2] matches crate::publication::Event::Edit(file,size,c,Ok(actual)) && c==editor && actual==r &&
-            (log[1] matches crate::publication::Event::Stat(f,Ok(entry)) && f==file && entry.version.size==size &&
-                borrowed_input(end,editor.1@,native_publication_io::key(&file),entry.version,r))),
-{}
-
 type Decision = rewrite::Decision<FileError>;
 
 struct Text<K:EditIo,C:FnOnce(&[u8])->Decision>(C,Ghost<core::marker::PhantomData<K>>);
@@ -497,7 +487,7 @@ impl GeneratedFile {
 proof fn report_input<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
     actor:&K,f:F,claim:Ghost<Claim<K>>,answer:Option<Result<(),FileError>>,
 )
-    requires answer matches Some(r) ==> exists|file:File,v:Version| #[trigger] native_publication_io::invocation(actor,User(f,claim),file,v,r),
+    requires crate::public_publication::edited(actor,User(f,claim),answer),
     ensures promised(actor,claim@,answer),
 {
     if let Some(r) = answer {

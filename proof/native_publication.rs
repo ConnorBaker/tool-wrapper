@@ -1,19 +1,15 @@
 //! Bind the real publication adapter to its dependency calls.
 
-use super::publication::{Lookup, Publication};
-use super::{Artifact, Filesystem};
+use super::{check_name, publication::Lookup, rename_file, sync_file};
 use rustix::fs::{self, AtFlags, RenameFlags, Stat};
 use rustix::io::Errno;
 use rustix::path::Arg;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering::Relaxed};
-
-type Editor = fn(&mut Artifact<'_>) -> io::Result<()>;
 
 static PARENT: AtomicI32 = AtomicI32::new(0);
 static NAME: AtomicU8 = AtomicU8::new(0);
@@ -106,11 +102,7 @@ fn native_destination_checks_exact_directory_name_and_nofollow() {
     let mode: u32 = kani::any();
     MODE.store(mode, Relaxed);
 
-    let result = <Filesystem as Publication<PathBuf, File, Editor, io::Error>>::destination(
-        &mut Filesystem,
-        &parent,
-        &[name],
-    );
+    let result = check_name(&parent, &[name]);
     assert_eq!(CALL.load(Relaxed), 1);
     match result {
         Lookup::Present(regular) => {
@@ -150,13 +142,7 @@ fn native_rename_checks_source_directory_and_exclusivity() {
     let raw = error();
     let exclusive: bool = kani::any();
 
-    let result = <Filesystem as Publication<PathBuf, File, Editor, io::Error>>::rename(
-        &mut Filesystem,
-        &from,
-        &parent,
-        &[name],
-        exclusive,
-    );
+    let result = rename_file(from.as_os_str().as_bytes(), &parent, &[name], exclusive);
     assert_eq!(CALL.load(Relaxed), if exclusive { 3 } else { 2 });
     assert_eq!(
         result.err().and_then(|e| e.raw_os_error()),
@@ -188,8 +174,7 @@ pub fn check_sync() {
     unsafe { publication_sync_script(descriptor, interruptions, terminal) };
     // SAFETY: the ABI model owns this slot for the duration of the call.
     let file = unsafe { File::from_raw_fd(descriptor) };
-    let reply =
-        <Filesystem as Publication<PathBuf, File, Editor, io::Error>>::sync(&mut Filesystem, &file);
+    let reply = sync_file(&file);
     assert_eq!(
         reply.err().and_then(|error| error.raw_os_error()),
         (terminal != 0).then_some(terminal),

@@ -1,10 +1,9 @@
 //! The public result and retained owner use the reservation and publication laws.
 
 use crate::native_artifact::Error;
-use crate::native_publication_io::{Editor, Native};
 use crate::publication::{
-    Publication, PublicationError, PublicationOperation, PublicationPath, PublicationReport,
-    PublishOutcome, StagingCleanup, UnpublishedCause,
+    PublicationError, PublicationOperation, PublicationPath, PublicationReport, PublishOutcome,
+    StagingCleanup, UnpublishedCause,
 };
 use crate::{
     inheritance::{HookTarget, captured_bindings},
@@ -24,6 +23,7 @@ use crate::{
     publication, reservation,
     scratch_lease::CoordinateScope,
 };
+use crate::{native_fcntl::Target, native_publication_io::Editor, publication_commit::published};
 use vstd::{prelude::*, std_specs::option::OptionAdditionalFns};
 
 verus! {
@@ -90,153 +90,98 @@ pub(super) open spec fn reported_edit<E,W>(report:RunResult<E,W>)->Option<Result
 }
 
 #[verifier::prophetic]
-pub(super) open spec fn edited<P:PublicationPath,C:Editor>(
-    archive:&C::Io,log:Seq<publication::Event<P,std::fs::File,C,Error>>,editor:C,answer:Option<Result<(),Error>>,
-)->bool {
-    &&& answer matches Some(value) ==> log.len()>2 &&
-        (log[2] matches publication::Event::Edit(file,size,c,Ok(r)) && c==editor && r==value &&
-            (log[1] matches publication::Event::Stat(f,Ok(entry)) && f==file && entry.version.size==size &&
-                crate::native_publication_io::invocation(archive,c,crate::native_publication_io::key(&file),entry.version,r)))
-    &&& forall|i:int| 0<=i<log.len() ==>
-        (#[trigger] log[i] matches publication::Event::Edit(_,_,c,Ok(r)) ==> i==2 && c==editor && answer==Some(r))
+pub(super) open spec fn edited<C:Editor>(end:&C::Io,editor:C,reply:Option<Result<(),Error>>) -> bool {
+    reply matches Some(r) ==> exists|file:native_commit::File,v:crate::file_identity::Version|
+        #[trigger] crate::native_publication_io::invocation(end,editor,file,v,r)
 }
 
-#[verifier::spinoff_prover]
-proof fn stage_edit<I:PathIo,P:PublicationPath,C:Editor<Io=I>>(
-    archive:&I,fs:&Native<I,P,C>,pending:Reserved<P>,editor:C,result:Result<(),PublicationError<Error>>,
-)
-    requires fs.retired(), publication::owner_operands(fs.events()),
-        native_commit::retains(&fs.actor(),archive), publication::finished(fs.events(),*pending.staged.path_value(),pending.staged.destination(),pending.mode,editor,result),
-    ensures edited(archive,fs.events(),editor,editor_result(result)),
-{
-    let log=fs.events();
-    let last=log.len()-1;
-    let entry=log[1]->Stat_1->Ok_0;
-    let mode=pending.mode;
-    assert(publication::terminal(log[last],entry,last,mode)==Some(result));
-    if log.len()>2 {
-        assert(publication::terminal(log[2],entry,2,mode)==if last==2 { Some(result) } else { None });
-        fs.editor_at(archive);
-        if let publication::Event::Edit(_,_,_,Ok(Ok(value)))=log[2] { assert(value==()); }
-    }
-}
+pub(super) type EnteredStage<I,P,C> = (Reserved<P>,C,I,Target);
+pub(super) type CompletedStage<I,C> = (I,Option<C>,I,NativeCleanup<I>);
 
-spec fn dropped_stage_editor<I:PathIo,P:PublicationPath,C:Editor<Io=I>>(
-    closed:&Native<I,P,C>, editor:C, after:&I,
+#[verifier::prophetic]
+spec fn attempted<I:PathIo+CleanupScope,P:PublicationPath,C:Editor<Io=I>>(
+    start:&I,end:&I,target:Target,reserved:Reserved<P>,editor:C,out:Result<(),PublicationError<Error>>,
+    evidence:CompletedStage<I,C>,
 ) -> bool {
-    match publication::unused_editor(closed.events(),editor) {
-        Some(unused) => unused.retired(&closed.actor(),after,None),
-        None => *after == closed.actor(),
-    }
+    let (closed,unused,at,removal)=evidence;
+    &&& published(start,&closed,reserved.staged.path_value().bytes(),reserved.staged.destination(),reserved.mode,editor,out)
+    &&& unused == crate::publication_commit::unused(editor,out)
+    &&& match unused { Some(edit) => edit.retired(&closed,&at,None), None => at==closed }
+    &&& native_commit::retains(&closed,&at) && native_commit::retains(&at,end) && native_commit::retains(&closed,end)
+    &&& cleaned(&at,end,target,owner_path(&reserved._directory),removal)
+    &&& end.slots()==at.slots()
 }
 
 impl<P:PublicationPath> reservation::Reserved<P,TempDir> {
     fn publish_native<I:PathIo+CleanupView,C:Editor<Io=I>>(
-        self, mut native:Native<I,P,C>, edit:C,
-    ) -> (r:(PublicationReport<(),Error>,I,Ghost<CompletedStage<I,P,C>>))
-        requires native.events().len() == 0, native.active(), cleanup_enabled(&self._directory),
-            !owner_path(&self._directory).contains(0u8),
-            native.scope() == Native::<I,P,C>::start_scope(&native.actor(),native.libc_target()),
-        ensures ({
-            let (closed, before_cleanup, cleanup) = r.2@;
-            &&& publication::finished(closed.events(),*self.staged.path_value(),self.staged.destination(),self.mode,edit,r.0.outcome)
-            &&& edited(&r.1,closed.events(),edit,editor_result(r.0.outcome))
-            &&& publication::owner_operands(closed.events()) && closed.retired()
-            &&& closed.publication_descriptors() && closed.native_receipts()
-            &&& closed.native_commit(*self.staged.path_value(),self.staged.destination(),self.mode)
-            &&& dropped_stage_editor(&closed,edit,&before_cleanup)
-            &&& cleaned(&before_cleanup,&r.1,closed.libc_target(),owner_path(&self._directory),cleanup)
-            &&& r.1.slots() == before_cleanup.slots()
-            &&& closed.archived_on(&r.1)
-            &&& native_commit::retains(&native.actor(),&r.1)
-            &&& closed.scope() == native.scope() && closed.libc_target() == native.libc_target()
-            &&& r.0.cleanup == StagingCleanup::Attempted(cleanup_result(cleanup))
-        }),
+        self, mut actor:I, target:Target, edit:C,
+    ) -> (r:(PublicationReport<(),Error>,I,Ghost<CompletedStage<I,C>>))
+        requires cleanup_enabled(&self._directory), !owner_path(&self._directory).contains(0u8),
+            target.abi()==crate::installed_open::abi(),
+        ensures attempted(&actor,&r.1,target,self,edit,r.0.outcome,r.2@),
+            r.0.cleanup==StagingCleanup::Attempted(cleanup_result(r.2@.3)),
+            native_commit::retains(&actor,&r.1),
+            edited(&r.1,edit,editor_result(r.0.outcome)),
     {
-        let ghost started = native;
-        let fs = &mut native;
-        let (outcome,unused) = self.publish(fs,edit);
-        proof {
-            fs.prove_native_receipts();
-            use_type_invariant(&self.staged);
-            fs.prove_native_commit(&self.staged,self.mode);
-            fs.prove_publication_descriptors();
-        }
-        let ghost closed = native;
-        let (mut before_cleanup,target) = native.into_actor();
+        let ghost start = actor;
+        let (outcome,unused) = publication::publish(&mut actor,&self.staged,self.mode,edit);
+        let ghost closed = actor;
         if let Some(unused) = unused {
-            unused.discard(&mut before_cleanup,None);
+            unused.discard(&mut actor,None);
         }
-        let ghost after_editor = before_cleanup;
-        let (actor,reply,receipt) = close_native(self._directory,before_cleanup,target);
-        let r = (publication::remove_attempt(outcome,reply),actor,Ghost((closed,after_editor,receipt@)));
+        let ghost at = actor;
+        let (actor,reply,receipt) = close_native(self._directory,actor,target);
         proof {
-            native_commit::retain(&closed.actor(),&after_editor,&r.1);
-            stage_edit(&r.1,&closed,self,edit,outcome);
-            closed.archive(&r.1);
-            closed.scope_target();
-            started.scope_target();
-            closed.retains_start(&started.actor(),target);
-            native_commit::retain(&started.actor(),&closed.actor(),&r.1);
+            native_commit::retain(&closed,&at,&actor);
+            native_commit::retain(&start,&closed,&actor);
+            crate::publication_commit::archive(&closed,&actor,edit,editor_result(outcome));
         }
-        r
+        (publication::remove_attempt(outcome,reply),actor,Ghost((closed,unused,at,receipt@)))
     }
 }
 
-pub(super) type EnteredStage<I,P,C> = (reservation::Reserved<P,TempDir>,C,Native<I,P,C>);
-pub(super) type CompletedStage<I,P,C> = (Native<I,P,C>,I,NativeCleanup<I>);
-
 #[verifier::prophetic]
 pub(super) closed spec fn staged_completion<I:PathIo+CleanupScope,P:PublicationPath,C:Editor<Io=I>,W>(
-    report:producer::Report<W>, stage:&EnteredStage<I,P,C>,
-    result:RunResult<Error,W>, after:&I, evidence:CompletedStage<I,P,C>,
+    report:producer::Report<W>,stage:&EnteredStage<I,P,C>,
+    result:RunResult<Error,W>,after:&I,evidence:CompletedStage<I,C>,
 ) -> bool {
-    let (reserved,edit,native) = *stage;
-    let (closed, between, removal) = evidence;
-    let path = owner_path(&reserved._directory);
-    &&& closed.scope() == native.scope()
-    &&& native_commit::retains(&native.actor(),after)
-    &&& reservation::after_supervision(reserved,edit,report,closed.events(),result.outcome)
-    &&& result.cleanup == StagingCleanup::Attempted(cleanup_result(removal))
-    &&& if result.outcome matches Ok(PublishOutcome::ProducerReturned(_)) {
-        &&& closed == native
-        &&& cleaned(&closed.actor(),&between,native.libc_target(),path,removal)
-        &&& edit.retired(&between,after,None)
+    let (reserved,edit,actor,target) = *stage;
+    let (closed,unused,between,removal) = evidence;
+    &&& native_commit::retains(&actor,after)
+    &&& result.cleanup==StagingCleanup::Attempted(cleanup_result(removal))
+    &&& reservation::after_supervision(reserved,edit,report,&actor,&closed,result.outcome)
+    &&& if report.authorized() {
+        attempted(&actor,after,target,reserved,edit,match result.outcome {Err(e)=>Err(e), _=>Ok(())},evidence)
     } else {
-        &&& dropped_stage_editor(&closed,edit,&between)
-        &&& cleaned(&between,after,native.libc_target(),path,removal)
-        &&& closed.archived_on(after)
-        &&& closed.retired() && closed.native_receipts()
-        &&& publication::owner_operands(closed.events())
-        &&& closed.native_commit(*reserved.staged.path_value(),reserved.staged.destination(),reserved.mode)
+        &&& unused==Some(edit)
+        &&& cleaned(&actor,&between,target,owner_path(&reserved._directory),removal)
+        &&& edit.retired(&between,after,None)
     }
 }
 
 pub(super) fn finish_observed_stage<I:PathIo+CleanupView,P:PublicationPath,C:Editor<Io=I>,W>(
     report:producer::Report<W>, stage:EnteredStage<I,P,C>,
-) -> (r:(RunResult<Error,W>,I,Ghost<CompletedStage<I,P,C>>))
-    requires stage.2.active(), stage.2.events().len() == 0,
-        stage.2.scope() == Native::<I,P,C>::start_scope(&stage.2.actor(),stage.2.libc_target()),
+) -> (r:(RunResult<Error,W>,I,Ghost<CompletedStage<I,C>>))
+    requires stage.3.abi()==crate::installed_open::abi(),
         cleanup_enabled(&stage.0._directory), !owner_path(&stage.0._directory).contains(0u8),
     ensures staged_completion(report,&stage,r.0,&r.1,r.2@),
-        edited(&r.1,r.2@.0.events(),stage.1,reported_edit(r.0)),
-        native_commit::retains(&stage.2.actor(),&r.1),
+        edited(&r.1,stage.1,reported_edit(r.0)), native_commit::retains(&stage.2,&r.1),
 {
-    let (reserved,edit,native) = stage;
+    let (reserved,edit,actor,target) = stage;
     if report.authorizes_edit() {
         drop(report);
-        let (written,actor,receipt) = reserved.publish_native(native,edit);
+        let (written,actor,receipt) = reserved.publish_native(actor,target,edit);
         let PublicationReport { outcome:published, cleanup } = written;
+        proof { if let Ok(value) = published { assert(value == ()); } }
         let result = PublicationReport { outcome: publication::reported(published), cleanup };
         (result,actor,receipt)
     } else {
-        let (actor,target) = native.into_actor();
         let (mut actor,reply,removal) = close_native(reserved._directory,actor,target);
         let ghost removed = actor;
         edit.discard(&mut actor,None);
-        proof { native_commit::retain(&stage.2.actor(),&removed,&actor); }
+        proof { native_commit::retain(&stage.2,&removed,&actor); }
         let result = publication::remove_attempt(Ok(PublishOutcome::ProducerReturned(report)),reply);
-        (result,actor,Ghost((stage.2,removed,removal@)))
+        (result,actor,Ghost((stage.2,Some(edit),removed,removal@)))
     }
 }
 
