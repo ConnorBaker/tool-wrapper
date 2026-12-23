@@ -9,11 +9,10 @@ use crate::execvp::Observed;
 use crate::inheritance::Table;
 use crate::native_commit;
 use crate::native_diagnostic::{self as diag, FormatError, Linux, WriteLine};
-use crate::native_directory::descriptors;
 use crate::native_invocation::Linux as Invocation;
 use crate::native_invocation::{self, Errno, Running, libc::SIG_ERR};
 use crate::native_pipes::Command as NativeCommand;
-use crate::native_stdio_guard::{Bounds, LaunchError};
+use crate::native_stdio_guard::LaunchError;
 use crate::native_task::Current;
 use crate::public_producer::tool_image;
 use crate::quoting::word_bytes;
@@ -35,12 +34,13 @@ impl NativeCommand {
     { OsStr::from_bytes(self.program_word()) }
 }
 
-pub(super) open spec fn usable<K: Linux>(io: &K) -> bool {
+pub(super) open spec fn usable<K: native_invocation::Linux>(io: &K) -> bool {
     !(io.errno_state() is Pending) && io.installed() is None && io.image().1 != SIG_ERR
 }
 
 pub(super) trait Kernel: InPlace + WriteLine<<Self as InPlace>::Error> {
-    type Destruction: command_drop::Runtime + Bounds;
+    type Callback: crate::caller_hook::Dispatch;
+    type Destruction: command_drop::Runtime;
     spec fn destruction(&self) -> Self::Destruction;
 
     // The descriptor and diagnostic views refer to the current process.
@@ -96,8 +96,8 @@ pub(super) open spec fn command_released<K:Kernel>(before:&K, after:&K, cmd:Nati
     &&& same_process(before) && same_process(after)
     &&& start.pid() == before.caller() && end.pid() == after.caller()
     &&& retained_attempt(before,after) && native_commit::retains(&start,&end)
-    &&& before.image().0 == descriptors(native_commit::current_slots(&start))
-    &&& after.image().0 == descriptors(native_commit::current_slots(&end))
+    &&& before.image().0 == native_commit::current_slots(&start)
+    &&& after.image().0 == native_commit::current_slots(&end)
     &&& end.table() == after.tail().table()
     &&& command_drop::retired(&start,&end,&cmd)
 }
@@ -109,9 +109,7 @@ pub(super) fn drop_command<K:Kernel>(kernel:&mut K, command:NativeCommand)
     proof { kernel.observe_process(); }
     let ghost retired = command;
     let scope = kernel.destruction_scope();
-    proof { scope.descriptor_cut(); }
     let scope = command_drop::release(scope,command);
-    proof { scope.descriptor_cut(); }
     kernel.finish_destruction(Ghost(retired),scope);
     proof { kernel.observe_process(); }
 }
@@ -138,7 +136,7 @@ pub(super) open spec fn reported<K:Kernel>(failed:&K, done:&K, command:NativeCom
     &&& command_released(failed,&retired,command)
     &&& usable(&retired)
     &&& failed.tail().native_calls().is_prefix_of(done.native_calls())
-    &&& done.image().0 == descriptors(native_commit::current_slots(&retired.destruction()))
+    &&& done.image().0 == native_commit::current_slots(&retired.destruction())
     &&& native_invocation::guard_attempt(&retired,done,receipt is Some)
     &&& match receipt {
         Some(result) => diag::stderr_after(&retired,done)
@@ -262,7 +260,7 @@ impl Tool {
             tool_image(self,Seq::empty(),word_bytes(self.args@),capture@,identity@,&r.2@),
             r.2@.line.restores(state), r.2@.line.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
     {
-        self.exec(kernel,self.assemble_slice(state,&self.args,None,capture,identity))
+        self.exec(kernel,self.assemble_slice::<K::Callback>(state,&self.args,None,capture,identity))
     }
 
     pub(crate) fn execute_prepared<'a,K:Kernel>(&'a self,kernel:K,state:caller::CallerState,
@@ -275,7 +273,7 @@ impl Tool {
                 tool_image(self,owners,word_bytes(words),capture@,identity@,&r.2@)
             }),
     {
-        self.exec(kernel,self.assemble_slice(state,&self.args,prepared,capture,identity))
+        self.exec(kernel,self.assemble_slice::<K::Callback>(state,&self.args,prepared,capture,identity))
     }
 
 }

@@ -1,7 +1,7 @@
 //! Refine staged response ownership at the pinned Rustix/std handoff.
 
 use crate::artifact_exact_write::{Error, completed, pwrite};
-use crate::inheritance::{self, Calls, Descriptor, DescriptorTable, Table};
+use crate::inheritance::{self, Calls, Descriptor, Table};
 use crate::installed_open::{self as installed, label};
 use crate::native_commit::{self, Call, Observations, carries_slots, current_slots, unit_word};
 use crate::native_direct_output::PathIo;
@@ -20,10 +20,6 @@ verus! {
 pub(super) const LINUX_FCNTL: u32 = 25;
 #[cfg(target_arch = "x86_64")]
 pub(super) const LINUX_FCNTL: u32 = 72;
-
-pub(super) open spec fn descriptor_table<K:Observations + ?Sized>(io:&K) -> DescriptorTable {
-    native_directory::descriptors(current_slots(io))
-}
 
 // Rustix returns a kernel errno on allocation failure. Check the actual
 // public error against that reply, including the Linux errno range.
@@ -44,7 +40,7 @@ pub(super) open spec fn write_error(e:Error,source:io::Error) -> bool {
 pub(super) proof fn failed<K:PathIo>(start:&K, end:&K,
     name:&CStr, image:Option<Seq<u8>>, failure:StoreError)
     requires staged::store_error(start,end,name,image,failure),
-    ensures descriptor_table(end)==descriptor_table(start), native_commit::restored_slots(start,end), ({
+    ensures native_commit::restored_slots(start,end), ({
         let log=end.history();
         let i=start.history().len() as int;
         let e=failure.source;
@@ -128,18 +124,6 @@ pub(super) open spec fn copy_call(slot:u32) -> Call {
     Call::Duplicate(LINUX_FCNTL,slot as i32,1030,3)
 }
 
-// Keep the complete Linux slot, including any caller-owned directory
-// binding hidden by the public descriptor table.
-pub(super) open spec fn copy_slots<K:Observations,F:OpenFile,E>(
-    before:&K,after:&K,file:&F,r:Result<F,E>,
-) -> bool {
-    match r {
-        Err(_) => current_slots(after)==current_slots(before),
-        Ok(copy) => native_commit::duplicate_slots(current_slots(before),current_slots(after),
-            file.slot() as i32,3,true,copy.slot() as i64),
-    }
-}
-
 const F_SETFD: u32 = 2;
 
 pub(super) struct FdFlags;
@@ -159,11 +143,7 @@ pub(super) open spec fn flags(events:Seq<FlagObservation>) -> Calls<ProcessError
         match entry.1 { native_commit::Reply::Error(e) => Err(ProcessError::Os(e)), _ => Ok(()) }))
 }
 
-pub(super) closed spec fn outcome(raw: i64) -> Result<(),ProcessError> {
-    if raw == 0 { Ok(()) } else { Err(ProcessError::Os((-raw) as i32)) }
-}
-
-pub(super) trait SetFd: Table + Running + Observations {
+pub(super) trait SetFd: Running + Observations {
     type FlagFrame;
     spec fn flag_frame(&self) -> Self::FlagFrame;
 
@@ -178,9 +158,6 @@ pub(super) trait SetFd: Table + Running + Observations {
                 current_slots(old(self)),fd.slot() as i32,flags != 0,raw),
             final(self).pid() == old(self).pid(),
             final(self).flag_frame() == old(self).flag_frame(),
-            raw == 0 ==> old(self).table().contains_key(fd.slot())
-                && old(self).table()[fd.slot()].description == fd.description(),
-            final(self).table() == inheritance::set_bit(old(self).table(),fd.slot(),flags != 0,outcome(raw)),
         no_unwind;
 }
 
@@ -203,6 +180,8 @@ pub(super) fn set_descriptor<K:SetFd>(io:&mut K, fd:&File, bits:u32) -> (r: Resu
         broadcast use Seq::lemma_push_map_commute;
         let slot = fd.slot();
         assert(slot as i32 as u32 == slot) by (bit_vector);
+        let r: Result<(),ProcessError> = if raw == 0 { Ok(()) } else { Err(ProcessError::Os((-raw) as i32)) };
+        assert(io.table() =~= inheritance::set_bit(old(io).table(),slot,bits != 0,r));
         assert(io.history().last().0 == Call::SetFlags(LINUX_FCNTL,slot as i32,bits as u64));
     }
     if raw == 0 {
@@ -225,16 +204,15 @@ pub(super) proof fn slot_number(file:&File)
 pub(super) open spec fn created<K:PathIo>(before:&K,after:&K,name:&CStr,r:io::Result<File>) -> bool {
     let call=native_commit::memfd_call(crate::native_task::HOST,label(name));
     let reply=installed::open_reply(installed::convert(r));
-    let prior=descriptor_table(before);
+    let prior=current_slots(before);
     &&& native_commit::retains(before,after)
     &&& after.history()==before.history().push((call,reply))
     &&& native_commit::opening(before,after,call,reply)
     &&& match r {
-        Err(e) => fd_error(e) && descriptor_table(after)==prior,
+        Err(e) => fd_error(e) && current_slots(after)==prior,
         Ok(file) => {
             &&& fresh(&file) && installed::slot(&file)>=0 && !prior.contains_key(file.slot())
-            &&& current_slots(after)[file.slot()].directory is None
-            &&& descriptor_table(after)==prior.insert(file.slot(),Descriptor { description:file.description(),close_on_exec:true })
+            &&& current_slots(after)==prior.insert(file.slot(),Descriptor { description:file.description(),close_on_exec:true, directory:None })
             &&& forall|s:u32| prior.contains_key(s) ==> (#[trigger] prior[s]).description!=file.description()
         },
     }
@@ -242,16 +220,14 @@ pub(super) open spec fn created<K:PathIo>(before:&K,after:&K,name:&CStr,r:io::Re
 
 pub(super) open spec fn copied<K:Observations>(before:&K,after:&K,file:&File,r:io::Result<File>) -> bool {
     &&& native_commit::retains(before,after)
-    &&& copy_slots(before,after,file,r)
     &&& r matches Err(e) ==> fd_error(e)
     &&& after.history() == before.history().push((copy_call(file.slot()),installed::open_reply(installed::convert(r))))
-    &&& inheritance::duplicated_table(descriptor_table(before),descriptor_table(after),file,r)
+    &&& inheritance::duplicated_table(current_slots(before),current_slots(after),file,r)
     &&& r matches Ok(copy) ==> staged::duplicate_of(file,&copy)
 }
 
 pub(super) open spec fn closed<K:PathIo>(before:&K,after:&K,file:File) -> bool {
-    &&& crate::command_drop::closed_owner(before,after,file.slot(),file.description())
-    &&& descriptor_table(after) == descriptor_table(before).remove(file.slot())
+    crate::command_drop::closed_owner(before,after,file.slot(),file.description())
 }
 
 pub(super) open spec fn written(prior:File,file:File,contents:Seq<u8>,r:io::Result<()>) -> bool {

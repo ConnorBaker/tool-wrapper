@@ -63,7 +63,7 @@ verus! {
             Ok(file) => {
                 &&& file.description() != lease.description()
                 &&& crate::file_identity::inode(file.description()) == crate::file_identity::inode(lease.description())
-                &&& !live(descriptor_view(end), file)
+                &&& !live(current_slots(end), file)
                 &&& exists|done:K| #[trigger] retired(&done,end,target,file) &&
                     cleaned(&relinquished,&done,target,start.frame().scope.root.0,file,report)
             },
@@ -72,21 +72,21 @@ verus! {
 
     spec fn retired<K:ReleaseKernel>(start:&K,end:&K,target:Target,file:Owner) -> bool {
         &&& native_commit::retains(start,end)
-        &&& live(descriptor_view(start),file) && returned_close(start,end,target,file)
-        &&& descriptor_view(end) == descriptor_view(start).remove(file.slot())
+        &&& live(current_slots(start),file) && returned_close(start,end,target,file)
+        &&& current_slots(end) == current_slots(start).remove(file.slot())
     }
 
     pub(crate) open spec fn released<K:ReleaseKernel>(start:&K,end:&K,target:Target,path:Seq<u8>,
         lease:Owner,report:ScratchRelease) -> bool {
         &&& start.frame().scope.root.0 == path
         &&& native_commit::retains(start,end)
-        &&& descriptor_view(end) == descriptor_view(start).remove(lease.slot())
-        &&& !live(descriptor_view(end),lease)
+        &&& current_slots(end) == current_slots(start).remove(lease.slot())
+        &&& !live(current_slots(end),lease)
         &&& exists|opened,reopened,relinquished| #[trigger] release_attempt(start,end,target,lease,opened,reopened,relinquished,report)
     }
 
     spec fn cleaned<K:ReleaseKernel>(start:&K,end:&K,target:Target,path:Seq<u8>,file:Owner,report:ScratchRelease) -> bool {
-        &&& live(descriptor_view(start),file) && native_commit::retains(start,end)
+        &&& live(current_slots(start),file) && native_commit::retains(start,end)
         &&& exists|locked:K| #[trigger] status::preserved(start,&locked) &&
             locked.flock_request().0 == acquisition::flock_number(target) &&
             locked.flock_request().1 == file.slot() && locked.flock_request().2 == (LOCK_EX | LOCK_NB) &&
@@ -121,7 +121,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires native_ready(old(io),spelling(path)),live(descriptor_view(old(io)),*file),file.slot()<=i32::MAX,
+    requires native_ready(old(io),spelling(path)),live(current_slots(old(io)),*file),file.slot()<=i32::MAX,
     ensures native_commit::retains(old(io),final(io)), native_commit::current_slots(final(io))==native_commit::current_slots(old(io)),
         final(io).returning_context(),cleaned(old(io),final(io),target,spelling(path),*file,r),
 ))]
@@ -177,7 +177,7 @@ fn cleanup<#[cfg(verus_keep_ghost)] K: ReleaseKernel>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires *old(slot) matches Some(lease) ==> native_ready(old(io),spelling(path)) && live(descriptor_view(old(io)),lease),
+    requires *old(slot) matches Some(lease) ==> native_ready(old(io),spelling(path)) && live(current_slots(old(io)),lease),
     ensures *final(slot) is None, native_commit::retains(old(io),final(io)),
         match *old(slot) {
             Some(lease) => r matches Some(report) && released(old(io),final(io),target,spelling(path),lease,report),
@@ -209,7 +209,7 @@ pub(super) fn release_owned<#[cfg(verus_keep_ghost)] K: ReleaseKernel>(
                 assert(retired(&done,&*io,target,file));
                 native_commit::retain(&relinquished,&done,&*io);
                 native_commit::retain(old(io),&relinquished,&*io);
-                assert(descriptor_view(io) =~= descriptor_view(old(io)).remove(lease.slot()));
+                assert(current_slots(io) =~= current_slots(old(io)).remove(lease.slot()));
             }
             result
         }

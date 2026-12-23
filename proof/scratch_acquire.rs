@@ -53,7 +53,7 @@ verus! {
         proof fn retired(&self,before:&Self,opened:&Self,locked:&Self,sampled:&Self,
             target:Target,path:Seq<u8>,h:Owner,binding:Option<std::fs::Metadata>)
             requires attempted(before,opened,target,path,Ok(Some(h))),
-                native_commit::retains(opened,locked), live(descriptor_view(locked),h),
+                native_commit::retains(opened,locked), live(current_slots(locked),h),
                 binding_observed(locked,sampled,path,Ok(binding)),
                 !(binding matches Some(m) && identity(&m)==crate::file_identity::inode(h.description())), returned_close(sampled,self,target,h),
             ensures self.left(target,path)<before.left(target,path);
@@ -69,7 +69,7 @@ verus! {
     ) -> bool {
         let entries = actor.frame().entries;
         &&& native_commit::current_slots(actor).contains_key(owner.slot())
-        &&& native_commit::current_slots(actor)[owner.slot()].descriptor.description == owner.description()
+        &&& native_commit::current_slots(actor)[owner.slot()].description == owner.description()
         &&& native_commit::current_slots(actor)[owner.slot()].directory matches Some(parent)
         &&& listing.context.parent == parent && listing.context.coordinates == actor.frame().scope
         &&& listing.frame == entries
@@ -81,7 +81,7 @@ verus! {
     trait ReadDirectory: Linux + Branch {
         fn read_directory(&mut self, target:Target, dir:&Owner, owner:u32, marker:&[u8])
             -> (r:Result<Opened,Error>)
-            requires live(descriptor_view(old(self)),*dir), old(self).returning_context(), prepare::component(marker@),
+            requires live(current_slots(old(self)),*dir), old(self).returning_context(), prepare::component(marker@),
             ensures match r {
                 Ok((stream,path,sample,list)) => {
                     &&& *final(self)==*old(self)
@@ -99,7 +99,7 @@ verus! {
 
         fn close_read_directory(&mut self, stream:ReadDir, directory:Ghost<Owner>, list:Ghost<prepare::Listing>,
             result:Ghost<Result<(),Reason<Error>>>)
-            requires live(descriptor_view(old(self)),directory@), crate::staged::names_slot(cursor::origin(&stream),directory@.slot()),
+            requires live(current_slots(old(self)),directory@), crate::staged::names_slot(cursor::origin(&stream),directory@.slot()),
                 list@.root==cursor::origin(&stream), old(self).returning_context(),
                 directory_listing(old(self),directory@,prepare::Listing {frame:old(self).frame().entries,..list@}),
                 prepare::prepared(list@,old(self).frame().entries,result@),
@@ -143,7 +143,7 @@ verus! {
                 same_status(old(self),final(self)),
                 native_commit::current_slots(old(self)).contains_key(slot as u32) ==> {
                     let competing=final(self).blocker() matches Some(other) &&
-                        other!=native_commit::current_slots(old(self))[slot as u32].descriptor.description;
+                        other!=native_commit::current_slots(old(self))[slot as u32].description;
                     &&& ((flags==LOCK_EX || flags==LOCK_EX|LOCK_NB) && r==0 ==> !competing)
                     &&& (flags==LOCK_EX|LOCK_NB && r==-(EWOULDBLOCK as i64) ==> competing)
                 };
@@ -156,7 +156,7 @@ verus! {
             -4095<=final(kernel).flock_request().3<=0,
             native_commit::current_slots(old(kernel)).contains_key(slot as u32) ==> {
                 let competing=final(kernel).blocker() matches Some(other) &&
-                    other!=native_commit::current_slots(old(kernel))[slot as u32].descriptor.description;
+                    other!=native_commit::current_slots(old(kernel))[slot as u32].description;
                 &&& ((flags==LOCK_EX || flags==LOCK_EX|LOCK_NB) && r is Ok ==> !competing)
                 &&& (flags==LOCK_EX|LOCK_NB && r==Err(EWOULDBLOCK) ==> competing)
             },
@@ -177,7 +177,7 @@ verus! {
         before:&K,after:&K,target:Target,dir:Owner,r:Result<(),Error>,
     )->bool {
         let request=after.flock_request();
-        &&& live(descriptor_view(before),dir) && same_status(before,after)
+        &&& live(current_slots(before),dir) && same_status(before,after)
         &&& request.0==flock_number(target) && request.1==dir.slot() && request.2==LOCK_EX
         &&& -4095<=request.3<=0
         &&& r is Ok ==> !(after.blocker() matches Some(other) && other!=dir.description())
@@ -185,7 +185,7 @@ verus! {
     }
 
     fn lock_slot<K:CandidateStatus>(kernel:&mut K,target:Target,dir:&Owner)->(r:Result<(),Error>)
-        requires live(descriptor_view(old(kernel)),*dir),
+        requires live(current_slots(old(kernel)),*dir),
         ensures locked_slot(old(kernel),final(kernel),target,*dir,r),
     {
         match libc_flock(kernel,target,dir.as_raw_fd(),LOCK_EX) {
@@ -214,7 +214,7 @@ verus! {
 
     fn prepare_locked<K:ReadDirectory>(io:&mut K,target:Target,receipt:&mut Ghost<Option<prepare::Listing>>,
         dir:&Owner,owner:u32,marker:&[u8])->(r:Result<(),Reason<Error>>)
-        requires old(io).returning_context() && live(descriptor_view(old(io)),*dir),
+        requires old(io).returning_context() && live(current_slots(old(io)),*dir),
             prepare::component(marker@),
         ensures prepared(old(io),final(io),*dir,owner,marker@,final(receipt)@,r),
     {

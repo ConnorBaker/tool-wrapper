@@ -181,7 +181,8 @@ pub(super) fn protect<#[cfg(verus_keep_ghost)] K: LaunchKernel<Error = SpawnErro
     if let Some(owner) = owner {
         #[cfg(verus_keep_ghost)]
         proof! {
-            let (slot, file) = low::placeholder(&owner);
+            let slot = low::placeholder(&owner).0;
+            let file = held.kernel.table()[slot];
             let peers = Guarded::<K>::returned(reply);
             assert(!peers.contains_key(slot));
             assert(io.kernel.table().contains_pair(slot,file));

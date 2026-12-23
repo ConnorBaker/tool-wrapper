@@ -113,7 +113,6 @@ pub(super) fn choose<#[cfg(verus_keep_ghost)] K: Observed>(
     #[cfg(verus_keep_ghost)]
     let fd = std::os::fd::AsRawFd::as_raw_fd(&tty);
     drop(tty);
-    proof! { io.descriptor_cut(); }
     #[cfg(verus_keep_ghost)]
     crate::native_stdio_guard::close_owned(io, fd);
     proof_decl! { let ghost closed = *io; }

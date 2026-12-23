@@ -354,7 +354,7 @@ verus! {
             &&& match lease {
                 Some(file) => {
                     let copy = command.hooks@.last().owners()[0];
-                    table[copy.slot()] == (inheritance::Descriptor { description: file.description(), close_on_exec: true })
+                    table[copy.slot()].description == file.description() && table[copy.slot()].close_on_exec
                 },
                 None => true,
             }
@@ -559,7 +559,6 @@ fn run_blocked<
     #[cfg(all(test, not(verus_keep_ghost)))]
     super::linux::tests::unwind_after_protect();
     let group = with_actor!((&mut io.pipes.kernel), group::choose());
-    proof! { old(io).pipes.kernel.descriptor_cut(); io.pipes.kernel.descriptor_cut(); }
     proof_decl! { let ghost selected = io.pipes.kernel; }
     parent::configure(command, group);
     let copy = match lease {
@@ -576,7 +575,6 @@ fn run_blocked<
     };
     proof_decl! { let ghost attached_actor = io.pipes.kernel; }
     proof! {
-        io.pipes.kernel.descriptor_cut();
         if let Some(file) = lease {
             crate::response_stage::slot_number(file);
             assert(crate::response_stage::copied(&selected,&attached_actor,file,

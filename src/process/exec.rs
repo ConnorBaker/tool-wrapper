@@ -7,9 +7,9 @@ use super::invocation::ignore_sigpipe;
 use crate::diagnostic;
 #[cfg(verus_keep_ghost)]
 use crate::{
+    caller_hook::ignore_sigpipe,
     diagnostic_exit::WriteResult,
     native_diagnostic as diag,
-    native_invocation::ignore_sigpipe,
     native_pipes::Command,
     public_exec::{self, Kernel, drop_command as drop, launch_failed},
     std_os_str::{os_bytes, os_owned_bytes},

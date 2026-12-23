@@ -207,6 +207,17 @@ survives a crash.
 | The static shim uses the captured caller state. Lookup failure returns 1, overlay failure returns 127, and success replaces the image. | The [static proof](../proof/exec_runtime.rs) composes the [startup dispatcher](../src/process/entry.rs), the [public forward proof](../proof/public_exec.rs), the [musl literal-path law](../proof/execvp.rs) and [shutdown](../proof/static_exit.rs). The startup cut supplies the original active environment pointer and inherited process frame. The [capture proof](../proof/native_invocation.rs) computes a byte from the query suffix. The startup contract identifies the later load’s source. | [Linked images](../verification/tests/linked-startup.rs) check capture and the AArch64 call to `Tool::forward`. [Kani](../proof/caller_state.rs) checks the restoration mask under symbolic replies and replacement after repeated saves. [Verus](../src/process/caller_hook.rs) rejects swallowing a non-EBADF flag error. [Native traces](../verification/tests/startup_hooks.py) distinguish a lost argument zero and a restore failure that incorrectly reaches the vendor. |
 | Direct exec preserves command settings and hook order. On returning failure it copies the program name before releasing the command and closes its staged files directly. | [Command construction](../src/process/tool.rs), [installed Unix command assembly](../src/process/command_words.rs) and its [byte and hook law](../proof/command_runtime.rs), [installed exec return](../src/process/entry.rs), [public exec](../proof/public_exec.rs), [libc lookup](../proof/execvp.rs) and [stderr](../proof/native_diagnostic.rs). | Verus rejects changing argument zero or dropping the captured environment before lookup. [GNU and musl fixtures](../verification/tests/exec-lookup.py) distinguish inherited rows during the hook, the override during lookup, and restoration of the original environment pointer on return. [Direct descriptor faults](../verification/tests/descriptor_effects.py) check which slots are inheritable at each failure and the order in which drop closes them. |
 
+[Startup capture](../src/process/caller.rs) reads the suffix of native
+queries since entry. For [restoration](../src/process/caller_hook.rs)
+the entry table determines the accepted prefix of flag replies. The
+[native law](../proof/native_invocation.rs) also fixes the failing
+request, its errno and whether the signal call occurs. Skipping slot 2
+failed the Verus effect and call proofs and the [Kani checks](../proof/caller_state.rs)
+for the error and attempted slots. The [C model](../proof/caller_state.c)
+checks the command and argument of both descriptor operations. The
+[callback entry assumption](io-model.md#startup) still leaves live
+dispatch open.
+
 The [installed return path](../src/process/exec.rs) uses the original
 error and the program copied from the returned command. [MIR](../verification/tests/editor-unwind.py)
 rejects substituting a fresh errno in `Tool::exec` under both panic strategies.
@@ -456,6 +467,15 @@ vector and that it returns the result of enabling those files.
 The [flag pass](../src/files/inheritance.rs) establishes the first error,
 successful prefix and unchanged unrelated bindings. A failed raw exec
 can leave files inheritable until the caller drops the command.
+
+The [descriptor table](../src/files/inheritance.rs) is the last state of
+the [native history](../proof/native_commit.rs). A flag write must retain
+the open description and its directory binding. Clearing the binding in
+the native update failed the [flag refinement](../proof/response_stage.rs).
+The [batch proof](../proof/command_drop.rs) derives the net removal from
+the ordered close replies for both staged files and command captures.
+Excluding the first close from the premise broke the induction and the
+proof for a private duplicate.
 
 The [retirement proof](../proof/command_drop.rs) uses the same ordered
 captures and the native descriptor history. Each vector contributes one

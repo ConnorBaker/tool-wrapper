@@ -1,5 +1,6 @@
 //! Destruction of the pinned Rust command's initialized callback array.
 
+use crate::inheritance::Table;
 use crate::inheritance::{self, DescriptorTable};
 use crate::native_commit::{self, Abi, Call, Observations, Reply, current_slots, retain, retains};
 use crate::native_direct_output::close_call;
@@ -33,10 +34,6 @@ pub(super) closed spec fn cut(hooks:Seq<Capture>,start:int,i:int) -> int
     if i<=0 {start} else {cut(hooks,start,i-1) + width(hooks[i-1])}
 }
 
-spec fn table<K:Observations + ?Sized>(io:&K,pos:int) -> DescriptorTable {
-    crate::native_directory::descriptors(io.slots_at(pos))
-}
-
 pub(super) open spec fn binding(table:DescriptorTable,slot:u32) -> Option<int> {
     if table.contains_key(slot) { Some(table[slot].description) } else { None }
 }
@@ -47,10 +44,10 @@ pub(super) closed spec fn callback<K:Borrowed + ?Sized>(io:&K,entry:Capture,pos:
     &&& match entry {
         Capture::Caller(key) => {
             &&& io.history()[pos] == (Call::CallerDropped(key@,returned),Reply::Done)
-            &&& forall|s:u32| #[trigger] K::borrowed(s) ==> binding(table(io,pos),s)==binding(table(io,end),s)
+            &&& forall|s:u32| #[trigger] K::borrowed(s) ==> binding(io.slots_at(pos),s)==binding(io.slots_at(end),s)
         },
         Capture::Lease(files) => returned && batch_close(io,files@,pos,end)
-            && table(io,end) =~= table(io,pos).remove_keys(owner_slots(files@).to_set()),
+            && io.slots_at(end) =~= io.slots_at(pos).remove_keys(owner_slots(files@).to_set()),
         Capture::Restore(_) => returned,
     }
 }
@@ -66,7 +63,7 @@ pub(super) closed spec fn prefix<K:Borrowed + ?Sized>(io:&K,hooks:Seq<Capture>,s
 }
 
 spec fn at<K:Observations>(io:&K,hooks:Seq<Capture>,start:int,i:int) -> DescriptorTable {
-    table(io,cut(hooks,start,i))
+    io.slots_at(cut(hooks,start,i))
 }
 
 // All built-in destructors preserve a slot they do not own. An opaque
@@ -86,12 +83,13 @@ pub(super) closed spec fn preserved<K:Runtime>(io:&K,hooks:Seq<Capture>,start:in
 proof fn preserve<K:Runtime>(io:&K,hooks:Seq<Capture>,start:int,n:int,slot:u32)
     requires prefix(io,hooks,start,hooks.len() as int), 0<=n<=hooks.len(),
         forall|j:int| 0<=j<n ==> !inheritance::captured((#[trigger] hooks[j]).owners(),slot),
-    ensures preserved(io,hooks,start,n,slot,binding(table(io,start),slot)),
-        K::borrowed(slot) ==> binding(at(io,hooks,start,n),slot)==binding(table(io,start),slot),
+    ensures preserved(io,hooks,start,n,slot,binding(io.slots_at(start),slot)),
+        K::borrowed(slot) ==> binding(at(io,hooks,start,n),slot)==binding(io.slots_at(start),slot),
     decreases n,
 {
     hide(prefix);
     hide(callback);
+    hide(batch_close);
     if n>0 {
         preserve(io,hooks,start,n-1,slot);
         let entry=hooks[n-1];
@@ -133,7 +131,7 @@ pub(super) closed spec fn copy_closed<K:Runtime>(before:&K,after:&K,command:&Com
     let i=after.history().len()-retired_stdio(command).len()-1;
     &&& preserved(after,hooks,start,n,slot,Some(source))
     &&& cut(hooks,start,n)==i && start<=i && close_at(after,i,slot)
-    &&& table(after,i+1) =~= table(after,i).remove(slot)
+    &&& after.slots_at(i+1) =~= after.slots_at(i).remove(slot)
     &&& !after.table().contains_key(slot)
 }
 
@@ -165,11 +163,7 @@ pub(super) proof fn prior_drops<K:Runtime>(original:&Command,before:DescriptorTa
     let files=hooks[n].owners();
     assert(files[0]==copy && batch_close(after,files,pos,pos+1));
     assert(close_at(after,pos,files[0].slot()));
-    let empty=Seq::<u32>::empty();
-    empty.lemma_push_to_set_commute(slot);
-    assert(empty.to_set() =~= Set::<u32>::empty());
-    assert(owner_slots(hooks[n].owners()) =~= empty.push(slot));
-    assert(table(after,cut(hooks,start,n)+1) =~= table(after,cut(hooks,start,n)).remove(slot));
+
 }
 
 // A separate Rust owner cannot already be an owned stream or lease
@@ -252,7 +246,17 @@ pub(super) open spec fn close_at<K:Observations + ?Sized>(after:&K,i:int,slot:u3
     &&& 0 <= i < after.history().len()
     &&& after.history()[i].0 == close_call(ABI,slot as i32)
     &&& (reply == Reply::Done || (reply matches Reply::Error(errno) && 0 < errno <= 4095))
+    // Linux can have no live slot outside the signed descriptor range.
+    &&& after.slots_at(i).contains_key(slot) ==> slot <= i32::MAX
     &&& native_commit::released(after.slots_at(i),after.slots_at(i+1),slot as i32,reply)
+}
+
+proof fn removed<K:Observations>(io:&K,i:int,slot:u32)
+    requires close_at(io,i,slot),
+    ensures io.slots_at(i+1)==io.slots_at(i).remove(slot),
+{
+    assert(slot as i32 as u32 == slot) by (bit_vector);
+    assert(io.slots_at(i+1) =~= io.slots_at(i).remove(slot));
 }
 
 // Even an invalid close has a trace. The call cannot establish ownership.
@@ -281,6 +285,29 @@ pub(super) open spec fn batch_close<K:Observations + ?Sized,F:OpenFile>(io:&K,fi
     &&& forall|i:int| 0<=i<files.len() ==> close_at(io,start+i,(#[trigger] files[i]).slot())
 }
 
+// The close replies determine the whole change, even for a repeated
+// slot, EBADF, or a late error. A batch has no separate table effect.
+pub(super) proof fn batch_result<K:Observations,F:OpenFile>(io:&K,files:Seq<F>,start:int,end:int)
+    requires batch_close(io,files,start,end),
+    ensures io.slots_at(end) == io.slots_at(start).remove_keys(owner_slots(files).to_set()),
+    decreases files.len(),
+{
+    let keys = owner_slots(files);
+    if files.len() > 0 {
+        let prior = files.drop_last();
+        let slot = files.last().slot();
+        assert(batch_close(io,prior,start,end-1));
+        batch_result(io,prior,start,end-1);
+        assert(close_at(io,end-1,files[files.len()-1].slot()));
+        removed(io,end-1,slot);
+        owner_slots(prior).lemma_push_to_set_commute(slot);
+        assert(keys =~= owner_slots(prior).push(slot));
+    } else {
+        assert(keys.to_set() =~= Set::<u32>::empty());
+    }
+    assert(io.slots_at(end) =~= io.slots_at(start).remove_keys(keys.to_set()));
+}
+
 proof fn carried_batch_close<K:Observations,F:OpenFile>(before:&K,after:&K,files:Seq<F>,start:int,end:int)
     requires retains(before,after), batch_close(before,files,start,end),
     ensures batch_close(after,files,start,end),
@@ -291,7 +318,7 @@ pub(super) proof fn append_close<K:Observations,F:OpenFile>(before:&K,after:&K,f
     ensures batch_close(after,files.push(file),start,after.history().len() as int), retains(before,after),
 {}
 
-pub(super) trait Borrowed: Running + crate::native_stdio_guard::Bounds {
+pub(super) trait Borrowed: Running + Observations {
     // Other owners live throughout this invocation. Only a caller-supplied
     // destructor needs an external non-interference contract.
     spec fn borrowed(slot:u32) -> bool;
@@ -303,7 +330,6 @@ pub(super) trait Runtime: Borrowed {
         ensures retains(old(self),final(self)),
             final(self).pid()==old(self).pid(),
             batch_close(final(self),files@,old(self).history().len() as int,final(self).history().len() as int),
-            final(self).table() =~= old(self).table().remove_keys(owner_slots(files@).to_set()),
         no_unwind;
 
     // Destructor effects of a caller-supplied stable trait-object identity.
@@ -328,7 +354,6 @@ pub(super) trait Runtime: Borrowed {
 
     fn drop_stdio(&mut self,file:FileDesc)
         ensures close_attempt(old(self),final(self),file.owned_slot()),
-            final(self).table() == old(self).table().remove(file.owned_slot()),
             final(self).pid() == old(self).pid(),
         no_unwind;
 }
@@ -351,14 +376,15 @@ fn drop_box<K:Runtime>(io:&mut K, entry:Capture) -> (stop:Option<Stop>)
         final(io).history().len()==old(io).history().len()+width(entry),
         final(io).pid()==old(io).pid(), retains(old(io),final(io)), stop is Some ==> entry is Caller,
 {
-    proof { io.descriptor_cut(); }
-    let stop=match entry {
+    match entry {
         Capture::Caller(key) => io.drop_caller(key),
-        Capture::Lease(files) => { io.drop_owned(files); None },
+        Capture::Lease(files) => {
+            io.drop_owned(files);
+            proof { batch_result(io,files@,old(io).history().len() as int,io.history().len() as int); }
+            None
+        },
         Capture::Restore(_) => None,
-    };
-    proof { io.descriptor_cut(); }
-    stop
+    }
 }
 
 // The pinned slice destructor visits the initialized prefix in order.
@@ -397,7 +423,10 @@ fn drop_stream<K:Runtime>(io:&mut K,stream:Option<Stdio>)
         final(io).history().len()==old(io).history().len()+retired_stream(stream).len(),
         stream matches Some(Stdio::Fd(file)) ==> close_attempt(old(io),final(io),file.owned_slot()),
 {
-    if let Some(Stdio::Fd(file)) = stream { io.drop_stdio(file); }
+    if let Some(Stdio::Fd(file)) = stream {
+        io.drop_stdio(file);
+        proof { removed(io,old(io).history().len() as int,file.owned_slot()); }
+    }
 }
 
 pub(super) closed spec fn retired<K:Runtime>(before:&K,after:&K,command:&Command) -> bool {
@@ -406,11 +435,10 @@ pub(super) closed spec fn retired<K:Runtime>(before:&K,after:&K,command:&Command
     let end=cut(hooks,start,hooks.len() as int);
     let streams=retired_stdio(command);
     &&& retains(before,after) && before.pid()==after.pid()
-    &&& table(after,start)==before.table() && table(after,after.history().len() as int)==after.table()
     &&& prefix(after,hooks,start,hooks.len() as int)
     &&& after.history().len()==end+streams.len()
     &&& forall|j:int| 0<=j<streams.len() ==> close_at(after,end+j,#[trigger] streams[j])
-    &&& after.table()==native_pipes::retire_configured_stdio(table(after,end),command)
+    &&& after.table()==native_pipes::retire_configured_stdio(after.slots_at(end),command)
 }
 
 pub(super) fn release<K:Runtime>(kernel:K,command:Command) -> (r:K)
@@ -418,10 +446,8 @@ pub(super) fn release<K:Runtime>(kernel:K,command:Command) -> (r:K)
 {
     let ghost original=kernel;
     let mut io=kernel;
-    proof { io.descriptor_cut(); }
     let owner=Ghost(command);
     drop_slice(&mut io,command.hooks,owner);
-    proof { io.descriptor_cut(); }
     let ghost hooks=io;
     drop_stream(&mut io,command.stdin);
     let ghost input=io;
@@ -429,7 +455,6 @@ pub(super) fn release<K:Runtime>(kernel:K,command:Command) -> (r:K)
     let ghost output=io;
     drop_stream(&mut io,command.stderr);
     proof {
-        io.descriptor_cut();
         retain(&hooks,&input,&output);
         retain(&hooks,&output,&io);
         retain(&original,&hooks,&io);

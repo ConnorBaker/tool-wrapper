@@ -13,11 +13,11 @@ verus! {
         pub open(super) spec fn path_bytes(&self) -> Seq<u8> { path_bytes(&self.path) }
         pub open(super) spec fn held_lease(&self) -> Option<Owner> { self.lease }
         pub open(super) spec fn releasable<K:ReleaseKernel>(&self,kernel:&K)->bool {
-            self.lease matches Some(h) && live(descriptor_view(kernel),h) && native_ready(kernel,self.path_bytes())
+            self.lease matches Some(h) && live(current_slots(kernel),h) && native_ready(kernel,self.path_bytes())
         }
         pub open(super) spec fn released<K:ReleaseKernel>(&self,before:&K,after:&K,target:Target,result:ScratchRelease)->bool {
             before_warning(before,after,target,self.path_bytes(),self.lease,Some(result))
-                && !live(descriptor_view(after),self.lease.unwrap())
+                && !live(current_slots(after),self.lease.unwrap())
         }
     }
 
@@ -33,7 +33,7 @@ verus! {
 
     pub(crate) open spec fn holds_owner<K:Physical>(kernel:&K,scratch:ProducerScratch) -> bool {
         match scratch {
-            Some(directory) => directory.held_lease() matches Some(owner) ==> live(descriptor_view(kernel),owner),
+            Some(directory) => directory.held_lease() matches Some(owner) ==> live(current_slots(kernel),owner),
             None => true,
         }
     }
@@ -75,7 +75,7 @@ verus! {
                 } else { cut.namespace == cut.before }
                 &&& before_warning(&cut.namespace,&cleaned,cut.target,path_bytes(&directory.path),directory.held_lease(),cut.report)
                 &&& scratch_diagnostic::warned(&cleaned,&cut.after,path_bytes(&directory.path),cut.report,warning)
-                &&& descriptor_view(&cut.after)==descriptor_view(&cleaned)
+                &&& current_slots(&cut.after)==current_slots(&cleaned)
             },
             None=>cut.namespace==cut.before && cut.before==cut.after && cut.report is None && cut.warning is None,
         }

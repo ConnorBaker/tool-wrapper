@@ -2,7 +2,7 @@
 
 use crate::inputs::{Edit, ReservedInput, RewriteError};
 use crate::response_open::{self, RegularInput, read_regular};
-use crate::response_stage::{self, appended, copied, created, descriptor_table};
+use crate::response_stage::{self, appended, copied, created};
 use crate::{
     file_identity::{Entry, FileIdentity},
     native_commit::{self, Abi, Call, Observations, Reply, current_slots, restored_slots},
@@ -51,8 +51,8 @@ fn reserve<K:PathIo>(files:&mut Files, storage:&mut K, name:&CStr) -> (r:Reserve
 type Rewritten = Edit<RewriteError>;
 
 spec fn returned<K:PathIo>(before:&K,after:&K,live:Files,input:Option<Seq<u8>>)->bool {
-    let start=descriptor_table(before);
-    let end=descriptor_table(after);
+    let start=current_slots(before);
+    let end=current_slots(after);
     &&& native_commit::retains(before,after)
     &&& after.history()==before.history().push((Call::RewriteReturned(input),Reply::Done))
     &&& forall|i:int| 0<=i<live.0@.len() ==> {

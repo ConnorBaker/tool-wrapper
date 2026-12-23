@@ -14,8 +14,9 @@ use vstd::prelude::*;
 use {
     super::staged::OpenFile,
     crate::{
+        native_commit::current_slots as table,
         native_direct_output::PathIo,
-        response_stage::{copied, created, descriptor_table as table},
+        response_stage::{copied, created},
     },
 };
 

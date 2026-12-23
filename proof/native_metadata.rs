@@ -1,8 +1,9 @@
 //! File fields returned by one native metadata observation.
 
 use crate::file_identity::{Entry, FileIdentity, Version, inode};
+use crate::inheritance::DescriptorTable;
 use crate::native_commit::{Call, Reply};
-use crate::native_directory::{Slots, has_slot};
+use crate::native_directory::has_slot;
 use vstd::prelude::*;
 
 verus! {
@@ -36,16 +37,16 @@ pub(crate) open spec fn entry_value(info: Stat) -> Entry {
 }
 
 pub(crate) open spec fn describes(
-    slots:Slots, fd:i32, id:FileIdentity,
+    slots:DescriptorTable, fd:i32, id:FileIdentity,
 ) -> bool {
-    has_slot(slots,fd) && id == inode(slots[fd as u32].descriptor.description)
+    has_slot(slots,fd) && id == inode(slots[fd as u32].description)
 }
 
 // A successful fstat of a tracked slot samples that open description.
 // No identity constraint follows from statting a name or from a failed call.
-pub(crate) open spec fn sampled(slots:Slots, receipt:(Call,Reply)) -> bool {
+pub(crate) open spec fn sampled(slots:DescriptorTable, receipt:(Call,Reply)) -> bool {
     match receipt {
-        (Call::StatFd(_,fd),Reply::Metadata(s)) => has_slot(slots,fd) ==> (s.dev,s.ino) == inode(slots[fd as u32].descriptor.description),
+        (Call::StatFd(_,fd),Reply::Metadata(s)) => has_slot(slots,fd) ==> (s.dev,s.ino) == inode(slots[fd as u32].description),
         _ => true,
     }
 }

@@ -115,7 +115,7 @@ pub(super) open spec fn direct_open(abi: Abi, path: Seq<u8>) -> Call {
 
 pub(super) open spec fn opened_trace(
     abi:Abi, path:Seq<u8>, start:Seq<(Call,Reply)>, trace:Seq<(Call,Reply)>,
-    before:crate::native_directory::Slots, after:crate::native_directory::Slots,
+    before:crate::inheritance::DescriptorTable, after:crate::inheritance::DescriptorTable,
     r:Result<(Owner,Entry),i32>,
 ) -> bool {
     let request = direct_open(abi,path);

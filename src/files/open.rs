@@ -21,13 +21,13 @@ use rustix::fs::{RenameFlags, renameat, renameat_with};
 #[cfg(verus_keep_ghost)]
 use crate::{
     artifact_exact_write as write,
-    inheritance::{self, Descriptor},
+    inheritance::{self, Descriptor, DescriptorTable},
     native_commit::{
-        Abi, Call, Reply, allocated, borrowed, duplicate_slots, finished, memfd_call, open_call,
-        released, rename_call, sync_call, unit_reply,
+        Abi, Call, Reply, allocated, borrowed, finished, memfd_call, open_call, released,
+        rename_call, sync_call, unit_reply,
     },
     native_direct_output::{close_call, direct_open, opened_trace, unlink_call},
-    native_directory::{Slot, Slots, descriptors, has_slot},
+    native_directory::has_slot,
     native_fcntl::Target,
     response_stage::{copy_call, fresh, snapshot, write_result},
     std_path::spelling,
@@ -208,7 +208,7 @@ verus! {
 
     pub(super) open spec fn abi() -> Abi { crate::native_task::HOST }
 
-    pub(super) tracked struct State(pub(super) ghost Seq<(Call,Reply)>,pub(super) ghost Seq<Slots>);
+    pub(super) tracked struct State(pub(super) ghost Seq<(Call,Reply)>,pub(super) ghost Seq<DescriptorTable>);
 
     pub(super) open spec fn well_formed(state:State) -> bool {
         state.1.len() == state.0.len() + 1
@@ -243,7 +243,7 @@ verus! {
         &&& result matches Ok(file) ==> owns(after,&file)
     }
 
-    pub(super) proof fn record(tracked state:&mut State,call:Call,attempts:nat,reply:Reply,end:Slots)
+    pub(super) proof fn record(tracked state:&mut State,call:Call,attempts:nat,reply:Reply,end:DescriptorTable)
         requires well_formed(*old(state)),
         ensures preserves(*old(state),*final(state)), final(state).1.last() == end,
             final(state).0.len() == old(state).0.len() + attempts + 1,
@@ -423,13 +423,13 @@ pub(crate) fn unlink_file(
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    with live: Ghost<Slots> -> receipt: Ghost<(nat, Option<Slot>)>
+    with live: Ghost<DescriptorTable> -> receipt: Ghost<(nat, Option<Descriptor>)>
     requires bits(flags) & 0o2000000u32 != 0,
     ensures match r {
         Ok(fd) => receipt@.1 matches Some(entry) && !spelling(path).contains(0u8)
             && slot(&fd) >= 0 && !live@.contains_key(slot(&fd) as u32)
-            && entry.descriptor.description == description(&fd) && entry.descriptor.close_on_exec
-            && forall|i:u32| #[trigger] live@.contains_key(i) ==> live@[i].descriptor.description != description(&fd),
+            && entry.description == description(&fd) && entry.close_on_exec
+            && forall|i:u32| #[trigger] live@.contains_key(i) ==> live@[i].description != description(&fd),
         Err(error) => receipt@.1 is None && errno(error) != 4
             && (spelling(path).contains(0u8) ==> receipt@.0 == 0 && errno(error) == 22),
     },
@@ -544,13 +544,13 @@ impl OpenFile for File {
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    with before: Ghost<Slots> -> receipt: Ghost<Option<Slot>>
+    with before: Ghost<DescriptorTable> -> receipt: Ghost<Option<Descriptor>>
     ensures match r {
         Ok(fd) => receipt@ matches Some(entry)
             && fresh(&fd) && slot(&fd) >= 0 && !before@.contains_key(slot(&fd) as u32)
-            && entry.descriptor.description == description(&fd) && entry.descriptor.close_on_exec
+            && entry.description == description(&fd) && entry.close_on_exec
             && entry.directory is None
-            && forall|i:u32| #[trigger] before@.contains_key(i) ==> before@[i].descriptor.description != description(&fd),
+            && forall|i:u32| #[trigger] before@.contains_key(i) ==> before@[i].description != description(&fd),
         Err(error) => receipt@ is None && 1 <= errno(error) <= 4095,
     },
 ))]
@@ -599,12 +599,12 @@ const MIN_COPY: i32 = 3;
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    with before: Ghost<Slots>
+    with before: Ghost<DescriptorTable>
     requires minimum>=0,
     ensures match r {
         Ok(copy) => {
             &&& slot(file)>=0 && before@.contains_key(slot(file) as u32)
-            &&& before@[slot(file) as u32].descriptor.description==description(file)
+            &&& before@[slot(file) as u32].description==description(file)
             &&& slot(&copy)>=minimum && !before@.contains_key(slot(&copy) as u32)
             &&& forall|fd:u32| minimum<=fd<slot(&copy) ==> #[trigger] before@.contains_key(fd)
             &&& description(&copy)==description(file) && snapshot(&copy).cloexec
@@ -622,13 +622,11 @@ fn returning_duplicate(file: &File, minimum: i32) -> rx::Result<OwnedFd> {
     requires well_formed(old(state)@),
     ensures preserves(old(state)@,final(state)@),
         final(state)@.0==old(state)@.0.push((copy_call(file.slot()),open_reply(convert(r)))),
-        inheritance::duplicated_table(descriptors(old(state)@.1.last()),descriptors(final(state)@.1.last()),file,r),
+        inheritance::duplicated_table(old(state)@.1.last(),final(state)@.1.last(),file,r),
         match r {
-            Ok(copy) => staged::duplicate_of(file,&copy) && copy.slot()<=i32::MAX &&
-                borrowed(old(state)@.1.last(),slot(file),description(file)) &&
-                duplicate_slots(old(state)@.1.last(),final(state)@.1.last(),slot(file),3,true,copy.slot() as i64),
-            Err(error) => (io_errno(&error) matches Some(code) && 1<=code<=4095)
-                && old(state)@.1.last()==final(state)@.1.last(),
+            Ok(copy) => staged::duplicate_of(file,&copy) &&
+                borrowed(old(state)@.1.last(),slot(file),description(file)),
+            Err(error) => io_errno(&error) matches Some(code) && 1<=code<=4095,
         },
 ))]
 pub(crate) fn duplicate_file(
@@ -643,16 +641,12 @@ pub(crate) fn duplicate_file(
             Err(e) => (Reply::Error(errno(*e)),before),
             Ok(copy) => {
                 let source=before[file.slot()];
-                let entry=Slot { descriptor:Descriptor { close_on_exec:true, ..source.descriptor }, ..source };
+                let entry=Descriptor { close_on_exec:true, ..source };
                 assert(!before.contains_key(slot(copy) as u32));
                 (Reply::Opened(slot(copy)),before.insert(slot(copy) as u32,entry))
             },
         };
         record(state.borrow_mut(),copy_call(file.slot()),0,reply,next);
-        if let Ok(copy) = &result {
-            let entry=Descriptor { description:description(file),close_on_exec:true };
-            assert(descriptors(next) =~= descriptors(before).insert(slot(copy) as u32,entry));
-        }
     }
     Ok(File::from(result?))
 }

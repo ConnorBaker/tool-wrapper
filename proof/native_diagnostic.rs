@@ -3,7 +3,6 @@
 use crate::diagnostic::Line;
 use crate::diagnostic_exit::WriteResult;
 use crate::native_commit::{self, Observations, current_slots};
-use crate::native_directory::descriptors;
 use crate::native_invocation::libc::{EBADF, EINTR, EPIPE, SIG_DFL, SIG_IGN, SIGPIPE};
 use crate::native_invocation::{Image, Linux as Invocation, ProcessView, Running};
 use crate::native_wait::Error as IoError;
@@ -63,7 +62,7 @@ pub(super) trait Actor: Observations + Running + Sized {
     // The lock writes in this process using the table at this native cut.
     fn stderr_mut(&mut self) -> (r:&mut Self::Stderr)
         ensures *r == old(self).stderr(), *final(r) == final(self).stderr(),
-            r.image().0 == descriptors(current_slots(old(self))),
+            r.image().0 == current_slots(old(self)),
             r.frame().0.0 == old(self).pid(), returning_ready(r),
             final(self).pid() == old(self).pid(), final(self).stderr_context() == old(self).stderr_context(),
             native_commit::unchanged_history(old(self),final(self));
@@ -78,7 +77,7 @@ pub(super) open spec fn actor_frame<K:Actor>(before:&K,after:&K) -> bool {
 pub(super) open spec fn actor_message<K:Actor>(before:&K,after:&K,text:Seq<u8>,reply:WriteResult) -> bool {
     let start = before.stderr();
     let end = after.stderr();
-    &&& start.image().0 == descriptors(current_slots(before))
+    &&& start.image().0 == current_slots(before)
     &&& start.frame().0.0 == before.pid()
     &&& stderr_returned(&start,&end)
     &&& printed(&start,&end,text,reply)

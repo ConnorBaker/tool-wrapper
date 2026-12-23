@@ -4,6 +4,7 @@ use super::{Signals, coordinate};
 use crate::direct::{self, DirectCleanup, DirectEditCause, DirectEditOutcome};
 use crate::elf_exact_read::Allocator as _;
 use crate::file_identity::{Entry, Version, same_identity};
+use crate::inheritance::Table;
 use crate::inheritance::captured_bindings;
 use crate::installed_open::{self as installed, description, slot};
 use crate::native_artifact::Kernel as _;
@@ -94,8 +95,8 @@ type Buffer<K> = native_artifact::Backing<<K as EditIo>::Kernel,<K as EditIo>::A
 pub(crate) closed spec fn binding<K:PathIo>(io:&K,file:File,descriptor:(u32,int,int,bool)) -> bool {
     let slots = current_slots(io);
     let (fd,description,_,close) = descriptor;
-    has_slot(slots,file.descriptor) ==> (fd == file.descriptor && description == slots[fd].descriptor.description
-        && close == slots[fd].descriptor.close_on_exec)
+    has_slot(slots,file.descriptor) ==> (fd == file.descriptor && description == slots[fd].description
+        && close == slots[fd].close_on_exec)
 }
 
 pub(crate) closed spec fn stable_view<I:PathIo,K:native_artifact::Kernel,A:crate::elf_exact_read::Allocator>(

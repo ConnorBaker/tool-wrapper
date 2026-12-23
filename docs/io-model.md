@@ -209,6 +209,10 @@ owners into the callback. Drop closes each file once in order. The old
 best-effort flag writes immediately before those closes are gone. Syscall
 observers can see this change. The contract assumes exclusive control of
 the slots and that close consumes a live descriptor even on a late error.
+A live Linux slot fits a nonnegative C `int`. Closing a vacant slot reports
+`EBADF` and does not change the table. The [batch proof](../proof/command_drop.rs)
+derives the final table from those individual replies, including repeated
+slot numbers.
 An interposer that suppresses close can leave an inheritable file open and
 falls outside this contract. A scratch lease uses a separate command-owned slot. Returning overlay failure releases the
 command and its owners before the SIGPIPE guard and diagnostic attempt.
@@ -674,6 +678,14 @@ pointer-sized variadic argument and musl's unsigned long carry the same
 descriptor bits. Libc passes through the signed `fcntl` success value or
 returns `-1` with its errno. Compile checks bind the ABI constants to
 `libc`. [ABI contract](../proof/native_fcntl.rs) [Native startup fixture](../verification/tests/startup_hooks.py)
+
+The [registered closure](../src/process/caller_hook.rs) and the
+[dispatch proof](../proof/native_parent.rs) use the same restoration
+function. At callback entry the model assumes a running task with a
+valid disposition and no outstanding obligation to read errno. A stale
+physical errno is permitted. The closure establishes a possible call
+history for its reply. Identifying that history with the actual task at
+std dispatch remains an [open connection](verification.md#open-connections).
 
 The launcher samples one `ArgsOs` cursor. Rust std copies the initialized
 argument vector in order up to `argc` or the first null pointer. The

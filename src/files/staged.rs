@@ -1,17 +1,17 @@
 //! Store and retain the open files named in arguments.
 
 #[cfg(verus_keep_ghost)]
-use crate::command_drop::{append_close, batch_close, close_attempt};
+use crate::command_drop::{append_close, batch_close, batch_result};
 pub(crate) use crate::inheritance::OpenFile;
 #[cfg(verus_keep_ghost)]
 use crate::inheritance::{Descriptor, DescriptorTable};
 use crate::installed_open as installed;
 #[cfg(verus_keep_ghost)]
-use crate::native_commit::{current_slots, retain, retains};
+use crate::native_commit::{current_slots as table, retain, retains};
 #[cfg(verus_keep_ghost)]
 use crate::{
     native_direct_output::PathIo,
-    response_stage::{self, closed, copied, created, descriptor_table as table, written},
+    response_stage::{self, closed, copied, created, written},
 };
 use std::{ffi::CStr, fs::File};
 #[cfg(verus_keep_ghost)]
@@ -176,7 +176,7 @@ verus! {
         &&& retains(storage,end)
         &&& !table(storage).contains_key(retained.slot())
         &&& table(end) =~= table(storage).insert(retained.slot(),
-            Descriptor { description:retained.description(), close_on_exec:true })
+            Descriptor { description:retained.description(), close_on_exec:true, directory:None })
         &&& exists|made:D, empty:File, filled:File|
             #[trigger] created(storage,&made,name,Ok(empty)) &&
             #[trigger] written(empty,filled,bytes,Ok(())) &&
@@ -203,17 +203,6 @@ verus! {
         &&& table(after) =~= table(before).remove_keys(owner_slots(files).to_set())
     }
 
-    proof fn retire_next<D:PathIo>(start:&D,before:&D,after:&D,files:Seq<File>,file:File)
-        requires released(files,start,before), table(after) == table(before).remove(file.slot()),
-            close_attempt(before,after,file.slot()),
-        ensures released(files.push(file),start,after),
-    {
-        append_close(before,after,files,file,start.history().len() as int);
-        retain(start,before,after);
-        owner_slots(files).lemma_push_to_set_commute(file.slot());
-        assert(owner_slots(files.push(file)) =~= owner_slots(files).push(file.slot()));
-        assert(table(after) =~= table(start).remove_keys(owner_slots(files.push(file)).to_set()));
-    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -232,10 +221,9 @@ fn release<#[cfg(verus_keep_ghost)] D: PathIo>(
     );
     proof! {
         let prior = old(storage);
-        assert(storage.slots_at(prior.history().len() as int)==current_slots(prior));
+        assert(storage.slots_at(prior.history().len() as int)==table(prior));
         response_stage::slot_number(&file);
         crate::command_drop::kept_on_close(prior,storage,file.slot(),file.description());
-        crate::native_directory::project_close(current_slots(prior),file.slot() as i32);
     }
 }
 
@@ -251,17 +239,14 @@ pub(crate) fn retire<#[cfg(verus_keep_ghost)] D: PathIo>(
 ) {
     proof_decl! { let ghost all = files.0@; }
     proof! {
-        reveal(batch_close);
-        assert(all.take(0) =~= Seq::<File>::empty());
         assert(all.take(all.len() as int) =~= all);
-        assert(owner_slots(all.take(0)) =~= Seq::<u32>::empty());
-        assert(table(storage).remove_keys(owner_slots(all.take(0)).to_set()) =~= table(storage));
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant iter.iter.obeys_prophetic_iter_laws(), iter.seq() == all,
             occupied(all.skip(iter.index()),table(storage)), iter.index()==0 ==> *storage==*old(storage),
-            released(all.take(iter.index()),old(storage),storage),
-        ensures released(all,old(storage),storage), all.len()==0 ==> *storage==*old(storage),
+            retains(old(storage),storage),
+            batch_close(storage,all.take(iter.index()),old(storage).history().len() as int,storage.history().len() as int),
+        ensures all.len()==0 ==> *storage==*old(storage),
     ))]
     for file in files.0 {
         proof_decl! { let ghost i = iter.index(); let ghost before = *storage; }
@@ -278,9 +263,11 @@ pub(crate) fn retire<#[cfg(verus_keep_ghost)] D: PathIo>(
                 assert(owner_slots(all)[i+j+1] != owner_slots(all)[i]);
             }
             assert(all.take(i+1) =~= all.take(i).push(file));
-            retire_next(old(storage),&before,storage,all.take(i),file);
+            append_close(&before,storage,all.take(i),file,old(storage).history().len() as int);
+            retain(old(storage),&before,storage);
         }
     }
+    proof! { batch_result(storage,all,old(storage).history().len() as int,storage.history().len() as int); }
 }
 
 verus! {
@@ -311,12 +298,12 @@ pub fn anonymous_file<#[cfg(verus_keep_ghost)] D: PathIo>(
     proof! {
         if let Ok(file) = &reply {
             let prior = table(old(storage));
-            let entry = Descriptor { description:file.description(), close_on_exec:true };
+            let entry = Descriptor { description:file.description(), close_on_exec:true, directory:None };
             assert((1u32 & 1u32) == 1u32) by (bit_vector);
             assert(table(storage) =~= prior.insert(file.slot(),entry));
             assert forall|s:u32| prior.contains_key(s) implies
                 (#[trigger] prior[s]).description != file.description() by {
-                assert(current_slots(old(storage)).contains_key(s));
+                assert(table(old(storage)).contains_key(s));
             }
         }
     }

@@ -4,7 +4,7 @@
 use crate::process::launch;
 #[cfg(verus_keep_ghost)]
 use crate::{
-    inheritance::OpenFile,
+    inheritance::{OpenFile, Table},
     launch, linux_hook_abi as abi,
     native_signals::LinuxSignalIo,
     raw_sigaction::Kernel,

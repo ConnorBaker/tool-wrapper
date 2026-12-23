@@ -34,7 +34,6 @@ use crate::read_budget;
 use crate::replay::{self, Args, Failure, Frame};
 use crate::response_diagnostic::{Category, Details, carries, category, literal};
 use crate::response_open::RegularInput;
-use crate::response_stage::descriptor_table;
 use crate::staged::StageError;
 use crate::staged::{self, OpenFile, owner_slots};
 use crate::std_wait::io_errno;
@@ -368,7 +367,7 @@ spec fn scope_end<K:PathIo>(before:&K,after:&K,log:History,live:Seq<File>) -> bo
         &&& forall|j:int| 0<=j<live.len() ==> mid.contains_key((#[trigger] live[j]).slot())
     }
     &&& held(log,before) ==> {
-        &&& replay::registered(observations::registrations(log),crate::native_directory::descriptors(mid))
+        &&& replay::registered(observations::registrations(log),mid)
         &&& held(log,after)
     }
 }
@@ -399,7 +398,7 @@ pub(super) trait Inputs: PathIo {
     fn after_syntax<S:Vocabulary>(&mut self,syntax:S,
         live:&InputFiles,log:Ghost<History>)
         ensures checkpoint(old(self),final(self),log@,live.0@,Call::GrammarDropped(log@.len())),
-            S::gnu() ==> descriptor_table(final(self))==descriptor_table(old(self));
+            S::gnu() ==> native_commit::current_slots(final(self))==native_commit::current_slots(old(self));
 
     fn after_editor_drop<S:Vocabulary,F:FnMut(S::Word<'_>)->EditResult>(
         &mut self,live:&InputFiles,editor:F,log:Ghost<History>)
@@ -529,7 +528,7 @@ spec fn classified_word<K:PathIo,F,S:Vocabulary>(steps:Steps<K,F,S>,i:int) -> Op
 }
 
 spec fn held<K:native_commit::Observations>(log:History,io:&K) -> bool {
-    replay::registered(observations::registrations(log),crate::response_stage::descriptor_table(io))
+    replay::registered(observations::registrations(log),native_commit::current_slots(io))
 }
 
 // Interpret a grammar reply against its original request. No later
@@ -643,7 +642,7 @@ spec fn trace<K:PathIo,
 }
 
 spec fn occupied<K:PathIo>(files:Seq<File>,io:&K) -> bool {
-    staged::occupied(files,descriptor_table(io))
+    staged::occupied(files,native_commit::current_slots(io))
 }
 
 spec fn valid_owners<K:PathIo>(files:Seq<File>,io:&K) -> bool {
@@ -666,8 +665,8 @@ proof fn owners_join<K:PathIo>(left:Seq<File>,right:Seq<File>,io:&K)
     assert forall|i:int| 0<=i<(left+right).len() implies {
         let file = #[trigger] (left+right)[i];
         &&& file.slot() <= i32::MAX
-        &&& descriptor_table(io).contains_key(file.slot())
-        &&& descriptor_table(io)[file.slot()].description == file.description()
+        &&& native_commit::current_slots(io).contains_key(file.slot())
+        &&& native_commit::current_slots(io)[file.slot()].description == file.description()
     } by {
         if i<left.len() { assert((left+right)[i] == left[i]); }
         else { assert((left+right)[i] == right[i-left.len()]); }
@@ -742,7 +741,7 @@ proof fn preserve_inputs<K:PathIo,
             model::keep_owners(stages,before.owners,after.owners);
         },
         Action::Read(files,..) => {
-            assert(descriptor_table(&before.io)==descriptor_table(&files.actor()));
+            assert(native_commit::current_slots(&before.io)==native_commit::current_slots(&files.actor()));
             assert(occupied(before.owners,&files.actor()));
         },
         Action::Stage(ready,_,Ok(reg)) => {
@@ -1072,7 +1071,7 @@ proof fn file_refusal<K:Inputs,
                 && files.restored() && files.stream_bound() && files.failure(path@,e),
             Cause::Stage(issue) => steps.last().0 matches Action::Stage(ready,entered,Err((_,_,words,failed)))
                 && unspent && failed==issue && after.log().drop_last()[entered-1]->Read_2->Some_0.source==issue.path@
-                && descriptor_table(&ready)==descriptor_table(&after.point().io)
+                && native_commit::current_slots(&ready)==native_commit::current_slots(&after.point().io)
                 && match issue.source {
                     StageError::Word(i) => ready==after.point().io && i<words.len()
                         && accepted_words(&after.syntax,words,i as int) && after.syntax.accepts(words[i as int],false),
@@ -1163,7 +1162,7 @@ spec fn delivered<F:OpenFile,K:Observations>(files:Seq<F>,end:WalkEnd<K>,keep:bo
     exists|j:int| 0<=j<files.len() && #[trigger] model::backs(files[j],reg.image)
         && (keep || {
             &&& command_drop::close_at(&end.1,end.0.history().len()+j,reg.image.slot)
-            &&& !crate::native_directory::descriptors(native_commit::current_slots(&end.1)).contains_key(reg.image.slot)
+            &&& !native_commit::current_slots(&end.1).contains_key(reg.image.slot)
         })
 }
 
@@ -1375,7 +1374,7 @@ proof fn child_rewrites<K:Inputs,
         sampled(observed.steps@,observed.log(),reads,true), observed.holds_stages(),
         forall|reg:Registration| #[trigger] obs::registrations(observed.log()).contains(reg) ==> {
             let slot = reg.image.slot;
-            let staged = descriptor_table(&observed.reader.storage)[slot];
+            let staged = native_commit::current_slots(&observed.reader.storage)[slot];
             &&& origin.2.contains_key(slot) && origin.2[slot].description == staged.description
             &&& crate::exec_runtime::installed_fd(child_exec::installed_image(&state.0).3,slot) == Some(staged.description)
         },

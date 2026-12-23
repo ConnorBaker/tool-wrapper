@@ -18,7 +18,7 @@ use crate::staged::{self, InputFiles};
 #[cfg(verus_keep_ghost)]
 use crate::tool::PreparedArgs;
 #[cfg(verus_keep_ghost)]
-use crate::{native_direct_output::PathIo, response_stage::descriptor_table as table};
+use crate::{native_commit::current_slots as table, native_direct_output::PathIo};
 #[cfg(verus_keep_ghost)]
 use core::ops::ControlFlow;
 use std::borrow::Cow;
@@ -199,7 +199,7 @@ verus! {
         forall|reg:model::Registration| #[trigger] regs.contains(reg) ==> {
             let image = reg.image;
             &&& image.slot >= 3 && table.contains_key(image.slot)
-            &&& table[image.slot] == (crate::inheritance::Descriptor { description:image.description, close_on_exec:true })
+            &&& table[image.slot] == (crate::inheritance::Descriptor { description:image.description, close_on_exec:true, directory:None })
         }
     }
 

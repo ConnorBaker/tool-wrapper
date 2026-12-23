@@ -410,7 +410,7 @@ pub(super) open spec fn environment_replaced(image: InstalledImage, expected: Se
     image.2.map_values(|row:Bytes| row@) == expected.map_values(|row:Bytes| row@)
 }
 
-pub(super) trait ChildState: Table + Running {
+pub(super) trait ChildState: crate::native_commit::Observations + Running {
     spec fn trace(&self) -> Seq<Effect>;
     spec fn directory(&self) -> usize;
     spec fn environ(&self) -> usize;

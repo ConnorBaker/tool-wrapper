@@ -538,8 +538,10 @@ impl<K: CallerHooks> NativeHooks<K> {
                 },
             },
             Capture::Restore(state) => {
-                let (restored,r) = native_invocation::call_restore(kernel,*state);
-                kernel = restored;
+                let r = match crate::caller_hook::restore(&mut kernel,*state) {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(error.raw_os_error().unwrap()),
+                };
                 kernel.observe_restore_frame();
                 proof {
                     if let Some(slot) = private {
@@ -710,8 +712,7 @@ pub(crate) open spec fn launch_message(
 pub(crate) trait StderrActor: ForkTimeline + command_drop::Runtime
     + diag::Actor<Context=(DescriptorTable,PipeHistory<Error>,Seq<launch_channel::Event>)> {
     proof fn stderr_parent_context(&self)
-        ensures self.stderr_context() == (self.table(),self.pipe_history(),self.trace()),
-            self.table() == descriptors(current_slots(self));
+        ensures self.stderr_context() == (self.table(),self.pipe_history(),self.trace());
 }
 pub(crate) open spec fn stderr_frame<K:ForkTimeline>(before:&K, after:&K) -> bool {
     &&& after.table() == before.table()
@@ -887,7 +888,6 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
         } });
     proof {
         launch_channel::reported_child(&pipes,&receipt@,report);
-        after.descriptor_cut();
         same_stream_owners(&supplied,&owned);
         if let Some(file) = lease {
             if !(stage is Initial || stage is LeaseFailed) {

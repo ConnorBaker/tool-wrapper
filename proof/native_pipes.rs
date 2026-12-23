@@ -5,13 +5,12 @@
 pub(super) mod native_parent;
 
 use super::inheritance::{
-    Descriptor, DescriptorTable, after_exec, first_vacancy, retains, transitive_retention,
+    Descriptor, DescriptorTable, Table, after_exec, first_vacancy, retains, transitive_retention,
 };
 use super::launch_channel;
 use super::native_commit::{
     self, Abi, Call, Reply, current_slots, fd_reply, finished as open_finished,
 };
-use super::native_directory::{Slots as PhysicalSlots, descriptors};
 use super::native_fcntl::Target as OpenTarget;
 use super::native_stdio_guard::{self as low, Channel, LaunchError, PipeHistory};
 use super::signals::UnrestoredStop;
@@ -303,7 +302,7 @@ spec fn new_pair(reader: FileDesc, writer: FileDesc) -> bool {
 }
 
 spec fn adopt_marked(table: DescriptorTable, fd: FileDesc) -> DescriptorTable {
-    table.insert(fd.slot as u32,Descriptor { description:fd.description@, close_on_exec:true })
+    table.insert(fd.slot as u32,Descriptor { description:fd.description@, close_on_exec:true, directory:None })
 }
 
 spec fn release<V>(table: Map<u32,V>, owner: Option<FileDesc>) -> Map<u32,V> {
@@ -368,7 +367,7 @@ pub(super) open spec fn device_cut<K: Linux>(before:&K, after:&K, path:Seq<u8>, 
     &&& native_commit::allocated(slots,current_slots(after),device_call(before.target(),path,flags),reply)
     &&& forall|i:int| before.history().len() <= i < end ==> #[trigger] after.slots_at(i) == slots
     &&& current_slots(after) == after.slots_at(end)
-    &&& reply matches Reply::Opened(fd) ==> first_vacancy(descriptors(slots),0,fd as u32)
+    &&& reply matches Reply::Opened(fd) ==> first_vacancy(slots,0,fd as u32)
         && current_slots(after)[fd as u32].directory is None
 }
 
@@ -406,10 +405,10 @@ spec fn pipe_layout<K: low::Linux>(before:&K, after:&K, reply:Reply) -> bool {
             &&& rd >= 0 && wr >= 0 && rd != wr
             &&& !old_slots.contains_key(rd as u32) && !old_slots.contains_key(wr as u32)
             &&& read.directory is None && write.directory is None
-            &&& read.descriptor.description != write.descriptor.description
+            &&& read.description != write.description
             &&& forall|i:u32| #[trigger] old_slots.contains_key(i) ==>
-                old_slots[i].descriptor.description != read.descriptor.description
-                && old_slots[i].descriptor.description != write.descriptor.description
+                old_slots[i].description != read.description
+                && old_slots[i].description != write.description
             &&& new_slots == old_slots.insert(rd as u32,read).insert(wr as u32,write)
             &&& !before.pipe_history().allocated.contains(object)
             &&& after.pipe_history().allocated == before.pipe_history().allocated.push(object)
@@ -423,8 +422,8 @@ spec fn pipe_effect<K: low::Linux>(
 ) -> bool {
     &&& pipe_layout(before,after,reply)
     &&& reply matches Reply::PipeEnds(rd,wr) ==>
-        current_slots(after)[rd as u32].descriptor.close_on_exec == read_marked
-        && current_slots(after)[wr as u32].descriptor.close_on_exec == write_marked
+        current_slots(after)[rd as u32].close_on_exec == read_marked
+        && current_slots(after)[wr as u32].close_on_exec == write_marked
 }
 
 spec fn duplicate_call(target:OpenTarget, source:i32, command:u32, minimum:i32) -> Call {
@@ -637,7 +636,7 @@ proof fn musl_duplicate_after_failed_mark()
 {}
 
 spec fn duplicate_effect<K:Linux>(before:&K, after:&K, source:FileDesc, r:Result<FileDesc,K::Error>) -> bool {
-    let marked = r matches Ok(copy) && current_slots(after)[copy.slot as u32].descriptor.close_on_exec;
+    let marked = r matches Ok(copy) && current_slots(after)[copy.slot as u32].close_on_exec;
     &&& native_commit::retains(before,after)
     &&& after.pipe_history() == before.pipe_history()
     &&& duplicate_history(before.target(),after.history().skip(before.history().len() as int),source.slot,open_reply::<K>(r),marked)
@@ -645,10 +644,10 @@ spec fn duplicate_effect<K:Linux>(before:&K, after:&K, source:FileDesc, r:Result
         Ok(copy) => {
             &&& same_description(source,copy) && fresh(before.table(),Some(copy))
             &&& first_vacancy(before.table(),3,copy.slot as u32)
-            &&& after.table() == before.table().insert(copy.slot as u32,Descriptor { description:copy.description@,close_on_exec:marked })
+            &&& before.table()[source.slot as u32].description == copy.description@
             &&& native_commit::duplicate_slots(current_slots(before),current_slots(after),source.slot,3,marked,copy.slot as i64)
         },
-        Err(error) => error.os_errno() is Some && after.table() == before.table() && current_slots(after) == current_slots(before),
+        Err(error) => error.os_errno() is Some && after.table() == before.table(),
     }
 }
 
@@ -1259,7 +1258,7 @@ pub(super) closed spec fn moved(table: DescriptorTable, source: i32, target: i32
     if source == target {
         table
     } else {
-        table.insert(target as u32,Descriptor{ description: table[source as u32].description, close_on_exec: false })
+        table.insert(target as u32,Descriptor{ close_on_exec: false, ..table[source as u32] })
     }
 }
 

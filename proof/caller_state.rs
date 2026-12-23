@@ -11,17 +11,17 @@ unsafe extern "C" {
         handler: u32,
     ) -> usize;
     fn caller_effects() -> u32;
-    fn caller_set_descriptor_flags(fd: u32, flags: libc::c_int) -> libc::c_int;
+    fn caller_descriptor_control(fd: i32, command: i32, flags: i32) -> i32;
 }
 
-fn set_flags(fd: u32, flags: libc::c_int) -> libc::c_int {
+fn descriptor_control(fd: i32, command: i32, flags: i32) -> i32 {
     // SAFETY: The linked model checks these scalar operands before using them.
-    unsafe { caller_set_descriptor_flags(fd, flags) }
+    unsafe { caller_descriptor_control(fd, command, flags) }
 }
 
 #[kani::proof]
 #[kani::unwind(9)]
-#[kani::stub(tool_wrapper::process::set_descriptor_flags, set_flags)]
+#[kani::stub(tool_wrapper::process::descriptor_control, descriptor_control)]
 fn native_caller_capture_and_restore() {
     // Each probe can be interrupted once before its final answer. The Verus
     // driver covers arbitrarily many finite consecutive interruptions.

@@ -1,9 +1,8 @@
 //! Refine the stdio reservation scope to native descriptor effects.
 
-use super::inheritance::{Descriptor, DescriptorTable, Table};
+use super::inheritance::{DescriptorTable, Table};
 use super::native_commit::{self, Abi, Call, Observations, Reply, current_slots, retains};
 use super::native_direct_output::close_call;
-use super::native_directory::descriptors;
 use super::native_fcntl as fcntl;
 use super::native_pipes::Process;
 use super::stdio_guard::occupied;
@@ -18,9 +17,9 @@ use crate::caller::abi::EBADF;
 
 verus! {
 
-pub(super) open spec fn placeholder(owner:&OwnedFd) -> (u32,Descriptor) {
+pub(super) open spec fn placeholder(owner:&OwnedFd) -> (u32,int) {
     (installed_open::slot(owner) as u32,
-        Descriptor { description:installed_open::description(owner), close_on_exec:true })
+        installed_open::description(owner))
 }
 
 // The error type, not the syscall actor, determines the meaning of an errno.
@@ -183,12 +182,7 @@ pub(super) open spec fn reservation_call(abi: Abi) -> Call {
     }
 }
 
-pub(super) trait Bounds: Table + Observations {
-    proof fn descriptor_cut(&self)
-        ensures self.table() == descriptors(current_slots(self));
-}
-
-pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=PipeHistory<Self::Error>> {
+pub(super) trait Linux: Sized + crate::launch_channel::Linux<History=PipeHistory<Self::Error>> {
     type Error: LaunchError;
     spec fn checks_ub(&self) -> bool;
 
@@ -197,7 +191,6 @@ pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=Pi
         requires slot < 3,
         ensures retains(old(self),final(self)),
             current_slots(final(self)) == current_slots(old(self)),
-            final(self).table() == old(self).table(),
             final(self).pipe_history() == old(self).pipe_history(),
             final(self).checks_ub() == old(self).checks_ub(),
             final(self).history() == old(self).history().push((
@@ -206,10 +199,10 @@ pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=Pi
 
     // Rustix opens "/" with O_PATH | O_CLOEXEC. On success the owner
     // denotes the lowest available slot, under exclusive descriptor work.
-    fn record_standard_open(&mut self, slot:u32, Ghost(r):Ghost<Result<(u32,Descriptor),i32>>)
+    fn record_standard_open(&mut self, slot:u32, Ghost(r):Ghost<Result<(u32,int),i32>>)
         requires first_hole(old(self).table(),slot),
             match r {
-                Ok((fd,descriptor)) => fd == slot && descriptor.close_on_exec,
+                Ok((fd,_)) => fd == slot,
                 Err(n) => 0 < n <= 4095,
             },
         ensures retains(old(self),final(self)),
@@ -218,15 +211,14 @@ pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=Pi
             final(self).history() == old(self).history().push((
                 reservation_call(old(self).target().abi()),final(self).history().last().1)),
             match r {
-                Ok((_,descriptor)) => final(self).history().last().1 == Reply::Opened(slot as i32)
-                    && final(self).table() == old(self).table().insert(slot,descriptor)
-                    && current_slots(final(self)) == current_slots(old(self)).insert(
-                        slot,current_slots(final(self))[slot])
-                    && current_slots(final(self))[slot].directory is Some
-                    && current_slots(final(self))[slot].descriptor == descriptor,
+                Ok((_,description)) => {
+                    let entry = final(self).table()[slot];
+                    &&& final(self).history().last().1 == Reply::Opened(slot as i32)
+                    &&& final(self).table() == old(self).table().insert(slot,entry)
+                    &&& entry.description == description && entry.close_on_exec && entry.directory is Some
+                },
                 Err(n) => final(self).history().last().1 == Reply::Error(n)
-                    && final(self).table() == old(self).table()
-                    && current_slots(final(self)) == current_slots(old(self)),
+                    && final(self).table() == old(self).table(),
             };
 
     // Dropping one OwnedFd closes that live slot once, regardless of a
@@ -235,7 +227,6 @@ pub(super) trait Linux: Sized + Bounds + crate::launch_channel::Linux<History=Pi
         requires fd >= 0, old(self).table().contains_key(fd as u32),
         ensures retired_trace(old(self),final(self),old(self).target(),old(self).checks_ub(),fd),
             final(self).checks_ub() == old(self).checks_ub(),
-            final(self).table() == old(self).table().remove(fd as u32),
             final(self).pipe_history() == old(self).pipe_history();
 
 }
@@ -264,14 +255,16 @@ pub(super) open spec fn reserved_slot<K:Linux>(before:&K, after:&K, slot:u32, r:
     &&& retains(before,after)
     &&& after.pipe_history() == before.pipe_history()
     &&& match r {
-        Ok(Some(owner)) => placeholder(&owner).0 == slot && placeholder(&owner).1.close_on_exec
-            && !before.table().contains_key(slot)
-            && after.table() == before.table().insert(slot,placeholder(&owner).1)
-            && current_slots(after) == current_slots(before).insert(slot,current_slots(after)[slot]),
-        Ok(None) => before.table().contains_key(slot) && after.table() == before.table()
-            && current_slots(after) == current_slots(before),
+        Ok(Some(owner)) => {
+            let entry = after.table()[slot];
+            &&& placeholder(&owner) == (slot,entry.description)
+            &&& entry.close_on_exec && entry.directory is Some
+            &&& !before.table().contains_key(slot)
+            &&& after.table() == before.table().insert(slot,entry)
+        },
+        Ok(None) => before.table().contains_key(slot) && after.table() == before.table(),
         Err(error) => reservation_failed(after,slot) && descriptor_failure(before.history().len(),after,error)
-            && after.table() == before.table() && current_slots(after) == current_slots(before),
+            && after.table() == before.table(),
     }
 }
 

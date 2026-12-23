@@ -12,10 +12,10 @@ use std::{fs::Metadata, os::unix::fs::MetadataExt};
 
 #[cfg(verus_keep_ghost)]
 use crate::{
+    inheritance::DescriptorTable,
     installed_open::{State, abi, record, slot, stable_slots, well_formed},
     native_commit::{Call, Reply},
     native_direct_output::{entry_reply, stat_at, stat_fd, stat_reply},
-    native_directory::Slots,
     native_metadata::{Stat, entry_value, sampled},
     std_wait::{errno, io_errno},
 };
@@ -137,11 +137,14 @@ verus! {
     ensures slot(file) >= 0 && live@.contains_key(slot(file) as u32) ==>
         (r matches Ok(raw) ==> {
             let info = observed_stat(&raw);
-            (info.dev,info.ino) == inode(live@[slot(file) as u32].descriptor.description)
+            (info.dev,info.ino) == inode(live@[slot(file) as u32].description)
         }),
 ))]
 #[inline]
-fn status_file(file: &File, #[cfg(verus_keep_ghost)] live: Ghost<Slots>) -> rx::Result<RawStat> {
+fn status_file(
+    file: &File,
+    #[cfg(verus_keep_ghost)] live: Ghost<DescriptorTable>,
+) -> rx::Result<RawStat> {
     rustix::fs::fstat(file)
 }
 
@@ -288,7 +291,7 @@ verus! {
             }
         }
 
-        pub(crate) open spec fn recorded(self, slots:Slots, before:Seq<(Call,Reply)>,
+        pub(crate) open spec fn recorded(self, slots:DescriptorTable, before:Seq<(Call,Reply)>,
             after:Seq<(Call,Reply)>, result:Result<Entry,i32>) -> bool {
             match self.request() {
                 None => after == before && result == Err(22),

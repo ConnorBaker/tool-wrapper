@@ -17,7 +17,7 @@ use crate::unix_path::file_name;
 use crate::unix_path::prefix;
 #[cfg(verus_keep_ghost)]
 use crate::{
-    caller, command_runtime::CommandLine, native_pipes::Command as Built,
+    caller, caller_hook::Dispatch, command_runtime::CommandLine, native_pipes::Command as Built,
     public_producer::tool_image, quoting::word_bytes, supervised_command, tool::selected,
 };
 #[cfg(verus_keep_ghost)]
@@ -159,7 +159,7 @@ impl Tool {
                 tool_image(self,owners,word_bytes(args),capture@,identity@,&r)
             }),
     ))]
-    pub(super) fn assemble_slice(
+    pub(super) fn assemble_slice<#[cfg(verus_keep_ghost)] D: Dispatch>(
         &self,
         state: CallerState,
         current: &[Vec<u8>],
@@ -172,6 +172,8 @@ impl Tool {
             None => (current, InputFiles::default()),
         };
         let words = args.iter().map(Vec::as_slice);
+        #[cfg(verus_keep_ghost)]
+        let dispatch: Ghost<D> = verus_exec_expr!(Ghost(arbitrary()));
         let built = self.assemble(
             state,
             files.0,
@@ -180,6 +182,8 @@ impl Tool {
             capture,
             #[cfg(verus_keep_ghost)]
             identity,
+            #[cfg(verus_keep_ghost)]
+            dispatch,
         );
         proof! { assert(words.remaining().map_values(|w:&[u8]| w@) =~= word_bytes(args@)); }
         built
@@ -190,13 +194,14 @@ impl Tool {
         ensures words.produces().all(|p|p), r.line.restores(state), supervised_command::admissible_native(&r),
             tool_image(self,files@,words.remaining().map_values(|w:&[u8]| w@),capture@,identity@,&r),
     ))]
-    pub(super) fn assemble<'a>(
+    pub(super) fn assemble<'a, #[cfg(verus_keep_ghost)] D: Dispatch>(
         &self,
         state: CallerState,
         files: Vec<std::fs::File>,
         words: impl Iterator<Item = &'a [u8]>,
         #[cfg(verus_keep_ghost)] capture: Ghost<u8>,
         #[cfg(verus_keep_ghost)] identity: Ghost<int>,
+        #[cfg(verus_keep_ghost)] dispatch: Ghost<D>,
     ) -> Built {
         let vendor = self.vendor().as_os_str().as_bytes();
         let argv0 = self.argv0().as_bytes();
@@ -214,7 +219,11 @@ impl Tool {
             assert(Seq::<Seq<u8>>::empty().map_values(|word: Seq<u8>| unix::stored(word)) =~= Seq::<Seq<u8>>::empty());
             assert(words_of(&command, vendor@, argv0@, Seq::empty()));
         }
-        state.restore(&mut command);
+        state.restore(
+            &mut command,
+            #[cfg(verus_keep_ghost)]
+            dispatch,
+        );
         if !files.is_empty() {
             // The native proof runs the retained hook against the child descriptor table.
             #[cfg(verus_keep_ghost)]

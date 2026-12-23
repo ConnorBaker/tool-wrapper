@@ -6,31 +6,19 @@ use vstd::prelude::*;
 
 verus! {
 
-#[verus::trusted]
-pub(super) struct Slot {
-    pub descriptor: Descriptor,
-    pub directory: Option<nat>,
-}
-
-#[verus::trusted]
-pub(super) type Slots = Map<u32, Slot>;
 pub(super) type Allocations = Map<usize, i32>;
 
-pub(super) open spec fn has_slot(slots: Slots, fd: i32) -> bool {
+pub(super) open spec fn has_slot(slots: DescriptorTable, fd: i32) -> bool {
     fd>=0 && slots.contains_key(fd as u32)
 }
 
-pub(super) open spec fn descriptors(slots: Slots) -> DescriptorTable {
-    Map::new(slots.dom(), |fd:u32| slots[fd].descriptor)
-}
-
-pub(super) open spec fn bindings(slots: Slots) -> Bindings {
+pub(super) open spec fn bindings(slots: DescriptorTable) -> Bindings {
     let directory_slots = slots.dom().filter(|fd:u32| fd <= i32::MAX as u32
         && slots[fd].directory is Some);
     Map::new(directory_slots.map(|fd:u32| fd as i32), |fd:i32| slots[fd as u32].directory.unwrap())
 }
 
-pub(super) proof fn binding_domain(slots:Slots, fd:i32)
+pub(super) proof fn binding_domain(slots:DescriptorTable, fd:i32)
     ensures bindings(slots).contains_key(fd) ==
         (has_slot(slots,fd) && slots[fd as u32].directory is Some),
 {
@@ -43,11 +31,10 @@ pub(super) proof fn binding_domain(slots:Slots, fd:i32)
     }
 }
 
-pub(super) open spec fn with_cloexec(slots: Slots, fd: i32, close: bool, raw: i64) -> Slots {
+pub(super) open spec fn with_cloexec(slots: DescriptorTable, fd: i32, close: bool, raw: i64) -> DescriptorTable {
     let at = fd as u32;
     if raw == 0 {
-        slots.insert(at, Slot { descriptor: Descriptor { close_on_exec: close, ..slots[at].descriptor },
-            ..slots[at] })
+        slots.insert(at, Descriptor { close_on_exec: close, ..slots[at] })
     } else { slots }
 }
 
@@ -58,10 +45,9 @@ pub(super) trait Physical: crate::native_commit::Observations {
     spec fn allocations(&self) -> Allocations;
 }
 
-pub(super) proof fn project_close(slots: Slots, fd: i32)
+pub(super) proof fn project_close(slots: DescriptorTable, fd: i32)
     requires fd>=0,
     ensures bindings(slots.remove(fd as u32)) == bindings(slots).remove(fd),
-        descriptors(slots.remove(fd as u32)) == descriptors(slots).remove(fd as u32),
 {
     let after = slots.remove(fd as u32);
     assert(bindings(after) =~= bindings(slots).remove(fd)) by {
@@ -71,7 +57,6 @@ pub(super) proof fn project_close(slots: Slots, fd: i32)
             if i>=0 && i as u32 == fd as u32 { assert(i==fd); }
         }
     }
-    assert(descriptors(after) =~= descriptors(slots).remove(fd as u32));
 }
 
 } // verus!

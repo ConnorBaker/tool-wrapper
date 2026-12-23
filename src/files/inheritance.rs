@@ -23,16 +23,24 @@ proof_trait! {
 }
 
 verus! {
-    // Each open descriptor has one open file description and one FD_CLOEXEC bit.
+    // A Linux slot carries the open description, its directory binding (including
+    // mount context) when present, and the per-descriptor FD_CLOEXEC bit.
     #[verus::trusted]
     pub(super) struct Descriptor {
         pub description: int,
+        pub directory: Option<nat>,
         pub close_on_exec: bool,
     }
+    #[verus::trusted]
     pub(super) type DescriptorTable = Map<u32, Descriptor>;
 
+    // Every process observer uses the last cut of its native history.
     pub(super) trait Table {
         spec fn table(&self) -> DescriptorTable;
+    }
+
+    impl<K: crate::native_commit::Observations + ?Sized> Table for K {
+        open spec fn table(&self) -> DescriptorTable { crate::native_commit::current_slots(self) }
     }
 
     pub(super) open spec fn first_vacancy(table: DescriptorTable, minimum: u32, slot: u32) -> bool {
@@ -47,7 +55,7 @@ verus! {
             Ok(copy) => {
                 &&& before.contains_key(source.slot()) && before[source.slot()].description == source.description()
                 &&& copy.slot() <= i32::MAX && first_vacancy(before,3,copy.slot())
-                &&& after == before.insert(copy.slot(), Descriptor { description: source.description(), close_on_exec: true })
+                &&& after == before.insert(copy.slot(), Descriptor { close_on_exec: true, ..before[source.slot()] })
             },
             Err(_) => after == before,
         }
@@ -130,7 +138,8 @@ verus! {
     }
 
     pub(super) open spec fn marked<F: OpenFile>(file: F, table: DescriptorTable, close: bool) -> bool {
-        table.contains_key(file.slot()) && table[file.slot()] == (Descriptor { description: file.description(), close_on_exec: close })
+        table.contains_key(file.slot()) && table[file.slot()].description == file.description()
+            && table[file.slot()].close_on_exec == close
     }
 
     pub(super) open spec fn captured<F: OpenFile>(owners: Seq<F>, slot: u32) -> bool {
@@ -145,6 +154,7 @@ verus! {
         &&& complete ==> forall|j:int| 0 <= j < owners.len() ==> marked(#[trigger] owners[j],after,false)
         &&& forall|s:u32| before.contains_key(s) ==> {
             &&& (#[trigger] after[s]).description == before[s].description
+            &&& after[s].directory == before[s].directory
             &&& after[s] != before[s] ==> captured(owners,s) && !after[s].close_on_exec
         }
     }

@@ -2,14 +2,13 @@
 use crate::inheritance::{DescriptorTable, Table, after_exec};
 use crate::launch::ChildStep;
 use crate::native_commit::{Call, Observations, Reply};
-use crate::native_directory::descriptors;
 use crate::native_fcntl::Target;
 use crate::native_invocation::Running;
 use crate::native_pipes::{
     Capture,
     native_parent::{self, CallerHooks},
 };
-use crate::native_stdio_guard::{self as low, Bounds, Channel};
+use crate::native_stdio_guard::{self as low, Channel};
 use crate::native_task::Current;
 use crate::pre_exec::{packet, packet_errno, packet_roundtrip, valid_packet_footer};
 use crate::staged::OpenFile;
@@ -130,7 +129,7 @@ pub(super) closed spec fn musl_socketpair_fallback(flags: i32, errno: i32) -> bo
     (errno == 22 || errno == 93) && (flags & (SOCK_CLOEXEC | SOCK_NONBLOCK) != 0)
 }
 
-pub(super) trait Linux: Bounds + Chronicle + Sized + crate::native_task::Participant {
+pub(super) trait Linux: Observations + Chronicle + Sized + crate::native_task::Participant {
     type History;
     spec fn pipe_history(&self) -> Self::History;
     fn open_target(&self) -> (target: Target) ensures target == self.target();
@@ -727,7 +726,7 @@ pub(super) closed spec fn observed_birth<I:Chronicle>(
         && origin.0.0 == at
         && (#[trigger] after.history()[at]).0 == Call::ForkChannel(Event::Fork(Ok(pid),Some(origin),mask))
         && after.history().take(at).filter_map(|call:(Call,Reply)| event(call)).len() == before.trace().len() + 2
-        && origin.2 == descriptors(after.slots_at(at))
+        && origin.2 == after.slots_at(at)
 }
 
 // What the hooks and replacement record. Descriptor placement is a consequence

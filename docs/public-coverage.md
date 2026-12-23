@@ -41,7 +41,7 @@ connects public behavior to production paths, evidence and open obligations.
 | API | What to check |
 | --- | --- |
 | `wrap_tool!`, `save_invocation`, `caller_state`, `CallerState::restore` | [Startup capture](../proof/native_invocation.rs) and [command hooks](../proof/pre_exec.rs) |
-| `set_descriptor_flags` (hidden export) | [Shared descriptor operand](../src/process/caller.rs), [libc result contract](../proof/native_fcntl.rs) and [native descriptor traces](../verification/tests/descriptor_effects.py) |
+| `descriptor_control` (hidden Kani export) | [Shared descriptor operand](../src/process/caller.rs), [symbolic requests](../proof/caller_state.c), [libc result contract](../proof/native_fcntl.rs) and [native descriptor traces](../verification/tests/descriptor_effects.py) |
 | `Invocation`, `wrapper_main`, [standalone shim](../src/bin/tool-wrapper.rs) | [Launch arguments](../proof/library_entry.rs), [static forwarding](../proof/exec_runtime.rs) and [exit](../proof/static_exit.rs) |
 | `Tool` name, launcher options, installed path, argv0 and vendor accessors | [Tool values](../src/process/tool.rs), [public overrides](../src/process.rs) and [Unix byte tests](../src/process/invocation.rs) |
 | `Argument`, `Arguments`, `PreparedArgs::new`, `Tool::{command_prepared,command,command_from}` | [Selection](../src/process/tool.rs), [Unix builder](../src/process/command_words.rs), [compiled arguments](../verification/tests/editor-unwind.py) and [owner release](../proof/command_drop.rs) |

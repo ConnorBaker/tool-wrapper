@@ -93,7 +93,7 @@ impl<N:PathIo> RegularInput<N> {
         &&& log[log.len()-2] == (request,reply)
         &&& log.last().0 == stat_fd(HOST,fd)
         &&& crate::native_metadata::sampled(current_slots(&after),log.last())
-        &&& bound(&after,&owner) && current_slots(&after)[fd as u32].descriptor.close_on_exec
+        &&& bound(&after,&owner) && current_slots(&after)[fd as u32].close_on_exec
         &&& allocated(current_slots(&before),current_slots(&after),request,reply)
         &&& forall|i:int| before.history().len()<=i<log.len()-1 ==>
             #[trigger] after.slots_at(i)==current_slots(&before)

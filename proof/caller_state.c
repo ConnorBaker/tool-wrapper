@@ -60,8 +60,13 @@ int fcntl(int fd, int command, ...) {
     return query(flags & (1u << slot) ? FD_CLOEXEC : 0);
 }
 
-int caller_set_descriptor_flags(uint32_t fd, int new_flags) {
-    __CPROVER_assert(slot == 4 && !signaled && fd < 3,
+int caller_descriptor_control(int fd, int command, int new_flags) {
+    if (command == F_GETFD) {
+        __CPROVER_assert(new_flags == 0, "use an empty word for the descriptor query");
+        return fcntl(fd, command, new_flags);
+    }
+    __CPROVER_assert(command == F_SETFD, "set only the descriptor flags");
+    __CPROVER_assert(slot == 4 && !signaled && 0 <= fd && fd < 3,
                      "set the flags of a standard slot before SIGPIPE restoration");
     __CPROVER_assert(new_flags == FD_CLOEXEC, "defer slot closure until exec");
     unsigned bit = 1u << fd;

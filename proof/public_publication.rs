@@ -13,7 +13,7 @@ use crate::{
     native_child,
     native_commit::{self, Call as NativeCall, Reply as NativeReply},
     native_direct_output::PathIo,
-    native_directory::{Physical, descriptors},
+    native_directory::Physical,
     native_path_status::History as StatusHistory,
     native_pipes::Command,
     native_pipes::native_parent::{ForkTimeline, ParentRelease},
@@ -139,7 +139,7 @@ pub(super) open spec fn unused_builder_dropped<M:native_commit::Observations + ?
 }
 
 pub(super) open spec fn command_bindings<M:native_commit::Observations + ?Sized>(at_return:&M,command:&Command) -> bool {
-    captured_bindings(command.hooks@,descriptors(native_commit::current_slots(at_return)))
+    captured_bindings(command.hooks@,native_commit::current_slots(at_return))
 }
 
 #[verifier::prophetic]
@@ -220,7 +220,6 @@ pub(super) open spec fn produced<K,F,S,B,C,const MUSL:bool>(
             &&& release.returned(&returned,&command,None,caller,report,&scope)
             &&& *signals == release.restored && release.diagnostic is None && release.supervised == release.retiring
             &&& !(release.stage is LeaseFailed)
-            &&& scope.table() == descriptors(native_commit::current_slots(&scope))
             &&& native_commit::retains(&returned,&after) && native_commit::retains(&scope,&after)
             &&& native_commit::retains(&release.retiring,&after)
             &&& result.cleanup == StagingCleanup::Attempted(cleanup_result(cleanup))

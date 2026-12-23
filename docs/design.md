@@ -473,9 +473,12 @@ The pre-main hook records standard slots whose flag probes failed and
 whether `SIGPIPE` was observed ignored. Interrupted probes retry. Other
 probe failures count as absent slots or default `SIGPIPE`. Before exec, mark
 the selected slots close-on-exec in order, even after redirection. An
-already absent slot qualifies. Any other marking error prevents later hooks
-and transfer. This keeps a spawn error channel usable until exec. Restore an
-observed ignored `SIGPIPE` after the slot checks.
+already absent slot qualifies. Each successful mark preserves the open
+description and any directory binding. The first other error leaves the
+earlier marks in place, reports that errno and prevents further marks,
+signal restoration, later hooks and transfer. Deferring closure keeps a
+spawn error channel usable until exec. Restore an observed ignored
+`SIGPIPE` after the slot checks.
 
 [Staged inputs](../src/files/inheritance.rs) must retain their open
 descriptions across exec. Enable in order, stopping on the first failure

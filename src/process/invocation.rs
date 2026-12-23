@@ -34,40 +34,35 @@ const _: () = {
 
 #[doc(hidden)]
 pub extern "C" fn save_invocation() {
-    let bits = caller::capture(&mut StartupQueries, libc::SIG_IGN);
+    let bits = caller::capture(&mut startup_query, libc::SIG_IGN);
     INVOCATION.store(bits, Ordering::Relaxed);
 }
 
-struct StartupQueries;
-
-impl caller::Capture for StartupQueries {
-    fn query(&mut self, probe: caller::Probe) -> caller::Reading {
-        let mut handler = 0;
-        let result = match probe {
-            caller::Probe::Flags(fd) => caller::descriptor_flags(fd),
-            caller::Probe::Pipe => {
-                let mut action = MaybeUninit::<libc::sigaction>::uninit();
-                // SAFETY: a null input queries the disposition; output is valid writable storage.
-                let code =
-                    unsafe { libc::sigaction(SIGPIPE, std::ptr::null(), action.as_mut_ptr()) };
-                if code == 0 {
-                    // SAFETY: a successful query initialized the handler field.
-                    handler = unsafe { (*action.as_ptr()).sa_sigaction };
-                }
-                code
+fn startup_query(probe: caller::Probe) -> caller::Reading {
+    let mut handler = 0;
+    let result = match probe {
+        caller::Probe::Flags(fd) => caller::descriptor_flags(fd),
+        caller::Probe::Pipe => {
+            let mut action = MaybeUninit::<libc::sigaction>::uninit();
+            // SAFETY: a null input queries the disposition; output is valid writable storage.
+            let code = unsafe { libc::sigaction(SIGPIPE, std::ptr::null(), action.as_mut_ptr()) };
+            if code == 0 {
+                // SAFETY: a successful query initialized the handler field.
+                handler = unsafe { (*action.as_ptr()).sa_sigaction };
             }
-        };
-        let errno = if result < 0 {
-            // SAFETY: Linux libc returns this thread's initialized errno slot.
-            unsafe { *libc::__errno_location() }
-        } else {
-            0
-        };
-        caller::Reading {
-            result,
-            errno,
-            handler,
+            code
         }
+    };
+    let errno = if result < 0 {
+        // SAFETY: Linux libc returns this thread's initialized errno slot.
+        unsafe { *libc::__errno_location() }
+    } else {
+        0
+    };
+    caller::Reading {
+        result,
+        errno,
+        handler,
     }
 }
 

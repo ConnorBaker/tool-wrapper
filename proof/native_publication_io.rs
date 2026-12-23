@@ -3,6 +3,7 @@
 use crate::artifact_admission as admission;
 use crate::artifact_positioned_file::flag_call;
 use crate::file_identity::{Entry, StatusSource, Version};
+use crate::inheritance::DescriptorTable;
 use crate::installed_open as installed;
 use crate::native_artifact::{APPEND, Error};
 use crate::native_commit::{
@@ -10,7 +11,7 @@ use crate::native_commit::{
     finished, released, sync_call, unchanged_slots,
 };
 use crate::native_direct_output::{PathIo, close_call, stat_at, stat_fd};
-use crate::native_directory::{Slots, has_slot};
+use crate::native_directory::has_slot;
 use crate::native_fcntl::Target;
 use crate::native_metadata::{describes, sampled};
 use crate::publication::Lookup;
@@ -86,7 +87,7 @@ pub(super) open spec fn retains<I:Observations>(before:&I, after:&I, fd:i32) -> 
     &&& carries_slots(before,after)
     &&& has_slot(current_slots(before),fd) ==>
         forall|i:int| before.history().len() <= i <= after.history().len() ==>
-            borrowed(#[trigger] after.slots_at(i),fd,current_slots(before)[fd as u32].descriptor.description)
+            borrowed(#[trigger] after.slots_at(i),fd,current_slots(before)[fd as u32].description)
 }
 
 pub(super) proof fn retain_loan<I:Observations>(before:&I, during:&I, after:&I, fd:i32)
@@ -133,7 +134,7 @@ pub(super) open spec fn invocation<C:Editor>(archive:&C::Io,editor:C,file:File,v
 }
 
 pub(super) proof fn report_invocation<C:Editor>(
-    abi:Abi,before:History,slots:Slots,end:&C::Io,archive:&C::Io,editor:C,file:File,version:Version,r:Result<(),Error>,
+    abi:Abi,before:History,slots:DescriptorTable,end:&C::Io,archive:&C::Io,editor:C,file:File,version:Version,r:Result<(),Error>,
 )
     requires edit_observed(abi,before,slots,end,file,version.size,editor,Ok(r)),
         crate::native_commit::retains(end,archive), describes(slots,file.descriptor,version.identity),
@@ -160,7 +161,7 @@ pub(super) proof fn regular_input<I:PathIo>(abi:Abi,before:&I,after:&I,file:File
 
 #[verifier::prophetic]
 pub(super) open spec fn edit_observed<C:Editor>(
-    abi:Abi,before:History,slots:Slots,after:&C::Io,file:File,size:u64,editor:C,r:EditResult,
+    abi:Abi,before:History,slots:DescriptorTable,after:&C::Io,file:File,size:u64,editor:C,r:EditResult,
 ) -> bool {
     exists|at:C::Io| #[trigger] edit_at(abi,before,after,file,size,editor,&at,r)
         && current_slots(&at) == slots

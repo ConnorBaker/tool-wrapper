@@ -15,10 +15,11 @@ use super::prepare::{Listing, Removal, component, confined, directory, recognize
 use crate::{
     file_identity::metadata::{descriptor_inode, identity, metadata_fields},
     installed_open::slot,
+    native_commit::current_slots,
     native_metadata::Stat,
     native_named_entry::received,
     native_path_status::{self as status, Kernel, Observation, Subject},
-    scratch_lease::{descriptor_view, live},
+    scratch_lease::live,
     staged::names_slot,
     std_os_str::{os_bytes, os_owned_bytes},
     std_path::{path_bytes, spelling},
@@ -252,7 +253,7 @@ verus! {
         match r { Ok(m)=>Ok(metadata_fields(&m)), Err(e)=>Err(io_errno(&e).unwrap()) }
     }
     pub(super) open spec fn status_for<K:Kernel>(before:&K,after:&K,lease:File,r:io::Result<Metadata>)->bool {
-        &&& live(descriptor_view(before),lease) && status::preserved(before,after)
+        &&& live(current_slots(before),lease) && status::preserved(before,after)
         &&& r matches Ok(m) ==> identity(&m)==descriptor_inode(&lease)
         &&& r matches Err(e) ==> io_errno(&e) is Some
         &&& after.status_history()==before.status_history().push(Observation{
@@ -269,7 +270,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires live(descriptor_view(old(io)),*lease),
+    requires live(current_slots(old(io)),*lease),
     ensures status_for(old(io),final(io),*lease,r),
 ))]
 pub(super) fn directory_status<#[cfg(verus_keep_ghost)] K: Kernel>(

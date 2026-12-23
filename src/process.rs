@@ -25,7 +25,7 @@ mod wake;
 pub use caller::CallerState;
 #[cfg(kani)]
 #[doc(hidden)]
-pub use caller_hook::set_descriptor_flags;
+pub use caller::descriptor_control;
 pub use invocation::{Invocation, caller_state, save_invocation, wrapper_main};
 
 use crate::diagnostic;

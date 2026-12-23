@@ -153,7 +153,7 @@ verus! {
     spec fn rechecked<K:Rebindings+ReadDirectory>(locked:&K,end:&K,path:Seq<u8>,owner:u32,marker:Seq<u8>,h:Owner,r:Decision)->bool {
         exists|sample:K,last| #[trigger] admitted(locked,&sample,h,owner,last) && match last {
             Err(e)=>*end==sample && r==Err(e),
-            Ok(dir)=>live(descriptor_view(&sample),h) &&
+            Ok(dir)=>live(current_slots(&sample),h) &&
                 exists|seen:K,found| #[trigger] binding_observed(&sample,&seen,path,found) && match found {
                     Ok(Some(m)) if identity(&m)==identity(&dir)=>
                         exists|list,report| #[trigger] prepared(&seen,end,h,owner,marker,list,report)
@@ -166,7 +166,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires live(descriptor_view(old(io)),*dir),
+    requires live(current_slots(old(io)),*dir),
     ensures admitted(old(io),final(io),*dir,owner,r),
 ))]
 fn inspect<#[cfg(verus_keep_ghost)] K: Rebindings>(
@@ -183,13 +183,13 @@ fn inspect<#[cfg(verus_keep_ghost)] K: Rebindings>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires live(descriptor_view(old(io)),*dir), !path@.contains(0u8),
+    requires live(current_slots(old(io)),*dir), !path@.contains(0u8),
         old(io).returning_context(),prepare::component(marker@),
     ensures native_commit::retains(old(io),final(io)),native_commit::current_slots(final(io))==native_commit::current_slots(old(io)),
         final(io).returning_context(),evaluated(old(io),final(io),target,path@,owner,marker@,*dir,r),
         r!=Err(ScratchFailure::InvalidMarkerName) && r!=Err(ScratchFailure::InvalidDirectoryPath),
         r==Ok(false) ==> exists|sample:K,id| #[trigger] binding_observed(&sample,final(io),path@,Ok(id))
-            && live(descriptor_view(&sample),*dir) && native_commit::retains(old(io),&sample)
+            && live(current_slots(&sample),*dir) && native_commit::retains(old(io),&sample)
             && !(id matches Some(m) && identity(&m)==crate::file_identity::inode(dir.description())),
 ))]
 fn prepare_candidate<#[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory>(
@@ -233,8 +233,8 @@ verus! {
         exists|done:K,decision| #[trigger] evaluated(opened,&done,q.target,q.path,q.owner,q.marker,h,decision) &&
             match decision {
                 Ok(true)=>*end==done && r==Ok(Some(h)),
-                _=>live(descriptor_view(&done),h) && returned_close(&done,end,q.target,h) &&
-                    descriptor_view(end)==descriptor_view(&done).remove(h.slot()) &&
+                _=>live(current_slots(&done),h) && returned_close(&done,end,q.target,h) &&
+                    current_slots(end)==current_slots(&done).remove(h.slot()) &&
                     r==match decision {Ok(_)=>Ok(None),Err(e)=>Err(e)},
             }
     }
@@ -249,12 +249,12 @@ verus! {
     }
 
     spec fn retained<K:Physical>(start:&K,end:&K,r:Outcome)->bool {
-        let prior=descriptor_view(start);
+        let prior=current_slots(start);
         &&& end.returning_context() && native_commit::retains(start,end)
         &&& match r {
-            Ok(Some(h))=>fresh(prior,h) && live(descriptor_view(end),h) && descriptor_view(end)==prior.insert(
-                h.slot(),Descriptor{description:h.description(),close_on_exec:true}),
-            _=>descriptor_view(end)==prior,
+            Ok(Some(h))=>fresh(prior,h) && live(current_slots(end),h) && current_slots(end)==prior.insert(
+                h.slot(),Descriptor{description:h.description(),close_on_exec:true,..current_slots(end)[h.slot()]}),
+            _=>current_slots(end)==prior,
         }
     }
 }
@@ -329,12 +329,12 @@ fn lease<#[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory>(
             proof! {
                 native_commit::retain(&last,&done,&*io);
                 native_commit::retain(&start,&last,&*io);
-                assert(descriptor_view(io) =~= descriptor_view(&last));
+                assert(current_slots(io) =~= current_slots(&last));
             }
             result?;
             proof! {
                 let (sample,id)=choose|sample:K,id| #[trigger] binding_observed(&sample,&done,path@,Ok(id))
-                    && live(descriptor_view(&sample),dir) && native_commit::retains(&opened,&sample)
+                    && live(current_slots(&sample),dir) && native_commit::retains(&opened,&sample)
                     && !(id matches Some(m) && identity(&m)==crate::file_identity::inode(dir.description()));
                 io.retired(&last,&opened,&sample,&done,target,path@,dir,id);
             }

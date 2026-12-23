@@ -4,6 +4,7 @@ use crate::child::{Outcome, WaitStatus};
 use crate::completion;
 use crate::diagnostic::Line;
 use crate::diagnostic_exit::WriteResult;
+use crate::inheritance::Table;
 use crate::launch::{CommandResult, Report};
 use crate::native_diagnostic::{self as diag, WriteLine};
 use crate::native_exit_signal::{self as signal, Boundary, CliResult, Frame, Receipt};

@@ -1,8 +1,8 @@
 //! Refine publication's directory, rename and durability effects to Linux.
 
 use crate::{
-    inheritance::Descriptor,
-    native_directory::{Slot, Slots, has_slot},
+    inheritance::{Descriptor, DescriptorTable},
+    native_directory::has_slot,
     native_fcntl::Target,
     native_metadata::Stat,
 };
@@ -134,10 +134,10 @@ pub(super) fn musl_return(raw: i64) -> (r: (i32,i32))
 pub(super) trait Observations {
     spec fn history(&self) -> Seq<(Call,Reply)>;
     // The Linux table at a prefix of this same observation history.
-    spec fn slots_at(&self, cut:int) -> Slots;
+    spec fn slots_at(&self, cut:int) -> DescriptorTable;
 }
 
-pub(super) open spec fn current_slots<I:Observations + ?Sized>(io:&I) -> Slots {
+pub(super) open spec fn current_slots<I:Observations + ?Sized>(io:&I) -> DescriptorTable {
     io.slots_at(io.history().len() as int)
 }
 
@@ -160,48 +160,46 @@ pub(super) open spec fn restored_slots<I:Observations>(before:&I,after:&I) -> bo
         current_slots(before).submap_of(#[trigger] after.slots_at(i))
 }
 
-pub(super) open spec fn allocated(before:Slots, after:Slots, call:Call, reply:Reply) -> bool {
+pub(super) open spec fn allocated(before:DescriptorTable, after:DescriptorTable, call:Call, reply:Reply) -> bool {
     match reply {
         Reply::Opened(fd) => {
             let slot = after[fd as u32];
             &&& fd >= 0 && !has_slot(before,fd)
             &&& after == before.insert(fd as u32,slot)
-            &&& slot.descriptor.close_on_exec == match call {
+            &&& slot.close_on_exec == match call {
                 Call::Memfd(_,_,flags) => flags & 1u32 != 0,
                 _ => call->Open_3 & 0o2000000u32 != 0,
             }
             &&& forall|s:u32| #[trigger] before.contains_key(s) ==>
-                before[s].descriptor.description != slot.descriptor.description
+                before[s].description != slot.description
         },
         _ => after == before,
     }
 }
 
-pub(super) open spec fn borrowed(slots:Slots, fd:i32, description:int) -> bool {
-    has_slot(slots,fd) && slots[fd as u32].descriptor.description == description
+pub(super) open spec fn borrowed(slots:DescriptorTable, fd:i32, description:int) -> bool {
+    has_slot(slots,fd) && slots[fd as u32].description == description
 }
 
 pub(super) proof fn new_open_is_distinct(
-    before:Slots, after:Slots, call:Call, new_fd:i32, live_fd:i32, description:int,
+    before:DescriptorTable, after:DescriptorTable, call:Call, new_fd:i32, live_fd:i32, description:int,
 )
     requires allocated(before,after,call,Reply::Opened(new_fd)), borrowed(before,live_fd,description),
-    ensures new_fd != live_fd, after[new_fd as u32].descriptor.description != description,
+    ensures new_fd != live_fd, after[new_fd as u32].description != description,
 {}
 
 pub(super) open spec fn duplicate_slots(
-    before:Slots, after:Slots, source:i32, minimum:i32, cloexec:bool, raw:i64,
+    before:DescriptorTable, after:DescriptorTable, source:i32, minimum:i32, cloexec:bool, raw:i64,
 ) -> bool {
     if raw < 0 { after == before } else {
         let copy = raw as u32;
         let borrowed = before[source as u32];
         &&& raw >= minimum && before.contains_key(source as u32) && !before.contains_key(copy)
-        &&& after == before.insert(copy,Slot {
-            descriptor: Descriptor { close_on_exec: cloexec, ..borrowed.descriptor }, ..borrowed
-        })
+        &&& after == before.insert(copy,Descriptor { close_on_exec: cloexec, ..borrowed })
     }
 }
 
-pub(super) open spec fn released(before:Slots, after:Slots, fd:i32, reply:Reply) -> bool {
+pub(super) open spec fn released(before:DescriptorTable, after:DescriptorTable, fd:i32, reply:Reply) -> bool {
     if has_slot(before,fd) {
         after == before.remove(fd as u32) && reply != Reply::Error(9)
     } else {

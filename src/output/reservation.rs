@@ -17,7 +17,6 @@ use crate::{
     native_pipes::{Command, native_parent::run_public as run_command},
     native_publication_io::{Editor, initial},
     native_reservation::{Create, create, reserved, resolve},
-    native_stdio_guard::Bounds,
     native_wait::Error as WaitError,
     path_coordinates::{named_parent, spelled_parts},
     producer,
@@ -311,7 +310,6 @@ pub(super) fn produce<
             return result;
         }
     };
-    proof! { actor.descriptor_cut(); }
     let run = run_command(
         #[cfg(verus_keep_ghost)]
         actor,
@@ -328,7 +326,6 @@ pub(super) fn produce<
     let (report, release, mut actor) = run;
     #[cfg(not(verus_keep_ghost))]
     let report = run;
-    proof! { actor.descriptor_cut(); }
     proof_decl! { let ghost scope = actor; }
     #[cfg(verus_keep_ghost)]
     let mut finished = verus_exec_expr!(Ghost(arbitrary()));

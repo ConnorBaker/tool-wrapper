@@ -1,6 +1,7 @@
 //! Connect the library producer wrappers to their checked operations.
 
 use crate::completion;
+use crate::inheritance::Table;
 use crate::producer;
 use crate::unix_path;
 use crate::{
@@ -237,7 +238,7 @@ verus! {
         }
     }
     impl Tool {
-        pub(crate) fn supervise_entry<K,S,P,const MUSL:bool>(
+        pub(crate) fn supervise_entry<K,S,P,D:crate::caller_hook::Dispatch,const MUSL:bool>(
             &self, pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
             exit:&mut Ghost<ExitReceipt<S>>, word:&PAtomicU8,permission:&mut Tracked<PermissionU8>,
             identity:Ghost<int>,
@@ -267,7 +268,7 @@ verus! {
         {
             let name = self.name().as_bytes();
             let state = crate::native_invocation::load(word,Tracked(permission.borrow()));
-            let command = self.assemble_slice(state,&self.args,None,Ghost(old(permission)@.value()),identity);
+            let command = self.assemble_slice::<D>(state,&self.args,None,Ghost(old(permission)@.value()),identity);
             let ghost built = command;
             let run = native_run_then(pipes, signals, process, target, name, exit, command, None, EmptyCompletion);
             let result = (run, Ghost(built));
