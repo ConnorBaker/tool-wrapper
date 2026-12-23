@@ -119,7 +119,7 @@ pub(super) fn reserve_slot<#[cfg(verus_keep_ghost)] K: low::Linux>(
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires slot <= 3, old(io).reserved(slot), occupied(old(io).kernel.table(),slot), old(command).hooks@.len() > 0,
+    requires slot <= 3, old(io).reserved(slot), occupied(old(io).kernel.table(),slot), old(command).setup is Some,
     ensures extended(old(io).kernel.table(),Guarded::<K>::returned(r),final(io).kernel.table()),
         Guarded::<K>::scope(old(io),final(io),final(cut)@,r),
         match final(cut)@ {

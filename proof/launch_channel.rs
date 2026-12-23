@@ -160,21 +160,20 @@ fn run_child_hooks<C:CallerHooks,
     sampled:&mut Ghost<Option<std::io::Result<Option<i32>>>>, signals:&mut LinuxSignalIo<S,MUSL>,
 ) -> (r:(native_pipes::Command,C,Ghost<Seq<Effect>>,Option<Result<crate::launch::ChildStep,i32>>))
     requires writer >= 3, child.table().contains_key(writer),
-        !(child.errno_state() is Pending), command.hooks@.len() > 0,
-        command.hooks@.last() == native_pipes::CommandHook::Supervisor(*setup),
+        !(child.errno_state() is Pending), command.setup == Some(*setup),
         native_parent::owns_prefix(&command,child.table().remove(writer)),
         old(sampled)@ is None,
         old(signals).native is Some,
     ensures r.0.fork_fields() == command.fork_fields(), r.1.pid() == child.pid(),
         hook_frame(&child,&r.1,r.2@,writer),
-        native_parent::restore_history(command.fork_fields().1,r.2@,r.1.image()),
-        native_parent::no_callers(command.fork_fields().1) ==> r.1.environ() == child.environ(),
+        native_parent::restore_history(command.captures(),r.2@,r.1.image()),
+        native_parent::no_callers(command.captures()) ==> r.1.environ() == child.environ(),
         (if r.2@.len() == 0 { r.1.image() } else { r.2@[0]->Hook_3.0 }) == child.image(),
         match r.3 {
             None => r.2@.last() matches Effect::Hook(_,_,_,_,Err(e)) &&
-                supervised_command::hook_run(r.2@,(command.hooks@.len()-1) as usize,Err(e))
+                supervised_command::hook_run(r.2@,command.hooks@.len() as usize,Err(e))
                 && final(sampled)@ is None && *final(signals) == *old(signals),
-            Some(step) => supervised_command::hook_run(r.2@,(command.hooks@.len()-1) as usize,Ok(()))
+            Some(step) => supervised_command::hook_run(r.2@,command.hooks@.len() as usize,Ok(()))
                 && (final(sampled)@ matches Some(parent) && exists|result:std::io::Result<ChildStep>|
                     #[trigger] crate::launch::child_decision(setup,parent,old(signals),final(signals),result)
                     && step == match result { Ok(s) => Ok(s), Err(e) => Err(crate::std_command::errno(&e)->Some_0) }),
@@ -182,7 +181,7 @@ fn run_child_hooks<C:CallerHooks,
 {
     proof { native_parent::outside_prefix(&command,child.table().remove(writer),writer); }
     child.observe_restore_frame();
-    let (prefix,command,child,hooks,_) = native_parent::run_native_hooks::<_,true>(command,child,Ghost(Some(writer)));
+    let (prefix,command,child,hooks,_) = native_parent::run_native_hooks(command,child,Ghost(Some(writer)));
     let step = if prefix.is_ok() {
         let parent = crate::child_hook::registered_parent();
         *sampled = Ghost(Some(parent));
@@ -217,23 +216,23 @@ spec fn installed_hooks<C:Child>(child:&C, fork:native_pipes::ForkFields, hooks:
 // A Tool may install one startup restoration followed by any number of
 // staged inputs or borrowed leases. Arbitrary callbacks have no such law.
 spec fn builtins(captures:Seq<Capture>, fd:u32) -> bool {
-    forall|i:int| 0 <= i < captures.len()-1 ==> match #[trigger] captures[i] {
+    forall|i:int| 0 <= i < captures.len() ==> match #[trigger] captures[i] {
         Capture::Restore(_) => i == 0,
         Capture::Lease(files) => !crate::inheritance::captured(files,fd),
         _ => false,
     }
 }
 spec fn caller_pipe(captures:Seq<Capture>) -> usize {
-    if captures.len() > 1 && (captures[0] matches Capture::Restore(state) && state.sigpipe_ignored) {
+    if captures.len() > 0 && (captures[0] matches Capture::Restore(state) && state.sigpipe_ignored) {
         native_invocation::libc::SIG_IGN
     } else { native_invocation::libc::SIG_DFL }
 }
 spec fn caller_closed(captures:Seq<Capture>, fd:u32) -> bool {
-    captures.len() > 1 && (captures[0] matches Capture::Restore(state) && state.closed_stdio@[fd as int])
+    captures.len() > 0 && (captures[0] matches Capture::Restore(state) && state.closed_stdio@[fd as int])
 }
 proof fn tool_registration(command:&native_pipes::Command, captures:Seq<Capture>, state:crate::caller::CallerState,
     table:DescriptorTable, fd:u32)
-    requires fd < 3, captures.len() > 0, captures.drop_last() == command.fork_fields().1,
+    requires fd < 3, captures == command.captures(),
         command.tool_caller(if crate::caller::restore_needed(state) {Some(state)} else {None}),
         crate::inheritance::captured_bindings(command.captures(),table),
     ensures builtins(captures,fd), caller_closed(captures,fd) == state.closed_stdio@[fd as int],
@@ -241,25 +240,24 @@ proof fn tool_registration(command:&native_pipes::Command, captures:Seq<Capture>
             else { native_invocation::libc::SIG_DFL },
 {
     let first = if crate::caller::restore_needed(state) { 1int } else { 0int };
-    assert forall|i:int| 0 <= i < captures.len()-1 implies match #[trigger] captures[i] {
+    assert forall|i:int| 0 <= i < captures.len() implies match #[trigger] captures[i] {
         Capture::Restore(_) => i == 0,
         Capture::Lease(files) => !crate::inheritance::captured(files,fd),
         _ => false,
     } by {
-        assert(captures[i] == command.fork_fields().1[i]);
+        assert(captures[i] == command.captures()[i]);
         if i >= first {
-            let files = command.captures()[i-first];
+            let files = command.captures()[i].owners();
             assert(captures[i] == Capture::Lease(files));
             assert forall|j:int| 0 <= j < files.len() implies (#[trigger] files[j].slot()) >= 3 by {
-                assert(command.captures()[i-first][j].slot() >= 3);
+                assert(command.captures()[i].owners()[j].slot() >= 3);
             }
         }
     }
-    if captures.len() > 1 { assert(captures[0] == command.fork_fields().1[0]); }
 }
 proof fn builtin_prefix(captures:Seq<Capture>, log:Seq<Effect>, end:native_invocation::Image,
     count:usize, i:int, fd:u32)
-    requires fd < 3, 0 <= i < log.len(), builtins(captures,fd), count + 1 == captures.len(),
+    requires fd < 3, 0 <= i < log.len(), builtins(captures,fd), count == captures.len(),
         supervised_command::hook_run(log,count,Ok(())),
         native_parent::restore_history(captures,log,end),
         log[0]->Hook_3.0.1 == native_invocation::libc::SIG_DFL,
@@ -287,7 +285,7 @@ proof fn builtin_prefix(captures:Seq<Capture>, log:Seq<Effect>, end:native_invoc
     }
 }
 proof fn installed_caller<C:Child>(child:&C, fork:native_pipes::ForkFields, hooks:Seq<Effect>, count:usize, fd:u32)
-    requires fd < 3, builtins(fork.1,fd), count + 1 == fork.1.len(),
+    requires fd < 3, builtins(fork.1,fd), count == fork.1.len(),
         supervised_command::hook_run(hooks,count,Ok(())),
         installed_hooks(child,fork,hooks), installed_from_command(child,fork),
     ensures supervised_command::installed_image(child).4 == caller_pipe(fork.1),
@@ -740,13 +738,13 @@ pub(crate) closed spec fn installed<C:native_parent::CallerHooks>(
 ) -> bool {
     let (child,invocation,hooks) = state;
     &&& invocation.fork_fields() == origin.1 && child.child_birth() == Some(origin.0)
-    &&& supervised_command::hook_run(hooks,(invocation.hooks@.len()-1) as usize,Ok(()))
+    &&& supervised_command::hook_run(hooks,invocation.hooks@.len() as usize,Ok(()))
     &&& installed_hooks(&child,origin.1,hooks)
     &&& installed_from_command(&child,origin.1)
     &&& installed_override(&child,origin.4)
     &&& native_parent::no_callers(origin.1.1) && origin.4 is None ==> child.environ() == origin.3.0
     &&& child.pid() == origin.0.1
-    &&& 0 < invocation.hooks@.len() <= usize::MAX
+    &&& invocation.setup is Some && invocation.hooks@.len() <= usize::MAX
 }
 // Every hook sequence starts with the assigned stream. Only built-in
 // hooks determine whether the replacement still has that binding.
@@ -786,7 +784,7 @@ proof fn install_observed<C:CallerHooks + crate::command_setup::Linux + crate::n
         assert(native_pipes::assigned(origin.5.sources(),fd,start.table(),start.table(),after_exec(fd,ready.table())));
         assert(after_exec(fd,origin.2) == after_exec(fd,original));
         if builtins(origin.1.1,fd) {
-            installed_caller(&child,origin.1,hooks,(command.hooks@.len()-1) as usize,fd);
+            installed_caller(&child,origin.1,hooks,command.hooks@.len() as usize,fd);
         }
     }
 }
@@ -805,7 +803,7 @@ pub(crate) open spec fn installed_owner<F:OpenFile,C:Child>(owner:F,child:&C) ->
 pub(crate) proof fn installed_capture<C:CallerHooks>(
     state:(C,native_pipes::Command,Seq<Effect>),origin:ForkOrigin,trailing:int,j:int,
 )
-    requires installed(state,origin), trailing >= 1,
+    requires installed(state,origin), trailing >= 0,
     ensures native_pipes::captured_lease(origin.1.1,trailing) matches Some(files) ==>
         0 <= j < files.len() && native_parent::preserved_later(origin.1.1,state.2,
             origin.1.1.len()-1-trailing,files[j].slot()) ==> installed_owner(files[j],&state.0),
@@ -813,7 +811,7 @@ pub(crate) proof fn installed_capture<C:CallerHooks>(
     reveal(installed);
     let (child,command,log) = state;
     let captures = origin.1.1;
-    let count = (command.hooks@.len()-1) as usize;
+    let count = command.hooks@.len() as usize;
     supervised_command::successful_hooks(log,count);
     if let Some(files) = native_pipes::captured_lease(captures,trailing) {
         let index = captures.len()-1-trailing;
@@ -830,7 +828,7 @@ pub(crate) proof fn installed_inputs<C:CallerHooks>(
     state:(C,native_pipes::Command,Seq<Effect>),origin:ForkOrigin,
 )
     requires installed(state,origin),
-    ensures state.1.fork_fields() == origin.1, state.2.len()+1 == origin.1.1.len(),
+    ensures state.1.fork_fields() == origin.1, state.2.len() == origin.1.1.len(),
         ({
             let child = &state.0;
             let image = supervised_command::installed_image(child);
@@ -850,21 +848,21 @@ pub(crate) proof fn installed_inputs<C:CallerHooks>(
             &&& image.5.0 == origin.0.1
             &&& origin.4 matches Some(rows) ==> supervised_command::environment_replaced(image,rows@)
             &&& crate::exec_runtime::install_effects(image,(child.table(),image.4),image.5)
-            &&& state.1.lease_hook(1) matches Some(owners) ==>
+            &&& state.1.lease_hook(0) matches Some(owners) ==>
                 forall|i:int| 0 <= i < owners.len() ==> installed_owner(#[trigger] owners[i],child)
         }),
 {
     reveal(installed);
-    supervised_command::successful_hooks(state.2,(state.1.hooks@.len()-1) as usize);
+    supervised_command::successful_hooks(state.2,state.1.hooks@.len() as usize);
     let child = &state.0;
     let image = supervised_command::installed_image(child);
     let lookup = child.trace().last()->Exec_2;
     let source = lookup.source;
     crate::execvp::transferred(source.abi,source.observed_path(),origin.1.2.0,origin.1.2.1,
         lookup.context,crate::execvp::stack_limit(source.stackblock_bytes),source.errno,lookup.calls);
-    if let Some(owners) = state.1.lease_hook(1) {
+    if let Some(owners) = state.1.lease_hook(0) {
         assert forall|i:int| 0 <= i < owners.len() implies installed_owner(#[trigger] owners[i],child) by {
-            installed_capture(state,origin,1,i);
+            installed_capture(state,origin,0,i);
         }
     }
 }
@@ -914,9 +912,9 @@ pub(crate) proof fn installed_command<K,S,C,const MUSL:bool>(
             &&& native_parent::no_callers(origin.1.1) && origin.4 is None ==> lookup.context.envp == origin.3.0
             &&& image.2.map_values(|row:Vec<u8>|row@) == lookup.context.environment
         },
-        state.1.hooks@.len() == command.hooks@.len() + (if lease is Some {2int} else {1int}),
-        lease matches Some(file) ==> state.1.lease_hook(1) matches Some(extra) && {
-            &&& extra == release.command.captures().last() && extra.len() == 1
+        state.1.hooks@.len() == command.hooks@.len() + (if lease is Some {1int} else {0int}),
+        lease matches Some(file) ==> state.1.lease_hook(0) matches Some(extra) && {
+            &&& extra == release.command.captures().last().owners() && extra.len() == 1
             &&& crate::staged::duplicate_of(&file,&extra[0])
             &&& crate::inheritance::marked(extra[0],origin.2,true) && installed_owner(extra[0],&state.0)
         },
@@ -938,15 +936,13 @@ pub(crate) proof fn installed_command<K,S,C,const MUSL:bool>(
     install_observed(before.table(),origin,input,output,start,ready,state);
     installed_inputs(state,origin);
     let hooks = origin.1.1;
-    assert(command.fork_fields().1.len() == command.hooks@.len());
+    assert(command.captures().len() == command.hooks@.len());
     if lease is Some {
-        assert(hooks.drop_last().last() == hooks[hooks.len()-2]);
-        assert(hooks.drop_last().drop_last() =~= command.fork_fields().1);
+        assert(hooks.drop_last() =~= command.captures());
     }
-    assert(hooks.len() == command.hooks@.len() + (if lease is Some {2int} else {1int}));
+    assert(hooks.len() == command.hooks@.len() + (if lease is Some {1int} else {0int}));
     if 0 <= index < command.hooks@.len() {
-        assert(hooks[index] == hooks.drop_last()[index]);
-        assert(hooks[index] == command.fork_fields().1[index]);
+        assert(hooks[index] == command.captures()[index]);
         assert(state.1.hooks@[index].capture() == hooks[index]);
         assert(command.hooks@[index].capture() == hooks[index]);
         let trailing = hooks.len()-1-index;

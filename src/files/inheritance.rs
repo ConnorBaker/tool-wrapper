@@ -1,4 +1,6 @@
-//! Set close-on-exec on retained handles after exec fails, or clear it before launch.
+//! Clear close-on-exec on retained inputs and restore it after a failed exec.
+
+use std::fs::File;
 
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, std_specs::iter::IteratorSpec};
@@ -61,28 +63,28 @@ verus! {
         ensures retains(start,end),
     {}
 
-    pub(crate) open spec fn captured_bindings<F: OpenFile>(captures: Seq<Seq<F>>, table: DescriptorTable) -> bool {
-        forall|i:int,j:int| 0 <= i < captures.len() && 0 <= j < captures[i].len() ==> {
-            let owner = #[trigger] captures[i][j];
+    pub(crate) open spec fn captured_bindings(captures: Seq<Capture>, table: DescriptorTable) -> bool {
+        forall|i:int,j:int| 0 <= i < captures.len() && 0 <= j < captures[i].owners().len() ==> {
+            let owner = #[trigger] captures[i].owners()[j];
             &&& owner.slot() >= 3 && table.contains_key(owner.slot())
             &&& table[owner.slot()].description == owner.description()
         }
     }
 
-    pub(super) proof fn preserve_captures<F: OpenFile>(
-        captures: Seq<Seq<F>>, before: DescriptorTable, after: DescriptorTable,
+    pub(super) proof fn preserve_captures(
+        captures: Seq<Capture>, before: DescriptorTable, after: DescriptorTable,
     )
         requires captured_bindings(captures,before), retains(before,after),
         ensures captured_bindings(captures,after),
     {}
 
-    pub(super) proof fn duplicate_capture<F: OpenFile,E>(
-        prior: Seq<Seq<F>>, owners: Seq<F>, before: DescriptorTable, after: DescriptorTable, file: &F,
+    pub(super) proof fn duplicate_capture<E>(
+        prior: Seq<Capture>, owners: Seq<File>, before: DescriptorTable, after: DescriptorTable, file: &File,
     )
         requires captured_bindings(prior,before), owners.len() == 1,
             super::staged::duplicate_of(file,&owners[0]),
-            duplicated_table::<F,E>(before,after,file,Ok(owners[0])),
-        ensures captured_bindings(prior.push(owners),after),
+            duplicated_table::<File,E>(before,after,file,Ok(owners[0])),
+        ensures captured_bindings(prior.push(Capture::Lease(owners)),after),
     {}
 
     pub(super) type Calls<E> = Seq<(u32, Result<(), E>)>;
@@ -147,7 +149,7 @@ verus! {
         }
     }
 
-    // Staged inputs and lease duplicates use the same hook above stderr.
+    // Staged inputs and lease duplicates both clear CLOEXEC above stderr.
     // Neither can make a standard slot selected for closure inheritable again.
     proof fn inherits_with_closed_stdio<F: OpenFile>(owners: Seq<F>, initial: DescriptorTable,
         closed: Set<u32>, after: DescriptorTable)
@@ -175,7 +177,7 @@ verus! {
         after_flags(table, |s:u32| s == slot && r is Ok, close)
     }
 
-    proof fn extend<E>(initial: DescriptorTable, prior: DescriptorTable, log: Calls<E>, slot: u32, close: bool, r: Result<(),E>)
+    pub(super) proof fn extend<E>(initial: DescriptorTable, prior: DescriptorTable, log: Calls<E>, slot: u32, close: bool, r: Result<(),E>)
         requires prior == after_pass(initial,log,close),
         ensures set_bit(prior,slot,close,r) == after_pass(initial,log.push((slot,r)),close),
     {
@@ -384,9 +386,7 @@ impl Drop for Hook {
 }
 
 #[cfg(verus_keep_ghost)]
-use crate::native_pipes::{Command, CommandHook, LaunchImage};
-#[cfg(not(verus_keep_ghost))]
-use std::process::Command;
+use crate::native_pipes::{Capture, Command, CommandHook, LaunchImage};
 
 verus! {
     // The unmodified registration prefix includes every caller closure
@@ -399,62 +399,16 @@ verus! {
     }
 
     pub(crate) open spec fn supplied_image(before:&Command,after:&Command,borrowed:bool) -> LaunchImage {
-        if borrowed { Command::with_lease(before.image(),after.captures().last()) } else { before.image() }
+        if borrowed { Command::with_lease(before.image(),after.captures().last().owners()) } else { before.image() }
     }
 
-    pub(crate) open spec fn lease_capture<F: OpenFile>(
-        lease: F, before: Seq<Seq<F>>, after: Seq<Seq<F>>,
+    pub(crate) open spec fn lease_capture(
+        lease: File, before: Seq<Capture>, after: Seq<Capture>,
     ) -> bool {
-        let owners = after.last();
-        &&& after == before.push(owners) && owners.len() == 1
+        let owners = after.last().owners();
+        &&& after == before.push(Capture::Lease(owners)) && owners.len() == 1
         &&& super::staged::duplicate_of(&lease,&owners[0])
     }
-}
-
-#[cfg(verus_keep_ghost)]
-use crate::{
-    native_pipes::native_parent::ForkTimeline,
-    response_stage::{copied, slot_number},
-};
-use std::fs::File;
-
-// A lease needs a private slot even when it already lives above stderr.
-// The holder can release its own descriptor before the command is retired.
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures final(command).invocation() == old(command).invocation(),
-        final(command).rejects_input() == old(command).rejects_input(),
-        final(command).stdio() == old(command).stdio(),
-        final(io).pipe_history()==old(io).pipe_history(), final(io).trace()==old(io).trace(),
-        match r {
-            Err(error) => *final(command) == *old(command) && copied(old(io),final(io),lease,Err(error)),
-            Ok(()) => lease_capture(*lease, old(command).captures(), final(command).captures())
-                && final(command).image() == supplied_image(old(command),final(command),true)
-                && appended(old(command).hooks@,final(command).hooks@,final(command).captures().last())
-                && copied(old(io),final(io),lease,Ok(final(command).captures().last()[0])),
-        },
-))]
-pub(crate) fn attach_lease<#[cfg(verus_keep_ghost)] K: ForkTimeline>(
-    #[cfg(verus_keep_ghost)] io: &mut K,
-    command: &mut Command,
-    lease: &File,
-) -> std::io::Result<()> {
-    let copy = crate::installed_open::duplicate_file(
-        lease,
-        #[cfg(verus_keep_ghost)]
-        io.lease_trace(),
-    );
-    proof! {
-        slot_number(lease);
-        if let Ok(file)=&copy {
-            let entry=Descriptor { description:lease.description(), close_on_exec:true };
-            assert(crate::response_stage::descriptor_table(io) =~=
-                crate::response_stage::descriptor_table(old(io)).insert(file.slot(),entry));
-        }
-        assert(copied(old(io),io,lease,copy));
-    }
-    let copy = copy?;
-    Hook::capture(vec![copy]).install(command);
-    Ok(())
 }
 
 #[cfg(kani)]

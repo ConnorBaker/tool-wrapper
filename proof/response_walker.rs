@@ -1250,8 +1250,8 @@ pub(crate) proof fn prepared_install<C:CallerHooks>(
         &&& if launch_channel::shell_fallback(&state.0) {
             child_exec::family::<C::Task>() is Gnu && image.0 == b"/bin/sh"@
         } else { word_bytes(image.1) == origin.1.2.1 }
-        &&& state.1.lease_hook(if lease is Some {2} else {1}) == if all.len() == 0 { None } else { Some(all) }
-        &&& lease matches Some(file) ==> state.1.lease_hook(1) matches Some(extra) && {
+        &&& state.1.lease_hook(if lease is Some {1} else {0}) == if all.len() == 0 { None } else { Some(all) }
+        &&& lease matches Some(file) ==> state.1.lease_hook(0) matches Some(extra) && {
             &&& extra.len() == 1 && staged::duplicate_of(&file,&extra[0])
             &&& !inheritance::captured(all,extra[0].slot())
             &&& inheritance::marked(extra[0],origin.2,true)
@@ -1267,13 +1267,13 @@ pub(crate) proof fn prepared_install<C:CallerHooks>(
     launch_channel::installed_inputs(state,origin);
     let all = owners.0@;
     let hooks = origin.1.1;
-    let trailing = if lease is Some { 2int } else { 1int };
-    let prefix = if lease is Some { hooks.drop_last().drop_last() } else { hooks.drop_last() };
+    let trailing = if lease is Some { 1int } else { 0int };
+    let prefix = if lease is Some { hooks.drop_last() } else { hooks };
     if hooks.len() > trailing { assert(prefix.last() == hooks[hooks.len()-1-trailing]); }
     assert(state.1.lease_hook(trailing) == if all.len() == 0 { None } else { Some(all) });
     assert forall|slot:u32| #[trigger] native_parent::preserved_later(hooks,state.2,
         hooks.len()-1-trailing,slot) by {
-        if lease is Some { assert(hooks[hooks.len()-2] is Lease); }
+        if lease is Some { assert(hooks[hooks.len()-1] is Lease); }
     }
     assert forall|j:int| 0 <= j < all.len() implies
         launch_channel::installed_owner(#[trigger] all[j],&state.0) by {
@@ -1283,7 +1283,7 @@ pub(crate) proof fn prepared_install<C:CallerHooks>(
     assert forall|i:int| 0 <= i < owners.0@.len() implies
         inherited_owner(#[trigger] owners.0@[i],origin,&state.0) by {
         assert(launch_channel::installed_owner(all[i],&state.0));
-        assert(crate::public_producer::tool_captures(all)[0][i] == all[i]);
+        assert(hooks[hooks.len()-1-trailing].owners()[i] == all[i]);
     }
 }
 

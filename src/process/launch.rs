@@ -10,9 +10,8 @@ use super::linux::{self as parent, pipe_error};
 use super::reap::{self, ChildCleanup};
 use super::signals::{self, SignalRestoration, UnrestoredStop};
 use super::supervision;
-use crate::inheritance;
 #[cfg(verus_keep_ghost)]
-use crate::inheritance::{OpenFile, Table};
+use crate::inheritance::{self, OpenFile, Table};
 #[cfg(verus_keep_ghost)]
 use crate::native_stdio_guard::{last_channel, last_origin};
 #[cfg(verus_keep_ghost)]
@@ -321,16 +320,12 @@ verus! {
     ) -> bool {
         let prior = original.hooks@;
         let now = command.hooks@;
-        if stage is Initial || stage is LeaseFailed { now == prior }
-        else {
-            &&& now.len() > 0
-            &&& if leased { inheritance::appended(prior,now.drop_last(),command.captures().last()) }
-                else { now.drop_last() == prior }
-        }
+        if stage is Initial || stage is LeaseFailed || !leased { now == prior }
+        else { inheritance::appended(prior,now,command.captures().last().owners()) }
     }
 
     // At command retirement only a successfully installed lease can add
-    // a new descriptor. Its owner is in the hook before the supervisor.
+    // a new descriptor. Its owner is in the final file action.
     pub(super) open spec fn placement<M,E>(
         before:inheritance::DescriptorTable, after:inheritance::DescriptorTable,
         original:&Program, command:&Program, lease:Option<Lease>, stage:Stage<M,E>,
@@ -339,7 +334,7 @@ verus! {
             (Stage::Initial,_) | (Stage::LeaseFailed(_,_),_) | (_,None) =>
                 command.captures() == original.captures() && after == before,
             (_,Some(file)) => {
-                let owners = command.captures().last();
+                let owners = command.captures().last().owners();
                 &&& inheritance::lease_capture(file,original.captures(),command.captures())
                 &&& inheritance::duplicated_table::<Lease,E>(before,after,&file,Ok(owners[0]))
             },
@@ -367,7 +362,7 @@ verus! {
             &&& inheritance::captured_bindings(command.captures(),table)
             &&& match lease {
                 Some(file) => {
-                    let copy = command.captures().last()[0];
+                    let copy = command.captures().last().owners()[0];
                     table[copy.slot()] == (inheritance::Descriptor { description: file.description(), close_on_exec: true })
                 },
                 None => true,
@@ -456,8 +451,8 @@ verus! {
         &&& original.stdio() == command.stdio()
         &&& command.invocation().0 == original.invocation().0
         &&& stage is Failed || stage is Spawned ==> {
-            &&& parent::supervisor(command) matches Some(setup) && captured(setup,parent,signals)
-            &&& parent::before_supervisor(command.fork_fields()) == inheritance::supplied_image(original,command,leased)
+            &&& command.setup matches Some(setup) && captured(setup,parent,signals)
+            &&& command.image() == inheritance::supplied_image(original,command,leased)
         }
         &&& stage is Spawned ==> !original.rejects_input()
         &&& stage matches Stage::Spawned(admission,_) ==> admission.target == crate::native_task::Current::target(after)
@@ -470,7 +465,7 @@ verus! {
         &&& rejection_mask(before,after,stage,signals)
         &&& stage is Spawned ==> crate::native_stdio_guard::born(before,after)
         &&& crate::native_stdio_guard::born(before,after)
-            ==> (parent::forked_image(after) matches Some((image,setup)) && parent::supervisor(command) == Some(setup)
+            ==> (parent::forked_image(after) matches Some((image,setup)) && command.setup == Some(setup)
                 && last_origin(after)->Some_0.1.0 == command.invocation()
                 && image == inheritance::supplied_image(original,command,leased) && captured(setup,parent,signals))
         &&& stage is Spawned ==> (last_channel(after).mask() matches Some(mask)
@@ -577,29 +572,36 @@ fn run_blocked<
     proof! { old(io).pipes.kernel.descriptor_cut(); io.pipes.kernel.descriptor_cut(); }
     proof_decl! { let ghost selected = io.pipes.kernel; }
     parent::configure(command, group);
-    let attached = match lease {
-        Some(file) => with_actor!(
-            (&mut io.pipes.kernel),
-            inheritance::attach_lease(command, file)
-        ),
-        None => Ok(()),
+    let copy = match lease {
+        // A caller hook in the child may rebind even a high source slot.
+        Some(file) => match crate::installed_open::duplicate_file(
+            file,
+            #[cfg(verus_keep_ghost)]
+            io.pipes.kernel.lease_trace(),
+        ) {
+            Ok(copy) => Ok(Some(copy)),
+            Err(error) => Err(error),
+        },
+        None => Ok(None),
     };
-    proof_decl! {
-        let ghost attached_actor = io.pipes.kernel;
-    }
+    proof_decl! { let ghost attached_actor = io.pipes.kernel; }
     proof! {
         io.pipes.kernel.descriptor_cut();
         if let Some(file) = lease {
             crate::response_stage::slot_number(file);
-            if attached is Ok {
-                inheritance::duplicate_capture::<Lease,Error>(
-                    old(command).captures(),command.captures().last(),old(io).pipes.kernel.table(),attached_actor.table(),file);
-            }
+            assert(crate::response_stage::copied(&selected,&attached_actor,file,
+                match copy { Ok(Some(f)) => Ok(f), Err(e) => Err(e), _ => arbitrary() }));
         }
     }
-    let started = match attached {
-        Ok(()) => {
-            parent::install(command, setup);
+    let started = match copy {
+        Ok(owner) => {
+            parent::install(command, setup, owner);
+            proof! {
+                if let Some(file) = lease {
+                    inheritance::duplicate_capture::<Error>(
+                        old(command).captures(),command.captures().last().owners(),old(io).pipes.kernel.table(),attached_actor.table(),file);
+                }
+            }
             with_actor!(
                 (io, signals, verus_exec_expr!(Ghost(group))),
                 parent::spawn(command, watched)

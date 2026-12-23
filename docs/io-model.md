@@ -223,9 +223,11 @@ are already closed. Other owners can keep an open file description live after
 its staged slot closes. The scratch directory retains its own
 file. A command borrowing that lease gets one new descriptor from the
 [same duplication operation](../src/files/open.rs) used in staging. The
-parent allocates a single-element vector for this case before launch.
-Both hooks borrow a slice of their own files in the child and need no
-allocation there. This assumes successful parent allocation and exclusive
+[final callback](../src/process/linux/child_hook.rs) captures this File
+directly. In the child it clears the duplicate's close-on-exec flag before
+parent-death registration. In the parent the flag never changes. Dropping
+this capture therefore has the same close history as an unarmed batch
+of one. Both paths assume successful parent allocation and exclusive
 control of the slots for the ordered close suffix.
 [Pinned Vec destruction](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/vec/mod.rs#L4350-L4362) · [Command destruction](../proof/command_drop.rs)
 
@@ -828,9 +830,11 @@ rollback. [Setup driver](../src/process/signals.rs)
   stops on the first error.
   [Pinned std registration](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/common.rs#L318-L324) · [Fork selection](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/unix.rs#L456-L475) · [Pinned dispatch](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/unix.rs#L388-L390) · [Preparation receipt](../proof/child_setup.rs) · [Ordered hooks](../proof/supervised_command.rs)
 - **Supervisor dispatch.** The checked registration binds the supervisor's
-  captured setup and checked body to the same stored callable. When std
-  reaches that callable, its signal adapter must view the fork child's state
-  after earlier callbacks return. The copied mask and disposition are
+  optional private File, saved setup and checked body to the same callable.
+  The [fork record](../proof/native_pipes.rs) assigns an action to each
+  caller, restoration or file pass. It records the saved setup separately.
+  The file pass and signal adapter must see the fork child's state after
+  earlier callbacks return. The copied mask and disposition are
   restoration targets. Registration and spawn evidence identify the callable
   and leave the live dispatch observation as a separate premise.
   [Installed closure](../src/process/linux/child_hook.rs) · [Registration contract](../proof/std_command.rs)

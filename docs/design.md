@@ -483,9 +483,17 @@ attempts to restore close-on-exec for every staged owner, then the command
 closes the staged slots in order. Those closes precede later capture
 destructors, the SIGPIPE guard and any diagnostic. When launch rejects the
 command before its hook runs, it closes the slots directly. A borrowed
-scratch lease adds a separate command-owned duplicate above stderr. A child
-or another owner can retain an alias after command retirement. These laws
-assume later hooks preserve the required bindings.
+scratch lease adds a separate command-owned duplicate above stderr. A
+caller hook may close or replace the source slot in the child. The child
+must still inherit the original open description. Hooks must preserve the
+private duplicate and any staged slots they follow. A child or another
+owner can retain an alias after command retirement.
+
+Run the ordered caller and file actions before the saved child setup. A
+failed action stops this prefix before parent-death registration. The child
+attempts the saved signal setup once after all actions succeed.
+The fork records the saved setup separately from the actions whose owners
+the parent retires.
 
 ### Deriving native signal state
 

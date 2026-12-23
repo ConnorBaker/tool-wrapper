@@ -622,10 +622,10 @@ fn returning_duplicate(file: &File, minimum: i32) -> rx::Result<OwnedFd> {
     requires well_formed(old(state)@),
     ensures preserves(old(state)@,final(state)@),
         final(state)@.0==old(state)@.0.push((copy_call(file.slot()),open_reply(convert(r)))),
+        inheritance::duplicated_table(descriptors(old(state)@.1.last()),descriptors(final(state)@.1.last()),file,r),
         match r {
             Ok(copy) => staged::duplicate_of(file,&copy) && copy.slot()<=i32::MAX &&
                 borrowed(old(state)@.1.last(),slot(file),description(file)) &&
-                inheritance::first_vacancy(descriptors(old(state)@.1.last()),3,copy.slot()) &&
                 duplicate_slots(old(state)@.1.last(),final(state)@.1.last(),slot(file),3,true,copy.slot() as i64),
             Err(error) => (io_errno(&error) matches Some(code) && 1<=code<=4095)
                 && old(state)@.1.last()==final(state)@.1.last(),
@@ -649,6 +649,10 @@ pub(crate) fn duplicate_file(
             },
         };
         record(state.borrow_mut(),copy_call(file.slot()),0,reply,next);
+        if let Ok(copy) = &result {
+            let entry=Descriptor { description:description(file),close_on_exec:true };
+            assert(descriptors(next) =~= descriptors(before).insert(slot(copy) as u32,entry));
+        }
     }
     Ok(File::from(result?))
 }

@@ -930,16 +930,33 @@ fn closed_stderr(mut tool: Tool) -> io::Result<i32> {
     // file description under an independent, command-owned slot above stderr.
     {
         use std::os::fd::AsRawFd;
-        let lease = tool_wrapper::files::anonymous_file(c"low-scratch-lease")?;
-        assert_eq!(lease.as_raw_fd(), libc::STDERR_FILENO);
-        rustix::fs::flock(&lease, rustix::fs::FlockOperation::LockExclusive)?;
-        let path = std::fs::read_link("/proc/self/fd/2")?;
-        let check = tool.command_from([b"check-lease".as_slice(), path.as_os_str().as_bytes()]);
-        assert!(
-            matches!(run_command(check, Some(&lease)).outcome, RunOutcome::Exited(s) if s.0 == 0)
-        );
-        assert_eq!(lease_descriptors(path.as_os_str())?, [libc::STDERR_FILENO]);
-        assert_eq!(flags(2), libc::FD_CLOEXEC);
+        let low = tool_wrapper::files::anonymous_file(c"low-scratch-lease")?;
+        let high = tool_wrapper::files::anonymous_file(c"high-scratch-lease")?;
+        assert_eq!(low.as_raw_fd(), libc::STDERR_FILENO);
+        for lease in [&low, &high] {
+            lease.lock()?;
+            let slot = lease.as_raw_fd();
+            let path = std::fs::read_link(format!("/proc/self/fd/{slot}"))?;
+            let mut check =
+                tool.command_from([b"check-lease".as_slice(), path.as_os_str().as_bytes()]);
+            if slot > libc::STDERR_FILENO {
+                // SAFETY: Rebind only the child's source slot using the live low
+                // descriptor. The command must still pass the original lease.
+                unsafe {
+                    check.pre_exec(move || {
+                        if libc::dup3(libc::STDERR_FILENO, slot, libc::O_CLOEXEC) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            assert!(
+                matches!(run_command(check, Some(lease)).outcome, RunOutcome::Exited(s) if s.0 == 0)
+            );
+            assert_eq!(lease_descriptors(path.as_os_str())?, [slot]);
+            assert_eq!(flags(slot), libc::FD_CLOEXEC);
+        }
     }
     // A later hook fails after the input hook has cleared close-on-exec.
     // The command was built by tool, but a different Tool receives exec.

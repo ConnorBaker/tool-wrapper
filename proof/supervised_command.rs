@@ -340,14 +340,14 @@ pub(super) fn in_place_exec<L: InPlace>(command: Command,io: &mut L)
 // The getter stays readable after a rejected conversion. Only the branch
 // that can reach libc requires live argument strings.
 pub(super) closed spec fn admissible_native(command:&Command) -> bool {
+    &&& command.setup is None
     &&& (command.cwd_bytes() matches Some(path) ==> !nul(path))
     &&& command.line.readable()
     &&& (!command.saw_nul@ ==> command.line.live())
-    &&& native_parent::direct_captures(command)
 }
 
 pub(crate) proof fn tool_admissible(command:&Command,file:Seq<u8>,first:Seq<u8>,words:Seq<Seq<u8>>,state:crate::caller::CallerState)
-    requires command.line.readable(), command.cwd is None, command.line.rejects() == command.saw_nul@,
+    requires command.setup is None, command.line.readable(), command.cwd is None, command.line.rejects() == command.saw_nul@,
         command.saw_nul@ == crate::command_words::rejected(file,first,words),
         command.line.program() == crate::command_runtime::native_word(file),
         command.line.argv() == seq![crate::command_runtime::native_word(first)]
@@ -362,7 +362,6 @@ pub(crate) proof fn tool_admissible(command:&Command,file:Seq<u8>,first:Seq<u8>,
             if i>0 { assert(argv[i] == words[i-1]); }
         }
     }
-    native_parent::direct_tool(command,if crate::caller::restore_needed(state) {Some(state)} else {None});
 }
 
 pub(crate) proof fn retained_command<E,C:DirectTail>(initial:Command, current:Command, steps:Seq<ExecStep<E,C>>)
@@ -606,7 +605,7 @@ pub(super) trait DirectTail: CallerHooks + command_setup::Linux + native_group::
 }
 
 pub(super) open spec fn failed_caller(command:&Command, effects:Seq<Effect>) -> bool {
-    let hooks = command.fork_fields().1;
+    let hooks = command.captures();
     &&& effects.len() > 0
     &&& effects.last() matches Effect::Hook(index,_,_,_,Err(_))
         && index < hooks.len() && hooks[index as int] is Caller
@@ -635,7 +634,7 @@ pub(crate) open spec fn direct_inputs(command:&Command,image:InstalledImage) -> 
 }
 
 proof fn install_direct(command:&Command,table:DescriptorTable,image:InstalledImage)
-    requires native_parent::direct_enabled(command,table), transfer(Ok(image),Ok(()),table),
+    requires native_parent::last_enabled(command,table), transfer(Ok(image),Ok(()),table),
     ensures direct_inputs(command,image),
 {
     if let Some(owners) = command.lease_hook(0) {
@@ -705,7 +704,7 @@ impl<C:DirectTail> Run<C> {
             Ok(()) => {
                 &&& image == (live.table(),live.exec_context().ready.1)
                 &&& hook_run(log,command.hooks.len(),self.hook_reply())
-                &&& native_parent::restore_history(command.fork_fields().1,log,image)
+                &&& native_parent::restore_history(command.captures(),log,image)
                 &&& (if log.len()==0 { image } else { log[0]->Hook_3.0 }) == ready.image()
                 &&& log.len()>0 ==> log.last()->Hook_3.1 == image
                 &&& match self.hook_reply() {
@@ -742,7 +741,7 @@ pub(super) open spec fn plain(command:&Command, restore:Option<crate::caller::Ca
     &&& command.cwd is None && command.pgroup() is None
     &&& command.credentials.uid is None && command.credentials.gid is None
     &&& environment(&command.env,None)
-    &&& command.tool_caller(restore) && command.captures().len() == 0
+    &&& command.tool_caller(restore) && command.lease_hook(0) is None
 }
 
 pub(super) proof fn accept_inherited(command:&Command)
@@ -773,8 +772,8 @@ pub(super) proof fn plain_prefix<L:InPlace>(before:&L,after:&L,command:&Command,
             &&& effects.len() > 0 && effects[0] is Hook ==> {
                 let observed = effects[0];
                 &&& observed->Hook_3.0 == (before.tail().table(),libc::SIG_DFL)
-                &&& native_parent::matching_capture(command.fork_fields().1,observed)
-                &&& native_parent::callback_effect(command.fork_fields().1[0],observed->Hook_3.0,
+                &&& native_parent::matching_capture(command.captures(),observed)
+                &&& native_parent::callback_effect(command.captures()[0],observed->Hook_3.0,
                     observed->Hook_3.1,observed->Hook_4)
             }
             &&& run.reset() matches Some(reset) && {
@@ -814,10 +813,10 @@ pub(super) proof fn plain_prefix<L:InPlace>(before:&L,after:&L,command:&Command,
     assert(hooks.len() <= k);
     if hooks.len() > 0 {
         reveal(native_parent::restore_history);
-        assert(native_parent::matching_capture(command.fork_fields().1,hooks[0]));
-        assert(native_parent::callback_effect(command.fork_fields().1[0],hooks[0]->Hook_3.0,
+        assert(native_parent::matching_capture(command.captures(),hooks[0]));
+        assert(native_parent::callback_effect(command.captures()[0],hooks[0]->Hook_3.0,
             hooks[0]->Hook_3.1,hooks[0]->Hook_4));
-        assert(command.fork_fields().1[0] is Restore);
+        assert(command.captures()[0] is Restore);
     }
     if run.hook_reply() is Err {
         assert(!failed_caller(command,hooks));
@@ -864,7 +863,7 @@ pub(crate) proof fn direct_replacement<L:InPlace>(before:&L,after:&L,command:&Co
     if failed_caller(command,run.hooks) {
         let i = run.hooks.last()->Hook_0 as int;
         let first = if restore is Some {1int} else {0int};
-        if i >= first { assert(command.fork_fields().1[i] == native_pipes::Capture::Lease(command.captures()[i-first])); }
+        if i >= first { assert(command.captures()[i] == native_pipes::Capture::Lease(command.lease_hook(0)->Some_0)); }
         assert(false);
     }
     assert(end is Replaced);
@@ -908,7 +907,7 @@ fn run_in_place<L:InPlace>(io:&mut L, command:Command, prepared:ChildPipes, rows
         },
         Ok(()) => {
             let (result,command,mut tail,visited,caller) =
-                native_parent::run_native_hooks::<_,false>(command,tail,Ghost(None));
+                native_parent::run_native_hooks(command,tail,Ghost(None));
             let cut = Ghost(tail);
             proof {
                 if visited@.len() > 0 && result is Ok {

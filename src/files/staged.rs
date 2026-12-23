@@ -375,10 +375,6 @@ pub(super) fn register_duplicate<#[cfg(verus_keep_ghost)] D: PathIo>(
     );
     proof! {
         response_stage::slot_number(&file);
-        if let Ok(copy)=&reply {
-            let entry=Descriptor { description:file.description(),close_on_exec:true };
-            assert(table(storage) =~= table(old(storage)).insert(copy.slot(),entry));
-        }
         assert(copied(old(storage),storage,&file,reply));
     }
     match reply {

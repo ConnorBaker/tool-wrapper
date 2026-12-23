@@ -270,13 +270,14 @@ separates redundant statements from necessary connections between observations.
 #### Launch and signal returns
 
 The [launch driver](../src/process/launch.rs) chooses the process group and
-attaches the lease directly. The [Linux parent proof](../proof/native_parent.rs)
+duplicates any lease into the final callback. The [Linux parent proof](../proof/native_parent.rs)
 uses the same session law through command retirement. The
 [installed callback](../src/process/linux/child_hook.rs) and the
 [forked hook sequence](../proof/launch_channel.rs) use the same child
 decision law. The [compiled check](../verification/tests/editor-unwind.py)
-places the query on the success edge of registration, follows the saved
-pair into the closure and checks the actual parent argument. It rejected
+follows the owner and saved pair into the closure. It checks the edges
+from flag setup to registration, the query after successful registration
+and the actual parent argument. It rejected
 replacing that sample with a constant PID. Verus rejected reversing the
 parent comparison, including on the path where restoration must be absent.
 
@@ -423,6 +424,22 @@ unwind edges. They also check that direct and staged producers call
 `run_command` with the original command and no lease.
 
 ### Staged command lifetime
+
+[Command construction](../proof/native_pipes.rs), [dispatch](../proof/native_parent.rs)
+and [retirement](../proof/command_drop.rs) use the same action positions.
+A launch can append one private file action. The saved signal setup is
+separate, so both execution paths visit the whole list. The
+[producer proof](../proof/public_producer.rs) uses the retiring command's
+fork fields to establish the original owners' bindings at fork.
+
+The [lease test](../verification/tests/contracts.rs) checks a low slot
+and a high slot rebound in the child. Borrowing the high slot passed
+ordinary launches but inherited the wrong file after replacement.
+Leaving close-on-exec set on the duplicate failed both this test and
+the [callback proof](../src/process/linux/child_hook.rs). The proof
+uses the same flag pass law for one File and a batch. Identifying the
+live child observations at dispatch still relies on the
+[std and platform contracts](io-model.md#retiring-a-batch).
 
 A prepared command takes sole ownership of its staged files. Its
 [destructor](../src/files/inheritance.rs) restores flags before releasing the files.
@@ -1160,7 +1177,7 @@ The [response walk](#inputs-and-response-files) and
 lines against `dd7575b`. Source shrinks by 310, including about 197 in
 inline verification. Separate proofs shrink by 415. The compiled checks
 grow by 25. No additional client migration is needed. A borrowed scratch
-lease now costs a one-element vector in the parent.
+lease at that revision cost a one-element vector in the parent.
 
 Across the same AArch64 four-thread root, solver work fell from
 392,822,653 to 380,130,480 units. An earlier version used 420,695,546.

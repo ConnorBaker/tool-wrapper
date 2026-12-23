@@ -251,15 +251,22 @@ def supervised_parent(mir, abort):
     assert not list(parent.at(query, entry=(cut, {call[1]: 1})))
     assert list(parent.at(parent.call(r"^return;$"), before=("getppid()",), entry=(cut, {call[1]: 0})))
 
-    Body(mir, r"^child_hook::install\(_1: &mut Command, _2: ChildSetup\)").returning(
-        r"(_\d+) = (\{closure@[^}]+\}) \{ setup: copy _2 \}; _\d+ = register_hook::<\2>\(copy _1, copy \1\)",
+    Body(mir, r"^child_hook::install\(_1: &mut Command, _2: ChildSetup, _3: Option<File>\)").returning(
+        r"(_\d+) = (\{closure@[^}]+\}) \{ owner: move _3, setup: copy _2 \}; _\d+ = register_hook::<\2>\(copy _1, (?:copy|move) \1\)",
         abort=abort,
     )
     hook = Body(mir, r"^child_hook::install::\{closure#0\}")
     initial, _, sample = hook.site(r"registered_parent\(", r"^(_\d+) = registered_parent\(\)")
     decision, operands, call = hook.site(r"launch::before_exec\(", rf"launch::before_exec\(copy {sample[1]}, {PLACE}\)")
-    assert initial == "bb0" and re.search(RETURN, sample.string)[1] == decision
-    assert operands == [f"{call[1]} = &((*_1).0: process::launch::ChildSetup);"]
+    _, _, setting = hook.site(r"fcntl_setfd::", r"(_\d+) = fcntl_setfd::<&File>\(")
+    # No duplicate skips fcntl. Only success joins that edge to registration.
+    assert hook.blocks["bb0"][1][0].endswith("= &((*_1).0: std::option::Option<std::fs::File>);")
+    assert f"0: {initial}," in hook.blocks["bb0"][1][-1]
+    check = re.search(RETURN, setting.string)[1]
+    assert next(hook.at(initial, entry=(check, {setting[1]: 0})), None) is not None
+    assert not list(hook.at(initial, entry=(check, {setting[1]: 1})))
+    assert re.search(RETURN, sample.string)[1] == decision
+    assert operands == [f"{call[1]} = &((*_1).1: process::launch::ChildSetup);"]
     Body(mir, r"::restore\(_1: &ChildSetup\)").returning(
         r"(_\d+) = &\(\(\*_1\)\.1: libc::sigset_t\); (_\d+) = &\(\(\*_1\)\.2: libc::sigaction\); "
         r"_0 = signals::restore\(copy \1, copy \2\)", abort=abort,
@@ -373,7 +380,8 @@ def supervised_parent(mir, abort):
     # The group and the hook receive the original command and saved pair.
     choose, _, selection = driver.site(r" = choose\(", r"(_\d+) = choose\(\)")
     configure = driver.call(rf" = configure\(copy _1, copy {selection[1]}\)")
-    install = driver.call(r"child_hook::install\(copy _1, copy _3\)")
+    install, lines, handoff = driver.site(r"child_hook::install\(", rf"child_hook::install\(copy _1, copy _3, {PLACE}\)")
+    assert any(line.startswith(f"{handoff[1]} = move ((") and " as Ok).0: std::option::Option<std::fs::File>" in line for line in lines)
     spawn = driver.call(r"process::linux::spawn\(copy _1, copy _4\)")
     for block in (choose, configure, install, spawn):
         driver.check_unwind(block, abort, (guard,))

@@ -166,9 +166,6 @@ verus! {
         );
         finish_retired(after, original, release, name, target, signals, exit, report, scratch, complete)
     }
-    pub(crate) open spec fn tool_captures(owners:Seq<Lease>) -> Seq<Seq<Lease>> {
-        if owners.len()==0 { Seq::empty() } else { seq![owners] }
-    }
     pub(crate) open spec fn tool_image(
         tool:&Tool, owners:Seq<Lease>, args:Seq<Seq<u8>>, capture:u8, identity:int, command:&NativeCommand,
     ) -> bool {
@@ -176,7 +173,7 @@ verus! {
         &&& command.line.argv()==seq![native_word(tool.argv0_bytes())]+args.map_values(|w:Seq<u8>|native_word(w))
         &&& command.saw_nul@ == crate::command_words::rejected(tool.vendor_bytes(),tool.argv0_bytes(),args)
         &&& command.line.rejects() == command.saw_nul@
-        &&& command.identity@==identity && command.captures()==tool_captures(owners)
+        &&& command.identity@==identity && command.lease_hook(0)==(if owners.len()==0 { None } else { Some(owners) })
         &&& crate::supervised_command::environment(&command.env,None)
         &&& command.pgroup() is None && command.cwd is None
         &&& command.credentials.uid is None && command.credentials.gid is None
@@ -188,20 +185,20 @@ verus! {
         tool:&Tool,owners:Seq<Lease>,args:Seq<Seq<u8>>,capture:u8,identity:int,admission:Admission,origin:ForkOrigin,lease:Option<Lease>,
     ) -> bool {
         let hooks = origin.1.1;
-        let prefix = if lease is Some { hooks.drop_last().drop_last() } else { hooks.drop_last() };
+        let prefix = if lease is Some { hooks.drop_last() } else { hooks };
         &&& origin.0 == (admission.handle,admission.pid)
         &&& origin.1.0 == (identity,Some(admission.group.configured()))
         &&& origin.1.2 == (tool.vendor_bytes(),seq![tool.argv0_bytes()] + args)
         &&& origin.4 is None && origin.1.3.cwd is None
         &&& origin.1.3.credentials.uid is None && origin.1.3.credentials.gid is None
-        &&& files::captured_bindings(tool_captures(owners),origin.2)
-        &&& hooks.len() > 0 && hooks.last() is Supervisor && native_parent::no_callers(hooks)
+        &&& files::captured_bindings(hooks,origin.2)
+        &&& origin.1.4 is Some && native_parent::no_callers(hooks)
         &&& exists|state:caller::CallerState| #[trigger] caller::decodes(capture,state) && {
             let first = if caller::restore_needed(state) {seq![Capture::Restore(state)]} else {Seq::empty()};
             let inputs = if owners.len() == 0 {Seq::empty()} else {seq![Capture::Lease(owners)]};
             prefix == first + inputs
         }
-        &&& lease matches Some(file) ==> captured_lease(hooks,1) matches Some(extra) && {
+        &&& lease matches Some(file) ==> captured_lease(hooks,0) matches Some(extra) && {
             &&& extra.len() == 1 && crate::staged::duplicate_of(&file,&extra[0])
             &&& files::marked(extra[0],origin.2,true)
             &&& !files::captured(owners,extra[0].slot())
@@ -225,26 +222,19 @@ verus! {
         assert(words.map_values(|w:Seq<u8>|native_word(w)) =~= words);
         let state = choose|s:caller::CallerState| #[trigger] caller::decodes(capture,s)
             && cmd.tool_caller(if caller::restore_needed(s) {Some(s)} else {None});
-        assert(cmd.captures().map_values(|files:Seq<Lease>| Capture::Lease(files)) =~=
-            if owners.len() == 0 {Seq::empty()} else {seq![Capture::Lease(owners)]});
         if lease is Some {
             let all = owners;
             let actual = release.command.captures();
-            let extra = actual.last();
-            assert(origin.1.1.drop_last().last() == origin.1.1[origin.1.1.len()-2]);
-            assert(origin.1.1.drop_last().drop_last() =~= cmd.fork_fields().1);
+            let extra = actual.last().owners();
+            assert(origin.1.1.drop_last() =~= cmd.captures());
             assert forall|j:int| 0 <= j < all.len() implies
                 (#[trigger] all[j]).slot() != extra[0].slot() by {
-                assert(cmd.captures()[0][j] == all[j]);
+                assert(cmd.captures()[cmd.captures().len()-1].owners()[j] == all[j]);
             }
-            if owners.len() > 0 { assert(actual[0] == cmd.captures()[0]); }
         }
         let hooks = origin.1.1;
         assert forall|i:int| 0 <= i < hooks.len() implies !(#[trigger] hooks[i] is Caller) by {
-            if i < hooks.len()-1 {
-                assert(hooks[i] == hooks.drop_last()[i]);
-                if i < cmd.fork_fields().1.len() { assert(hooks[i] == cmd.fork_fields().1[i]); }
-            }
+            if i < cmd.captures().len() { assert(hooks[i] == cmd.captures()[i]); }
         }
     }
     impl Tool {

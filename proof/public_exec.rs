@@ -334,8 +334,7 @@ pub(crate) proof fn prepared_forward<K:Kernel>(
     let all = owners.0@;
     let first = if restore is Some {1int} else {0int};
     if all.len() > 0 {
-        assert(cmd.captures()[0] == all);
-        assert(cmd.fork_fields().1[first] == native_pipes::Capture::Lease(all));
+        assert(cmd.captures()[first] == native_pipes::Capture::Lease(all));
     }
     assert(cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) });
     match result {
