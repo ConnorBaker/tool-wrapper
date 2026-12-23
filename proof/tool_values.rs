@@ -4,7 +4,7 @@ use crate::command_runtime::materialization::{self, Physical};
 use crate::command_words;
 use crate::native_pipes::{Command as NativeCommand, Lease};
 use crate::public_producer::tool_image;
-use crate::staged::Owners;
+use crate::staged::InputFiles;
 use crate::tool::{PreparedArgs, prepared_selection};
 use vstd::{
     atomic::{PAtomicU8, PermissionU8},
@@ -52,17 +52,17 @@ fn observe<'a,S: Incoming<'a>>(args: S, word: &PAtomicU8, permission: &mut Track
 impl Tool {
     pub(crate) fn transferred(
         &self, state:caller::CallerState, capture:Ghost<u8>, identity:Ghost<int>,
-        prepared:Option<PreparedArgs<Owners<Lease>>>,
+        prepared:Option<PreparedArgs>,
     ) -> (command:NativeCommand)
         requires caller::decodes(capture@,state),
         ensures crate::supervised_command::admissible_native(&command),
-            exists|words:Seq<Vec<u8>>,files:Owners<Lease>|
+            exists|words:Seq<Vec<u8>>,files:InputFiles|
                 #[trigger] prepared_selection(self.args@,prepared,words,files)
                     && tool_image(self,files.0@,words.map_values(|w:Vec<u8>| w@),capture@,identity@,&command),
     {
         let vendor = self.vendor().as_os_str().as_bytes();
         let argv0 = self.argv0().as_bytes();
-        self.prepared_command(prepared, |args:&[Vec<u8>], files:Owners<Lease>| -> (r:NativeCommand)
+        self.prepared_command(prepared, |args:&[Vec<u8>], files:InputFiles| -> (r:NativeCommand)
             ensures tool_image(self,files.0@,args@.map_values(|w:Vec<u8>| w@),capture@,identity@,&r),
                 crate::supervised_command::admissible_native(&r),
         {
@@ -73,7 +73,7 @@ impl Tool {
     }
 
     fn command_from<'a, S: Incoming<'a>>(&self, word: &PAtomicU8,
-        permission: &mut Tracked<PermissionU8>, args: S, received: &mut Ghost<Option<S::Iter>>) -> (image: Physical<Lease>)
+        permission: &mut Tracked<PermissionU8>, args: S, received: &mut Ghost<Option<S::Iter>>) -> (image: Physical)
         requires args.usable(), word.id() == old(permission)@.id(),
         ensures word.id() == final(permission)@.id(),
             final(received)@ matches Some(iter) && {
@@ -86,11 +86,11 @@ impl Tool {
     {
         let state = native_invocation::load(word,Tracked(permission.borrow()));
         let words = observe(args,word,permission,received);
-        materialization::assemble(self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,Owners::default(),words)
+        materialization::assemble(self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,InputFiles::default(),words)
     }
 
     pub(crate) fn command(&self, word: &PAtomicU8, permission: &mut Tracked<PermissionU8>,
-        args: &[Vec<u8>]) -> (image: Physical<Lease>)
+        args: &[Vec<u8>]) -> (image: Physical)
         requires word.id() == old(permission)@.id(),
         ensures word.id() == final(permission)@.id(),
             exists|state:caller::CallerState| #[trigger] caller::decodes(old(permission)@.value(),state)

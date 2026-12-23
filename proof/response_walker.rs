@@ -7,7 +7,7 @@ use crate::bounds;
 use crate::bounds::IncludeField;
 use crate::command_drop;
 use crate::file_identity::FileIdentity;
-use crate::inheritance::{self, HookTarget, Table};
+use crate::inheritance::{self, Table};
 use crate::issue::{Cause, Contextual, GrammarError, contextual};
 use crate::launch_channel::{self, ForkOrigin};
 use crate::load::{self, FileError, Loaded};
@@ -36,7 +36,7 @@ use crate::response_diagnostic::{Category, Details, carries, category, literal};
 use crate::response_open::RegularInput;
 use crate::response_stage::descriptor_table;
 use crate::staged::StageError;
-use crate::staged::{self, OpenFile, Owners, owner_slots};
+use crate::staged::{self, OpenFile, owner_slots};
 use crate::std_wait::io_errno;
 use crate::supervised_command::{self as child_exec, Child};
 use crate::supervision::Admission;
@@ -452,25 +452,25 @@ pub(super) closed spec fn validation<K:PathIo>(before:&K,after:&K,live:Seq<File>
 
 pub(super) trait Inputs: PathIo {
     fn after_syntax<S:Vocabulary>(&mut self,syntax:S,
-        live:&Owners<File>,log:Ghost<History>)
+        live:&InputFiles,log:Ghost<History>)
         ensures checkpoint(old(self),final(self),log@,live.0@,Call::GrammarDropped(log@.len())),
             S::gnu() ==> descriptor_table(final(self))==descriptor_table(old(self));
 
     fn after_editor_drop<S:Vocabulary,F:FnMut(S::Word<'_>)->EditResult>(
-        &mut self,live:&Owners<File>,editor:F,log:Ghost<History>)
+        &mut self,live:&InputFiles,editor:F,log:Ghost<History>)
         ensures checkpoint(old(self),final(self),log@,live.0@,Call::EditorDropped(log@.len()));
 
     fn after_grammar<S:Vocabulary>(&mut self,syntax:&S,
-        live:&Owners<File>,prior:Ghost<History>,reply:Ghost<Reply>,called:Ghost<bool>)
+        live:&InputFiles,prior:Ghost<History>,reply:Ghost<Reply>,called:Ghost<bool>)
         requires reply@ is Read || (called@ && (reply@ is Group || reply@ is Field || reply@ is Encode)),
         ensures grammar_returned(old(self),final(self),live.0@,prior@,reply@,S::gnu() || !called@);
 
     fn after_image<S:Syntax>(&mut self,syntax:&S,
-        live:&Owners<File>,prior:Ghost<History>,n:Ghost<nat>,image:&Result<Vec<u8>,usize>)
+        live:&InputFiles,prior:Ghost<History>,n:Ghost<nat>,image:&Result<Vec<u8>,usize>)
         ensures image_returned(old(self),final(self),live.0@,prior@,S::gnu(),n@,match *image { Ok(b) => Some(b@), Err(_) => None });
 
     fn after_validation<S:Syntax>(&mut self,syntax:&S,
-        live:&Owners<File>,log:Ghost<History>,check:Ghost<Option<(Seq<u8>,Result<(),Contextual>)>>)
+        live:&InputFiles,log:Ghost<History>,check:Ghost<Option<(Seq<u8>,Result<(),Contextual>)>>)
         ensures match check@ {
             Some((word,result)) => validation(old(self),final(self),live.0@,log@,S::gnu(),word,result is Ok),
             None => *final(self) == *old(self),
@@ -885,7 +885,7 @@ impl<K:Inputs,
         &&& scope_end(&self.reader.storage,&end.0,self.log(),owners)
         &&& if keep { end.0 == end.1 } else { staged::released(owners,&end.0,&end.1) }
     }
-    fn finish_scope(mut self) -> (r:(K,Owners<File>))
+    fn finish_scope(mut self) -> (r:(K,InputFiles))
         ensures occupied(self.files.0@,&self.reader.storage) ==> occupied(r.1.0@,&r.0),
             scope_end(&self.reader.storage,&r.0,self.log(),self.files.0@), r.1==self.files,
     {
@@ -979,7 +979,7 @@ impl<K:Inputs,
 use crate::replay::{Edit, Limits};
 use crate::staged::InputFiles;
 type Argument = Vec<u8>;
-type PreparedArgs = crate::tool::PreparedArgs<InputFiles>;
+use crate::tool::PreparedArgs;
 include!("../src/response/walker.rs");
 
 verus! {
@@ -1287,14 +1287,14 @@ pub(crate) open spec fn inherited_owner<F:OpenFile,C:CallerHooks>(owner:F,origin
 
 // The command submits the complete prepared owner sequence. An optional scratch lease has
 // its own fresh slot in the next hook. Neither hook can erase the other.
-pub(crate) proof fn prepared_install<F:OpenFile,C:CallerHooks>(
-    args:Vec<Vec<u8>>,owners:Owners<F>,tool:&Tool,
+pub(crate) proof fn prepared_install<C:CallerHooks>(
+    args:Vec<Vec<u8>>,owners:InputFiles,tool:&Tool,
     capture:u8,identity:int,admission:Admission,origin:ForkOrigin,lease:Option<Lease>,state:Transfer<C>,
 )
-    requires submitted(tool,owners.0@.map_values(|f:F| Lease::view_of(f)),word_bytes(args@),capture,identity,admission,origin,lease),
+    requires submitted(tool,owners.0@,word_bytes(args@),capture,identity,admission,origin,lease),
         launch_channel::installed(state,origin),
     ensures ({
-        let all = owners.0@.map_values(|f:F| Lease::view_of(f));
+        let all = owners.0@;
         let image = child_exec::installed_image(&state.0);
         &&& state.1.fork_fields() == origin.1
         &&& origin.0 == (admission.handle,admission.pid) && image.5.0 == admission.pid
@@ -1320,7 +1320,7 @@ pub(crate) proof fn prepared_install<F:OpenFile,C:CallerHooks>(
     }),
 {
     launch_channel::installed_inputs(state,origin);
-    let all = owners.0@.map_values(|f:F| Lease::view_of(f));
+    let all = owners.0@;
     let hooks = origin.1.1;
     let trailing = if lease is Some { 2int } else { 1int };
     let prefix = if lease is Some { hooks.drop_last().drop_last() } else { hooks.drop_last() };
@@ -1337,9 +1337,7 @@ pub(crate) proof fn prepared_install<F:OpenFile,C:CallerHooks>(
     }
     assert forall|i:int| 0 <= i < owners.0@.len() implies
         inherited_owner(#[trigger] owners.0@[i],origin,&state.0) by {
-        assert(all[i] == Lease::view_of(owners.0@[i]));
         assert(launch_channel::installed_owner(all[i],&state.0));
-        Lease::preserves_owner(owners.0@[i]);
         assert(crate::public_producer::tool_captures(all)[0][i] == all[i]);
     }
 }
@@ -1415,7 +1413,7 @@ proof fn child_rewrites<K:Inputs,
     F:FnMut(&[u8])->EditResult,C:CallerHooks>(
     depth:nat,observed:Walker<Gnu,F,K>,
     output:Outcome,
-    args:Vec<Vec<u8>>,owners:Owners<File>,
+    args:Vec<Vec<u8>>,owners:InputFiles,
     tool:&Tool,capture:u8,identity:int,
     admission:Admission,origin:ForkOrigin,lease:Option<Lease>,state:Transfer<C>,
     reads:ChildReads,contents:spec_fn(FileIdentity)->Seq<u8>,
@@ -1424,7 +1422,7 @@ proof fn child_rewrites<K:Inputs,
         observed.returned(depth,output),
         output==Ok(ControlFlow::Continue(Some(crate::tool::PreparedArgs{args,inputs:owners}))),
         reopens(observed.steps@,observed.log(),reads,true),
-        submitted(tool,owners.0@.map_values(|f:File| Lease::view_of(f)),word_bytes(args@),capture,identity,admission,origin,lease),
+        submitted(tool,owners.0@,word_bytes(args@),capture,identity,admission,origin,lease),
         launch_channel::installed(state,origin),
         staged_reopens(observed.log(),child_exec::installed_image(&state.0),reads,|description:int| crate::file_identity::inode(description),contents),
         !launch_channel::shell_fallback(&state.0),

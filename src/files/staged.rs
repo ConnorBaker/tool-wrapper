@@ -58,13 +58,10 @@ impl std::error::Error for StoreError {
 
 /// Owns anonymous files named in arguments. Commands prepared by
 /// `Tool::command_prepared` inherit them and keep their descriptor paths valid.
-pub type InputFiles = Owners<File>;
-
-/// Owns the descriptors named by prepared arguments.
-pub struct Owners<T>(pub(crate) Vec<T>);
+pub struct InputFiles(pub(crate) Vec<File>);
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<T> Default for Owners<T> {
+impl Default for InputFiles {
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures empty_owners(r),))]
     fn default() -> Self {
         Self(Vec::new())
@@ -87,7 +84,7 @@ verus! {
         &&& after.offset() == before.offset() && after.close_on_exec() == before.close_on_exec()
     }
 
-    pub open(crate) spec fn empty_owners<T>(files:Owners<T>) -> bool { files.0@ == Seq::<T>::empty() }
+    pub open(crate) spec fn empty_owners(files:InputFiles) -> bool { files.0@ == Seq::<File>::empty() }
 
     pub(crate) open spec fn duplicate_of<F: OpenFile>(original: &F, copy: &F) -> bool {
         &&& copy.slot() >= 3 && copy.slot() != original.slot() && copy.close_on_exec()
@@ -250,7 +247,7 @@ fn release<#[cfg(verus_keep_ghost)] D: PathIo>(
 #[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
 pub(crate) fn retire<#[cfg(verus_keep_ghost)] D: PathIo>(
     #[cfg(verus_keep_ghost)] storage: &mut D,
-    files: Owners<File>,
+    files: InputFiles,
 ) {
     proof_decl! { let ghost all = files.0@; }
     proof! {

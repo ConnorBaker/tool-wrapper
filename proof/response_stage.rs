@@ -1,7 +1,7 @@
 //! Refine staged response ownership at the pinned Rustix/std handoff.
 
 use crate::artifact_exact_write::{Error, completed, pwrite};
-use crate::inheritance::{self, Calls, Descriptor, DescriptorFlags, DescriptorTable, Table};
+use crate::inheritance::{self, Calls, Descriptor, DescriptorTable, Table};
 use crate::installed_open::{self as installed, label};
 use crate::native_commit::{self, Call, Observations, carries_slots, current_slots, unit_word};
 use crate::native_direct_output::PathIo;
@@ -15,50 +15,14 @@ use std::{ffi::CStr, fs::File, io};
 use vstd::prelude::*;
 
 verus! {
-const F_DUPFD_CLOEXEC: u32 = 1030;
 
 #[cfg(target_arch = "aarch64")]
 pub(super) const LINUX_FCNTL: u32 = 25;
 #[cfg(target_arch = "x86_64")]
 pub(super) const LINUX_FCNTL: u32 = 72;
 
-// A successful Rustix allocation transfers the live slot. A refused
-// allocation carries the kernel's errno into the public I/O adapter.
-pub(super) open spec fn opened<F:OpenFile>(r:Result<F,i32>) -> bool {
-    match r {
-        Ok(file) => file.slot() <= i32::MAX,
-        Err(errno) => 1 <= errno <= 4095,
-    }
-}
-
-pub(super) open spec fn slot_word<F:OpenFile>(r:Result<F,i32>) -> i64 {
-    match r {
-        Ok(file) => file.slot() as i64,
-        Err(errno) => -(errno as int) as i64,
-    }
-}
-
 pub(super) open spec fn descriptor_table<K:Observations + ?Sized>(io:&K) -> DescriptorTable {
     native_directory::descriptors(current_slots(io))
-}
-
-pub(super) trait Fcntl<F: OpenFile>: Observations {
-    type DuplicateFrame;
-    spec fn duplicate_frame(&self) -> Self::DuplicateFrame;
-
-    fn fcntl(&mut self, nr:u32, fd:&F, cmd:u32, min:i32) -> (r:Result<F,i32>)
-        requires nr == LINUX_FCNTL, cmd == 1030, min == 3,
-        ensures opened(r),
-            r matches Ok(copy) ==> staged::duplicate_of(fd,&copy)
-                && fd.slot() <= i32::MAX
-                && inheritance::first_vacancy(descriptor_table(old(self)),min as u32,copy.slot())
-                && native_commit::borrowed(current_slots(old(self)),fd.slot() as i32,fd.description()),
-            final(self).duplicate_frame() == old(self).duplicate_frame(),
-            final(self).history() == old(self).history().push((
-                Call::Duplicate(nr,fd.slot() as i32,cmd,min), copy_reply(r))),
-            carries_slots(old(self),final(self)),
-            native_commit::duplicate_slots(current_slots(old(self)),current_slots(final(self)),
-                fd.slot() as i32,min,true,slot_word(r));
 }
 
 // Rustix returns a kernel errno on allocation failure. Check the actual
@@ -164,13 +128,6 @@ pub(super) open spec fn copy_call(slot:u32) -> Call {
     Call::Duplicate(LINUX_FCNTL,slot as i32,1030,3)
 }
 
-pub(super) open spec fn copy_reply<F:OpenFile>(reply:Result<F,i32>) -> native_commit::Reply {
-    match reply {
-        Ok(file) => native_commit::Reply::Opened(file.slot() as i32),
-        Err(errno) => native_commit::Reply::Error(errno),
-    }
-}
-
 // Keep the complete Linux slot, including any caller-owned directory
 // binding hidden by the public descriptor table.
 pub(super) open spec fn copy_slots<K:Observations,F:OpenFile,E>(
@@ -183,35 +140,13 @@ pub(super) open spec fn copy_slots<K:Observations,F:OpenFile,E>(
     }
 }
 
-pub(super) fn above_stdio<F: OpenFile,K: Fcntl<F>>(io: &mut K, file:&F) -> (r: Result<F,i32>)
-    ensures r matches Ok(copy) ==> staged::duplicate_of(file,&copy),
-        r matches Err(e) ==> 1 <= e <= 4095,
-        final(io).duplicate_frame() == old(io).duplicate_frame(),
-        native_commit::retains(old(io),final(io)),
-        final(io).history() == old(io).history().push((
-            copy_call(file.slot()),copy_reply(r))),
-        copy_slots(old(io),final(io),file,r),
-        inheritance::duplicated_table(descriptor_table(old(io)),descriptor_table(final(io)),file,r),
-{
-    let r = io.fcntl(LINUX_FCNTL,file,F_DUPFD_CLOEXEC,3);
-    proof {
-        if let Ok(copy) = &r {
-            let prior = descriptor_table(old(io));
-            let entry = Descriptor { description: file.description(), close_on_exec: true };
-            assert(descriptor_table(io) =~= prior.insert(copy.slot(),entry));
-        }
-        assert(io.history().take(old(io).history().len() as int) =~= old(io).history());
-    }
-    r
-}
-
 const F_SETFD: u32 = 2;
 
-struct FdFlags;
+pub(super) struct FdFlags;
 
 impl FdFlags {
-    const CLOEXEC: u32 = 1;
-    fn empty() -> (r: u32)
+    pub(super) const CLOEXEC: u32 = 1;
+    pub(super) fn empty() -> (r: u32)
         ensures r == 0,
     { 0 }
 }
@@ -228,11 +163,11 @@ pub(super) closed spec fn outcome(raw: i64) -> Result<(),ProcessError> {
     if raw == 0 { Ok(()) } else { Err(ProcessError::Os((-raw) as i32)) }
 }
 
-pub(super) trait SetFd<F: OpenFile>: Table + Running + Observations {
+pub(super) trait SetFd: Table + Running + Observations {
     type FlagFrame;
     spec fn flag_frame(&self) -> Self::FlagFrame;
 
-    fn setfd(&mut self, number: u32, fd: &F, command: u32, flags: u32) -> (raw: i64)
+    fn setfd(&mut self, number: u32, fd: &File, command: u32, flags: u32) -> (raw: i64)
         requires number == LINUX_FCNTL, command == 2, flags <= 1,
         ensures -4095 <= raw <= 0,
             final(self).history() == old(self).history().push((
@@ -249,66 +184,31 @@ pub(super) trait SetFd<F: OpenFile>: Table + Running + Observations {
         no_unwind;
 }
 
-pub(super) struct LinuxFlags<K: SetFd<F>, F: OpenFile>(pub(super) K, pub(super) Ghost<F>);
-
-impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
-    pub(super) fn new(kernel: K) -> (r: Self)
-        ensures r.0 == kernel,
-    {
-        LinuxFlags(kernel,Ghost(arbitrary()))
+pub(super) fn set_descriptor<K:SetFd>(io:&mut K, fd:&File, bits:u32) -> (r: Result<(),ProcessError>)
+    requires bits <= 1,
+    ensures native_commit::retains(old(io),final(io)),
+        flags(final(io).history()) == flags(old(io).history()).push((fd.slot(),r)),
+        final(io).pid() == old(io).pid(),
+        final(io).flag_frame() == old(io).flag_frame(),
+        final(io).history() == old(io).history().push((
+            Call::SetFlags(LINUX_FCNTL,fd.slot() as i32,bits as u64),
+            match r { Ok(_) => native_commit::Reply::Done, Err(e) => native_commit::Reply::Error(e->Os_0) })),
+        r matches Err(e) ==> e is Os,
+        r is Ok ==> old(io).table().contains_key(fd.slot())
+            && old(io).table()[fd.slot()].description == fd.description(),
+        final(io).table() == inheritance::set_bit(old(io).table(),fd.slot(),bits != 0,r),
+{
+    let raw = io.setfd(LINUX_FCNTL,fd,F_SETFD,bits);
+    proof {
+        broadcast use Seq::lemma_push_map_commute;
+        let slot = fd.slot();
+        assert(slot as i32 as u32 == slot) by (bit_vector);
+        assert(io.history().last().0 == Call::SetFlags(LINUX_FCNTL,slot as i32,bits as u64));
     }
-
-    pub(super) proof fn errors_are_os(&self)
-        ensures forall|i:int| 0 <= i < self.calls().len() ==>
-            ((#[trigger] self.calls()[i]).1 matches Err(error) ==> error is Os),
-    {}
-}
-
-impl<K: SetFd<F>, F: OpenFile> LinuxFlags<K,F> {
-    fn set_fd(&mut self, fd: &F, flags: u32) -> (r: Result<(),ProcessError>)
-        requires flags <= 1,
-        ensures native_commit::retains(&old(self).0,&final(self).0),
-            final(self).calls() == old(self).calls().push((fd.slot(),r)),
-            final(self).0.pid() == old(self).0.pid(),
-            final(self).0.flag_frame() == old(self).0.flag_frame(),
-            final(self).0.history() == old(self).0.history().push((
-                Call::SetFlags(LINUX_FCNTL,fd.slot() as i32,flags as u64),
-                match r { Ok(_) => native_commit::Reply::Done, Err(e) => native_commit::Reply::Error(e->Os_0) })),
-            r matches Err(e) ==> e is Os,
-            r is Ok ==> old(self).0.table().contains_key(fd.slot())
-                && old(self).0.table()[fd.slot()].description == fd.description(),
-            final(self).0.table() == inheritance::set_bit(old(self).0.table(),fd.slot(),flags != 0,r),
-    {
-        let raw = self.0.setfd(LINUX_FCNTL,fd,F_SETFD,flags);
-        proof {
-            broadcast use Seq::lemma_push_map_commute;
-            let slot = fd.slot();
-            assert(slot as i32 as u32 == slot) by (bit_vector);
-            assert(self.0.history().last().0 == Call::SetFlags(LINUX_FCNTL,slot as i32,flags as u64));
-        }
-        if raw == 0 {
-            Ok(())
-        } else {
-            Err(ProcessError::Os(native_commit::errno(raw)))
-        }
-    }
-}
-
-impl<K: SetFd<F>, F: OpenFile> DescriptorFlags for LinuxFlags<K,F> {
-    type File = F;
-    type Error = ProcessError;
-    type Frame = (i32,K::FlagFrame);
-    type Actor = K;
-    open spec fn actor(&self) -> K { self.0 }
-    open spec fn frame(&self) -> Self::Frame { (self.0.pid(),self.0.flag_frame()) }
-    open spec fn table(&self) -> DescriptorTable { self.0.table() }
-    open spec fn calls(&self) -> Calls<ProcessError> {
-        flags(self.0.history())
-    }
-
-    fn set(&mut self, file: &F, close: bool) -> Result<(),ProcessError> {
-        let flags = if close { FdFlags::CLOEXEC } else { FdFlags::empty() };
-        self.set_fd(file,flags)
+    if raw == 0 {
+        Ok(())
+    } else {
+        Err(ProcessError::Os(native_commit::errno(raw)))
     }
 }
 
@@ -340,7 +240,7 @@ pub(super) open spec fn created<K:PathIo>(before:&K,after:&K,name:&CStr,r:io::Re
     }
 }
 
-pub(super) open spec fn copied<K:PathIo>(before:&K,after:&K,file:&File,r:io::Result<File>) -> bool {
+pub(super) open spec fn copied<K:Observations>(before:&K,after:&K,file:&File,r:io::Result<File>) -> bool {
     &&& native_commit::retains(before,after)
     &&& copy_slots(before,after,file,r)
     &&& r matches Err(e) ==> fd_error(e)

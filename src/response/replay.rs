@@ -14,7 +14,7 @@ use super::{
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::process::tool::PreparedArgs;
-use crate::staged::{self, InputFiles, Owners};
+use crate::staged::{self, InputFiles};
 #[cfg(verus_keep_ghost)]
 use crate::tool::PreparedArgs;
 #[cfg(verus_keep_ghost)]
@@ -76,7 +76,7 @@ impl Edit {
         ensures r matches Edit::Replace(value, _) && value == word, transferred(Ok(r)) == Seq::empty(),
     ))]
     pub fn replace(word: Vec<u8>) -> Self {
-        Self::Replace(word, Owners::default())
+        Self::Replace(word, InputFiles::default())
     }
 }
 
@@ -298,7 +298,7 @@ verus! {
 }
 
 #[cfg(verus_keep_ghost)]
-pub(super) type ReplayResult = Result<ControlFlow<(), Option<PreparedArgs<InputFiles>>>, Cause>;
+pub(super) type ReplayResult = Result<ControlFlow<(), Option<PreparedArgs>>, Cause>;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires staged::occupied(files.0@,table(old(storage))),
@@ -312,7 +312,7 @@ pub(super) fn finish_owners<#[cfg(verus_keep_ghost)] D: PathIo>(
     #[cfg(verus_keep_ghost)] storage: &mut D,
     files: InputFiles,
     args: Option<Vec<Vec<u8>>>,
-) -> Option<PreparedArgs<InputFiles>> {
+) -> Option<PreparedArgs> {
     match args {
         Some(args) => Some(PreparedArgs {
             args,

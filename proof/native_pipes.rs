@@ -19,7 +19,7 @@ use super::stdio_guard::{
     Cut, Supervised, admit, child_pid, extended, has_output, occupied, prepared as guarded,
     protect, same_stdio,
 };
-use crate::inheritance::{Hook, HookTarget};
+use crate::inheritance::Hook;
 use crate::launch::ChildSetup;
 use crate::native_delivery::Mask;
 use crate::native_signals::Action;
@@ -79,50 +79,12 @@ pub(super) struct ChildPipes {
     stderr: ChildStdio,
 }
 
-pub(super) struct Lease {
-    slot: u32,
-    description: Ghost<int>,
-    bytes: Ghost<Seq<u8>>,
-    offset: Ghost<int>,
-    cloexec: Ghost<bool>,
-}
-
-impl Lease {
-    // Logical observation of a response owner's existing File in the launch
-    // model. No dup, open, close or new physical owner occurs at this cut.
-    pub(super) closed spec fn view_of<F:OpenFile>(f:F) -> Lease {
-        Lease { slot:f.slot(), description:Ghost(f.description()), bytes:Ghost(f.bytes()),
-            offset:Ghost(f.offset()), cloexec:Ghost(f.close_on_exec()) }
-    }
-
-    pub(super) proof fn preserves_owner<F:OpenFile>(f:F)
-        ensures ({
-            let v = Self::view_of(f);
-            &&& v.slot() == f.slot() && v.description() == f.description()
-            &&& v.bytes() == f.bytes() && v.offset() == f.offset() && v.close_on_exec() == f.close_on_exec()
-        }),
-    {}
-
-    pub(super) fn opened_directory(slot: u32, Ghost(description): Ghost<int>) -> (r: Self)
-        ensures r.slot() == slot, r.description() == description, r.close_on_exec(),
-    {
-        Lease { slot, description: Ghost(description), bytes: Ghost(Seq::empty()), offset: Ghost(0), cloexec: Ghost(true) }
-    }
-}
-
-impl OpenFile for Lease {
-    closed spec fn slot(&self) -> u32 { self.slot }
-    closed spec fn description(&self) -> int { self.description@ }
-    closed spec fn bytes(&self) -> Seq<u8> { self.bytes@ }
-    closed spec fn offset(&self) -> int { self.offset@ }
-    closed spec fn close_on_exec(&self) -> bool { self.cloexec@ }
-    fn raw_slot(&self) -> u32 { self.slot }
-}
+pub(super) type Lease = std::fs::File;
 
 pub(super) enum CommandHook {
     Caller(Ghost<int>),
     Restore(crate::caller::CallerState),
-    Lease(Hook<Lease>),
+    Lease(Hook),
     Supervisor(ChildSetup),
 }
 
@@ -177,45 +139,45 @@ pub(super) struct Command {
     pub(super) identity: Ghost<int>,
 }
 
-impl HookTarget for Command {
-    type File = Lease;
-    type Image = LaunchImage;
+impl Command {
+    pub(super) closed spec fn stdio(&self) -> Streams { settings(self,Stdio::Inherit,true) }
 
-    type Streams = Streams;
-    closed spec fn stdio(&self) -> Streams { settings(self,Stdio::Inherit,true) }
-
-    open spec fn rejects_input(&self) -> bool {
+    pub(super) open spec fn rejects_input(&self) -> bool {
         supervised_command::rejects_environment(self.saw_nul,&self.env)
     }
 
-    open spec fn image(&self) -> LaunchImage {
+    pub(super) open spec fn image(&self) -> LaunchImage {
         let fields = self.fork_fields();
         (fields.1,fields.2,fields.3)
     }
 
-    open spec fn with_lease(image:LaunchImage,owners:Seq<Lease>) -> LaunchImage {
+    pub(super) open spec fn with_lease(image:LaunchImage,owners:Seq<Lease>) -> LaunchImage {
         (image.0.push(Capture::Lease(owners)),image.1,image.2)
     }
 
-    open spec fn invocation(&self) -> (int,Option<i32>) { (self.identity@,self.pgroup()) }
+    pub(super) open spec fn invocation(&self) -> (int,Option<i32>) { (self.identity@,self.pgroup()) }
 
-    closed spec fn captures(&self) -> Seq<Seq<Lease>> {
+    pub(super) closed spec fn captures(&self) -> Seq<Seq<Lease>> {
         self.hooks@.filter(|h: CommandHook| h is Lease).map_values(|h: CommandHook| h->Lease_0.owners())
     }
+}
 
-    type Registration=CommandHook;
-    open spec fn registrations(&self)->Seq<CommandHook> { self.hooks@ }
-    open spec fn snapshot(entry:CommandHook)->Option<Hook<Lease>> {
-        match entry { CommandHook::Lease(hook) => Some(hook), _ => None }
-    }
-
-    fn install(&mut self, hook: Hook<Lease>) {
-        let ghost entry = CommandHook::Lease(hook);
-        let ghost prior = self.hooks@;
-        let ghost owners = hook.owners();
-        self.hooks.push(CommandHook::Lease(hook));
+impl Hook {
+    pub(super) fn install(self, command:&mut Command)
+        requires !self.armed(),
+        ensures final(command).invocation() == old(command).invocation(),
+            final(command).rejects_input() == old(command).rejects_input(),
+            final(command).stdio() == old(command).stdio(),
+            final(command).image() == Command::with_lease(old(command).image(),self.owners()),
+            final(command).captures() == old(command).captures().push(self.owners()),
+            final(command).hooks@.drop_last() == old(command).hooks@,
+            final(command).hooks@.len() > 0, final(command).hooks@.last() == CommandHook::Lease(self),
+    {
+        let ghost entry = CommandHook::Lease(self);
+        let ghost prior = command.hooks@;
+        command.hooks.push(CommandHook::Lease(self));
         proof {
-            assert(self.hooks@.drop_last() =~= prior);
+            assert(command.hooks@.drop_last() =~= prior);
             prior.lemma_filter_push(entry,|h: CommandHook| h is Lease);
             broadcast use Seq::lemma_push_map_commute;
         }
@@ -231,7 +193,7 @@ impl Command {
 
     pub(super) fn from_tool(
         line:crate::command_runtime::CommandLine, saw_nul:bool,
-        restore:Option<crate::caller::CallerState>, staged:Option<Hook<Lease>>, identity:Ghost<int>,
+        restore:Option<crate::caller::CallerState>, staged:Option<Hook>, identity:Ghost<int>,
     ) -> (r:Self)
         ensures r.line == line, r.saw_nul == saw_nul, r.identity@ == identity@,
             supervised_command::environment(&r.env,None), r.pgroup() == line.pgroup() && r.cwd is None,

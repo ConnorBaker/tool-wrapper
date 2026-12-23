@@ -9,7 +9,7 @@ use crate::{
     command_drop,
     command_runtime::materialization::{self, Physical},
     entry::LAUNCH_FAILED,
-    inheritance::{self as files, HookTarget},
+    inheritance::{self as files},
     launch::{self, Stage},
     launch_channel::ForkOrigin,
     native_child, native_commit,
@@ -42,7 +42,7 @@ verus! {
         CliResult<Error>,Ghost<K>,Ghost<(launch::Report<Error>,ParentRelease<S,K>,ResourceCut<K,C>)>,
     );
     pub(crate) open spec fn selected_lease(scratch:Scratch) -> Option<Lease> {
-        match scratch { Some(dir) => dir.held_file(), None => None }
+        match scratch { Some(dir) => dir.held_lease(), None => None }
     }
     pub(crate) closed spec fn supervised<K:StderrActor,S:crate::raw_sigaction::Kernel,const MUSL:bool>(
         before:&K, prior:&Signals<S,MUSL>, command:NativeCommand, scratch:Scratch, name:Option<&[u8]>,
@@ -165,7 +165,7 @@ verus! {
                 native_parent::launched(&pipes,&command,selected_lease(scratch),&r.2@.1,admission),
     {
         let original = Ghost((pipes,command,*signals));
-        let lease = match &scratch { Some(value) => value.file_lease(), None => None };
+        let lease = match &scratch { Some(value) => value.lease(), None => None };
         let (report,release,after) = native_parent::run_command(
             pipes,command,lease,signals,process,target,StderrWriter,Some(name),
         );
@@ -261,13 +261,13 @@ verus! {
             ensures word.id() == final(permission)@.id(),
                 tool_image(self,Seq::empty(),args@.map_values(|w:Vec<u8>| w@),old(permission)@.value(),identity@,&command),
         {
-            let image:Physical<Lease> = self.command(word,permission,args);
+            let image:Physical = self.command(word,permission,args);
             self.finish_command(identity,Ghost(old(permission)@.value()),Ghost(Seq::empty()),args,image)
         }
 
         // Both the in-place and the supervised paths consume the same Unix command.
         pub(crate) fn finish_command(&self, identity:Ghost<int>, capture:Ghost<u8>, owners:Ghost<Seq<Lease>>, args:&[Vec<u8>],
-            image:Physical<Lease>) -> (command:NativeCommand)
+            image:Physical) -> (command:NativeCommand)
             requires exists|s:caller::CallerState| #[trigger] caller::decodes(capture@,s)
                 && image.matches(self.vendor_bytes(),self.argv0_bytes(),s,owners@,args@.map_values(|w:Vec<u8>| w@)),
             ensures tool_image(self,owners@,args@.map_values(|w:Vec<u8>| w@),capture@,identity@,&command),

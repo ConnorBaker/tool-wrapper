@@ -9,7 +9,7 @@ use crate::native_diagnostic::{self as diag, WriteLine};
 use crate::native_exit_signal::{self as signal, Boundary, CliResult, Frame, Receipt};
 use crate::signals;
 use crate::{
-    inheritance::{self as files, HookTarget},
+    inheritance::{self as files},
     native_child,
     native_delivery::{self as delivery, ProcessId},
     native_fcntl::Target,

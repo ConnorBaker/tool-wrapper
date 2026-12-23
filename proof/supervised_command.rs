@@ -5,7 +5,7 @@ use crate::command_runtime::{CStringArray, CommandLine, os2c as checked};
 use crate::command_setup;
 use crate::exec_runtime::install_effects;
 use crate::execvp::{self, Observed};
-use crate::inheritance::{DescriptorTable, HookTarget, Table};
+use crate::inheritance::{DescriptorTable, Table};
 use crate::launch_channel::borrowed;
 use crate::native_group;
 use crate::native_invocation::{self, Errno, InstalledImage, Running, libc};

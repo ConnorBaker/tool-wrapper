@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 #[cfg(verus_keep_ghost)]
 use super::command_words;
 use super::command_words::WRAPPED;
-use crate::staged::Owners;
+use crate::staged::InputFiles;
 use crate::unix_path::directory_prefix;
 
 #[cfg(verus_keep_ghost)]
@@ -17,22 +17,22 @@ use vstd::prelude::*;
 
 /// Replacement arguments and the files they refer to.
 #[must_use = "move the prepared arguments into a command to keep their files alive"]
-pub struct PreparedArgs<F> {
+pub struct PreparedArgs {
     pub(crate) args: Vec<Vec<u8>>,
-    pub(crate) inputs: F,
+    pub(crate) inputs: InputFiles,
 }
 
 verus! {
-    impl<F> PreparedArgs<F> {
-        pub closed spec fn parts(self) -> (Vec<Vec<u8>>, F) { (self.args, self.inputs) }
+    impl PreparedArgs {
+        pub closed spec fn parts(self) -> (Vec<Vec<u8>>, InputFiles) { (self.args, self.inputs) }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<F> PreparedArgs<F> {
+impl PreparedArgs {
     /// Pair argument bytes with the staged descriptors they name.
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.parts() == (args,inputs),))]
-    pub const fn new(args: Vec<Vec<u8>>, inputs: F) -> Self {
+    pub const fn new(args: Vec<Vec<u8>>, inputs: InputFiles) -> Self {
         Self { args, inputs }
     }
 }
@@ -163,9 +163,9 @@ impl Tool {
 }
 
 verus! {
-    pub(super) open spec fn prepared_selection<F>(
-        current: Seq<Vec<u8>>, replacements: Option<PreparedArgs<Owners<F>>>,
-        args: Seq<Vec<u8>>, files: Owners<F>,
+    pub(super) open spec fn prepared_selection(
+        current: Seq<Vec<u8>>, replacements: Option<PreparedArgs>,
+        args: Seq<Vec<u8>>, files: InputFiles,
     ) -> bool {
         match replacements {
             Some(value) => args == value.parts().0@ && files == value.parts().1,
@@ -177,21 +177,21 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Tool {
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-        requires forall|args: &[Vec<u8>], files: Owners<F>|
+        requires forall|args: &[Vec<u8>], files: InputFiles|
             prepared_selection(self.args@,replacements,args@,files)
                 ==> #[trigger] build.requires((args,files)),
-        ensures exists|args: &[Vec<u8>], files: Owners<F>|
+        ensures exists|args: &[Vec<u8>], files: InputFiles|
             prepared_selection(self.args@,replacements,args@,files)
                 && #[trigger] build.ensures((args,files),result),
     ))]
-    pub(super) fn prepared_command<F, T>(
+    pub(super) fn prepared_command<T>(
         &self,
-        replacements: Option<PreparedArgs<Owners<F>>>,
-        build: impl FnOnce(&[Vec<u8>], Owners<F>) -> T,
+        replacements: Option<PreparedArgs>,
+        build: impl FnOnce(&[Vec<u8>], InputFiles) -> T,
     ) -> T {
         match replacements {
             Some(prepared) => build(&prepared.args, prepared.inputs),
-            None => build(&self.args, Owners::default()),
+            None => build(&self.args, InputFiles::default()),
         }
     }
 }

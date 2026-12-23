@@ -17,7 +17,7 @@ use crate::{
 };
 use crate::{
     inputs, read_budget,
-    staged::{self, OpenFile, Owners, StoreError},
+    staged::{self, InputFiles, OpenFile, StoreError},
 };
 
 use std::{ffi::CStr, fs::File};
@@ -27,7 +27,7 @@ use crate::native_fcntl::Target as Libc;
 
 verus! {
 
-type Files = Owners<File>;
+type Files = InputFiles;
 
 fn reserve<K:PathIo>(files:&mut Files, storage:&mut K, name:&CStr) -> (r:ReservedInput)
     ensures inputs::reserved(old(storage),final(storage),name,old(files).0@,final(files).0@,r),

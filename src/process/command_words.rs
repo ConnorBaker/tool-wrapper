@@ -1,5 +1,10 @@
 //! Assemble Unix command names and pass byte arguments to the vendor in order.
 
+#[cfg(not(verus_keep_ghost))]
+use super::CallerState;
+#[cfg(verus_keep_ghost)]
+use crate::caller::CallerState;
+use crate::inheritance::Hook;
 #[cfg(verus_keep_ghost)]
 use crate::native_arguments::byte_words;
 #[cfg(verus_keep_ghost)]
@@ -153,14 +158,6 @@ fn launcher(input: Vec<Vec<u8>>) -> Option<LauncherArgs> {
 }
 
 verus! {
-    pub(super) open spec fn same_words(before: &Command, after: &Command) -> bool {
-        &&& unix::readable(before) == unix::readable(after)
-        &&& unix::program(before) == unix::program(after)
-        &&& unix::first(before) == unix::first(after)
-        &&& unix::tail(before) == unix::tail(after)
-        &&& unix::rejected(before) == unix::rejected(after)
-    }
-
     pub(super) open spec fn rejected(program: Seq<u8>, first: Seq<u8>, words: Seq<Seq<u8>>) -> bool {
         ||| program.contains(0u8)
         ||| first.contains(0u8)
@@ -202,30 +199,23 @@ fn borrowed_word(word: &[u8]) -> &OsStr {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires words.obeys_prophetic_iter_laws(), words.decrease() is Some,
-        forall|command: Command| #[trigger] words_of(&command, vendor@, argv0@, Seq::empty()) ==> restore.requires((command,)) && inherit.requires((command,)),
-        forall|command: Command, reply: (Command, A)| #[trigger] restore.ensures((command,), reply)
-            ==> same_words(&command, &reply.0),
-        forall|command: Command, reply: (Command, B)| #[trigger] inherit.ensures((command,), reply)
-            ==> same_words(&command, &reply.0),
-    ensures words_of(&r.0, vendor@, argv0@, words.remaining().map_values(|w: &[u8]| w@)),
+        *old(captured) is None,
+    ensures words_of(&r, vendor@, argv0@, words.remaining().map_values(|w: &[u8]| w@)),
         words.produces().all(|p| p),
-        final(hooks)@ matches Some((bare, restored, inherited)) && {
-            &&& words_of(&bare, vendor@, argv0@, Seq::empty())
-            &&& unix::callbacks(&bare).len() == 0 && unix::process_group(&bare) is None
-            &&& unix::callbacks(&r.0) == unix::callbacks(&inherited)
-            &&& unix::process_group(&r.0) == unix::process_group(&inherited)
-            &&& restore.ensures((bare,), (restored, r.1))
-            &&& inherit.ensures((restored,), (inherited, r.2))
+        unix::process_group(&r) is None, crate::caller_hook::installed(&r,state),
+        match *final(captured) {
+            None => files.len()==0,
+            Some(hook) => files.len()>0 && hook.owners()==files@ && !hook.armed(),
         },
 ))]
-pub(super) fn command<'a, A, B>(
+pub(super) fn command<'a>(
     vendor: &[u8],
     argv0: &[u8],
     words: impl Iterator<Item = &'a [u8]>,
-    restore: impl FnOnce(Command) -> (Command, A),
-    inherit: impl FnOnce(Command) -> (Command, B),
-    #[cfg(verus_keep_ghost)] hooks: &mut Ghost<Option<(Command, Command, Command)>>,
-) -> (Command, A, B) {
+    state: CallerState,
+    files: Vec<std::fs::File>,
+    #[cfg(verus_keep_ghost)] captured: &mut Option<Hook>,
+) -> Command {
     proof! {
         let input = words.remaining();
         let view = |word: &[u8]| word@;
@@ -238,24 +228,22 @@ pub(super) fn command<'a, A, B>(
         assert(Seq::<Seq<u8>>::empty().map_values(|word: Seq<u8>| unix::stored(word)) =~= Seq::<Seq<u8>>::empty());
         assert(words_of(&command, vendor@, argv0@, Seq::empty()));
     }
-    proof_decl! { let ghost bare = command; }
-    let (command, restored_receipt) = restore(command);
-    proof_decl! { let ghost after_restore = command; }
-    proof! {
-        assert(restore.ensures((bare,), (after_restore, restored_receipt)));
-        assert(words_of(&command, vendor@, argv0@, Seq::empty()));
-    }
-    let (mut command, inherited_receipt) = inherit(command);
-    proof_decl! { let ghost after_inherit = command; }
-    proof! {
-        assert(inherit.ensures((after_restore,), (after_inherit, inherited_receipt)));
-        assert(words_of(&command, vendor@, argv0@, Seq::empty()));
+    state.restore(&mut command);
+    if !files.is_empty() {
+        let hook = Hook::capture(files);
+        // The native proof runs the retained hook against the child descriptor table.
+        #[cfg(verus_keep_ghost)]
+        {
+            *captured = Some(hook);
+        }
+        #[cfg(not(verus_keep_ghost))]
+        hook.install(&mut command);
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant iter.iter.obeys_prophetic_iter_laws(), iter.iter.decrease() is Some,
             words_of(&command, vendor@, argv0@, iter.seq().take(iter.index()).map_values(|w: &[u8]| w@)),
-            unix::callbacks(&command) == unix::callbacks(&after_inherit),
-            unix::process_group(&command) == unix::process_group(&after_inherit),
+            crate::caller_hook::installed(&command,state),
+            unix::process_group(&command) is None,
     ))]
     for word in words {
         proof_decl! { let ghost prior = iter.seq().take(iter.index()).map_values(|w: &[u8]| w@); }
@@ -266,8 +254,7 @@ pub(super) fn command<'a, A, B>(
             rejected_push(vendor@, argv0@, prior, word@);
         }
     }
-    proof! { *hooks = Ghost(Some((bare, after_restore, after_inherit))); }
-    (command, restored_receipt, inherited_receipt)
+    command
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

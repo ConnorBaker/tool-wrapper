@@ -6,7 +6,7 @@ use crate::command_runtime::{materialization, native_word};
 use crate::diagnostic::Line;
 use crate::diagnostic_exit::WriteResult;
 use crate::execvp::Observed;
-use crate::inheritance::{self, DescriptorTable, HookTarget, Table};
+use crate::inheritance::{self, DescriptorTable, Table};
 use crate::native_commit;
 use crate::native_diagnostic::{self as diag, FormatError, Linux, WriteLine};
 use crate::native_directory::descriptors;
@@ -19,7 +19,7 @@ use crate::native_task::Current;
 use crate::public_producer::tool_image;
 use crate::quoting::word_bytes;
 use crate::response_stage::SetFd;
-use crate::staged::{OpenFile, Owners};
+use crate::staged::{InputFiles, OpenFile};
 use crate::std_os_str::os_bytes;
 use crate::supervised_command::{self as native, ChildState, End, Failure, InPlace};
 use std::ffi::OsStr;
@@ -274,17 +274,17 @@ impl Tool {
             r.2@.line.restores(state), r.2@.line.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
     {
         let image = materialization::assemble_slice(
-            self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,Owners::default(),&self.args,
+            self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,InputFiles::default(),&self.args,
         );
         self.exec(kernel,self.finish_command(identity,capture,Ghost(Seq::empty()),&self.args,image))
     }
 
     pub(crate) fn execute_prepared<'a,K:Kernel>(&'a self,kernel:K,state:caller::CallerState,
-        capture:Ghost<u8>,identity:Ghost<int>,prepared:Option<crate::tool::PreparedArgs<Owners<Lease>>>)
+        capture:Ghost<u8>,identity:Ghost<int>,prepared:Option<crate::tool::PreparedArgs>)
         -> (r:(Overlay<'a,K>,Result<i32,End<K::Error>>,Ghost<NativeCommand>))
         requires usable(&kernel), caller::decodes(capture@,state),
         ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name_bytes(), outcome(&r.0,r.2@,r.1),
-            exists|words:Seq<Vec<u8>>,files:Owners<Lease>|
+            exists|words:Seq<Vec<u8>>,files:InputFiles|
                 #[trigger] crate::tool::prepared_selection(self.args@,prepared,words,files)
                     && tool_image(self,files.0@,word_bytes(words),capture@,identity@,&r.2@),
     {
@@ -294,14 +294,14 @@ impl Tool {
 }
 
 // The command receives the selected words and the exact transferred owners.
-pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
-    tool:&Tool,args:Vec<Vec<u8>>,owners:Owners<F>,
+pub(crate) proof fn prepared_forward<K:Kernel>(
+    tool:&Tool,args:Vec<Vec<u8>>,owners:InputFiles,
     capture:u8,identity:int,cmd:NativeCommand,io:&Overlay<K>,result:Result<i32,End<K::Error>>,
 )
-    requires tool_image(tool,owners.0@.map_values(|f:F| Lease::view_of(f)),word_bytes(args@),capture,identity,&cmd),
+    requires tool_image(tool,owners.0@,word_bytes(args@),capture,identity,&cmd),
         io.diagnostic_name() == tool.name_bytes(), outcome(io,cmd,result),
     ensures ({
-        let all = owners.0@.map_values(|f:F| Lease::view_of(f));
+        let all = owners.0@;
         let invalid = materialization::rejected(tool.vendor_bytes(),tool.argv0_bytes(),word_bytes(args@));
         &&& cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) }
         &&& match result {
@@ -326,8 +326,6 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
                     && native::image_arguments::<K::Task>(program,argv,image,lookup)
                 &&& forall|i:int| 0 <= i < all.len() ==>
                     crate::exec_runtime::installed_fd(image.3,(#[trigger] all[i]).slot()) == Some(all[i].description())
-                &&& forall|i:int| 0 <= i < owners.0@.len() ==>
-                    crate::exec_runtime::installed_fd(image.3,(#[trigger] owners.0@[i]).slot()) == Some(owners.0@[i].description())
             },
         }
     }),
@@ -335,7 +333,7 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
     let state = choose|state:caller::CallerState| #[trigger] caller::decodes(capture,state)
         && cmd.tool_caller(if caller::restore_needed(state) {Some(state)} else {None});
     let restore = if caller::restore_needed(state) {Some(state)} else {None};
-    let all = owners.0@.map_values(|f:F| Lease::view_of(f));
+    let all = owners.0@;
     let first = if restore is Some {1int} else {0int};
     if all.len() > 0 {
         assert(cmd.captures()[0] == all);
@@ -366,12 +364,6 @@ pub(crate) proof fn prepared_forward<F:OpenFile,K:Kernel>(
             native::direct_replacement(&io.started@,&io.kernel,&cmd,steps,end,restore);
             let args = word_bytes(args@);
             assert(args.map_values(|w:Seq<u8>|native_word(w)) =~= args);
-            let image = end->Replaced_0@;
-            assert forall|i:int| 0 <= i < owners.0@.len() implies
-                crate::exec_runtime::installed_fd(image.3,(#[trigger] owners.0@[i]).slot()) == Some(owners.0@[i].description()) by {
-                assert(all[i] == Lease::view_of(owners.0@[i]));
-                Lease::preserves_owner(owners.0@[i]);
-            }
         },
     }
 }

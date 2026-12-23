@@ -11,10 +11,7 @@ mod native_direct;
 pub use direct::{DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry};
 mod generated;
 pub use generated::{DirectEditError, GeneratedFile, edit_output};
-mod hook;
-use crate::inheritance;
 mod inputs;
-use crate::installed_open as open;
 pub use inputs::RewriteError;
 #[cfg(kani)]
 #[path = "../proof/response_owners.rs"]
@@ -29,7 +26,8 @@ use crate::file_identity::{FileIdentity, StatusSource, same_identity, status};
 use crate::path_prefix_map::PathPrefixMap;
 #[cfg(test)]
 use rustix::fs::OFlags;
-use rustix::io::{FdFlags, fcntl_setfd};
+#[cfg(test)]
+use rustix::io::FdFlags;
 use std::env;
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs::{File, Metadata};
@@ -41,7 +39,6 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Return the procfs path for the open descriptor. It is valid while the
 /// descriptor remains open in the process that resolves the path.
@@ -89,42 +86,6 @@ impl InputFiles {
     #[cfg(test)]
     pub(crate) const fn len(&self) -> usize {
         self.0.len()
-    }
-}
-
-impl inheritance::HookTarget for Command {
-    type File = File;
-
-    fn install(&mut self, hook: inheritance::Hook<File>) {
-        // SAFETY: the callback owns every File it uses. After fork, enable
-        // only updates the child's hook state and calls async-signal-safe fcntl.
-        unsafe { crate::process::register_hook(self, hook::callback(hook, LinuxDescriptors)) };
-    }
-}
-
-pub(crate) struct LinuxDescriptors;
-
-impl inheritance::Duplicate for LinuxDescriptors {
-    type File = File;
-    type Error = io::Error;
-
-    fn above_stdio(&mut self, file: &File) -> io::Result<File> {
-        open::duplicate_file(file)
-    }
-}
-
-impl inheritance::DescriptorFlags for LinuxDescriptors {
-    type File = File;
-    type Error = io::Error;
-    type Frame = ();
-
-    fn set(&mut self, file: &File, close: bool) -> io::Result<()> {
-        let flags = if close {
-            FdFlags::CLOEXEC
-        } else {
-            FdFlags::empty()
-        };
-        Ok(fcntl_setfd(file, flags)?)
     }
 }
 

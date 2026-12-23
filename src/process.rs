@@ -49,7 +49,7 @@ pub type Argument = Vec<u8>;
 pub type Arguments = Vec<Argument>;
 
 /// Replacement arguments and the files they refer to.
-pub type PreparedArgs = tool::PreparedArgs<InputFiles>;
+pub use tool::PreparedArgs;
 
 /// The terminal status or launch failure observed for a command.
 pub type RunOutcome = launch::CommandResult<io::Error>;
@@ -127,20 +127,13 @@ impl Tool {
         inputs: InputFiles,
     ) -> Command {
         let state = caller_state();
-        let (command, (), ()) = command_words::command(
+        command_words::command(
             self.vendor().as_os_str().as_bytes(),
             self.argv0().as_bytes(),
             args.into_iter(),
-            |mut command| {
-                state.restore(&mut command);
-                (command, ())
-            },
-            |mut command| {
-                crate::inheritance::attach(&mut command, inputs.0);
-                (command, ())
-            },
-        );
-        command
+            state,
+            inputs.0,
+        )
     }
 
     /// Pass the shim's public path to the executable as `argv[0]`.

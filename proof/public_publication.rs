@@ -6,7 +6,7 @@ use crate::publication::{
     StagingCleanup, UnpublishedCause,
 };
 use crate::{
-    inheritance::{HookTarget, captured_bindings},
+    inheritance::captured_bindings,
     installed_tempdir::{Retired, cleanup_enabled, close_stage, owner_path},
     native_commit::{self, Call as NativeCall, Reply as NativeReply},
     native_direct_output::PathIo,

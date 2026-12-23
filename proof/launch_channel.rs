@@ -1,5 +1,4 @@
 //! Refine the private Linux channel used by Rust's ordinary supervised fork.
-use crate::inheritance::HookTarget;
 use crate::inheritance::{DescriptorTable, Table, after_exec};
 use crate::launch::ChildStep;
 use crate::native_commit::{Call, Observations, Reply};

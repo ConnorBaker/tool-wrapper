@@ -1,41 +1,13 @@
 //! Observe command bytes and the two wrapper hook registrations together.
 use super::*;
-use crate::{
-    caller, caller_hook, command_words,
-    inheritance::{Hook, HookTarget},
-    staged::{OpenFile, Owners},
-};
+use crate::{caller, caller_hook, command_words, inheritance::Hook, staged::InputFiles};
 use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
 
-struct Captures<F:OpenFile>(Vec<Hook<F>>);
-impl<F:OpenFile> HookTarget for Captures<F> {
-    // This target holds hooks only. Physical keeps byte validation on its Unix command.
-    closed spec fn rejects_input(&self) -> bool { false }
-    type Streams = ();
-    closed spec fn stdio(&self) -> () { () }
-    type Image = Seq<Seq<F>>;
-    closed spec fn image(&self) -> Self::Image { self.captures() }
-    closed spec fn with_lease(image:Self::Image,owners:Seq<F>) -> Self::Image { image.push(owners) }
-    type File=F;
-    closed spec fn invocation(&self) -> (int,Option<i32>) { (0,None) }
-    closed spec fn captures(&self)->Seq<Seq<F>> {
-        self.0@.map_values(|h:Hook<F>|h.owners())
-    }
-    type Registration=Hook<F>;
-    closed spec fn registrations(&self)->Seq<Hook<F>> { self.0@ }
-    closed spec fn snapshot(entry:Hook<F>)->Option<Hook<F>> { Some(entry) }
-    fn install(&mut self,hook:Hook<F>) {
-        self.0.push(hook);
-        proof { broadcast use Seq::lemma_push_map_commute; assert(self.0@.drop_last() =~= old(self).0@); }
-    }
-}
-
-
-pub(crate) struct Physical<F: OpenFile> {
+pub(crate) struct Physical {
     command: StdCommand,
-    owners: Captures<F>,
+    hook: Option<Hook>,
     caller: CallerState,
 }
 
@@ -51,9 +23,11 @@ pub(crate) open spec fn expected(p:Seq<u8>,first:Seq<u8>,words:Seq<Seq<u8>>)->Re
         error:if rejected(p,first,words) {Some("nul byte found in provided data"@)} else {None}}
 }
 
-impl<F:OpenFile> Physical<F> {
+impl Physical {
     pub(crate) closed spec fn caller_snapshot(&self)->CallerState { self.caller }
-    pub(crate) closed spec fn captured(&self)->Seq<Seq<F>> { self.owners.captures() }
+    pub(crate) closed spec fn captured(&self)->Seq<Seq<std::fs::File>> {
+        match self.hook { Some(h) => seq![h.owners()], None => Seq::empty() }
+    }
     #[verifier::prophetic]
     pub(crate) closed spec fn restores(&self,state:CallerState)->bool {
         caller_hook::installed(&self.command,state)
@@ -68,7 +42,7 @@ impl<F:OpenFile> Physical<F> {
 
     #[verifier::prophetic]
     pub(crate) open spec fn matches(&self, program: Seq<u8>, first: Seq<u8>, state: CallerState,
-        owners: Seq<F>, tail: Seq<Seq<u8>>) -> bool {
+        owners: Seq<std::fs::File>, tail: Seq<Seq<u8>>) -> bool {
         &&& self.readable() && self.fresh_group()
         &&& self.output() == expected(program,first,tail)
         &&& self.caller_snapshot() == state && self.restores(state)
@@ -76,46 +50,23 @@ impl<F:OpenFile> Physical<F> {
     }
 }
 
-pub(crate) fn assemble<'a, F: OpenFile>(
-    program: &[u8], first: &[u8], state: CallerState, inputs: Owners<F>,
+pub(crate) fn assemble<'a>(
+    program: &[u8], first: &[u8], state: CallerState, inputs: InputFiles,
     args: impl Iterator<Item = &'a [u8]>,
-) -> (r: Physical<F>)
+) -> (r: Physical)
     requires args.obeys_prophetic_iter_laws(), args.decrease() is Some,
     ensures args.produces().all(|p| p),
         r.matches(program@,first@,state,inputs.0@,args.remaining().map_values(|w:&[u8]| w@)),
 {
-    let mut hooks = Ghost(None);
-    let (command, (), owners) = command_words::command(program, first, args,
-        |mut command: StdCommand| -> (r: (StdCommand, ()))
-            ensures command_words::same_words(&command,&r.0),
-                words::process_group(&r.0) == words::process_group(&command),
-                words::callbacks(&command).len() == 0 ==> caller_hook::installed(&r.0,state),
-        {
-            state.restore(&mut command);
-            (command, ())
-        },
-        |command: StdCommand| -> (r: (StdCommand, Captures<F>))
-            ensures r.0 == command,
-                r.1.captures() == if inputs.0.len()==0 { Seq::empty() } else { seq![inputs.0@] },
-        {
-            let mut owners = Captures(Vec::new());
-            proof { assert(owners.captures() =~= Seq::<Seq<F>>::empty()); }
-            crate::inheritance::attach(&mut owners,inputs.0);
-            (command, owners)
-        }, &mut hooks);
-    let out = Physical { command, owners, caller:state };
-    proof {
-        let (bare,restored,inherited) = hooks@->Some_0;
-        assert(caller_hook::installed(&restored,state));
-        assert(out.matches(program@,first@,state,inputs.0@,args.remaining().map_values(|w:&[u8]| w@)));
-    }
-    out
+    let mut hook = None;
+    let command = command_words::command(program,first,args,state,inputs.0,&mut hook);
+    Physical { command, hook, caller:state }
 }
 
-pub(crate) fn assemble_slice<F: OpenFile>(
-    program: &[u8], first: &[u8], state: CallerState, inputs: Owners<F>,
+pub(crate) fn assemble_slice(
+    program: &[u8], first: &[u8], state: CallerState, inputs: InputFiles,
     args: &[Vec<u8>],
-) -> (r: Physical<F>)
+) -> (r: Physical)
     ensures r.matches(program@,first@,state,inputs.0@,args@.map_values(|w:Vec<u8>| w@)),
 {
     let words = command_words::borrowed(args);
@@ -139,7 +90,7 @@ pub(crate) fn contains_nul(program: &[u8], first: &[u8], args: &[Vec<u8>]) -> (r
     false
 }
 
-impl Physical<crate::native_pipes::Lease> {
+impl Physical {
     pub(crate) fn into_native(self, identity:Ghost<int>, saw_nul:bool) -> (r:crate::native_pipes::Command)
         requires self.readable(), self.fresh_group(), self.captured().len() <= 1, saw_nul == (self.output().error is Some),
         ensures r.identity@ == identity@, r.captures() == self.captured(),
@@ -152,20 +103,8 @@ impl Physical<crate::native_pipes::Lease> {
             r.credentials.uid is None && r.credentials.gid is None,
             r.stdin is None && r.stdout is None && r.stderr is None,
     {
-        let Physical { command, owners, caller } = self;
+        let Physical { command, hook, caller } = self;
         let restore = if caller::needs_restore(caller) { Some(caller) } else { None };
-        let Captures(mut staged) = owners;
-        let ghost old_hooks = staged@;
-        assert(staged.len() == self.captured().len());
-        let hook = if staged.is_empty() { None } else { staged.pop() };
-        assert(self.captured() =~= match hook {
-            Some(hook) => seq![hook.owners()],
-            None => Seq::empty(),
-        }) by {
-            if hook is Some {
-                assert(old_hooks.len() == 1 && old_hooks[0] == hook->Some_0);
-            }
-        };
         crate::native_pipes::Command::from_tool(CommandLine { command },saw_nul,restore,hook,identity)
     }
 }

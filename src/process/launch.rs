@@ -12,7 +12,7 @@ use super::signals::{self, SignalRestoration, UnrestoredStop};
 use super::supervision;
 use crate::inheritance;
 #[cfg(verus_keep_ghost)]
-use crate::inheritance::{HookTarget, OpenFile, Table};
+use crate::inheritance::{OpenFile, Table};
 #[cfg(verus_keep_ghost)]
 use crate::native_stdio_guard::{last_channel, last_origin};
 #[cfg(verus_keep_ghost)]
@@ -314,24 +314,24 @@ verus! {
         if let Some((slot,_)) = peers.1 { table.remove(slot as u32) } else { table }
     }
 
-    pub(super) open spec fn registrations<C:HookTarget,M,E>(
-        original:&C, command:&C, leased:bool, stage:Stage<M,E>,
+    pub(super) open spec fn registrations<M,E>(
+        original:&Program, command:&Program, leased:bool, stage:Stage<M,E>,
     ) -> bool {
-        let prior = original.registrations();
-        let now = command.registrations();
+        let prior = original.hooks@;
+        let now = command.hooks@;
         if stage is Initial || stage is LeaseFailed { now == prior }
         else {
             &&& now.len() > 0
-            &&& if leased { inheritance::appended::<C>(prior,now.drop_last(),command.captures().last()) }
+            &&& if leased { inheritance::appended(prior,now.drop_last(),command.captures().last()) }
                 else { now.drop_last() == prior }
         }
     }
 
     // At command retirement only a successfully installed lease can add
     // a new descriptor. Its owner is in the hook before the supervisor.
-    pub(super) open spec fn placement<C:HookTarget,M,E>(
+    pub(super) open spec fn placement<M,E>(
         before:inheritance::DescriptorTable, after:inheritance::DescriptorTable,
-        original:&C, command:&C, lease:Option<C::File>, stage:Stage<M,E>,
+        original:&Program, command:&Program, lease:Option<Lease>, stage:Stage<M,E>,
     ) -> bool {
         match (stage,lease) {
             (Stage::Initial,_) | (Stage::LeaseFailed(_,_),_) | (_,None) =>
@@ -339,7 +339,7 @@ verus! {
             (_,Some(file)) => {
                 let owners = command.captures().last();
                 &&& inheritance::lease_capture(file,original.captures(),command.captures())
-                &&& inheritance::duplicated_table::<C::File,E>(before,after,&file,Ok(owners[0]))
+                &&& inheritance::duplicated_table::<Lease,E>(before,after,&file,Ok(owners[0]))
             },
         }
     }
@@ -576,13 +576,9 @@ fn run_blocked<
     proof_decl! { let ghost selected = io.pipes.kernel; }
     parent::configure(command, group);
     let attached = match lease {
-        Some(file) => inheritance::attach_lease(
-            #[cfg(verus_keep_ghost)]
-            &mut io.pipes,
-            #[cfg(not(verus_keep_ghost))]
-            &mut crate::files::LinuxDescriptors,
-            command,
-            file,
+        Some(file) => with_actor!(
+            (&mut io.pipes.kernel),
+            inheritance::attach_lease(command, file)
         ),
         None => Ok(()),
     };
@@ -590,7 +586,9 @@ fn run_blocked<
         let ghost attached_actor = io.pipes.kernel;
     }
     proof! {
+        io.pipes.kernel.descriptor_cut();
         if let Some(file) = lease {
+            crate::response_stage::slot_number(file);
             if attached is Ok {
                 inheritance::duplicate_capture::<Lease,Error>(
                     old(command).captures(),command.captures().last(),old(io).pipes.kernel.table(),attached_actor.table(),file);
@@ -606,6 +604,8 @@ fn run_blocked<
             )
         }
         Err(error) => {
+            #[cfg(verus_keep_ghost)]
+            let error = Error::Os(error.raw_os_error().unwrap());
             proof! { io.stage = Ghost(Stage::LeaseFailed(group,error)); }
             Err(error)
         }

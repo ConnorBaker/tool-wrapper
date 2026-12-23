@@ -1,6 +1,6 @@
 //! Compose regular input reads and anonymous file ownership for the public helpers.
 
-use super::staged::{self, Owners, StoreError};
+use super::staged::{self, InputFiles, StoreError};
 use crate::read_budget::ReadError;
 #[cfg(verus_keep_ghost)]
 use crate::response_diagnostic::{Details, carries};
@@ -73,7 +73,7 @@ pub(super) type Edit<E = io::Error> = Result<Option<Vec<u8>>, E>;
 verus! {
     #[verifier::prophetic]
     pub(super) open spec fn after_read<D:PathIo,C:FnOnce(&[u8])->Edit>(
-        files:Owners<File>, out:Owners<File>, ready:&D, end:&D, name: &CStr,
+        files:InputFiles, out:InputFiles, ready:&D, end:&D, name: &CStr,
         read:Result<Seq<u8>,ReadError>, editor:C, r:Edit<RewriteError>,
     ) -> bool {
         match read {
@@ -107,11 +107,11 @@ verus! {
 ))]
 pub(super) fn stage_replacement<#[cfg(verus_keep_ghost)] D: PathIo, C: FnOnce(&[u8]) -> Edit>(
     #[cfg(verus_keep_ghost)] storage: &mut D,
-    files: &mut Owners<File>,
+    files: &mut InputFiles,
     name: &CStr,
     read: Result<Vec<u8>, ReadError>,
     rewrite: C,
-    #[cfg(verus_keep_ghost)] observe: impl FnOnce(&mut D, &Owners<File>, Option<&[u8]>),
+    #[cfg(verus_keep_ghost)] observe: impl FnOnce(&mut D, &InputFiles, Option<&[u8]>),
     #[cfg(verus_keep_ghost)] ready: &mut Ghost<D>,
 ) -> Edit<RewriteError> {
     let input = match read {

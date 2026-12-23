@@ -12,7 +12,8 @@ use crate::native_dirstream::release::{FileClose, observed_close};
 use crate::native_fcntl::Target;
 use crate::native_metadata::{Stat, file_identity};
 use crate::native_path_status::{self as status, Kernel as PathKernel};
-use crate::{native_pipes::Lease, staged::OpenFile};
+use crate::staged::OpenFile;
+use std::os::fd::AsRawFd;
 #[path = "scratch_tree.rs"]
 pub(crate) mod traversal;
 pub(crate) use traversal::{Branch, CoordinateScope, named_admitted, named_directory};
@@ -24,25 +25,8 @@ verus! {
     pub(crate) const EINTR:i32 = 4;
     pub(crate) const EWOULDBLOCK:i32 = 11;
 
-    pub(crate) struct Owner { file:Lease }
+    pub(crate) type Owner = std::fs::File;
 
-    impl Owner {
-        #[verifier::type_invariant]
-        spec fn valid(self) -> bool { self.file.slot()<=i32::MAX }
-
-        fn raw(&self) -> (slot:i32) ensures slot>=0, slot==self.slot() {
-            proof { use_type_invariant(self); }
-            self.file.raw_slot() as i32
-        }
-    }
-    impl OpenFile for Owner {
-        closed spec fn slot(&self)->u32 { self.file.slot() }
-        closed spec fn description(&self)->int { self.file.description() }
-        closed spec fn bytes(&self)->Seq<u8> { self.file.bytes() }
-        closed spec fn offset(&self)->int { self.file.offset() }
-        closed spec fn close_on_exec(&self)->bool { self.file.close_on_exec() }
-        fn raw_slot(&self)->u32 { self.file.raw_slot() }
-    }
     spec fn fresh(table:DescriptorTable, f:Owner)->bool {
         &&& !table.contains_key(f.slot())
         &&& forall|slot:u32| #[trigger] table.contains_key(slot) ==> table[slot].description!=f.description()
@@ -82,10 +66,6 @@ verus! {
             crate::file_identity::inode(slot.descriptor.description)==crate::file_identity::inode(file.description())
     }
 
-    spec fn owner_reply(r:Result<Owner,i32>)->Reply {
-        match r {Ok(file)=>Reply::Opened(file.slot() as i32),Err(errno)=>Reply::Error(errno)}
-    }
-
     pub(crate) closed spec fn descriptor_frame<K:Physical>(before:&K,after:&K)->bool {
         &&& after.frame()==before.frame() && after.allocations()==before.allocations()
         &&& after.returning_context()==before.returning_context()
@@ -98,14 +78,16 @@ verus! {
     pub(crate) trait Linux: FileClose + Sized {
         // Rustix openat with the production adapter's mode and flags. The
         // retry wrapper issues the same request until the first non-EINTR reply.
-        fn open_directory(&mut self,target:Target,path:&[u8],base:Option<&Owner>)->(r:Result<i32,i32>)
+        fn open_directory(&mut self,target:Target,path:&[u8],base:Option<&Owner>)->(r:Result<Owner,i32>)
             requires valid_base(old(self),base,path@),
             ensures descriptor_frame(old(self),final(self)),
-                native_commit::finished(directory_call(target.abi(),base,path@),old(self).history(),final(self).history(),native_commit::fd_reply(r)),
-                native_commit::opening(old(self),final(self),directory_call(target.abi(),base,path@),native_commit::fd_reply(r)),
+                native_commit::finished(directory_call(target.abi(),base,path@),old(self).history(),final(self).history(),crate::installed_open::open_reply(r)),
+                native_commit::opening(old(self),final(self),directory_call(target.abi(),base,path@),crate::installed_open::open_reply(r)),
                 native_commit::retains(old(self),final(self)),
                 r matches Err(error) ==> error!=EINTR,
-                r matches Ok(fd) ==> directory_binding(old(self),final(self),base,fd);
+                r matches Ok(file) ==> directory_binding(old(self),final(self),base,file.slot() as i32)
+                    && file.description()==final(self).slots()[file.slot()].descriptor.description
+                    && file.close_on_exec();
     }
 
     pub(crate) trait ReleaseKernel: Linux + Branch + PathKernel + acquisition::Blocking {
@@ -126,8 +108,8 @@ verus! {
 
     spec fn directory_opened<K:Linux>(before:&K,after:&K,target:Target,base:Option<&Owner>,path:Seq<u8>,r:Result<Owner,i32>)->bool {
         let call=directory_call(target.abi(),base,path);
-        &&& native_commit::finished(call,before.history(),after.history(),owner_reply(r))
-        &&& native_commit::opening(before,after,call,owner_reply(r))
+        &&& native_commit::finished(call,before.history(),after.history(),crate::installed_open::open_reply(r))
+        &&& native_commit::opening(before,after,call,crate::installed_open::open_reply(r))
         &&& match r {
             Err(e)=>e!=EINTR && after.slots()==before.slots(),
             Ok(file)=>{
@@ -153,9 +135,8 @@ verus! {
             before@.slots_at_current_cut();
             io.slots_at_current_cut();
         }
-        let fd=raw?;
-        let slot=fd as u32;
-        let file=Lease::opened_directory(slot,Ghost(io.slots()[slot].descriptor.description));
+        let file=raw?;
+        let slot=file.as_raw_fd() as u32;
         proof {
             let current=descriptor_view(io);
             let old=descriptor_view(&before@);
@@ -169,7 +150,7 @@ verus! {
                 }
             }
         }
-        Ok(Owner{file})
+        Ok(file)
     }
 
     spec fn returned_close<K:Linux>(before:&K,after:&K,target:Target,h:Owner)->bool {
@@ -186,7 +167,7 @@ verus! {
             -4095<=raw<=0, observed_close(old(io),final(io),close_call(target.abi(),owner.slot() as i32),raw),
             native_commit::carrying_close(old(io),final(io),owner.slot() as i32,native_commit::unit_word(raw)),
     {
-        let fd=owner.raw();
+        let fd=owner.as_raw_fd();
         let raw=io.drop_file(target,fd);
         proof {
             assert(descriptor_view(io) =~= descriptor_view(old(io)).remove(owner.slot()));
@@ -203,24 +184,22 @@ verus! {
 
     enum TryLockError { WouldBlock, Error(i32) }
 
-    impl Owner {
-        fn try_lock<K:ReleaseKernel>(&self,io:&mut K,target:Target)->(r:Result<(),TryLockError>)
-            requires self.slot()<=i32::MAX, live(descriptor_view(old(io)),*self),
-            ensures status::preserved(old(io),final(io)),
-                final(io).flock_request().0==acquisition::flock_number(target),
-                final(io).flock_request().1==self.slot(), final(io).flock_request().2==LOCK_EX|LOCK_NB,
-                r==match final(io).flock_request().3 {
-                    0=>Ok(()), n if n==-(EWOULDBLOCK as i64)=>Err(TryLockError::WouldBlock),
-                    n=>Err(TryLockError::Error((-(n as int)) as i32)),
-                },
-                r==Err(TryLockError::WouldBlock) ==> (final(io).blocker() matches Some(other) && other!=self.description()),
-                r is Ok ==> !(final(io).blocker() matches Some(other) && other!=self.description()),
-        {
-            match acquisition::libc_flock(io,target,self.raw(),LOCK_EX|LOCK_NB) {
-                Ok(_) => Ok(()),
-                Err(EWOULDBLOCK) => Err(TryLockError::WouldBlock),
-                Err(error) => Err(TryLockError::Error(error)),
-            }
+    fn try_lock<K:ReleaseKernel>(file:&Owner,io:&mut K,target:Target)->(r:Result<(),TryLockError>)
+        requires file.slot()<=i32::MAX, live(descriptor_view(old(io)),*file),
+        ensures status::preserved(old(io),final(io)),
+            final(io).flock_request().0==acquisition::flock_number(target),
+            final(io).flock_request().1==file.slot(), final(io).flock_request().2==LOCK_EX|LOCK_NB,
+            r==match final(io).flock_request().3 {
+                0=>Ok(()), n if n==-(EWOULDBLOCK as i64)=>Err(TryLockError::WouldBlock),
+                n=>Err(TryLockError::Error((-(n as int)) as i32)),
+            },
+            r==Err(TryLockError::WouldBlock) ==> (final(io).blocker() matches Some(other) && other!=file.description()),
+            r is Ok ==> !(final(io).blocker() matches Some(other) && other!=file.description()),
+    {
+        match acquisition::libc_flock(io,target,file.as_raw_fd(),LOCK_EX|LOCK_NB) {
+            Ok(_) => Ok(()),
+            Err(EWOULDBLOCK) => Err(TryLockError::WouldBlock),
+            Err(error) => Err(TryLockError::Error(error)),
         }
     }
 
@@ -241,7 +220,7 @@ verus! {
         ensures descriptor_sample(old(kernel),final(kernel),*file,r),
     {
         proof { kernel.slots_at_current_cut(); }
-        kernel.descriptor_status(file.raw())
+        kernel.descriptor_status(file.as_raw_fd())
     }
 
     spec fn inspected<K:PathKernel>(before:&K,after:&K,file:Owner,r:Result<FileIdentity,i32>)->bool {

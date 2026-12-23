@@ -813,7 +813,7 @@ def response_retirement(mir, abort):
     assert f"{callback[2]} = &mut ((*_1).3: F);" in borrow
     _, move, apply = edit.site(r"= apply_edit::<", rf"^_0 = apply_edit::<S>\({PLACE}, {PLACE}, {PLACE}, copy _5,")
     assert f"{apply[1]} = &((*_1).0: S);" in move
-    assert f"{apply[2]} = &mut ((*_1).2: staged::Owners<std::fs::File>);" in move
+    assert f"{apply[2]} = &mut ((*_1).2: staged::InputFiles);" in move
     assert forwarded(move, apply[3], callback[1])
 
     # Check the actual label at descent and the hooks' capture after erasure.
@@ -829,7 +829,7 @@ def response_retirement(mir, abort):
         capture = re.search(rf"{hook} = \{{closure@[^}}]+\}} \{{ syntax: {PLACE} \}};", " ".join(hooks))
         assert f"{capture[1]} = &((*_1).0: S);" in stage.blocks["bb0"][1]
     _, _, store = stage.site(r"= store\(", rf"store\({PLACE}, copy _4, {PLACE}\)")
-    assert f"{store[1]} = &mut (((*_1).2: staged::Owners<std::fs::File>).0: std::vec::Vec<std::fs::File>);" in stage.body
+    assert f"{store[1]} = &mut (((*_1).2: staged::InputFiles).0: std::vec::Vec<std::fs::File>);" in stage.body
     Body(mir, r"^response::<impl .*>::stage::\{closure#0\}").returning(
         r"(_\d+) = no_retag copy \(\(\*_1\)\.0: &S\); (_\d+) = Vec::<u8>::as_slice\(copy _2\)",
         r"_0 = <S as Syntax>::can_encode\(copy _\d+, copy _\d+\)", abort=abort,
@@ -842,7 +842,7 @@ def response_retirement(mir, abort):
     walker = r"Walker<S, F>"
     take = Body(mir, rf"^response::<impl .*>::into_files\(_1: {walker}\)")
     take.returning(
-        r"_0 = move \(_1\.2: staged::Owners<.*>\); drop\(\(_1\.0: S\)\)",
+        r"_0 = move \(_1\.2: staged::InputFiles\); drop\(\(_1\.0: S\)\)",
         r"drop\(\(_1\.3: F\)\)",
     )
     take.check_unwind_edge(take.blocks["bb0"][1][-1], {}, abort, ("(_1.3: F)",))
@@ -855,7 +855,7 @@ def response_retirement(mir, abort):
     assert forwarded(moves, pair[1], "_2")
     finish.check_unwind(send, abort, (), before=("::into_files(",))
 
-    owners = Body(mir, r"^finish_owners\(_1: Owners<")
+    owners = Body(mir, r"^finish_owners\(_1: InputFiles,")
     _, (*setup, branch) = owners.blocks["bb0"]
     discard, keep = (unique(successors(branch, owners.after(setup, {"_2": k})), owners.name) for k in (0, 1))
     release, _, retirement = owners.site(r"retire\(", r"retire\((?:copy|move) _1\)")
@@ -864,9 +864,33 @@ def response_retirement(mir, abort):
     assert re.fullmatch(r"_0 = Option::<.*>::None;", owners.blocks[re.search(RETURN, retirement.string)[1]][1][0])
     args, pair, returned, _ = owners.blocks[keep][1]
     words = re.fullmatch(r"(_\d+) = move \(\(_2 as Some\)\.0: .*\);", args)[1]
-    prepared = re.fullmatch(rf"(_\d+) = tool::PreparedArgs::<.*> \{{ args: (?:move|copy) {words}, inputs: (?:move|copy) _1 \}};", pair)[1]
+    prepared = re.fullmatch(rf"(_\d+) = PreparedArgs \{{ args: (?:move|copy) {words}, inputs: (?:move|copy) _1 \}};", pair)[1]
     assert re.fullmatch(rf"_0 = Option::<.*>::Some\((?:copy|move) {prepared}\);", returned)
 
+
+
+def command_registration(mir):
+    # The proof keeps the File owners to run the child and retirement laws.
+    # At erasure they must move into this Command's next pre_exec closure.
+    body = Body(mir, r"^command\(.*_4: CallerState, _5: Vec<File>\)")
+    _, _, new = body.site(r"Command::new::", r"(_\d+) = Command::new::")
+    _, moves, restore = body.site(r"::restore\(", rf"::restore\(copy _4, {PLACE}\)")
+    assert f"{restore[1]} = &mut {new[1]};" in moves
+    test, moves, empty = body.site(r"::is_empty\(", rf"(_\d+) = Vec::<File>::is_empty\({PLACE}\)")
+    assert f"{empty[2]} = &_5;" in moves and list(body.at(test, before=("::restore(",)))
+    _, moves, take = body.site(r"Hook::capture\(", rf"(_\d+) = Hook::capture\({PLACE}\)")
+    assert forwarded(moves, take[2], "_5")
+    install, moves, add = body.site(r"Hook::install\(", rf"Hook::install\({PLACE}, {PLACE}\)")
+    assert add[1] == take[1] and f"{add[2]} = &mut {new[1]};" in moves
+    assert re.search(RETURN, take.string)[1] == install
+    decision = re.search(RETURN, empty.string)[1]
+    args = body.call(r"::into_iter\(")
+    assert list(body.at(args, before=("Hook::install(",), entry=(decision, {empty[1]: 0})))
+    assert list(body.at(args, forbidden=("Hook::capture(", "Hook::install("), entry=(decision, {empty[1]: 1})))
+    Body(mir, r"^inheritance::.*::install\(_1: Hook,").returning(
+        r"_4 = Hook::callback\(copy _1\)",
+        r"_3 = register_hook::<.*>\(copy _2, move _4\)",
+    )
 
 
 def check(path, abort):
@@ -876,6 +900,7 @@ def check(path, abort):
     # Each invocation consumes one reborrow through FnOnce instead.
     for name, body in mir:
         assert "::call_mut(" not in body, name
+    command_registration(mir)
     response_retirement(mir, abort)
     input_storage(mir, abort)
     io_payloads(mir, abort)

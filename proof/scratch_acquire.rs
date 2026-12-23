@@ -211,7 +211,7 @@ verus! {
         requires live(descriptor_view(old(kernel)),*dir),
         ensures locked_slot(old(kernel),final(kernel),target,*dir,r),
     {
-        match libc_flock(kernel,target,dir.raw(),LOCK_EX) {
+        match libc_flock(kernel,target,dir.as_raw_fd(),LOCK_EX) {
             Ok(_) => Ok(()),
             Err(error) => Err(Error::Os(error)),
         }

@@ -16,20 +16,6 @@ verus! {
         pub(crate) closed spec fn held_lease(&self) -> Option<Owner> { self.lease }
         pub(crate) fn lease(&self)->(r:Option<&Owner>) ensures match (self.held_lease(),r) {(Some(h),Some(b))=>h==*b,(None,None)=>true,_=>false},
         { self.lease.as_ref() }
-
-        pub(crate) closed spec fn held_file(&self) -> Option<Lease> {
-            match self.held_lease() { Some(owner) => Some(owner.file), None => None }
-        }
-
-        pub(crate) fn file_lease(&self) -> (r:Option<&Lease>)
-            ensures match (self.held_file(),r) {
-                (Some(owner),Some(file)) => *file == owner,
-                (None,None) => true,
-                _ => false,
-            },
-        {
-            match self.lease() { Some(owner) => Some(&owner.file), None => None }
-        }
     }
 
     fn missing()->i32 {0} // Unreachable for a value returned by acquisition.
@@ -71,7 +57,7 @@ verus! {
 
     pub(crate) open spec fn owner_slot_live<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
         match scratch {
-            Some(dir) => dir.held_file() matches Some(file) ==> owns_lease(
+            Some(dir) => dir.held_lease() matches Some(file) ==> owns_lease(
                 native_directory::descriptors(native_commit::current_slots(kernel)),file.slot(),file.description()),
             None => true,
         }

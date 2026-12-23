@@ -3,7 +3,7 @@
 use super::{Signals, coordinate};
 use crate::direct::{self, DirectCleanup, DirectEditCause, DirectEditOutcome};
 use crate::file_identity::{Entry, Version, same_identity};
-use crate::inheritance::{HookTarget as _, captured_bindings};
+use crate::inheritance::captured_bindings;
 use crate::installed_open::{self as installed, description, slot};
 use crate::native_artifact::Kernel as _;
 use crate::native_artifact::{Artifact, Error as FileError};

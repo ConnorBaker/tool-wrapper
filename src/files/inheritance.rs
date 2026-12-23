@@ -214,74 +214,68 @@ verus! {
     {}
 }
 
-proof_trait! {
-    trait DescriptorFlags {
-        spec {
-            type Actor: crate::native_commit::Observations;
-            spec fn actor(&self) -> Self::Actor;
-            spec fn table(&self) -> DescriptorTable;
-            spec fn calls(&self) -> Calls<Self::Error>;
-            spec fn frame(&self) -> Self::Frame;
-        }
-        type Error;
-        type File: OpenFile;
-        type Frame;
+#[cfg(verus_keep_ghost)]
+use crate::{
+    native_wait::Error,
+    response_stage::{FdFlags, SetFd, flags, set_descriptor},
+};
+#[cfg(not(verus_keep_ghost))]
+use {rustix::io::FdFlags, std::io::Error};
 
-        fn set(&mut self, file: &Self::File, close: bool) -> (r: Result<(),Self::Error>) {
-            ensures final(self).calls() == old(self).calls().push((file.slot(),r)),
-                r is Ok ==> old(self).table().contains_key(file.slot()) && old(self).table()[file.slot()].description == file.description(),
-                final(self).table() == set_bit(old(self).table(),file.slot(),close,r),
-                final(self).frame() == old(self).frame(),
-                crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
-        }
-    }
+#[cfg(not(verus_keep_ghost))]
+fn set_descriptor(file: &File, bits: FdFlags) -> Result<(), Error> {
+    Ok(rustix::io::fcntl_setfd(file, bits)?)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures flag_pass(files@,old(io).table(),final(io).table(),final(io).calls().skip(old(io).calls().len() as int),close),
+    ensures flag_pass(files@,old(io).table(),final(io).table(),flags(final(io).history()).skip(flags(old(io).history()).len() as int),close),
         close ==> result is Ok,
-        !close ==> enabled(files@,old(io).table(),final(io).table(),final(io).calls().skip(old(io).calls().len() as int),result)
+        !close ==> enabled(files@,old(io).table(),final(io).table(),flags(final(io).history()).skip(flags(old(io).history()).len() as int),result)
             && hook_effect(files@,old(io).table(),final(io).table(),close,result is Ok),
-        final(io).frame() == old(io).frame(), crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
+        final(io).flag_frame() == old(io).flag_frame(), final(io).pid()==old(io).pid(), crate::native_commit::retains(old(io),final(io)),
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
-fn set_flags<D: DescriptorFlags>(
-    io: &mut D,
-    files: &HookFiles<D::File>,
+fn set_flags<#[cfg(verus_keep_ghost)] D: SetFd>(
+    #[cfg(verus_keep_ghost)] io: &mut D,
+    files: &[File],
     close: bool,
-) -> Result<(), D::Error> {
-    let files = files.as_slice();
+) -> Result<(), Error> {
+    let bits = if close {
+        FdFlags::CLOEXEC
+    } else {
+        FdFlags::empty()
+    };
     let entries = files.iter();
     proof_decl! {
         let ghost initial = io.table();
-        let ghost start = io.calls().len() as int;
+        let ghost start = flags(io.history()).len() as int;
         let ghost all = files@;
         let ghost owners = entries.remaining();
     }
-    proof! { assert(initial =~= after_pass(initial,io.calls().skip(start),close)); }
+    proof! { assert(initial =~= after_pass(initial,flags(io.history()).skip(start),close)); }
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant iter.iter.obeys_prophetic_iter_laws(), iter.seq() == owners,
-            io.calls().len() == start + iter.index(), owners == all.as_ref(),
-            addressed(all,io.calls().skip(start),initial),
-            io.table() == after_pass(initial,io.calls().skip(start),close),
-            close || successes(io.calls().skip(start),iter.index()),
-            io.frame() == old(io).frame(),
-            crate::native_commit::retains(&old(io).actor(),&io.actor()),
-        ensures io.calls().len() == start + all.len(),
+            flags(io.history()).len() == start + iter.index(), owners == all.as_ref(),
+            addressed(all,flags(io.history()).skip(start),initial),
+            io.table() == after_pass(initial,flags(io.history()).skip(start),close),
+            close || successes(flags(io.history()).skip(start),iter.index()),
+            io.flag_frame() == old(io).flag_frame(), io.pid()==old(io).pid(),
+            crate::native_commit::retains(old(io),io),
+        ensures flags(io.history()).len() == start + all.len(),
     ))]
     for file in entries {
         proof_decl! { let ghost before = *io; }
         proof! { assert(*file == all[iter.index()]); }
-        let reply = io.set(file, close);
+        let reply = with_actor!(io, set_descriptor(file, bits));
         proof! {
-            extend(initial,before.table(),before.calls().skip(start),file.slot(),close,reply);
-            assert(io.calls().skip(start) =~= before.calls().skip(start).push((file.slot(),reply)));
-            assert(io.calls().skip(start).drop_last() =~= before.calls().skip(start));
-            crate::native_commit::retain(&old(io).actor(),&before.actor(),&io.actor());
+            extend(initial,before.table(),flags(before.history()).skip(start),file.slot(),close,reply);
+            assert(flags(io.history()).skip(start) =~= flags(before.history()).skip(start).push((file.slot(),reply)));
+            assert(flags(io.history()).skip(start).drop_last() =~= flags(before.history()).skip(start));
+            crate::native_commit::retain(old(io),&before,io);
         }
         if !close && reply.is_err() {
             proof! {
-                let calls = io.calls().skip(start);
+                let calls = flags(io.history()).skip(start);
                 assert(calls[calls.len()-1].1 is Err);
                 project_pass(all,initial,io.table(),calls,close);
             }
@@ -289,7 +283,7 @@ fn set_flags<D: DescriptorFlags>(
         }
     }
     proof! {
-        let calls = io.calls().skip(start);
+        let calls = flags(io.history()).skip(start);
         if !close && calls.len() > 0 {
             assert(calls.last().1 is Ok);
             assert(calls.last().1->Ok_0 == ());
@@ -302,159 +296,110 @@ fn set_flags<D: DescriptorFlags>(
 // The command owns this snapshot. In a spawned child mutations to the hook
 // and descriptor flags are process-local. A returning in-place exec leaves
 // the armed hook in the original process until the Command is dropped.
-pub(crate) struct Hook<F> {
-    files: HookFiles<F>,
+pub(crate) struct Hook {
+    files: Vec<File>,
     armed: bool,
 }
 
-// A staged invocation moves its ordered owners into one callback.
-// A borrowed scratch lease moves only a fresh duplicate.
-pub(super) enum HookFiles<F> {
-    Many(Vec<F>),
-    Owned(F),
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<F> HookFiles<F> {
-    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@,))]
-    fn as_slice(&self) -> &[F] {
-        match self {
-            Self::Many(files) => files.as_slice(),
-            Self::Owned(file) => std::slice::from_ref(file),
-        }
-    }
-}
-
 verus! {
-    #[verus::trusted]
-    pub assume_specification<T>[std::slice::from_ref](value:&T) -> (r:&[T])
-        ensures r@ == seq![*value];
-
-    impl<F> View for HookFiles<F> {
-        type V = Seq<F>;
-        open(super) spec fn view(&self) -> Self::V {
-            match self {
-                Self::Many(files) => files@,
-                Self::Owned(file) => seq![*file],
-            }
-        }
-    }
-    impl<F: OpenFile> Hook<F> {
-        pub(super) closed spec fn owner_storage(&self) -> HookFiles<F> { self.files }
-        pub(super) open spec fn owners(&self) -> Seq<F> { self.owner_storage()@ }
-        pub(super) open spec fn owned(&self) -> bool { self.owner_storage() is Owned }
+    impl Hook {
+        pub(super) closed spec fn owners(&self) -> Seq<File> { self.files@ }
         pub(super) closed spec fn armed(&self) -> bool { self.armed }
 
         #[cfg(verus_keep_ghost)]
-        pub(super) fn into_retained(self) -> (files:HookFiles<F>)
-            ensures files == self.owner_storage(),
+        pub(super) fn into_retained(self) -> (files:Vec<File>)
+            ensures files@ == self.owners(),
         { self.files }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<F: OpenFile> Hook<F> {
+impl Hook {
     #[cfg_attr(verus_keep_ghost, verus_spec(hook =>
-        ensures hook.owners() == files@, !hook.armed(), !hook.owned(),
-            hook.owner_storage() == HookFiles::Many(files),
+        ensures hook.owners() == files@, !hook.armed(),
     ))]
-    pub(super) fn capture(files: Vec<F>) -> Self {
+    pub(super) fn capture(files: Vec<File>) -> Self {
         Self {
-            files: HookFiles::Many(files),
+            files,
             armed: false,
         }
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-            ensures final(self).owner_storage() == old(self).owner_storage(),
-            final(self).owners() == old(self).owners(), final(self).owned() == old(self).owned(), final(self).armed(),
-            enabled(old(self).owners(),old(io).table(),final(io).table(),final(io).calls().skip(old(io).calls().len() as int),r),
+            ensures final(self).owners() == old(self).owners(), final(self).armed(),
+            enabled(old(self).owners(),old(io).table(),final(io).table(),flags(final(io).history()).skip(flags(old(io).history()).len() as int),r),
             hook_effect(old(self).owners(),old(io).table(),final(io).table(),false,r is Ok),
-            final(io).frame() == old(io).frame(),
-            crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
+            final(io).flag_frame() == old(io).flag_frame(), final(io).pid()==old(io).pid(),
+            crate::native_commit::retains(old(io),final(io)),
             r is Ok ==> forall|i: int, path: Seq<u8>|
                 0 <= i < old(self).owners().len() && #[trigger] super::staged::names_slot(path, old(self).owners()[i].slot()) ==>
                 named_description(path, final(io).table()) == Some(old(self).owners()[i].description()),
     ))]
-    pub(super) fn enable<D: DescriptorFlags<File = F>>(
+    pub(super) fn enable<#[cfg(verus_keep_ghost)] D: SetFd>(
         &mut self,
-        io: &mut D,
-    ) -> Result<(), D::Error> {
+        #[cfg(verus_keep_ghost)] io: &mut D,
+    ) -> Result<(), Error> {
         // Arm before the first fcntl, including the case of a partial pass.
         self.armed = true;
-        set_flags(io, &self.files, false)
+        with_actor!(io, set_flags(self.files.as_slice(), false))
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(ensures
-        final(self).owner_storage() == old(self).owner_storage(),
-        final(self).owners() == old(self).owners(), final(self).owned() == old(self).owned(), !final(self).armed(),
-        final(io).frame() == old(io).frame(),
-        crate::native_commit::retains(&old(io).actor(),&final(io).actor()),
+        final(self).owners() == old(self).owners(), !final(self).armed(),
+        final(io).flag_frame() == old(io).flag_frame(), final(io).pid()==old(io).pid(),
+        crate::native_commit::retains(old(io),final(io)),
         if old(self).armed() {
-            flag_pass(old(self).owners(),old(io).table(),final(io).table(),final(io).calls().skip(old(io).calls().len() as int),true)
+            flag_pass(old(self).owners(),old(io).table(),final(io).table(),flags(final(io).history()).skip(flags(old(io).history()).len() as int),true)
         } else { *final(io) == *old(io) },
     ))]
-    pub(super) fn restore<D: DescriptorFlags<File = F>>(&mut self, io: &mut D) {
+    pub(super) fn restore<#[cfg(verus_keep_ghost)] D: SetFd>(
+        &mut self,
+        #[cfg(verus_keep_ghost)] io: &mut D,
+    ) {
         if self.armed {
             self.armed = false;
-            let _ = set_flags(io, &self.files, true);
+            let _ = with_actor!(io, set_flags(self.files.as_slice(), true));
         }
     }
 }
 
-proof_trait! {
-    pub(crate) trait HookTarget {
-        spec {
-            type Image;
-            spec fn rejects_input(&self) -> bool;
-            type Streams;
-            spec fn stdio(&self) -> Self::Streams;
-            spec fn image(&self) -> Self::Image;
-            spec fn with_lease(image:Self::Image,owners:Seq<Self::File>) -> Self::Image;
-            spec fn captures(&self) -> Seq<Seq<Self::File>>;
-            spec fn invocation(&self) -> (int,Option<i32>);
-            type Registration;
-            spec fn registrations(&self) -> Seq<Self::Registration>;
-            spec fn snapshot(entry:Self::Registration) -> Option<Hook<Self::File>>;
-        }
-        type File: OpenFile;
-        fn install(&mut self, hook: Hook<Self::File>) -> (r: ()) {
-            requires !hook.armed(),
-            ensures final(self).invocation() == old(self).invocation(),
-                final(self).rejects_input() == old(self).rejects_input(),
-                final(self).stdio() == old(self).stdio(),
-                final(self).image() == Self::with_lease(old(self).image(),hook.owners()),
-                final(self).captures() == old(self).captures().push(hook.owners()),
-                final(self).registrations().len() > 0,
-                final(self).registrations().drop_last() == old(self).registrations(),
-                Self::snapshot(final(self).registrations().last()) == Some(hook),
-        }
+#[cfg(not(verus_keep_ghost))]
+impl Hook {
+    pub(crate) fn callback(mut self) -> impl FnMut() -> std::io::Result<()> {
+        move || self.enable()
+    }
+
+    pub(crate) fn install(self, command: &mut std::process::Command) {
+        // SAFETY: The hook owns every File. Enabling after fork only arms
+        // this child's copy and uses the async-signal-safe fcntl operation.
+        unsafe { crate::process::register_hook(command, self.callback()) };
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(
-    ensures final(command).invocation() == old(command).invocation(),
-        final(command).captures() == if files.len() == 0 { old(command).captures() }
-        else { old(command).captures().push(files@) },
-))]
-pub(crate) fn attach<C: HookTarget>(command: &mut C, files: Vec<C::File>) {
-    if !files.is_empty() {
-        command.install(Hook::capture(files));
+#[cfg(not(verus_keep_ghost))]
+impl Drop for Hook {
+    fn drop(&mut self) {
+        self.restore();
     }
 }
+
+#[cfg(verus_keep_ghost)]
+use crate::native_pipes::{Command, CommandHook, LaunchImage};
+#[cfg(not(verus_keep_ghost))]
+use std::process::Command;
 
 verus! {
     // The unmodified registration prefix includes every caller closure
     // and the armed bit of every already installed owner.
-    pub(crate) open spec fn appended<C:HookTarget>(
-        prior:Seq<C::Registration>, now:Seq<C::Registration>, owners:Seq<C::File>,
+    pub(crate) open spec fn appended(
+        prior:Seq<CommandHook>, now:Seq<CommandHook>, owners:Seq<File>,
     ) -> bool {
         &&& now.len() > 0 && now.drop_last() == prior
-        &&& C::snapshot(now.last()) matches Some(hook) && hook.owned() && !hook.armed() && hook.owners() == owners
+        &&& now.last() matches CommandHook::Lease(hook) && hook.owners().len() == 1 && !hook.armed() && hook.owners() == owners
     }
 
-    pub(crate) open spec fn supplied_image<C:HookTarget>(before:&C,after:&C,borrowed:bool) -> C::Image {
-        if borrowed { C::with_lease(before.image(),after.captures().last()) } else { before.image() }
+    pub(crate) open spec fn supplied_image(before:&Command,after:&Command,borrowed:bool) -> LaunchImage {
+        if borrowed { Command::with_lease(before.image(),after.captures().last()) } else { before.image() }
     }
 
     pub(crate) open spec fn lease_capture<F: OpenFile>(
@@ -466,51 +411,52 @@ verus! {
     }
 }
 
-proof_trait! {
-    pub(crate) trait Duplicate {
-        spec {
-            type Native: crate::native_commit::Observations;
-            spec fn descriptor_actor(&self) -> Self::Native;
-            spec fn duplicate_scope(&self, after: &Self, file: &Self::File, result: Result<Self::File,Self::Error>) -> bool;
-            spec fn table(&self) -> DescriptorTable;
-        }
-        type File: OpenFile;
-        type Error;
-        fn above_stdio(&mut self, file: &Self::File) -> (r: Result<Self::File, Self::Error>) {
-            ensures crate::native_commit::retains(&old(self).descriptor_actor(),&final(self).descriptor_actor()),
-                old(self).duplicate_scope(final(self),file,r),
-                duplicated_table(old(self).table(),final(self).table(),file,r),
-                r matches Ok(copy) ==> super::staged::duplicate_of(file,&copy),
-        }
-    }
-}
+#[cfg(verus_keep_ghost)]
+use crate::{
+    native_pipes::native_parent::ForkTimeline,
+    response_stage::{copied, slot_number},
+};
+use std::fs::File;
 
-// Take an independent close-on-exec slot before child stdio setup can
-// redirect or close the original lease descriptor.
+// A lease needs a private slot even when it already lives above stderr.
+// The holder can release its own descriptor before the command is retired.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures final(command).invocation() == old(command).invocation(),
         final(command).rejects_input() == old(command).rejects_input(),
         final(command).stdio() == old(command).stdio(),
+        final(io).pipe_history()==old(io).pipe_history(), final(io).trace()==old(io).trace(),
         match r {
-            Err(error) => *final(command) == *old(command)
-                && old(duplicate).duplicate_scope(final(duplicate),lease,Err(error))
-                && final(duplicate).table() == old(duplicate).table(),
+            Err(error) => *final(command) == *old(command) && copied(old(io),final(io),lease,Err(error)),
             Ok(()) => lease_capture(*lease, old(command).captures(), final(command).captures())
                 && final(command).image() == supplied_image(old(command),final(command),true)
-                && appended::<C>(old(command).registrations(),final(command).registrations(),final(command).captures().last())
-                && old(duplicate).duplicate_scope(final(duplicate),lease,Ok(final(command).captures().last()[0]))
-                && duplicated_table::<D::File,D::Error>(old(duplicate).table(),final(duplicate).table(),
-                    lease, Ok(final(command).captures().last()[0])),
+                && appended(old(command).hooks@,final(command).hooks@,final(command).captures().last())
+                && copied(old(io),final(io),lease,Ok(final(command).captures().last()[0])),
         },
 ))]
-pub(crate) fn attach_lease<D: Duplicate, C: HookTarget<File = D::File>>(
-    duplicate: &mut D,
-    command: &mut C,
-    lease: &D::File,
-) -> Result<(), D::Error> {
-    command.install(Hook {
-        files: HookFiles::Owned(duplicate.above_stdio(lease)?),
-        armed: false,
-    });
+pub(crate) fn attach_lease<#[cfg(verus_keep_ghost)] K: ForkTimeline>(
+    #[cfg(verus_keep_ghost)] io: &mut K,
+    command: &mut Command,
+    lease: &File,
+) -> std::io::Result<()> {
+    let copy = crate::installed_open::duplicate_file(
+        lease,
+        #[cfg(verus_keep_ghost)]
+        io.lease_trace(),
+    );
+    proof! {
+        slot_number(lease);
+        if let Ok(file)=&copy {
+            let entry=Descriptor { description:lease.description(), close_on_exec:true };
+            assert(crate::response_stage::descriptor_table(io) =~=
+                crate::response_stage::descriptor_table(old(io)).insert(file.slot(),entry));
+        }
+        assert(copied(old(io),io,lease,copy));
+    }
+    let copy = copy?;
+    Hook::capture(vec![copy]).install(command);
     Ok(())
 }
+
+#[cfg(kani)]
+#[path = "../../proof/command_hook.rs"]
+mod command_hook;

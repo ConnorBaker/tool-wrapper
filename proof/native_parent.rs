@@ -3,7 +3,7 @@
 use super::*;
 use crate::diagnostic::Line;
 use crate::group::Group;
-use crate::inheritance::{self as files, DescriptorFlags, Duplicate};
+use crate::inheritance as files;
 use crate::launch::{self, Report, Stage, admitted_streams, parent_without_peers};
 use crate::native_child;
 use crate::native_delivery::{self as delivery, ProcessId};
@@ -43,10 +43,16 @@ proof fn pending_cut_cases(terminal: crate::child::WaitStatus)
 // signal configuration and do not consume blocked SIGCHLD. A guarded
 // parent wait can reap a status without dequeuing this signal. Linux
 // supplies elapsed time and the new child's identity and notification time.
-pub(crate) trait ForkTimeline: LaunchKernel<Error=Error> + native_group::Observed
-    + response_stage::Fcntl<Lease, DuplicateFrame=(PipeHistory<Error>,Seq<launch_channel::Event>)> {
-    proof fn observe_duplicate_frame(&self)
-        ensures self.duplicate_frame() == (self.pipe_history(),self.trace());
+pub(crate) trait ForkTimeline: LaunchKernel<Error=Error> + native_group::Observed {
+    // Borrow the same file history as input staging. Neither the stream
+    // reservations nor the fork channel participate in duplicating a lease.
+    fn lease_trace(&mut self) -> (r:&mut Tracked<crate::installed_open::State>)
+        ensures crate::native_publication_io::installed_files::trace_agrees(old(self),r@),
+            crate::installed_open::well_formed(final(r)@) ==>
+                crate::native_publication_io::installed_files::trace_agrees(final(self),final(r)@),
+            final(self).pipe_history()==old(self).pipe_history(),
+            final(self).trace()==old(self).trace();
+
     type Child: native_child::Kernel<Task=Self::Task>;
 
     // Consume the observation of this caller. Without a fork, only
@@ -127,7 +133,7 @@ pub(crate) fn configure(command:&mut Command,group:Group)
     ensures final(command).invocation() == (old(command).invocation().0,Some(group.configured())),
         final(command).stdio() == old(command).stdio(), final(command).rejects_input() == old(command).rejects_input(),
         final(command).image() == old(command).image(), final(command).captures() == old(command).captures(),
-        final(command).registrations() == old(command).registrations(),
+        final(command).hooks@ == old(command).hooks@,
 {
     command.line.configure(group);
 }
@@ -137,7 +143,7 @@ pub(crate) fn install(command:&mut Command,setup:ChildSetup)
         final(command).stdio() == old(command).stdio(), final(command).rejects_input() == old(command).rejects_input(),
         final(command).captures() == old(command).captures(), supervisor(final(command)) == Some(setup),
         before_supervisor(final(command).fork_fields()) == old(command).image(),
-        final(command).registrations().len() > 0, final(command).registrations().drop_last() == old(command).registrations(),
+        final(command).hooks@.len() > 0, final(command).hooks@.drop_last() == old(command).hooks@,
 {
     command.hooks.push(CommandHook::Supervisor(setup));
     proof {
@@ -164,7 +170,7 @@ pub(crate) fn spawn<K:ForkTimeline,const MUSL:bool>(
         final(command).stdio() == old(command).stdio(),
         final(command).invocation() == old(command).invocation(),
         final(command).captures() == old(command).captures(),
-        final(command).registrations() == old(command).registrations(),
+        final(command).hooks@ == old(command).hooks@,
         supervisor(final(command)) == supervisor(old(command)),
         before_supervisor(final(command).fork_fields()) == before_supervisor(old(command).fork_fields()),
         r is Ok ==> !old(command).rejects_input(),
@@ -288,28 +294,27 @@ pub(crate) fn release<K:ForkTimeline,const MUSL:bool>(
     stop
 }
 
-pub(super) fn enable_lease<K: response_stage::SetFd<Lease>>(
-    entry: &mut CommandHook, flags: &mut response_stage::LinuxFlags<K,Lease>,
+pub(super) fn enable_lease<K: response_stage::SetFd>(
+    entry: &mut CommandHook, flags: &mut K,
 ) -> (r: Result<(),Error>)
     requires (*old(entry)) is Lease,
     ensures (*final(entry)) is Lease, (*final(entry))->Lease_0.owners() == (*old(entry))->Lease_0.owners(),
-        final(flags).frame() == old(flags).frame(),
-        native_commit::retains(&old(flags).0,&final(flags).0),
+        final(flags).flag_frame() == old(flags).flag_frame(), final(flags).pid()==old(flags).pid(),
+        native_commit::retains(old(flags),final(flags)),
         (*final(entry))->Lease_0.armed(), r is Ok || r matches Err(Error::Os(_)),
-        files::enabled((*old(entry))->Lease_0.owners(),old(flags).table(),final(flags).table(),response_stage::flags(final(flags).0.history().skip(old(flags).0.history().len() as int)),r),
+        files::enabled((*old(entry))->Lease_0.owners(),old(flags).table(),final(flags).table(),response_stage::flags(final(flags).history().skip(old(flags).history().len() as int)),r),
         files::hook_effect((*old(entry))->Lease_0.owners(),old(flags).table(),final(flags).table(),false,r is Ok),
 {
     let CommandHook::Lease(hook) = entry else { unreachable!() };
     let r = hook.enable(flags);
     proof {
-        let start = old(flags).0.history().len() as int;
-        assert(flags.calls().skip(start) =~= response_stage::flags(flags.0.history().skip(start)));
-        flags.errors_are_os();
+        let start = old(flags).history().len() as int;
+        assert(response_stage::flags(flags.history()).skip(start) =~= response_stage::flags(flags.history().skip(start)));
     }
     r
 }
 pub(crate) type LeaseFrame = (Seq<Effect>,usize,usize,Seq<Move>,usize,bool);
-pub(crate) trait CallerHooks: Child + Invocation<Auxiliary=supervised_command::SignalFrame> + response_stage::SetFd<Lease, FlagFrame=LeaseFrame> {
+pub(crate) trait CallerHooks: Child + Invocation<Auxiliary=supervised_command::SignalFrame> + response_stage::SetFd<FlagFrame=LeaseFrame> {
     // None for the in-place caller. A forked actor retains its birth across effects.
     spec fn child_birth(&self) -> Option<launch_channel::Birth>;
 
@@ -651,9 +656,7 @@ impl<K: CallerHooks> NativeHooks<K> {
             entry @ CommandHook::Lease(_) => {
                 proof { assert((*entry).capture() == selected); }
                 kernel.observe_lease_frame();
-                let mut flags = response_stage::LinuxFlags::new(kernel);
-                let r = enable_lease(entry,&mut flags);
-                kernel = flags.0;
+                let r = enable_lease(entry,&mut kernel);
                 kernel.observe_lease_frame();
                 proof {
                     assert(kernel.directory() == directory && kernel.environ() == environ);
@@ -804,35 +807,6 @@ pub(crate) fn run_native_hooks<K: CallerHooks, const SUPERVISED:bool>(
 pub(crate) open spec fn lease_denied<K:ForkTimeline>(before:&K,after:&K,slot:u32,error:Error) -> bool {
     error matches Error::Os(errno) && 1 <= errno <= 4095 && after.history() == before.history().push((
         response_stage::copy_call(slot),Reply::Error(errno)))
-}
-impl<K: ForkTimeline> Duplicate for Guarded<K> {
-    type Native = K;
-    closed spec fn descriptor_actor(&self) -> Self::Native { self.kernel }
-    type File = Lease;
-    type Error = Error;
-
-    open spec fn table(&self) -> DescriptorTable { self.kernel.table() }
-    open spec fn duplicate_scope(&self, after: &Self, file:&Lease, result:Result<Lease,Error>) -> bool {
-        &&& match result {
-            Ok(copy) => after.kernel.history() == self.kernel.history().push((
-                response_stage::copy_call(file.slot()),Reply::Opened(copy.slot() as i32))),
-            Err(error) => lease_denied(&self.kernel,&after.kernel,file.slot(),error),
-        }
-        &&& self.entry == after.entry && self.issued == after.issued && self.start == after.start
-        &&& self.kernel.pipe_history() == after.kernel.pipe_history()
-        &&& self.kernel.trace() == after.kernel.trace()
-        &&& crate::native_commit::retains(&self.kernel,&after.kernel)
-    }
-
-    fn above_stdio(&mut self, lease: &Lease) -> Result<Lease,Error> {
-        proof { self.kernel.observe_duplicate_frame(); self.kernel.descriptor_cut(); }
-        let result = response_stage::above_stdio(&mut self.kernel,lease);
-        proof { self.kernel.observe_duplicate_frame(); self.kernel.descriptor_cut(); }
-        match result {
-            Ok(file) => Ok(file),
-            Err(errno) => Err(Error::Os(errno)),
-        }
-    }
 }
 pub(crate) type ProgramDiagnostic = (Seq<u8>,Seq<u8>,Error);
 pub(crate) open spec fn launch_message(

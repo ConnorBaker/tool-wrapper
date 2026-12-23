@@ -135,12 +135,10 @@ fn cleanup<#[cfg(verus_keep_ghost)] K: ReleaseKernel>(
     file: &Owner,
 ) -> ScratchRelease<Failure> {
     use ScratchRelease::*;
-    let result = file.try_lock(
-        #[cfg(verus_keep_ghost)]
-        io,
-        #[cfg(verus_keep_ghost)]
-        target,
-    );
+    #[cfg(verus_keep_ghost)]
+    let result = try_lock(file, io, target);
+    #[cfg(not(verus_keep_ghost))]
+    let result = file.try_lock();
     proof_decl! { let ghost locked = *io; }
     match result {
         Err(TryLockError::Error(e)) => return Unexamined(e),
