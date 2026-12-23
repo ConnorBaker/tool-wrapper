@@ -71,11 +71,6 @@ pub(super) closed spec fn initial_observation(path:Seq<u8>,after:History) -> Loo
     else { looked_up(regular(after.last().1)) }
 }
 
-pub(super) proof fn invalid_initial_path(path:Seq<u8>,after:History)
-    requires path.contains(0u8),
-    ensures initial_observation(path,after) == Lookup::Failed(Error::Os(22)),
-{}
-
 pub(super) fn initial<I:PathIo>(io:&mut I,path:&[u8]) -> (r:Lookup<bool,Error>)
     ensures initially_examined(installed::abi(),path@,old(io).history(),final(io).history()),
         r == initial_observation(path@,final(io).history()), path@.contains(0) ==> r == Lookup::Failed(Error::Os(22)),

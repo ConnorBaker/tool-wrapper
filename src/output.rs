@@ -4,12 +4,12 @@ use crate::artifact::Artifact;
 use crate::file_identity::{Entry, StatusSource, status};
 use crate::installed_open::{open_file, rename_file, retire_file, sync_file};
 use crate::process::{RunReport, run_command};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{File, Permissions};
 use std::io;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use tempfile::{Builder, TempDir};
 
@@ -17,7 +17,7 @@ mod directory;
 mod publication;
 mod reservation;
 use directory::close_stage;
-use publication::{Lookup, PublicationError, PublicationPath};
+use publication::{Lookup, PublicationError};
 pub use publication::{PublicationOperation, StagingCleanup, UnpublishedCause};
 /// `PublishedDurably` means both syncs and the installation succeeded.
 /// `ProducerReturned(report)` carries the original [`RunReport`] when the producer skipped publication.
@@ -38,7 +38,7 @@ pub type PublishReport<T> = publication::PublicationReport<T, io::Error>;
 /// and the staged pathname binding stable during the operation. The staged
 /// path has the requested basename in a new sibling directory. Tools can
 /// record that directory in outputs.
-pub struct PendingOutput(reservation::Reserved<PathBuf, TempDir>);
+pub struct PendingOutput(reservation::Reserved);
 
 impl PendingOutput {
     /// Reserve a private sibling directory and return a fresh output path within it.
@@ -48,7 +48,7 @@ impl PendingOutput {
     /// slash or a final `.` or `..` component denotes a directory. Returns errors
     /// from resolving the working directory, inspecting the destination, or creating the directory.
     pub fn new(destination: &Path) -> Result<Self, PublishError> {
-        reservation::reserve(&mut Filesystem, destination.as_os_str().as_bytes()).map(Self)
+        reservation::reserve(destination.as_os_str().as_bytes()).map(Self)
     }
 
     /// Pass this path to the producer in place of the destination.
@@ -87,13 +87,9 @@ impl PendingOutput {
         self,
         edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
     ) -> PublishReport<()> {
-        let (outcome, unused) = publication::publish(&self.0.staged, self.0.mode, edit);
-        drop(unused);
-        publication::remove_attempt(outcome, close_stage(self.0._directory))
+        self.0.publish(edit)
     }
 }
-
-struct Filesystem;
 
 /// Run a producer against a private output path, then publish its edited file.
 ///
@@ -114,14 +110,7 @@ pub fn publish(
     command: impl FnOnce(&Path) -> io::Result<Command>,
     edit: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
 ) -> PublishReport<PublishOutcome> {
-    reservation::produce(
-        &mut Filesystem,
-        run_command,
-        destination.as_os_str().as_bytes(),
-        |staged: &PathBuf| command(staged),
-        edit,
-        close_stage,
-    )
+    reservation::produce(destination.as_os_str().as_bytes(), command, edit)
 }
 
 fn lookup<T>(result: io::Result<T>) -> Lookup<T, io::Error> {
@@ -186,49 +175,15 @@ impl std::error::Error for PublishError {
     }
 }
 
-impl PublicationPath for PathBuf {
-    fn as_bytes(&self) -> &[u8] {
-        self.as_os_str().as_bytes()
-    }
-
-    fn split(&self) -> Option<(&[u8], &[u8])> {
-        Some((
-            self.parent()?.as_os_str().as_bytes(),
-            self.file_name()?.as_bytes(),
-        ))
-    }
+fn initial(path: &[u8]) -> Lookup<bool, io::Error> {
+    lookup(status(StatusSource::Path(None, path, false)).map(Entry::is_regular))
 }
 
-impl reservation::Reservation for Filesystem {
-    type Path = PathBuf;
-    type Directory = TempDir;
-    type Error = io::Error;
-
-    fn resolve(&mut self, input: &[u8]) -> io::Result<PathBuf> {
-        crate::unix_path::absolute(input)
-    }
-
-    fn lookup(&mut self, path: &PathBuf) -> Lookup<bool, io::Error> {
-        lookup(
-            status(StatusSource::Path(None, path.as_os_str().as_bytes(), false))
-                .map(Entry::is_regular),
-        )
-    }
-
-    fn create(&mut self, parent: &[u8], stem: &[u8], mode: u32) -> io::Result<TempDir> {
-        Builder::new()
-            .prefix(OsStr::from_bytes(stem))
-            .permissions(Permissions::from_mode(mode))
-            .tempdir_in(OsStr::from_bytes(parent))
-    }
-
-    fn directory_path(directory: &TempDir) -> &[u8] {
-        directory.path().as_os_str().as_bytes()
-    }
-
-    fn from_bytes(bytes: Vec<u8>) -> PathBuf {
-        PathBuf::from(OsString::from_vec(bytes))
-    }
+fn create(parent: &[u8], stem: &[u8], mode: u32) -> io::Result<TempDir> {
+    Builder::new()
+        .prefix(OsStr::from_bytes(stem))
+        .permissions(Permissions::from_mode(mode))
+        .tempdir_in(OsStr::from_bytes(parent))
 }
 
 fn open_bytes(path: &[u8], flags: rustix::fs::OFlags) -> io::Result<File> {

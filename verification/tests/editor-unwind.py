@@ -10,9 +10,6 @@ SWITCH = r"switchInt\((?:copy|move) (.+)\) -> \[(.*)\];"
 DROP = r"drop\((.*)\) -> \["
 LOCAL = r"(_\d+) = (.*);"
 PLACE = r"(?:copy|move) (_\d+)"
-DIRECTORY_CLOSE = r"<impl FnOnce\(A::Directory\) -> Result<\(\), Error> as FnOnce<.*>>::call_once"
-
-
 def unique(matches, description):
     matches = tuple(matches)
     assert len(matches) == 1, (description, "expected one match", len(matches))
@@ -184,7 +181,7 @@ class Body:
         for flags in states:
             self.check_unwind_edge(exit, flags, abort, drops)
 
-    def retirement(self, block, owner, operation):
+    def retirement(self, block, owner):
         cleanup, (*statements, call) = self.blocks[block]
         assert not cleanup, (self.name, block)
         temp, field = unique(
@@ -192,37 +189,19 @@ class Body:
              if (match := re.fullmatch(rf"(_\d+) = move \(({owner})\.2: .*\);", line))),
             (self.name, "move of retained staging directory"),
         )
-        if operation == DIRECTORY_CLOSE:
-            actual = re.fullmatch(rf"(_\d+) = {operation}\({PLACE}, {PLACE}\) -> .*", call)
-            assert actual and f"{actual[2]} = move _6;" in statements, (self.name, call)
-            assert f"{actual[3]} = (move {temp},);" in statements, (self.name, field, call)
-        else:
-            actual = re.fullmatch(rf"(_\d+) = {operation}\(move {temp}\) -> .*", call)
-            assert actual, (self.name, field, call)
+        actual = re.fullmatch(rf"(_\d+) = close_stage\(move {temp}\) -> .*", call)
+        assert actual, (self.name, field, call)
         resume = re.search(RETURN, call)[1]
         return resume, actual[1]
 
     def staging_report(self, block, reply):
-        # Report constructors are checked in the shared publication driver.
-        # Follow the result of retiring the directory into that constructor.
-        for _ in range(len(self.blocks)):
-            cleanup, (*statements, call) = self.blocks[block]
-            assert not cleanup, (self.name, block)
-            for line in statements:
-                if move := re.fullmatch(rf"(_\d+) = (?:move|copy) {reply};", line):
-                    reply = move[1]
-            if re.fullmatch(rf"_\d+ = remove_attempt::<.*>\({PLACE}, (?:copy|move) {reply}\) -> .*", call):
-                return
-            assert re.fullmatch(rf"_\d+ = reported::<.*>\({PLACE}\) -> .*", call), (self.name, block, call)
-            block = re.search(RETURN, call)[1]
-        raise AssertionError((self.name, "retirement report discarded", block, reply))
+        cleanup, (*statements, call) = self.blocks[block]
+        actual = re.fullmatch(rf"_\d+ = remove_attempt::<.*>\({PLACE}, {PLACE}\) -> .*", call)
+        assert not cleanup and actual and forwarded(statements, actual[2], reply), (self.name, block, call)
 
 
 def reservation_drops(owner):
-    return (
-        f"({owner}.0: output::publication::Staged<<A as output::reservation::Reservation>::Path>)",
-        f"({owner}.2: <A as output::reservation::Reservation>::Directory)",
-    )
+    return f"({owner}.0: output::publication::Staged)", f"({owner}.2: tempfile::TempDir)"
 
 
 def returning_exec(mir, abort):
@@ -430,25 +409,12 @@ def boundary(mir, abort, signature, call, drops=()):
     if signature.startswith((r"^borrowed\(", r"::rewrite\(_1: &mut Storage")):
         # Every direct byte callback must pass through the checked receipt.
         assert ">::call_once(" not in body.body, (body.name, "unrecorded rewrite callback")
-    if drops in (("reserved",), ("pending",)):
-        if drops == ("reserved",):
-            owner = unique(
-                (
-                    name
-                    for name in re.findall(r"debug reserved => (_\d+);", body.body)
-                    if any(re.search(rf" = &(?:\({name}\.|{name};)", line) for line in statements)
-                ),
-                (body.name, "publication reservation"),
-            )
-            operation = DIRECTORY_CLOSE
-            drops = (*reservation_drops(owner), "_6")
-        else:
-            owner = "(_1.0: output::reservation::Reserved<std::path::PathBuf, tempfile::TempDir>)"
-            operation = "close_stage"
-            drops = (
-                f"({owner}.0: output::publication::Staged<std::path::PathBuf>)",
-                f"({owner}.2: tempfile::TempDir)",
-            )
+    if drops == ("reserved",):
+        drops = reservation_drops("_1")
+        actual = re.fullmatch(rf"_\d+ = publication::publish::<C>\({PLACE}, {PLACE}, {PLACE}\) -> .*", exit)
+        assert actual and forwarded(statements, actual[3], "_2"), body.name
+        assert f"{actual[1]} = &{drops[0]};" in statements
+        assert f"{actual[2]} = copy (_1.1: output::publication::RenameMode);" in statements
         pair = re.match(r"(_\d+) = ", exit)[1]
         discard = re.search(RETURN, exit)[1]
         _, (*moves, drop) = body.blocks[discard]
@@ -461,13 +427,13 @@ def boundary(mir, abort, signature, call, drops=()):
         operand = re.fullmatch(rf"_\d+ = std::mem::drop::<Option<.*>>\({PLACE}\) -> .*", drop)
         assert operand and (operand[1] == unused or f"{operand[1]} = move {unused};" in moves), (body.name, drop)
         body.check_unwind(discard, abort, (outcome, *drops))
-        resume, reply = body.retirement(re.search(RETURN, drop)[1], re.escape(owner), operation)
+        resume, reply = body.retirement(re.search(RETURN, drop)[1], "_1")
         body.staging_report(resume, reply)
 
     body.check_unwind(target, abort, drops)
 
 
-PUBLICATION = r"^publication::publish\(_1: &Staged<P>"
+PUBLICATION = r"^publication::publish\(_1: &Staged,"
 
 
 def checked_editor(body, abort, owner, entry, editor):
@@ -536,14 +502,14 @@ def publication_retirement(mir, abort):
 
 def reservation_failure(body, reserve, returned, abort):
     # Reserve takes the original path before any use of these owned arguments.
-    owners = ("_6", "_5", "_4")
+    owners = ("_3", "_2")
     assert all(f"debug {name} => {owner};" in body.body
-               for name, owner in zip(("close", "editor", "build"), owners))
+               for name, owner in zip(("editor", "build"), owners))
     assert reserve == "bb0", (body.name, reserve)
     _, (*initial, call) = body.blocks[reserve]
     drop_flag = r"_\d+ = const (?:true|false);"
     assert all(re.fullmatch(drop_flag, line) for line in initial), (body.name, initial)
-    supplied = re.fullmatch(r"(_\d+) = reservation::reserve::<A>\(copy _1, copy _3\) -> .*", call)[1]
+    supplied = re.fullmatch(r"(_\d+) = reservation::reserve\(copy _1\) -> .*", call)[1]
     flags = body.after(initial, {})
     body.check_unwind_edge(call, flags, abort, owners)
 
@@ -552,7 +518,7 @@ def reservation_failure(body, reserve, returned, abort):
     failed = re.fullmatch(rf"switchInt\((?:copy|move) {tag}\) -> \[0: bb\d+, 1: (bb\d+), .+\];", select)[1]
 
     # The verified constructor turns the original reservation error into a
-    # NoOwner report before the unused close operation, editor and builder retire.
+    # NoOwner report before the unused editor and builder retire.
     _, (payload, construct) = body.blocks[failed]
     source = re.fullmatch(rf"(_\d+) = move \(\({supplied} as Err\)\.0: .*PublicationError<.*>\);", payload)
     assert source, (body.name, "original reservation error discarded", payload)
@@ -645,24 +611,19 @@ def completion_owners(mir, abort):
 
 
 def reservation_forwarding(mir):
+    pending = Body(mir, r"::publish\(_1: PendingOutput,")
+    pending.returning(r"_3 = move \(_1.0: output::reservation::Reserved\); _0 = Reserved::publish::<.*>\(move _3, copy _2\)")
     output = Body(mir, r"^output::publish\(")
-    _, statements, captures = output.site(
-        r"produce::<",
-        rf"^_0 = produce::<.*>\(copy _\d+, run_command, copy _\d+, {PLACE}, {PLACE}, close_stage\) ->",
-    )
-    build, editor = captures.groups()
-    assert any(re.fullmatch(rf"{build} = {{closure@.*}} {{ command: move _2 }};", line) for line in statements), (output.name, build)
-    assert editor == "_3" or f"{editor} = move _3;" in statements, (output.name, editor)
+    _, _, spelling = output.site(r"Path::as_os_str\(", r"^(_\d+) = .*Path::as_os_str\(copy _1\)")
+    block, _, data = output.site(r"OsStrExt>::as_bytes\(", rf"^(_\d+) = .*::as_bytes\(copy {spelling[1]}\)")
+    assert re.search(RETURN, spelling.string)[1] == block
+    handoff, statements, captures = output.site(r"produce::<", rf"^_0 = produce::<.*>\(copy {data[1]}, {PLACE}, {PLACE}\) ->")
+    assert re.search(RETURN, data.string)[1] == handoff
+    assert all(forwarded(statements, arg, src) for arg, src in zip(captures.groups(), ("_2", "_3")))
     assert output.blocks[re.search(RETURN, captures.string)[1]] == (False, ["return;"]), output.name
 
 
-RUN = "as FnOnce<(Cmd, Option<&Lease>)>"
-
-
-def run_output(body, receiver):
-    block, moves, launch, (command, lease) = once(body, re.escape(RUN), 2)
-    assert launch[2] == receiver and f"{lease} = Option::<&Lease>::None;" in moves
-    return block, moves, launch, command
+RUN = "run_command("
 
 
 def spawn_boundary(mir, abort):
@@ -924,7 +885,7 @@ def check(path, abort):
     io_payloads(mir, abort)
     staged_rewrite(mir, abort)
     reservation = Body(mir, r"^produce\(")
-    reserve_block = reservation.call(r"= reservation::reserve::<A>\(")
+    reserve_block = reservation.call(r"= reservation::reserve\(")
     returned = reservation.call(r"^return;$")
     reservation_failure(reservation, reserve_block, returned, abort)
     reservation_forwarding(mir)
@@ -936,31 +897,34 @@ def check(path, abort):
     build, _, builder_call, arguments = once(reservation, "<B as FnOnce<", 1)
     call = builder_call.string
     _, statements, projection = reservation.site(
-        r" = Staged::<.*>::path\(", rf"^(_\d+) = Staged::<.*>::path\({PLACE}\) ->"
+        r" = Staged::path\(", rf"^(_\d+) = Staged::path\({PLACE}\) ->"
     )
     borrow, receiver = projection.groups()
     owner = unique(
         (ref[1] for line in statements
-         if (ref := re.fullmatch(rf"{receiver} = &\((_\d+)\.0: output::publication::Staged<.*>\);", line))),
+         if (ref := re.fullmatch(rf"{receiver} = &\((_\d+)\.0: output::publication::Staged\);", line))),
         (reservation.name, "borrow of the built output path"),
     )
     assert re.search(RETURN, projection.string)[1] == build, projection.string
-    accessor = Body(mir, r"^publication::<impl at .*>::path\(_1: &Staged<P>\) -> &P$")
-    assert accessor.blocks["bb0"][1] == ["_0 = &((*_1).0: P);", "return;"]
+    accessor = Body(mir, r"^publication::<impl at .*>::path\(_1: &Staged\) -> &std::path::Path$")
+    accessor.returning(
+        r"_4 = &\(\(\*_1\).0: std::vec::Vec<u8>\); _3 = Vec::<u8>::as_slice\(move _4\)",
+        r"_2 = <OsStr as OsStrExt>::from_bytes\(copy _3\)",
+        r"_0 = std::path::Path::new::<OsStr>\(copy _2\)",
+    )
     assert arguments == (borrow,), call
     assert f"debug reserved => {owner};" in reservation.body, reservation.name
     # The reached builder owns the original builder argument and borrows
     # the staged field from the successful reservation.
     reserve = reservation.blocks[reserve_block][1][-1]
     supplied = re.match(r"(_\d+) = ", reserve)[1]
-    assert any(re.fullmatch(rf"{owner} = move \(\({supplied} as Ok\)\.0: .*Reserved<.*>\);", line)
-               for line in statements), (reservation.name, owner, supplied)
-    builder = builder_call[2]
-    assert f"{builder} = move _4;" in statements, (reservation.name, call)
-    assert "debug editor => _5;" in reservation.body and "debug close => _6;" in reservation.body
-    drops = (*reservation_drops(owner), "_6", "_5")
+    value = unique((m[1] for line in statements if
+                    (m := re.fullmatch(rf"(_\d+) = move \(\({supplied} as Ok\)\.0: output::reservation::Reserved\);", line))),
+                   reservation.name)
+    assert forwarded(statements, owner, value) and forwarded(reservation.blocks[build][1], builder_call[2], "_2")
+    drops = (*reservation_drops(owner), "_3")
     reservation.check_unwind(
-        build, abort, drops, before=("reservation::reserve::<A>(",),
+        build, abort, drops, before=("reservation::reserve(",),
         forbidden=(RUN, "publish::<", ">>::call_once(", *(f"drop({place})" for place in drops)),
     )
     result = re.match(r"(_\d+) = ", call)[1]
@@ -968,9 +932,12 @@ def check(path, abort):
     assert all(re.fullmatch(r"_\d+ = const false;", line) for line in result_flags), result_flags
     tag = re.fullmatch(rf"(_\d+) = discriminant\({result}\);", discriminant)[1]
     failed = re.fullmatch(rf"switchInt\((?:copy|move) {tag}\) -> \[0: bb\d+, 1: (bb\d+), .*\];", branch)[1]
-    resume, reply = reservation.retirement(failed, owner, DIRECTORY_CLOSE)
+    _, (*moves, rejection) = reservation.blocks[failed]
+    assert re.fullmatch(r"_\d+ = io::<.*>\(.*\) -> .*", rejection), rejection
+    assert any("PublicationOperation::BuildProducerCommand;" in line for line in moves)
+    resume, reply = reservation.retirement(re.search(RETURN, rejection)[1], owner)
     reservation.staging_report(resume, reply)
-    editor_drop = "drop(_5)"
+    editor_drop = "drop(_3)"
     failures = list(reservation.at(failed, forbidden=(editor_drop,)))
     assert failures, (reservation.name, "unreachable builder failure")
     for flags in failures:
@@ -979,24 +946,28 @@ def check(path, abort):
             entry=(resume, flags),
         )), (reservation.name, "builder failure does not return after dropping the editor")
 
-    run, statements, launch, command = run_output(reservation, "_2")
-    assert any(re.fullmatch(rf"{command} = move \(\({result} as Ok\)\.0: Cmd\);", line)
+    run, statements, launch = reservation.site(r" = run_command\(", rf"^(_\d+) = run_command\({PLACE}, {PLACE}\)")
+    assert any(re.fullmatch(rf"{launch[2]} = move \(\({result} as Ok\)\.0: std::process::Command\);", line)
                for line in statements), launch.string
-    report = launch[1]
+    assert f"{launch[3]} = Option::<&File>::None;" in statements
+    report = unique(re.findall(r"debug report => (_\d+);", reservation.body), reservation.name)
     check, allowed, refused = output_admission(reservation, report)
     assert check == re.search(RETURN, launch.string)[1]
+    assert forwarded(reservation.blocks[check][1], report, launch[1])
     reservation.check_unwind(run, abort, drops)
-    assert allowed == reservation.call(r"publication::publish::<")
+    publish, moves, args = reservation.site(r"Reserved::publish::<", rf"Reserved::publish::<C>\({PLACE}, {PLACE}\)")
+    assert allowed == publish and forwarded(moves, args[1], owner) and forwarded(moves, args[2], "_3")
+    reservation.check_unwind(publish, abort, ())
     _, (*moves, _) = reservation.blocks[refused]
     staged, editor = (
         unique((m[1] for line in moves if (m := re.fullmatch(rf"(_\d+) = move {origin};", line))),
                (reservation.name, origin))
-        for origin in (rf"\({owner}\.0: output::publication::Staged<.*>\)", "_5")
+        for origin in (rf"\({owner}\.0: output::publication::Staged\)", "_3")
     )
-    resume, reply = reservation.retirement(refused, owner, DIRECTORY_CLOSE)
+    resume, reply = reservation.retirement(refused, owner)
     reservation.check_unwind(refused, abort, (editor, staged, report), before=(RUN,))
     reservation.check_unwind(resume, abort, (reply, staged, report), before=(RUN,))
-    for ty, held in (("C", editor), ("Staged<.*>", staged)):
+    for ty, held in (("C", editor), ("Staged", staged)):
         _, (*moves, drop) = reservation.blocks[resume]
         operand = re.fullmatch(rf"_\d+ = std::mem::drop::<{ty}>\({PLACE}\) -> .*", drop)[1]
         assert operand == held or f"{operand} = move {held};" in moves, drop
@@ -1013,7 +984,6 @@ def check(path, abort):
 
     byte_rewrite_dispatch(mir, abort)
     for signature, call, drops in (
-        (r"^output::publish::\{closure#0\}\(", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::rewrite_text\(_1: GeneratedFile,", r"\bgenerated::<impl GeneratedFile>::edit::<", ()),
         (r"::rewrite_text::\{closure#0\}\(", r"::rewrite::<", ()),
         (r"::rewrite\(_1: &mut Storage", r"= file::<C>\(copy _\d+, (?:copy|move) _2\)", ()),
@@ -1022,9 +992,9 @@ def check(path, abort):
         (r"^rewrite::call\(_1: C, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::edit_file\(_1: F,", r"= one::<&mut Storage<'_, F>, R, C>\(", ("_5",)),
         (r"^one\(_1: impl FnOnce\(A\) -> R,", r"\bFnOnce<.*>>::call_once\(", ()),
-        (r"::publish\(_1: PendingOutput,", r"\bpublication::publish::<", ("pending",)),
-        (r"^produce\(", r"\bpublication::publish::<", ("reserved",)),
-        (r"^output::publish\(", r"\bproduce::<Filesystem, Command, .*File, .*\}>\(", ()),
+        (r"::publish\(_1: PendingOutput,", r"\bReserved::publish::<", ()),
+        (r"::publish\(_1: Reserved,", r"\bpublication::publish::<", ("reserved",)),
+        (r"^output::publish\(", r"\bproduce::<", ()),
     ):
         boundary(mir, abort, signature, call, drops)
     admission_dispatch(mir, abort)

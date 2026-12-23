@@ -525,9 +525,17 @@ I/O error has no raw OS code. [Reservation](../src/output/reservation.rs)
 · [Tempfile boundary](../src/output/directory.rs)
 
 Reservation failure skips the builder. Otherwise `output::publish` calls it
-once. A failed builder may already have changed files and descriptors.
-Publication requires a successful producer with restored signals. For a
-create-only reservation, a regular file at the final lookup yields
+once with a Unix `Path` borrowing the staged bytes. The builder may change
+files and descriptors even on failure. On return each file captured by the
+command must still occupy its slot above stderr and refer to the same open
+description. Editing requires a zero exit from the producer and successful
+restoration of the caller's signals by the wrapper. On refusal the original
+report survives directory cleanup and the unused editor drops after that
+attempt.
+An admitted publication retires any unused editor before cleanup.
+[Producer and cleanup](../proof/public_publication.rs)
+
+For a create-only reservation, a regular file at the final lookup yields
 `DestinationExists` before rename. The subsequent no-replace rename is
 atomic. Replacement permits a binding race between final lookup and rename.
 [Publication law](design.md#deriving-staged-publication)

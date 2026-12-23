@@ -350,31 +350,6 @@ verus! {
         assert(child::WaitStatus(0).cause() == child::Termination::Code(0)) by(compute_only);
     }
 
-    /// Even when opening fails locally without issuing a syscall, entering
-    /// publication requires successful supervision of the precise command.
-    proof fn published_producer<L:raw_sigaction::Kernel,const MUSL:bool,P:publication::PublicationPath,D,Cmd,
-        C:native_publication_io::Editor,W:child::WaitError,B:FnOnce(&P)->Result<Cmd,native_artifact::Error>>(
-        stage:launch::Stage<signals::Mask,W>,watched:signals::Mask,io:&native_signals::LinuxSignalIo<L,MUSL>,pipe_error:W,report:launch::Report<W>,
-        target:reservation::ReservationResult<P,D,native_artifact::Error>,build:B,editor:C,
-        run:Option<(Cmd,producer::Report<W>)>,start:&C::Io,end:&C::Io,
-        result:Result<publication::PublishOutcome<producer::Report<W>>,publication::PublicationError<native_artifact::Error>>,
-    )
-        requires reservation::performed(target,build,editor,run,start,end,result),
-            run matches Some((_,observed)) ==> observed==report && launch::reported(stage,watched,pipe_error,report,io),
-        ensures if run is Some && report.authorized() {
-            &&& reaped_status(stage,io,report,child::WaitStatus(0))
-            &&& report.result()==Ok(child::Outcome::Exited(child::WaitStatus(0)))
-            &&& target matches Ok(reserved) && run matches Some((command,_))
-                && build.ensures((reserved.staged.path_value(),),Ok(command))
-                && publication_commit::published(start,end,reserved.staged.path_value().bytes(),
-                    reserved.staged.destination(),reserved.mode,editor,match result { Err(e)=>Err(e), _=>Ok(()) })
-        } else {
-            &&& *start==*end
-            &&& run is Some ==> result==Ok(publication::PublishOutcome::ProducerReturned(report))
-            &&& run is None ==> (result matches Err(publication::PublicationError::NotPublished(_)))
-        },
-    {}
-
     /// Rendering accepts arbitrary bytes. The GNU decoder rejects them
     /// exactly when at least one word contains a NUL.
     fn gnu_round_trip(words: &[Vec<u8>]) {

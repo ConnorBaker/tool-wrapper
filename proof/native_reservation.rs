@@ -1,33 +1,22 @@
 //! Compose the reservation law with returning directory operations.
 
-use crate::unix_path::{file_name, parent};
 use crate::{
     installed_tempdir::{Removal, cleanup_enabled, owner_path},
     native_artifact::Error,
-    native_commit::{self, Abi, Call as StatCall, Reply as StatReply},
-    native_direct_output::PathIo,
+    native_commit::{self, Call as StatCall, Reply as StatReply},
     native_dirstream::DirectoryScope,
     native_fcntl::Target,
     native_mkdir, native_named_entry,
     native_path_status::{self, History},
-    native_publication_io::{initial, initial_observation, initially_examined},
+    native_publication_io::{initial_observation, initially_examined},
     native_unlink::Namespace,
-    path_coordinates::{
-        ResolveError, coordinates, name_bytes, parent_bytes, resolve_output, resolved_bytes,
-        same_name, spelled_parts,
-    },
+    path_coordinates::{ResolveError, coordinates, resolve_output, resolved_bytes, same_name},
     public_files::{Cwd, CwdKernel, cwd_effect},
-    publication::{
-        self, Lookup, PublicationError, PublicationOperation::*, PublicationPath, UnpublishedCause,
-    },
-    reservation::{
-        self, DOUBLE_DOT_PREFIX, Event, Reservation, Reserved, child_named, chosen,
-        directory_spelling,
-    },
+    publication::{self, PublicationError, PublicationOperation::*, UnpublishedCause},
+    reservation::{Reserved, child_named, chosen, directory_spelling},
     scratch_lease::{CoordinateScope, named_admitted, traversal::pruned},
     unix_path::prefix,
 };
-use std::os::unix::ffi::OsStrExt;
 pub(super) use tempfile::TempDir;
 use vstd::prelude::*;
 
@@ -190,22 +179,17 @@ pub(super) fn create<I: Create>(
     result
 }
 
-#[verus_spec(r => ensures r@ == owner_path(directory),)]
-fn directory_path(directory: &TempDir) -> &[u8] {
-    directory.path().as_os_str().as_bytes()
-}
-
 verus! {
-pub(super) type ReservedOutput = Result<Reserved<Vec<u8>,TempDir>,PublicationError<Error>>;
+pub(super) type ReservedOutput = Result<Reserved,PublicationError<Error>>;
 
-spec fn resolution_error(error:ResolveError<i32>) -> Error {
+pub(super) closed spec fn resolution_error(error:ResolveError<i32>) -> Error {
     match error {
         ResolveError::EmptyPath => Error::EmptyDestination,
         ResolveError::CurrentDirectory(errno) => Error::Os(errno),
     }
 }
 
-fn resolve<K:CwdKernel>(io:&mut Cwd<K>,input:&[u8]) -> (r:Result<Vec<u8>,Error>)
+pub(super) fn resolve<K:CwdKernel>(io:&mut Cwd<K>,input:&[u8]) -> (r:Result<Vec<u8>,Error>)
     requires old(io).observations().len() == 0, !directory_spelling(input@),
     ensures resolved_bytes(input@,final(io).observations()) matches Some(answer) &&
         match answer {
@@ -222,7 +206,8 @@ fn resolve<K:CwdKernel>(io:&mut Cwd<K>,input:&[u8]) -> (r:Result<Vec<u8>,Error>)
     }
 }
 
-pub(super) closed spec fn reserved(input:Seq<u8>, target:Target,
+#[verifier::opaque]
+pub(super) open spec fn reserved(input:Seq<u8>, target:Target,
     cwd:Seq<Result<Seq<u8>,i32>>, stat:Seq<(StatCall,StatReply)>, attempts:Seq<Call>, r:ReservedOutput,
 ) -> bool {
     if directory_spelling(input) {
@@ -243,12 +228,16 @@ pub(super) closed spec fn reserved(input:Seq<u8>, target:Target,
                             CreateStagingDirectory,e))) =>
                             created(attempts,parent,chosen(name),target,0o700,Err(e)),
                         Ok(value) => {
-                            let dir = value._directory;
+                            let dir = value.directory;
                             &&& created(attempts,parent,chosen(name),target,0o700,Ok(dir))
                             &&& value.mode == mode && value.staged.destination() == (parent,name) && owner_path(&dir) != path
                             &&& !owner_path(&dir).contains(0)
                             &&& child_named(owner_path(&dir),parent,chosen(name))
-                            &&& value.staged.path_value()@ == prefix(owner_path(&dir)) + name
+                            &&& ({
+                                let child = owner_path(&dir).skip(prefix(parent).len() as int);
+                                crate::reservation::one_dot(child) != crate::reservation::one_dot(name) && child != name
+                            })
+                            &&& value.staged.path_bytes() == prefix(owner_path(&dir)) + name
                         },
                         _ => false,
                     },
@@ -261,191 +250,26 @@ pub(super) closed spec fn reserved(input:Seq<u8>, target:Target,
 
 pub(super) proof fn reserved_owner(
     input:Seq<u8>,target:Target,cwd:Seq<Result<Seq<u8>,i32>>,stat:Seq<(StatCall,StatReply)>,
-    attempts:Seq<Call>,stage:Reserved<Vec<u8>,TempDir>,
+    attempts:Seq<Call>,stage:Reserved,
 )
     requires reserved(input,target,cwd,stat,attempts,Ok(stage)),
-    ensures cleanup_enabled(&stage._directory), !owner_path(&stage._directory).contains(0u8),
-{}
+    ensures cleanup_enabled(&stage.directory), !owner_path(&stage.directory).contains(0u8),
+{ reveal(reserved); }
 
 pub(super) proof fn reserved_binding<M:Create>(
     input:Seq<u8>, target:Target, cwd:Seq<Result<Seq<u8>,i32>>, stat:Seq<(StatCall,StatReply)>,
-    io:&M, stage:Reserved<Vec<u8>,TempDir>,
+    io:&M, stage:Reserved,
 )
     requires reserved(input,target,cwd,stat,io.mkdirs(),Ok(stage)),
         native_mkdir::at_latest(io), io.mkdirs().last().local,
     ensures ({
         let mkdir = io.mkdirs().last();
-        &&& mkdir.path == owner_path(&stage._directory)
+        &&& mkdir.path == owner_path(&stage.directory)
         &&& mkdir.request == native_mkdir::arguments(target.abi(),0o700)
         &&& native_mkdir::inserted(mkdir)
         &&& mkdir.after == io.frame().entries
-        &&& io.frame().scope.root(owner_path(&stage._directory)) == Some((mkdir.path,mkdir.selected.unwrap()))
+        &&& io.frame().scope.root(owner_path(&stage.directory)) == Some((mkdir.path,mkdir.selected.unwrap()))
         &&& io.frame().scope.directories().contains(mkdir.after[mkdir.selected.unwrap()])
     }),
-{}
-
-impl PublicationPath for Vec<u8> {
-    fn as_bytes(&self) -> (bytes: &[u8])
-        ensures bytes@ == self@,
-    {
-        let bytes = self.as_slice();
-        assert(self.bytes() == self@);
-        assert(bytes@ =~= self@);
-        bytes
-    }
-
-    closed spec fn bytes(&self) -> Seq<u8> { self@ }
-    closed spec fn parts(bytes:Seq<u8>) -> Option<(Seq<u8>,Seq<u8>)> {
-        match (parent_bytes(bytes),name_bytes(bytes)) {
-            (Some(dir),Some(name)) if publication::component(name) => Some((dir,name)),
-            _ => None,
-        }
-    }
-    fn split(&self) -> Option<(&[u8],&[u8])> {
-        let path = self.as_slice();
-        let name = file_name(path)?;
-        if name.is_empty() || name.contains(&b'/') || crate::bytes::equal(name,b".") || crate::bytes::equal(name,b"..") {
-            return None;
-        }
-        Some((parent(path)?,name))
-    }
-}
-
-struct Adapter<K,S,M> {
-    cwd: Cwd<K>,
-    stat: S,
-    mkdir: M,
-    abi: Abi,
-    log: Ghost<Seq<Event<Vec<u8>,TempDir,Error>>>,
-    origin: Ghost<(Cwd<K>,M)>,
-}
-
-spec fn resolution_matches(input:Seq<u8>,samples:Seq<Result<Seq<u8>,i32>>,reply:Result<Vec<u8>,Error>) -> bool {
-    match resolved_bytes(input,samples) {
-        Some(Ok(bytes)) => reply matches Ok(p) && p@ == bytes && same_name(input,bytes),
-        Some(Err(e)) => reply == Err(resolution_error(e)),
-        None => false,
-    }
-}
-
-impl<K:CwdKernel,S:PathIo,M:Create> Reservation for Adapter<K,S,M> {
-    type Path = Vec<u8>;
-    type Directory = TempDir;
-    type Error = Error;
-    type Origin = (Cwd<K>,M);
-
-    closed spec fn origin(&self) -> (Cwd<K>,M) { self.origin@ }
-    closed spec fn events(&self) -> Seq<Event<Vec<u8>,TempDir,Error>> { self.log@ }
-    closed spec fn owned(directory:TempDir) -> Seq<u8> { owner_path(&directory) }
-
-    closed spec fn recorded(&self) -> bool {
-        let log = self.log@;
-        let cwd = self.cwd.observations();
-        let stat = self.stat.history();
-        let calls = self.mkdir.mkdirs();
-        &&& cwd_effect(self.origin@.0,self.cwd)
-        &&& native_commit::unchanged_history(&self.origin@.1,&self.mkdir)
-        &&& self.abi == self.mkdir.native_target().abi() && self.abi == crate::installed_open::abi()
-        &&& self.origin@.1.native_target() == self.mkdir.native_target()
-        &&& self.origin@.0.observations().len() == 0
-        &&& if log.len() == 0 { cwd.len() == 0 } else {
-            log[0] matches Event::Resolve(input,r) && resolution_matches(input,cwd,r)
-        }
-        &&& if log.len() < 2 { stat.len() == 0 } else {
-            log[1] matches Event::Lookup(path,r)
-                && initially_examined(self.abi,path@,Seq::empty(),stat)
-                && r == initial_observation(path@,stat)
-        }
-        &&& if log.len() < 3 { calls.len() == 0 } else {
-            log[2] matches Event::Create(at,stem,mode,r)
-                && (if at.contains(0) {
-                    calls.len() == 0 && r == Err(Error::StagingPath {
-                        source:native_mkdir::Error::InvalidPath, path:Ghost(at),
-                    })
-                } else {
-                    created(calls,at,stem,self.mkdir.native_target(),mode,r)
-                        && (r is Ok ==> native_mkdir::at_latest(&self.mkdir))
-                })
-        }
-    }
-
-    fn resolve(&mut self,input:&[u8]) -> Result<Vec<u8>,Error> {
-        let answer = resolve(&mut self.cwd,input);
-        proof {
-            if let Ok(path) = &answer { spelled_parts(input@,path@); }
-        }
-        self.log = Ghost(self.log@.push(Event::Resolve(input@,answer)));
-        answer
-    }
-
-    fn lookup(&mut self,path:&Vec<u8>) -> Lookup<bool,Error> {
-        proof { assert(self.stat.history() =~= Seq::<(StatCall,StatReply)>::empty()); }
-        let answer = initial(&mut self.stat,path.as_slice());
-        self.log = Ghost(self.log@.push(Event::Lookup(*path,answer)));
-        answer
-    }
-
-    fn create(&mut self,parent_path:&[u8],stem:&[u8],mode:u32) -> Result<TempDir,Error> {
-        let ghost prior = self.mkdir;
-        let result = if parent_path.contains(&0) {
-            Err(Error::StagingPath { source:native_mkdir::Error::InvalidPath, path:Ghost(parent_path@) })
-        } else {
-            proof {
-                assert(!DOUBLE_DOT_PREFIX@.contains(0) && !DOUBLE_DOT_PREFIX@.contains(b'/')) by (compute);
-                assert(stem.len() > 0 && !stem@.contains(0) && component(stem@));
-            }
-            create(&mut self.mkdir,parent_path,stem,mode)
-        };
-        proof {
-            native_commit::carry_slots(&self.origin@.1,&prior,&self.mkdir);
-            if let Ok(directory) = &result {
-                let parent = parent_path@;
-                let child = owner_path(directory).skip(prefix(parent).len() as int);
-                reservation::fixed_dots(stem@,child);
-                crate::path_coordinates::reserved_child(parent,owner_path(directory),child);
-                crate::path_coordinates::named_parent(owner_path(directory));
-            }
-        }
-        self.log = Ghost(self.log@.push(Event::Create(parent_path@,stem@,mode,result)));
-        result
-    }
-
-    fn directory_path(directory:&TempDir) -> &[u8] { directory_path(directory) }
-    fn from_bytes(bytes:Vec<u8>) -> Vec<u8> { bytes }
-}
-
-pub(super) fn reserve_native<K:CwdKernel,S:PathIo,M:Create>(
-    cwd:Cwd<K>,stat:S,mkdir:M,abi:Abi,input:&[u8],
-) -> (r:(Cwd<K>,S,M,ReservedOutput))
-    requires cwd.observations().len() == 0, stat.history().len() == 0, mkdir.mkdirs().len() == 0,
-        abi == mkdir.native_target().abi(), abi == crate::installed_open::abi(),
-    ensures reserved(input@,mkdir.native_target(),r.0.observations(),r.1.history(),r.2.mkdirs(),r.3),
-        native_commit::unchanged_history(&mkdir,&r.2),
-        r.3 is Ok ==> native_mkdir::at_latest(&r.2),
-        cwd_effect(cwd,r.0),
-{
-    let ghost origin = (cwd,mkdir);
-    let mut adapter = Adapter { cwd,stat,mkdir,abi, log:Ghost(Seq::empty()), origin:Ghost(origin) };
-    let result = reservation::reserve(&mut adapter,input);
-    proof {
-        let log = adapter.events();
-        let samples = adapter.cwd.observations();
-        let seen = adapter.stat.history();
-        let attempts = adapter.mkdir.mkdirs();
-        let target = adapter.mkdir.native_target();
-        assert(adapter.origin() == origin);
-        if !directory_spelling(input@) {
-            if let Event::Resolve(_,Ok(path)) = log[0] {
-                spelled_parts(input@,path@);
-                if path@.contains(0) {
-                    crate::native_publication_io::invalid_initial_path(path@,seen);
-                } else {
-                    crate::path_coordinates::named_parent(path@);
-                }
-            }
-        }
-        assert(reserved(input@,target,samples,seen,attempts,result));
-    }
-    (adapter.cwd,adapter.stat,adapter.mkdir,result)
-}
+{ reveal(reserved); }
 }

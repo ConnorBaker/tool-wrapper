@@ -1,33 +1,53 @@
 //! Preflight a destination, then retain the private directory that will hold its staged basename.
 
-#[cfg(verus_keep_ghost)]
-use super::publication::StagingCleanup;
 use super::publication::{
-    self, Lookup, PublicationError, PublicationOperation::*, PublicationPath, PublicationReport,
-    PublishOutcome, RenameMode, Staged, UnpublishedCause,
+    self, PublicationError, PublicationOperation::*, PublicationReport, PublishOutcome, RenameMode,
+    Staged, UnpublishedCause,
 };
-use crate::unix_path::directory_prefix;
+use crate::unix_path::{directory_prefix, file_name, parent};
 #[cfg(verus_keep_ghost)]
 use crate::{
-    child::{Outcome, WaitStatus},
+    installed_tempdir::{cleanup_enabled, owner_path},
+    native_artifact::Error,
+    native_commit,
+    native_delivery::ProcessId,
+    native_direct_output::PathIo,
+    native_fcntl::Target,
+    native_mkdir::History,
+    native_pipes::{Command, native_parent::run_public as run_command},
+    native_publication_io::{Editor, initial},
+    native_reservation::{Create, create, reserved, resolve},
+    native_stdio_guard::Bounds,
+    native_wait::Error as WaitError,
+    path_coordinates::{named_parent, spelled_parts},
     producer,
-    trace::{end, event, start, then},
+    public_files::{Cwd, CwdKernel, cwd_effect},
+    public_publication::{
+        self as law, Attempt, BuilderWorld, Caller, CompletedStage, ProducerEditor, StagedEditor,
+        close,
+    },
+    publication_commit,
     unix_path::prefix,
 };
-#[cfg(verus_keep_ghost)]
-use crate::{native_artifact::Error, native_publication_io::Editor, publication_commit::published};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use tempfile::TempDir;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(not(verus_keep_ghost))]
 use {
-    crate::{artifact::Editor, process::producer},
-    std::io::Error,
+    super::{RunReport, close_stage as close, create, initial, run_command},
+    crate::{
+        artifact::{Editor as StagedEditor, Editor as ProducerEditor},
+        unix_path::absolute_bytes as resolve,
+    },
+    std::{io::Error, process::Command},
 };
 
-pub(super) struct Reserved<P: PublicationPath, D> {
-    pub staged: Staged<P>,
+pub(super) struct Reserved {
+    pub staged: Staged,
     pub mode: RenameMode,
-    pub _directory: D,
+    pub directory: TempDir,
 }
 
 // The two directory prefixes are "..tool-wrapper-" and its suffix ".tool-wrapper-".
@@ -41,12 +61,6 @@ pub(super) const DOUBLE_DOT_PREFIX: [u8; 15] = [
 ];
 
 verus! {
-    pub(super) enum Event<P,D,E> {
-        Resolve(Seq<u8>, Result<P,E>),
-        Lookup(P, Lookup<bool,E>),
-        Create(Seq<u8>, Seq<u8>, u32, Result<D,E>),
-    }
-
     pub(super) open spec fn begins(name: Seq<u8>, stem: Seq<u8>) -> bool {
         name.len() >= stem.len() && name.take(stem.len() as int) == stem
     }
@@ -109,236 +123,262 @@ pub(super) fn staging_prefix(name: &[u8]) -> &'static [u8] {
     }
 }
 
-proof_trait! {
-    trait Reservation {
-        spec {
-            spec fn events(&self) -> Seq<Event<Self::Path,Self::Directory,Self::Error>>;
-            spec fn owned(directory: Self::Directory) -> Seq<u8>;
-            spec fn recorded(&self) -> bool;
-            type Origin;
-            spec fn origin(&self) -> Self::Origin;
-        }
-        type Path: PublicationPath;
-        type Directory;
-        type Error;
-
-        fn resolve(&mut self, input: &[u8]) -> (r: Result<Self::Path,Self::Error>) {
-            requires old(self).recorded(), old(self).events().len() == 0, !directory_spelling(input@),
-            ensures final(self).recorded(),
-                final(self).origin() == old(self).origin(),
-                final(self).events() == old(self).events().push(Event::Resolve(input@,r)),
-                r matches Ok(p) ==> p.bytes().len() > 0 && p.bytes()[0] == b'/',
-        }
-        fn lookup(&mut self, path: &Self::Path) -> (r: Lookup<bool,Self::Error>) {
-            requires old(self).recorded(), old(self).events().len() == 1,
-                old(self).events()[0] matches Event::Resolve(_,Ok(value)) && value == *path,
-            ensures final(self).recorded(),
-                final(self).origin() == old(self).origin(),
-                final(self).events() == old(self).events().push(Event::Lookup(*path,r)),
-        }
-        fn create(&mut self, parent: &[u8], stem: &[u8], mode: u32) -> (r: Result<Self::Directory,Self::Error>) {
-            requires old(self).recorded(), old(self).events().len() == 2, parent.len() > 0 && parent@[0] == b'/',
-                stem@ == DOUBLE_DOT_PREFIX@.skip(1) || stem@ == DOUBLE_DOT_PREFIX@,
-            ensures final(self).recorded(),
-                final(self).origin() == old(self).origin(),
-                final(self).events() == old(self).events().push(Event::Create(parent@,stem@,mode,r)),
-                r matches Ok(d) ==> (stem@ == DOUBLE_DOT_PREFIX@.skip(1) || stem@ == DOUBLE_DOT_PREFIX@ ==> {
-                    let name = Self::owned(d).skip(prefix(parent@).len() as int);
-                    &&& child_named(Self::owned(d),parent@,stem@)
-                    &&& Self::Path::parts(Self::owned(d)) matches Some((_, last)) && last == name
-                }),
-        }
-        fn directory_path(directory: &Self::Directory) -> (r: &[u8]) {
-            ensures r@ == Self::owned(*directory),
-        }
-        fn from_bytes(bytes: Vec<u8>) -> (r: Self::Path) {
-            ensures r.bytes() == bytes@,
-        }
-    }
-}
-
-verus! {
-    pub(super) open spec fn finished<R: Reservation>(log: Seq<Event<R::Path,R::Directory,R::Error>>,
-        input: Seq<u8>, result: Result<Reserved<R::Path,R::Directory>,PublicationError<R::Error>>) -> bool {
-        let t = start(log,result);
-        if directory_spelling(input) {
-            end(t,Err(PublicationError::NotPublished(UnpublishedCause::InvalidPath)))
-        } else { event(t) matches Event::Resolve(arg,reply) && arg == input && then(t,publication::io_result(ResolveDestination,reply), |t,destination: R::Path| {
-            let path = destination.bytes();
-            &&& path.len() > 0 && path[0] == b'/'
-            &&& match R::Path::parts(path) {
-                None => end(t,Err(PublicationError::NotPublished(UnpublishedCause::InvalidPath))),
-                Some((parent,name)) => parent.len() > 0 && parent[0] == b'/' && publication::component(name) &&
-                    (event(t) matches Event::Lookup(p,seen) && p == destination && then(t,publication::destination_ok(InspectDestination,seen), |t,rename_mode|
-                    event(t) matches Event::Create(at,stem,mode,reply) && at == parent && stem == chosen(name) &&
-                    one_dot(stem) != one_dot(name) && mode == 0o700 && then(t,publication::io_result(CreateStagingDirectory,reply), |t,d| {
-                        let directory = R::owned(d);
-                        let child = directory.skip(prefix(parent).len() as int);
-                        &&& child_named(directory,parent,stem) && directory != path
-                        &&& one_dot(child) != one_dot(name) && child != name
-                        &&& result matches Ok(reserved) && reserved.staged.destination() == (parent,name) && reserved.mode == rename_mode &&
-                            reserved._directory == d && reserved.staged.path_value().bytes() == prefix(directory) + name
-                        &&& end(t,result)
-                    }))),
-            }
-        }) }
-    }
-}
-
-pub(super) type ReservationResult<P, D, E> = Result<Reserved<P, D>, PublicationError<E>>;
-
+// Only the proof needs the working-directory, lookup and mkdir observations.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(fs).recorded(), old(fs).events().len() == 0,
-    ensures finished::<R>(final(fs).events(),input@,r),
-        final(fs).recorded(), final(fs).origin() == old(fs).origin(),
+    requires old(cwd).observations().len() == 0, old(stat).history().len() == 0,
+        old(actor).mkdirs().len() == 0, old(actor).native_target().abi() == crate::installed_open::abi(),
+    ensures reserved(input@,old(actor).native_target(),final(cwd).observations(),final(stat).history(),final(actor).mkdirs(),r),
+        native_commit::unchanged_history(old(actor),final(actor)), cwd_effect(*old(cwd),*final(cwd)),
+        r is Ok ==> crate::native_mkdir::at_latest(final(actor)),
         r matches Err(e) ==> e is NotPublished,
 ))]
-pub(super) fn reserve<R: Reservation>(
-    fs: &mut R,
+pub(super) fn reserve<
+    #[cfg(verus_keep_ghost)] D: CwdKernel,
+    #[cfg(verus_keep_ghost)] F: PathIo,
+    #[cfg(verus_keep_ghost)] K: Create,
+>(
+    #[cfg(verus_keep_ghost)] cwd: &mut Cwd<D>,
+    #[cfg(verus_keep_ghost)] stat: &mut F,
+    #[cfg(verus_keep_ghost)] actor: &mut K,
     input: &[u8],
-) -> ReservationResult<R::Path, R::Directory, R::Error> {
+) -> Result<Reserved, PublicationError<Error>> {
+    proof! { reveal(reserved); }
     if directory_target(input) {
         return Err(PublicationError::NotPublished(
             UnpublishedCause::InvalidPath,
         ));
     }
-    let destination = publication::io(ResolveDestination, fs.resolve(input))?;
-    let (parent, basename) = destination.split().ok_or(PublicationError::NotPublished(
+    let destination = publication::io(ResolveDestination, with_actor!(cwd, resolve(input)))?;
+    proof! {
+        spelled_parts(input@,destination@);
+        assert(stat.history() =~= Seq::empty());
+    }
+    let path = destination.as_slice();
+    let invalid = PublicationError::NotPublished(UnpublishedCause::InvalidPath);
+    let basename = file_name(path).ok_or(invalid)?;
+    let parent = parent(path).ok_or(PublicationError::NotPublished(
         UnpublishedCause::InvalidPath,
     ))?;
-    let mode = publication::check_destination(InspectDestination, fs.lookup(&destination))?;
+    let mode =
+        publication::check_destination(InspectDestination, with_actor!(stat, initial(path)))?;
+    proof! { named_parent(path@); }
     let stem = staging_prefix(basename);
-    let directory = publication::io(CreateStagingDirectory, fs.create(parent, stem, 0o700))?;
-    let mut staged = directory_prefix(R::directory_path(&directory));
+    let directory = publication::io(
+        CreateStagingDirectory,
+        with_actor!(actor, create(parent, stem, 0o700)),
+    )?;
+    let mut staged = directory_prefix(directory.path().as_os_str().as_bytes());
     let name_start = staged.len();
     staged.extend_from_slice(basename);
     proof! {
-        let child = R::owned(directory).skip(prefix(parent@).len() as int);
+        let child = owner_path(&directory).skip(prefix(parent@).len() as int);
         fixed_dots(stem@,child);
-        assert(staged@ =~= prefix(R::owned(directory)) + basename@);
-        assert(prefix(R::owned(directory)).len() == name_start);
+        crate::path_coordinates::reserved_child(parent@,owner_path(&directory),child);
+        assert(owner_path(&directory) != path@);
+        assert(staged@ =~= prefix(owner_path(&directory)) + basename@);
+        assert(prefix(owner_path(&directory)).len() == name_start);
         assert(staged@.take(parent.len() as int) =~= parent@);
         assert(staged@.skip(name_start as int) =~= basename@);
     }
     Ok(Reserved {
-        staged: Staged::new(R::from_bytes(staged), parent.len(), name_start),
+        staged: Staged::new(staged, parent.len(), name_start),
         mode,
-        _directory: directory,
+        directory,
     })
 }
 
-verus! {
-    #[verifier::prophetic]
-    pub(super) open spec fn reports_cleanup<P:PublicationPath,D,E,F:FnOnce(D)->Result<(),E>>(
-        target:ReservationResult<P,D,E>, close:F, cleanup:StagingCleanup<E>,
-    ) -> bool {
-        match target {
-            Err(_) => cleanup is NoOwner,
-            Ok(reserved) => cleanup matches StagingCleanup::Attempted(reply) && close.ensures((reserved._directory,),reply),
-        }
-    }
+#[cfg(verus_keep_ghost)]
+type RunReport = producer::Report<WaitError>;
 
-    #[verifier::prophetic]
-    pub(super) open spec fn after_supervision<P:PublicationPath,D,C:Editor,W>(
-        reserved:Reserved<P,D>,editor:C,report:producer::Report<W>,start:&C::Io,end:&C::Io,
-        outcome:Result<PublishOutcome<producer::Report<W>>,PublicationError<Error>>,
-    ) -> bool {
-        let out = match outcome { Err(e) => Err(e), _ => Ok(()) };
-        if report.authorized() {
-            &&& !(outcome matches Ok(PublishOutcome::ProducerReturned(_)))
-            &&& published(start,end,reserved.staged.path_value().bytes(),reserved.staged.destination(),
-                reserved.mode,editor,out)
-        } else {
-            *start==*end && outcome==Ok(PublishOutcome::ProducerReturned(report))
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Reserved {
+    // Both public entry points retire the editor before removing the directory.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires cleanup_enabled(&self.directory), !owner_path(&self.directory).contains(0u8),
+            target.abi()==crate::installed_open::abi(),
+        ensures law::attempted(old(actor),final(actor),target,self,edit,r.outcome,final(evidence)@),
+            r.cleanup == publication::StagingCleanup::Attempted(crate::native_reservation::cleanup_result(final(evidence)@.3)),
+            native_commit::retains(old(actor),final(actor)),
+            law::edited(final(actor),edit,law::editor_result(r.outcome)),
+    ))]
+    pub(super) fn publish<C: StagedEditor>(
+        self,
+        #[cfg(verus_keep_ghost)] actor: &mut C::Io,
+        #[cfg(verus_keep_ghost)] target: Target,
+        #[cfg(verus_keep_ghost)] evidence: &mut Ghost<CompletedStage<C::Io, C>>,
+        edit: C,
+    ) -> PublicationReport<(), Error> {
+        let (outcome, unused) =
+            with_actor!(actor, publication::publish(&self.staged, self.mode, edit));
+        proof_decl! { let ghost closed = *actor; }
+        #[cfg(verus_keep_ghost)]
+        if let Some(unused) = unused {
+            unused.discard(actor, None);
         }
-    }
-
-    #[verifier::prophetic]
-    pub(super) open spec fn performed<P:PublicationPath,D,Cmd,C:Editor,W,B:FnOnce(&P)->Result<Cmd,Error>>(
-        target:ReservationResult<P,D,Error>,build:B,editor:C,run:Option<(Cmd,producer::Report<W>)>,
-        start:&C::Io,end:&C::Io,result:Result<PublishOutcome<producer::Report<W>>,PublicationError<Error>>,
-    ) -> bool {
-        match target {
-            Err(e) => run is None && *start==*end && e is NotPublished && result==Err(e),
-            Ok(reserved) => match run {
-                None => *start==*end && (result matches Err(PublicationError::NotPublished(UnpublishedCause::Io(BuildProducerCommand,e)))
-                    && build.ensures((reserved.staged.path_value(),),Err(e))),
-                Some((command,report)) => build.ensures((reserved.staged.path_value(),),Ok(command))
-                    && after_supervision(reserved,editor,report,start,end,result),
-            },
+        #[cfg(not(verus_keep_ghost))]
+        drop(unused);
+        proof_decl! { let ghost at = *actor; }
+        #[cfg(verus_keep_ghost)]
+        let mut removal = verus_exec_expr!(Ghost(arbitrary()));
+        let cleanup = with_actor!((actor, target, &mut removal), close(self.directory));
+        proof! {
+            native_commit::retain(&closed,&at,actor);
+            native_commit::retain(old(actor),&closed,actor);
+            publication_commit::archive(&closed,actor,edit,law::editor_result(outcome));
+            *evidence = Ghost((closed,unused,at,removal@));
         }
+        publication::remove_attempt(outcome, cleanup)
     }
 }
 
-// The reservation owns the private directory throughout supervision.
+// A refused command returns its complete report and closes the directory
+// before discarding the editor. Only a restored zero exit can enter publish.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(reservation).recorded(), old(reservation).events().len() == 0,
-        forall|path:&A::Path| build.requires((path,)),
-        forall|cmd:Cmd| run.requires((cmd,None)),
-        forall|directory:A::Directory| close.requires((directory,)),
-    ensures exists|target: ReservationResult<A::Path, A::Directory, Error>, reply:Option<(Cmd,producer::Report<W>)>|
-        finished::<A>(final(reservation).events(), input@, target) &&
-        #[trigger] performed(target,build,editor,reply,old(actor),final(actor),r.outcome) &&
-        (reply matches Some((command,report)) ==> run.ensures((command,None),report)) &&
-        (*old(actor) != *final(actor) ==> (reply matches Some((_,report)) && report.result() == Ok(Outcome::Exited(WaitStatus(0))))) &&
-        reports_cleanup(target,close,r.cleanup),
+    requires target.abi() == crate::installed_open::abi(), old(cwd).unused(), old(cwd).observations().len() == 0,
+        old(stat).history().len() == 0, actor.mkdirs().len() == 0, target == D::libc(), target == actor.native_target(),
+        old(signals).native is Some, crate::native_task::matches_target::<C::Io>(target,MUSL),
+        law::builder_domain::<D,F,C::Io,B>(input@,target,build),
+    ensures law::produced(input@,target,final(cwd),final(stat),build,editor,&actor,old(signals),final(signals),r,final(evidence)@),
+        cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
 ))]
-pub(super) fn produce<A, Cmd, B, C: Editor, Lease, W>(
-    #[cfg(verus_keep_ghost)] actor: &mut C::Io,
-    reservation: &mut A,
-    run: impl FnOnce(Cmd, Option<&Lease>) -> producer::Report<W> + Copy,
+pub(super) fn produce<
+    #[cfg(verus_keep_ghost)] D: CwdKernel,
+    #[cfg(verus_keep_ghost)] F: PathIo,
+    #[cfg(verus_keep_ghost)] P: ProcessId<Task = <C::Io as crate::native_task::Participant>::Task>,
+    C: ProducerEditor,
+    B: FnOnce(&Path) -> Result<Command, Error>,
+    #[cfg(verus_keep_ghost)] const MUSL: bool,
+>(
+    #[cfg(verus_keep_ghost)] mut actor: C::Io,
+    #[cfg(verus_keep_ghost)] cwd: &mut Cwd<D>,
+    #[cfg(verus_keep_ghost)] stat: &mut F,
+    #[cfg(verus_keep_ghost)] signals: &mut Caller<C, MUSL>,
+    #[cfg(verus_keep_ghost)] process: &mut P,
+    #[cfg(verus_keep_ghost)] target: Target,
+    #[cfg(verus_keep_ghost)] evidence: &mut Ghost<(C::Io, Attempt<C::Io, Caller<C, MUSL>, C>)>,
     input: &[u8],
     build: B,
     editor: C,
-    close: impl FnOnce(A::Directory) -> Result<(), Error>,
-) -> PublicationReport<PublishOutcome<producer::Report<W>>, Error>
-where
-    A: Reservation<Error = Error>,
-    B: FnOnce(&A::Path) -> Result<Cmd, Error>,
-{
-    let target = reserve(reservation, input);
-    proof_decl! { let ghost mut reply: Option<(Cmd,producer::Report<W>)> = None; }
-    let report = match target {
-        Err(e) => publication::unreserved(e),
-        Ok(reserved) => match build(reserved.staged.path()) {
-            Err(e) => publication::remove_attempt(
-                Err(PublicationError::NotPublished(UnpublishedCause::Io(
-                    BuildProducerCommand,
-                    e,
-                ))),
-                close(reserved._directory),
-            ),
-            Ok(command) => {
-                let report = run(command, None);
-                proof! { reply = Some((command,report)); }
-                if report.authorizes_edit() {
-                    drop(report);
-                    let (published, unused) = with_actor!(
-                        actor,
-                        publication::publish(&reserved.staged, reserved.mode, editor)
-                    );
-                    proof! { if let Ok(value) = published { assert(value == ()); } }
-                    drop(unused);
-                    let cleanup = close(reserved._directory);
-                    publication::remove_attempt(publication::reported(published), cleanup)
-                } else {
-                    // Retire the editor before the staged path even if close unwinds.
-                    let staged = reserved.staged;
-                    let unused = editor;
-                    let cleanup = close(reserved._directory);
-                    drop(unused);
-                    drop(staged);
-                    publication::remove_attempt(
-                        Ok(PublishOutcome::ProducerReturned(report)),
-                        cleanup,
-                    )
+) -> PublicationReport<PublishOutcome<RunReport>, Error> {
+    proof! { reveal(law::produced); }
+    proof_decl! { let ghost prior = actor; }
+    let reservation = with_actor!((cwd, stat, &mut actor), reserve(input));
+    proof! { Cwd::<D>::first_effect(*old(cwd),*cwd); }
+    proof_decl! { let ghost ready = actor; }
+    let reserved = match reservation {
+        Ok(owner) => owner,
+        Err(error) => {
+            let result = publication::unreserved(error);
+            #[cfg(verus_keep_ghost)]
+            {
+                editor.discard(&mut actor, None);
+                proof_decl! { let ghost discarded = actor; }
+                actor.drop_unused_builder(build);
+                proof! {
+                    native_commit::retain(&ready,&discarded,&actor);
+                    native_commit::retain(&prior,&ready,&actor);
+                    *evidence = Ghost((actor,Attempt::Unreserved(ready,discarded)));
                 }
             }
-        },
+            return result;
+        }
+    };
+    proof! { crate::native_reservation::reserved_owner(input@,target,cwd.observations(),stat.history(),ready.mkdirs(),reserved); }
+    let path = reserved.staged.path();
+    let reply = build(path);
+    #[cfg(verus_keep_ghost)]
+    actor.observe_builder_return(path.as_os_str().as_bytes(), &reply);
+    proof_decl! { let ghost returned = actor; }
+    proof! {
+        native_commit::retain(&prior,&ready,&returned);
+        assert(law::built(input@,target,cwd,stat,build,&prior,&ready,reserved,&returned,reply));
+    }
+    #[cfg(verus_keep_ghost)]
+    let mut removal = verus_exec_expr!(Ghost(arbitrary()));
+    let command = match reply {
+        Ok(command) => command,
+        Err(error) => {
+            let outcome = publication::io(BuildProducerCommand, Err(error));
+            let cleanup = with_actor!(
+                (&mut actor, target, &mut removal),
+                close(reserved.directory)
+            );
+            let result = publication::remove_attempt(outcome, cleanup);
+            #[cfg(verus_keep_ghost)]
+            {
+                proof_decl! { let ghost removed = actor; }
+                editor.discard(&mut actor, None);
+                proof! {
+                    native_commit::retain(&prior,&returned,&removed);
+                    native_commit::retain(&prior,&removed,&actor);
+                    *evidence = Ghost((actor,Attempt::Unbuilt(ready,reserved,returned,error,removed,removal@)));
+                }
+            }
+            return result;
+        }
+    };
+    proof! { actor.descriptor_cut(); }
+    let run = run_command(
+        #[cfg(verus_keep_ghost)]
+        actor,
+        command,
+        None,
+        #[cfg(verus_keep_ghost)]
+        signals,
+        #[cfg(verus_keep_ghost)]
+        process,
+        #[cfg(verus_keep_ghost)]
+        target,
+    );
+    #[cfg(verus_keep_ghost)]
+    let (report, release, mut actor) = run;
+    #[cfg(not(verus_keep_ghost))]
+    let report = run;
+    proof! { actor.descriptor_cut(); }
+    proof_decl! { let ghost scope = actor; }
+    #[cfg(verus_keep_ghost)]
+    let mut finished = verus_exec_expr!(Ghost(arbitrary()));
+    let result = if report.authorizes_edit() {
+        drop(report);
+        let published = reserved.publish(
+            #[cfg(verus_keep_ghost)]
+            &mut actor,
+            #[cfg(verus_keep_ghost)]
+            target,
+            #[cfg(verus_keep_ghost)]
+            &mut finished,
+            editor,
+        );
+        proof! { if let Ok(value) = published.outcome { assert(value == ()); } }
+        PublicationReport {
+            outcome: publication::reported(published.outcome),
+            cleanup: published.cleanup,
+        }
+    } else {
+        // Keep the staged path alive until the unused editor has retired, even on unwind.
+        let staged = reserved.staged;
+        let unused = editor;
+        let cleanup = with_actor!(
+            (&mut actor, target, &mut removal),
+            close(reserved.directory)
+        );
+        proof_decl! { let ghost removed = actor; }
+        #[cfg(verus_keep_ghost)]
+        unused.discard(&mut actor, None);
+        #[cfg(not(verus_keep_ghost))]
+        drop(unused);
+        drop(staged);
+        proof! {
+            native_commit::retain(&scope,&removed,&actor);
+            *finished.borrow_mut() = (scope,Some(editor),removed,removal@);
+        }
+        publication::remove_attempt(Ok(PublishOutcome::ProducerReturned(report)), cleanup)
     };
     proof! {
-        assert(performed(target,build,editor,reply,old(actor),actor,report.outcome));
-        assert(reports_cleanup(target,close,report.cleanup));
+        native_commit::retain(&returned,&scope,&actor);
+        native_commit::retain(&release@.retiring,&scope,&actor);
+        native_commit::retain(&prior,&returned,&actor);
+        *evidence = Ghost((actor,Attempt::Ran(ready,reserved,returned,command,report,release@,scope,finished@)));
     }
-    report
+    result
 }

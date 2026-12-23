@@ -130,12 +130,28 @@ bytes. A separate success assertion at resize was unnecessary.
 
 ### Staged publication
 
-The [production publisher](../src/output/publication.rs) takes a reserved
-path and an editor. The [producer law](../proof/lib.rs) requires the
-command built for that path to have exited with a zero wait word and both
-signal restorations to have succeeded. This holds even when the first
-open fails locally. The [native entry](../proof/native_parent.rs) ties
-the report to the same child and returns the surviving descriptor table.
+The [reservation driver](../src/output/reservation.rs) establishes the
+[native reservation law](../proof/native_reservation.rs) directly from
+the working directory sample, the no-follow destination lookup and the
+mkdir attempts. The private directory cannot be the destination. Its
+prefix gives it a different leading-dot pattern from the basename.
+One buffer holds the private path. The borrowed `Path` passed to the
+builder and the bytes opened by the [publisher](../src/output/publication.rs)
+come from that buffer.
+
+The [producer law](../proof/public_publication.rs) checks the production
+`produce` function. A failed reservation skips the builder. A builder
+failure preserves its effects before the directory closes. After a run,
+the [parent's receipt](../proof/native_parent.rs) connects that command to
+the returned report and descriptor table. Entering publication through
+the producer requires a zero wait word and both successful signal
+restorations even when the first open fails locally. The caller of
+`PendingOutput::publish` takes responsibility for producer completion.
+Both [public entry points](../src/output.rs) use `Reserved::publish`.
+The previous generic theorems about arbitrary reservation implementations,
+command runners
+and close callbacks are retired. The native contracts still quantify over
+the allowed replies and returning builders and editors.
 
 The [publication proof](../proof/publication_commit.rs) uses that history
 directly. It checks the size, editor result, staged identity and the
@@ -155,6 +171,15 @@ the producer gate. The last two also failed the [compiled checks](../verificatio
 Dropping the refused editor before directory cleanup failed those checks.
 The compiled checks follow the borrowed files and the editor between
 functions. They leave the native operations subject to their contracts.
+
+A second set of local controls changed mode to `0777`, chose the
+prefix from the parent directory, appended the parent instead of the
+basename, misreported the failed builder operation, inverted edit
+authorization or discarded the cleanup result. Verus rejected each change.
+The [MIR check](../verification/tests/editor-unwind.py) also rejected a
+builder given the original destination, early retirement of the refused
+editor and inverted authorization. It follows the borrowed path, returned
+command and directory owner through the compiled calls in both panic modes.
 
 A separate AArch64 Linux check used the public `PendingOutput` API to
 write four bytes at offset 4 GiB in a sparse file. For both create-only and
@@ -360,8 +385,8 @@ The report stays live until both effects finish. A [Linux fixture](../verificati
 renames a surviving directory from a captured destructor on wrapper and
 child errors. [MIR checks](../verification/tests/editor-unwind.py) track
 the original command, receipt, scratch and callback through normal and
-unwind edges. They also check that direct and staged producers pass the
-actual `run_command` function, original command and no lease.
+unwind edges. They also check that direct and staged producers call
+`run_command` with the original command and no lease.
 
 ### Staged command lifetime
 
@@ -801,17 +826,18 @@ The two measures overlap.
 | `8c2ce8a` | 5,715 | 6,241 | 27,930 | 30,490 | 6,833 |
 | `a5dffb3` | 5,708 | 6,234 | 27,929 | 29,944 | 6,852 |
 | `5f21a99` | 5,674 | 6,200 | 27,855 | 29,707 | 6,836 |
-| Shared wait | 5,657 | 6,183 | 27,743 | 29,685 | 6,835 |
+| `c1cc223` | 5,657 | 6,183 | 27,743 | 29,685 | 6,835 |
+| Shared publisher | 5,657 | 6,160 | 27,724 | 29,175 | 6,805 |
 
 Since `a99117f` the filtered wrapper shrank by 1,476 lines. The three
-physical columns went from 76,033 to 64,263 lines, including 528 more
+physical columns went from 76,033 to 63,704 lines, including 498 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
 
-Since `ce9d036` the three directories shrank by 6,372 of 70,635 lines
-(9.0%). Source fell by 2,316 lines and separate proofs by 4,119. Checks
-grew by 63. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 104,566 lines (5.7% smaller). The caller
+Since `ce9d036` the three directories shrank by 6,931 of 70,635 lines
+(9.8%). Source fell by 2,335 lines and separate proofs by 4,629. Checks
+grew by 33. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
+in both rows gives 110,938 and 104,007 lines (6.25% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
@@ -1019,6 +1045,14 @@ relative to `5f21a99`, but required a type macro and added 64 lines to
 `proof/`. It took 384,269,409 units. Both versions rejected retrying
 the probe, using blocking flags for it and ending cleanup at a trace
 stop. Keeping the interface leaves the kernel type out of the policy.
+
+The [shared publisher](#staged-publication) removes a second reservation
+log and an executable proof of the builder, supervision and cleanup
+sequence. Against `c1cc223` the change saves 19 lines in source, 510
+in separate proofs and 30 in compiled checks. The filtered `publish`
+library shrank by 23 lines. The `wrapper` expansion and the two
+consumer exports did not change. With four threads on AArch64, Verus
+used 375,983,788 solver units against 379,010,899 at `c1cc223`.
 
 #### Process interfaces
 

@@ -1,6 +1,7 @@
 //! Publish the opened staged file only after its editor, sync and both pathname checks.
 
 use crate::file_identity::Entry;
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -142,21 +143,21 @@ use PublicationOperation::*;
 use UnpublishedCause::*;
 
 /// The producer path also contains the exact destination directory and basename.
-pub(super) struct Staged<P: PublicationPath> {
-    path: P,
+pub(super) struct Staged {
+    path: Vec<u8>,
     parent_end: usize,
     name_start: usize,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<P: PublicationPath> Staged<P> {
+impl Staged {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires parent_end <= name_start < path.bytes().len(),
-            component(path.bytes().skip(name_start as int)),
-        ensures *r.path_value() == path,
-            r.destination() == (path.bytes().take(parent_end as int), path.bytes().skip(name_start as int)),
+        requires parent_end <= name_start < path@.len(),
+            component(path@.skip(name_start as int)),
+        ensures r.path_bytes() == path@,
+            r.destination() == (path@.take(parent_end as int), path@.skip(name_start as int)),
     ))]
-    pub(super) fn new(path: P, parent_end: usize, name_start: usize) -> Self {
+    pub(super) fn new(path: Vec<u8>, parent_end: usize, name_start: usize) -> Self {
         Self {
             path,
             parent_end,
@@ -164,9 +165,11 @@ impl<P: PublicationPath> Staged<P> {
         }
     }
 
-    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.path_value(),))]
-    pub(super) fn path(&self) -> &P {
-        &self.path
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures crate::std_path::spelling(r) == self.path_bytes(),))]
+    pub(super) fn path(&self) -> &Path {
+        let name = OsStr::from_bytes(self.path.as_slice());
+        proof! { crate::std_os_str::borrowed_argument(name); }
+        Path::new(name)
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -174,7 +177,7 @@ impl<P: PublicationPath> Staged<P> {
     ))]
     fn parts(&self) -> (&[u8], &[u8]) {
         proof! { use_type_invariant(self); }
-        let path = self.path.as_bytes();
+        let path = self.path.as_slice();
         (&path[..self.parent_end], &path[self.name_start..])
     }
 }
@@ -182,44 +185,27 @@ impl<P: PublicationPath> Staged<P> {
 verus! {
     pub(super) type Destination = (Seq<u8>, Seq<u8>);
 
-    impl<P: PublicationPath> Staged<P> {
+    impl Staged {
         #[verifier::type_invariant]
         pub(super) closed spec fn valid(&self) -> bool {
-            self.parent_end <= self.name_start < self.path.bytes().len()
-                && component(self.path.bytes().skip(self.name_start as int))
+            self.parent_end <= self.name_start < self.path@.len()
+                && component(self.path@.skip(self.name_start as int))
         }
 
-        pub(super) closed spec fn path_value(&self) -> &P { &self.path }
+        pub(super) closed spec fn path_bytes(&self) -> Seq<u8> { self.path@ }
 
         pub(super) closed spec fn destination(&self) -> Destination {
-            (self.path.bytes().take(self.parent_end as int), self.path.bytes().skip(self.name_start as int))
+            (self.path@.take(self.parent_end as int), self.path@.skip(self.name_start as int))
         }
 
         pub(super) proof fn admitted_coordinates(&self)
-            requires self.valid(), !self.path_value().bytes().contains(0u8),
+            requires self.valid(), !self.path_bytes().contains(0u8),
             ensures !self.destination().0.contains(0u8), !self.destination().1.contains(0u8),
         {}
     }
 
     pub(super) open spec fn component(name: Seq<u8>) -> bool {
         name.len() > 0 && !name.contains(b'/') && name != (b".")@ && name != (b"..")@
-    }
-}
-
-proof_trait! {
-    trait PublicationPath {
-        spec {
-            spec fn bytes(&self) -> Seq<u8>;
-            spec fn parts(bytes: Seq<u8>) -> Option<(Seq<u8>,Seq<u8>)>;
-        }
-        fn as_bytes(&self) -> (r: &[u8]) { ensures r@ == self.bytes(), }
-        fn split(&self) -> (r: Option<(&[u8], &[u8])>) {
-            ensures match r {
-                None => Self::parts(self.bytes()) is None,
-                Some((parent,name)) => Self::parts(self.bytes()) == Some((parent@,name@)) && component(name@)
-                    && (self.bytes().len() > 0 && self.bytes()[0] == b'/' ==> parent.len() > 0 && parent@[0] == b'/'),
-            },
-        }
     }
 }
 
@@ -342,17 +328,17 @@ use {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures retains(old(actor),final(actor)),
-        published(old(actor),final(actor),stage.path_value().bytes(),stage.destination(),mode,editor,r.0),
+        published(old(actor),final(actor),stage.path_bytes(),stage.destination(),mode,editor,r.0),
         r.1 == unused(editor,r.0), crate::public_publication::edited(final(actor),editor,crate::public_publication::editor_result(r.0)),
 ))]
-pub(super) fn publish<P: PublicationPath, C: Editor>(
+pub(super) fn publish<C: Editor>(
     #[cfg(verus_keep_ghost)] actor: &mut C::Io,
-    stage: &Staged<P>,
+    stage: &Staged,
     mode: RenameMode,
     editor: C,
 ) -> (Result<(), PublicationError<Error>>, Option<C>) {
     proof! { reveal(published); }
-    let path = stage.path().as_bytes();
+    let path = stage.path.as_slice();
     let (directory, name) = stage.parts();
     let answer = with_actor!(actor, open_bytes(path, OPEN_GENERATED));
     proof_decl! { let ghost opened = *actor; }

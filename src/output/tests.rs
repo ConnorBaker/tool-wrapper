@@ -380,7 +380,7 @@ fn reservation_preserves_relative_symlink_parent_coordinates() -> TestResult {
     symlink("outer/inner", root.path().join("link"))?;
 
     let cwd = std::env::current_dir()?;
-    let mut relative = PathBuf::new();
+    let mut relative = std::path::PathBuf::new();
     for _ in cwd.components().skip(1) {
         relative.push("..");
     }
