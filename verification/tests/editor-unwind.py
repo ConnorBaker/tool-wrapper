@@ -408,7 +408,7 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
     body = Body(mir, signature)
     target = body.call(call)
     _, (*statements, exit) = body.blocks[target]
-    if signature.startswith((r"^file\(", r"^rewrite::borrowed\(", r"::rewrite\(_1: &mut Artifact")):
+    if signature.startswith((r"^file\(", r"^rewrite::borrowed\(", r"::rewrite\(_1: &mut Storage")):
         # Every direct byte callback must pass through the checked receipt.
         assert ">::call_once(" not in body.body, (body.name, "unrecorded rewrite callback")
     if file:
@@ -468,7 +468,7 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
         body.staging_report(resume, reply)
 
     before = (">::read_owned(",) if signature.startswith(r"^file\(") else ()
-    forbidden = (">::resize(", ">::write(") if before else ()
+    forbidden = (">::resize(", ">::write_range(") if before else ()
     body.check_unwind(target, abort, drops, before=before, forbidden=forbidden)
 
 
@@ -955,10 +955,9 @@ def check(path, abort):
         (r"::edit\(_1: Tracked<P>,", r"\bdirect::edit::<P, H, C,", ("(_1.0: P)",)),
         (r"::rewrite_text\(_1: GeneratedFile,", r"\bGeneratedFile::edit::<", ()),
         (r"::rewrite_text::\{closure#0\}\(", r"::rewrite::<", ()),
-        (r"::rewrite\(_1: &mut Storage", r"::rewrite_storage::<.*>\(copy _1, (?:copy|move) _2,", ()),
-        (r"::rewrite_storage\(_1: &mut Storage", r"= file::<F, C, R>\(copy _\d+, (?:copy|move) _2,", ()),
-        (r"::rewrite_storage\(_1: &mut Storage", r"= rewrite::borrowed::<", ()),
-        (r"^file\(_1: &mut FileStorage<F>,", r"\brewrite::call::<", ("_12",)),
+        (r"::rewrite\(_1: &mut Storage", r"= file::<F, C>\(copy _\d+, (?:copy|move) _2\)", ()),
+        (r"::rewrite\(_1: &mut Storage", r"= rewrite::borrowed::<E, C>\(copy _\d+, (?:copy|move) _2\)", ()),
+        (r"^file\(_1: &mut FileStorage<F>,", r"\brewrite::call::<", ("_10",)),
         (r"^rewrite::borrowed\(", r"\brewrite::call::<", ()),
         (r"^rewrite::call\(_1: C, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::update\(_1: &mut DirectOutput,", r"^_0 = .*::edit_checked::<C>\(copy _2, copy _3, (?:copy|move) _4\)", ()),
@@ -1010,12 +1009,11 @@ def byte_rewrite_dispatch(mir, abort):
     assert f"{snapshot[2]} = copy ((*_1).1: u64);" in statements, (body.name, "wrong snapshot length")
     assert list(body.at(sample, before=("Positioned>::check_mode(",))), (body.name, "snapshot before mode")
     invoke = body.call(r"\brewrite::call::<")
-    retire, statements, call = body.site(
-        r"RetireEditor<F, C>>::discard\(",
-        r"RetireEditor<F, C>>::discard\(copy _3, copy _4, copy (_\d+), (?:copy|move) (_\d+)\)",
-    )
-    assert f"{call[1]} = &((*_1).0: F);" in statements, (body.name, "wrong file borrow")
-    assert call[2] == "_2" or f"{call[2]} = move _2;" in statements, (body.name, "wrong unused editor")
+    retire, statements, call = body.site(r"std::mem::drop::<C>\(", rf"std::mem::drop::<C>\({PLACE}\)")
+    assert call[1] == "_2" or f"{call[1]} = move _2;" in statements, (body.name, "wrong unused editor")
+    error = unique((m[1] for line in statements if
+                    (m := re.match(r"(_\d+) = move \(\(_\d+ as Err\)\.0:", line))), body.name)
+    body.check_unwind(retire, abort, (error,))
     body.check_unwind(body.call(r"Positioned>::check_mode\("), abort, ("_2",))
     body.check_unwind(sample, abort, ("_2",))
     for operation in (r"Positioned>::check_mode\(", r"Positioned>::read_owned\("):
@@ -1026,8 +1024,6 @@ def byte_rewrite_dispatch(mir, abort):
         assert not list(body.at(invoke, entry=rejected)), (body.name, "callback after rejection", operation)
         assert not list(body.at(sample, entry=rejected)), (body.name, "snapshot after rejection", operation)
         assert list(body.at(invoke, before=(result.string,))), (body.name, "callback before admission", operation)
-    leaf = Body(mir, r"^rewrite::.*::discard\(_1: &mut \(\),")
-    leaf.returning(r"_\d+ = std::mem::drop::<C>\((?:copy|move) _4\)", abort=abort)
 
 
 def elf_plan_admission(mir):

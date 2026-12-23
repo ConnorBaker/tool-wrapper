@@ -59,48 +59,6 @@ impl<'a> Artifact<'a> {
         let observed = admission::admit(&mut io, file, Some(size));
         admission::complete_edit(&mut io, file, observed, editor, ()).map_err(admission_error)
     }
-
-    fn check_edit_mode(&mut self) -> io::Result<()> {
-        self.check_storage_mode()
-    }
-
-    /// Read a byte range without moving an open file's seek position.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an out-of-bounds range, an unrepresentable read
-    /// length, an allocation failure, or an I/O failure.
-    pub fn read(&mut self, offset: u64, count: u64) -> io::Result<Vec<u8>> {
-        self.read_range(&mut (), offset, count)
-    }
-
-    /// Write a byte range without moving an open file's seek position.
-    ///
-    /// # Errors
-    ///
-    /// An out-of-bounds range is rejected before writing. A file write error
-    /// can leave some bytes applied.
-    pub fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        self.write_storage(offset, bytes)
-    }
-
-    /// Rewrite the complete artifact. A callback error or `Ok(None)` leaves
-    /// the bytes unchanged. Files can change length, while borrowed buffers
-    /// must retain their original length. Keep the backing file stable against
-    /// other writers, including writes through another handle in the callback.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the artifact cannot be read, the callback fails,
-    /// a borrowed buffer would change length, or a file operation fails.
-    /// A successful resize updates the stored length even when the subsequent
-    /// positioned write fails. A write error can leave the file partially updated.
-    pub fn rewrite(
-        &mut self,
-        edit: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
-    ) -> io::Result<()> {
-        self.rewrite_storage(edit, &mut (), &())
-    }
 }
 
 impl rewrite::FixedSizeError for io::Error {
@@ -114,7 +72,6 @@ impl rewrite::FixedSizeError for io::Error {
 
 impl storage::Positioned for &File {
     type Error = io::Error;
-    type Allocator = ();
 
     fn resize(&mut self, size: u64) -> io::Result<()> {
         positioned(self)?.set_len(size)
@@ -136,7 +93,7 @@ impl storage::Positioned for &File {
         positioned_file::read_at(self, offset, into)
     }
 
-    fn reserve(_: &mut (), count: usize) -> io::Result<Vec<u8>> {
+    fn reserve(count: usize) -> io::Result<Vec<u8>> {
         reserve_bytes(count)
     }
 

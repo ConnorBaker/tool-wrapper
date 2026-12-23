@@ -89,6 +89,7 @@ verus! {
     }
 }
 
+#[cfg(verus_keep_ghost)]
 proof_trait! {
     trait RetireEditor<F: Positioned, C> {
         spec {
@@ -105,17 +106,6 @@ proof_trait! {
             ensures old(self).completed(final(self), loan, file, None),
         }
     }
-}
-
-#[cfg(not(verus_keep_ghost))]
-impl<F: Positioned, C> RetireEditor<F, C> for () {
-    type Loan = ();
-
-    fn discard(&mut self, _: &(), _: &F, edit: C) {
-        drop(edit);
-    }
-
-    fn finish(&mut self, _: &(), _: &F) {}
 }
 
 verus! {
@@ -171,11 +161,15 @@ verus! {
         file_finished(old(open),final(open),edit,final(actual)@,r),
         old(on).completed(final(on),loan,&final(open).file,if final(actual)@ is None { Some(edit) } else { None }),
 ))]
-pub(super) fn file<F: Positioned, C: FnOnce(&[u8]) -> Decision<F::Error>, R: RetireEditor<F, C>>(
+pub(super) fn file<
+    F: Positioned,
+    C: FnOnce(&[u8]) -> Decision<F::Error>,
+    #[cfg(verus_keep_ghost)] R: RetireEditor<F, C>,
+>(
     open: &mut FileStorage<F>,
     edit: C,
-    on: &mut R,
-    loan: &R::Loan,
+    #[cfg(verus_keep_ghost)] on: &mut R,
+    #[cfg(verus_keep_ghost)] loan: &R::Loan,
     #[cfg(verus_keep_ghost)] actual: &mut Ghost<Actual<F::Error>>,
 ) -> Result<(), F::Error> {
     let gate = open.file.check_mode();
@@ -188,6 +182,9 @@ pub(super) fn file<F: Positioned, C: FnOnce(&[u8]) -> Decision<F::Error>, R: Ret
     let snapshot = match snapshot {
         Ok(bytes) => bytes,
         Err(error) => {
+            #[cfg(not(verus_keep_ghost))]
+            drop(edit);
+            #[cfg(verus_keep_ghost)]
             on.discard(loan, &open.file, edit);
             proof! {
                 assert(old(open).file.mode_checked(&checked,gate));
@@ -244,6 +241,7 @@ pub(super) fn file<F: Positioned, C: FnOnce(&[u8]) -> Decision<F::Error>, R: Ret
             res
         }
     };
+    #[cfg(verus_keep_ghost)]
     on.finish(loan, &open.file);
     proof! { assert(old(open).file.mode_checked(&checked, gate)); }
     result

@@ -180,7 +180,7 @@ impl<K:Kernel,R:ReadAllocator,A:OffsetAllocator> ArchiveEdit for Archive<'_,K,R,
         self.output.check_edit_mode().map_err(native_error)
     }
 
-    fn extent(&self) -> (s:u64) { self.output.admitted_size() }
+    fn extent(&self) -> (s:u64) { self.output.size() }
 }
 
 // A native failure ends the scan at a read or the edit phase at a write.

@@ -285,18 +285,7 @@ fn inspect<K:Kernel>(io:&mut K, file:&u32, expected:Option<u64>)
         admission::admitted(final(io).events().skip(old(io).events().len() as int), *file,expected,r),
         r matches Ok(size) ==> size == final(io).bytes().len() && final(io).flags() & APPEND == 0,
 {
-    let status = admission::admit(io,file,expected);
-    proof {
-        if let Ok(size) = status {
-            let at = old(io).events().len() as int;
-            let events = io.events().skip(at);
-            let history = io.control();
-            assert(events[0] == observation(history[at]));
-            assert(events[1] == observation(history[at+1]));
-            assert(history[at] matches Control::Stat(fd,Ok(meta)) && fd == *file && meta.st_mode & KIND == REGULAR);
-        }
-    }
-    status
+    admission::admit(io,file,expected)
 }
 
 pub(crate) fn appends_at<K: Kernel>(kernel: &mut K, fd: u32) -> (r: Result<bool,Error>)
@@ -494,7 +483,7 @@ impl<K: Kernel,A: read::Allocator> Positioned for Backing<K,A> {
         Some((self.kernel.slot(),self.kernel.description(),self.kernel.offset(),self.kernel.close_on_exec()))
     }
     open spec fn image(&self) -> Seq<u8> { self.kernel.bytes() }
-    closed spec fn buffered(&self) -> bool { self.kernel.buffered() }
+    open spec fn buffered(&self) -> bool { self.kernel.buffered() }
     open spec fn retained(&self,end:&Self) -> bool {
         retains(&self.kernel,&end.kernel) && self.allocator.reservations().is_prefix_of(end.allocator.reservations())
     }
@@ -539,6 +528,8 @@ impl<K: Kernel,A: read::Allocator> Positioned for Backing<K,A> {
         proof {
             assert(projected == read_result(result));
             assert(projected != Err(Error::Outside));
+            assert(Self::outside_error() == Error::Outside);
+            assert(projected != Err(Self::outside_error()));
             if count <= usize::MAX && readable(old(self).kernel,self.kernel) && reserved(old(self).allocator,self.allocator) {
                 snapshot_progress((old(self).kernel,old(self).allocator),
                     (self.kernel,self.allocator),(offset,count),result);
@@ -569,7 +560,7 @@ impl<K: Kernel,A: read::Allocator> Positioned for Backing<K,A> {
     }
 
     open spec fn memory_allocated(before: &Option<A>, after: &Option<A>, count: u64,
-        r: Result<Vec<u8>,Error>) -> bool {
+        error: Option<Error>) -> bool {
         let a = before.unwrap();
         let b = after.unwrap();
         let log = b.reservations();
@@ -579,7 +570,7 @@ impl<K: Kernel,A: read::Allocator> Positioned for Backing<K,A> {
         &&& b.permitted_reservations().contains(log)
         &&& log == a.reservations().push(event)
         &&& event.0 == count
-        &&& if r is Ok { event.1 is Some } else { r == Err(Error::Allocation) && event.1 is None }
+        &&& if error is None { event.1 is Some } else { error == Some(Error::Allocation) && event.1 is None }
     }
 
     open spec fn range_read(&self, end: &Self, at: u64, count: u64,
@@ -599,12 +590,12 @@ impl<K: Kernel,A: read::Allocator> Positioned for Backing<K,A> {
         read::reserve_bytes(allocator.as_mut().unwrap(),count).map_err(transfer)
     }
 
-    closed spec fn mode_checked(&self, end: &Self, r: Result<(), Error>) -> bool {
+    open spec fn mode_checked(&self, end: &Self, r: Result<(), Error>) -> bool {
         flag_event(self.kernel, end.kernel, r) && retains(&self.kernel, &end.kernel) &&
             self.allocator == end.allocator
     }
 
-    closed spec fn range_written(&self, end: &Self, offset: u64, bytes: Seq<u8>, r: Result<(), Error>) -> bool {
+    open spec fn range_written(&self, end: &Self, offset: u64, bytes: Seq<u8>, r: Result<(), Error>) -> bool {
         self.allocator == end.allocator &&
             retains(&self.kernel, &end.kernel) && write_attempt(self.kernel,end.kernel,offset,bytes,r) &&
             (writable(self.kernel,end.kernel) ==> r is Ok)
@@ -692,23 +683,6 @@ pub(crate) proof fn rewrite_progress<K:Kernel,A:read::Allocator,C:FnOnce(&[u8])-
 }
 
 impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
-    pub(crate) open spec fn image(&self) -> Seq<u8> {
-        match self { Self::Bytes(bytes) => bytes@, Self::File(open) => open.file.kernel.bytes() }
-    }
-
-    pub(crate) open spec fn ready(&self) -> bool {
-        match self { Self::Bytes(_) => true,
-            Self::File(open) => open.size == open.file.kernel.bytes().len() && open.file.ready(),
-        }
-    }
-
-    pub(crate) fn admitted_size(&self) -> (len:u64)
-        requires self.ready(),
-        ensures len == self.image().len(),
-    {
-        self.size()
-    }
-
     fn file(inspection: &mut K, file: &u32, allocator: &mut Option<A>)
         -> (r: Result<Self,Error>)
         requires *file == old(inspection).slot(),
@@ -733,57 +707,6 @@ impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
             allocator: allocator.take().unwrap(),
         };
         Ok(Self::File(FileArtifact { file, size }))
-    }
-
-    pub(crate) fn check_edit_mode(&mut self) -> (r: Result<(),Error>)
-        ensures final(self).image() == old(self).image(), final(self).ready() == old(self).ready(),
-            final(self).descriptor() == old(self).descriptor(),
-            final(self).memory() == old(self).memory(), final(self).buffered() == old(self).buffered(),
-            match (&*old(self),&*final(self)) {
-                (Self::Bytes(a),Self::Bytes(b)) => *final(self) == *old(self) && a@ == b@ && r == Ok(()),
-                (Self::File(a),Self::File(b)) => a.size == b.size && flag_event(a.file.kernel,b.file.kernel,r)
-                    && retains(&a.file.kernel,&b.file.kernel)
-                    && a.file.allocator == b.file.allocator,
-                _ => false,
-            },
-    { self.check_storage_mode() }
-
-    pub(crate) fn write(&mut self, offset:u64, bytes:&[u8]) -> (r:Result<(),Error>)
-        requires old(self).ready(),
-        ensures final(self).ready(), final(self).image().len() == old(self).image().len(),
-            final(self).descriptor() == old(self).descriptor(),
-            final(self).memory() == old(self).memory(), final(self).buffered() == old(self).buffered(),
-            if offset + bytes.len() > old(self).image().len() {
-                r == Err(Error::Outside) && final(self).image() == old(self).image() &&
-                    (match (&*old(self),&*final(self)) {
-                        (Self::File(before),Self::File(after)) => *before == *after,
-                        _ => true,
-                    })
-            } else {
-                &&& old(self).memory() ==> r is Ok
-                &&& positioned_write(old(self).image(),offset,bytes@,final(self).image(),old(self).buffered(),r)
-                &&& match (&*old(self),&*final(self)) {
-                    (Self::File(before),Self::File(after)) => before.file.allocator == after.file.allocator &&
-                        retains(&before.file.kernel,&after.file.kernel) &&
-                        write_attempt(before.file.kernel,after.file.kernel,offset,bytes@,r) &&
-                        (writable(before.file.kernel,after.file.kernel) ==> r is Ok),
-                    _ => true,
-                }
-            },
-    { self.write_storage(offset,bytes) }
-
-    pub(crate) open spec fn descriptor(&self) -> Option<(u32,int,int,bool)> {
-        match self {
-            Self::Bytes(_) => None,
-            Self::File(open) => Some((open.file.kernel.slot(),open.file.kernel.description(),
-                open.file.kernel.offset(),open.file.kernel.close_on_exec())),
-        }
-    }
-
-    pub(crate) open spec fn memory(&self) -> bool { self is Bytes }
-
-    pub(crate) open spec fn buffered(&self) -> bool {
-        match self { Self::Bytes(_) => true, Self::File(open) => open.file.kernel.buffered() }
     }
 }
 
