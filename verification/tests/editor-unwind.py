@@ -1037,24 +1037,29 @@ def byte_rewrite_dispatch(mir, abort):
 def elf_plan_admission(mir):
     edit = Body(mir, r"^edit_elf_sections_with_versions\(")
     for gate, effect in (("::check_edit_mode(", "table_driver::admit::<"),
-                         ("elf::prepare::<", "sections::edit::<")):
+                         ("elf::prepare(", "sections::edit::<")):
         _, _, reply = edit.site(re.escape(gate), r"^(_\d+) = ")
         requested = edit.call(re.escape(effect))
         assert list(edit.at(requested, before=(gate,))), (edit.name, effect)
         returned = re.search(RETURN, reply.string)[1]
         assert not list(edit.at(requested, entry=(returned, {reply[1]: 1}))), (edit.name, gate)
 
-    # Both inspected borrows must come from the output that receives the
-    # edits. Carry the caller's name and the admitted table into selection.
+    # Carry the output borrow through inspection, then pass the caller's
+    # name and the admitted table to the image-independent selector.
     start = "table_driver::admit::<"
     _, lines, call = edit.site(re.escape(start), r"^(_\d+) = .+>\(move (_\d+), move (_\d+),")
     assert f"{call[2]} = &(*_1);" in lines and forwarded(lines, call[3], "_3")
-    _, lines, plan = edit.site(r"elf::prepare::<", rf"^(_\d+) = .+>\(move (_\d+), copy _2, copy {call[1]}\)")
-    assert f"{plan[2]} = &(*_1);" in lines
-    _, _, branch = edit.site(rf"as Try>::branch\(move {plan[1]}\)", r"^(_\d+) = ")
-    _, lines, apply = edit.site(r"sections::edit::<", r"^_0 = .+>\(copy _1, copy (_\d+), copy (_\d+)\)")
-    assert f"{apply[1]} = &mut _4;" in lines
-    assert f"{apply[2]} = move (({branch[1]} as Continue).0: artifact::elf::Plan);" in edit.body
+    _, _, plan = edit.site(r"elf::prepare\(", rf"^(_\d+) = elf::prepare\(copy _2, copy {call[1]}\)")
+    _, _, branch = edit.site(rf"as Try>::branch\((?:move|copy) {plan[1]}\)", r"^(_\d+) = ")
+    _, lines, apply = edit.site(r"sections::edit::<", rf"^(_\d+) = .+>\(copy _1, copy (_\d+), {PLACE}\)")
+    assert f"{apply[2]} = &mut _4;" in lines
+    selected = apply[3]
+    for line in reversed(lines):
+        if move := re.fullmatch(rf"{selected} = move (_\d+);", line):
+            selected = move[1]
+    assert f"{selected} = move (({branch[1]} as Continue).0: artifact::elf::Plan);" in lines
+    returned = re.search(RETURN, apply.string)[1]
+    assert apply[1] == "_0" or f"_0 = move {apply[1]};" in edit.blocks[returned][1]
 
     # A mode rejection retires the editor then the policy. Otherwise
     # admission gets that policy and either calls it or drops it on return.

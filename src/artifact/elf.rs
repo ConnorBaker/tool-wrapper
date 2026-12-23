@@ -55,28 +55,39 @@ impl Plan {
     }
 }
 
-pub(super) enum Fault {
-    Malformed,
-    Compressed,
+#[cfg(verus_keep_ghost)]
+use crate::native_artifact::Error;
+#[cfg(not(verus_keep_ghost))]
+use std::io::Error;
+
+#[cfg(not(verus_keep_ghost))]
+use super::object_elf::{compressed_section, malformed_elf};
+
+#[cfg(not(verus_keep_ghost))]
+fn reserve<T>(items: &mut Vec<T>) -> Result<(), Error> {
+    items
+        .try_reserve(1)
+        .map_err(|_| std::io::ErrorKind::OutOfMemory.into())
 }
 
-proof_trait! {
-    trait Source {
-        spec {
-            spec fn ready(&self) -> bool;
-            spec fn image(&self) -> Seq<u8>;
-            spec fn diagnostic(fault: Fault) -> Self::Error;
-            spec fn allocation_error() -> Self::Error;
-            // A fresh oracle per edit. Each type has one append-only vector;
-            // execution stops at its first unsuccessful reservation.
-            spec fn budget<T>(&self) -> nat;
-        }
-        type Error;
-        fn error(&self, fault: Fault) -> (e: Self::Error) { ensures e == Self::diagnostic(fault), }
-        fn reserve<T>(&self, items: &mut Vec<T>) -> (r: Result<(), Self::Error>) {
-            ensures final(items)@ == old(items)@,
-                if old(items).len() < self.budget::<T>() { r is Ok } else { r == Err(Self::allocation_error()) },
-        }
+verus! {
+    pub(super) fn malformed_elf() -> (e:Error) ensures e == Error::Malformed { Error::Malformed }
+    fn compressed_section() -> (e:Error) ensures e == Error::CompressedSection { Error::CompressedSection }
+
+    // Each vector grows by one slot at a time. A refusal ends selection.
+    pub(super) trait Reservations {
+        type Failure;
+        spec fn budget<T>(&self) -> nat;
+        fn try_reserve<T>(&self, items:&mut Vec<T>, count:usize) -> (r:Result<(),Self::Failure>)
+            requires count == 1,
+            ensures final(items)@ == old(items)@, (r is Ok) == (old(items).len() < self.budget::<T>());
+    }
+
+    fn reserve<B:Reservations,T>(alloc:&B,items:&mut Vec<T>) -> (r:Result<(),Error>)
+        ensures final(items)@ == old(items)@,
+            if old(items).len() < alloc.budget::<T>() { r is Ok } else { r == Err(Error::Allocation) },
+    {
+        match alloc.try_reserve(items,1) { Ok(()) => Ok(()), Err(_) => Err(Error::Allocation) }
     }
 }
 
@@ -96,7 +107,7 @@ verus! {
 
     pub(super) struct Capacity { pub regions:nat, pub targets:nat }
 
-    pub(super) open spec fn capacity<S:Source>(s:&S) -> Capacity {
+    pub(super) open spec fn capacity<B:Reservations>(s:&B) -> Capacity {
         Capacity { regions:s.budget::<Region>(), targets:s.budget::<Extent>() }
     }
 
@@ -143,11 +154,11 @@ verus! {
         forall|i:int| 0 <= i < regions.len() ==> !(#[trigger] regions[i]).edit
     }
 
-    type Declaration = Result<Option<Region>,Fault>;
+    type Declaration = Result<Option<Region>,Error>;
 
     spec fn region(size:nat, range:Extent, edit:bool) -> Declaration {
         let (start,len) = range;
-        if start + len > size { Err(Fault::Malformed) }
+        if start + len > size { Err(Error::Malformed) }
         else { planned_region(start,(start + len) as u64,edit) }
     }
 
@@ -157,23 +168,23 @@ verus! {
     }
 
     // The two budgets describe successful reservations in the two vectors.
-    spec fn retain<S:Source>(cap:Capacity, regions:Seq<Region>, next:Declaration) -> Result<Seq<Region>,S::Error> {
+    spec fn retain(cap:Capacity, regions:Seq<Region>, next:Declaration) -> Result<Seq<Region>,Error> {
         match next {
-            Err(e) => Err(S::diagnostic(e)),
+            Err(e) => Err(e),
             Ok(None) => Ok(regions),
             Ok(Some(r)) => if regions.len() >= cap.regions
                 || r.edit && selection(regions).len() >= cap.targets {
-                Err(S::allocation_error())
+                Err(Error::Allocation)
             } else { Ok(regions.push(r)) },
         }
     }
 
-    spec fn prefix<S:Source>(cap:Capacity, declarations:Seq<Declaration>, n:nat)
-        -> Result<Seq<Region>,S::Error>
+    spec fn prefix(cap:Capacity, declarations:Seq<Declaration>, n:nat)
+        -> Result<Seq<Region>,Error>
         decreases n,
     {
         if n == 0 { Ok(Seq::empty()) }
-        else { then(prefix::<S>(cap,declarations,(n-1) as nat), |rs| retain::<S>(cap,rs,declarations[n-1])) }
+        else { then(prefix(cap,declarations,(n-1) as nat), |rs| retain(cap,rs,declarations[n-1])) }
     }
 
     spec fn layout(ds:Seq<Declaration>) -> Seq<Region> { ds.filter_map(|d:Declaration| d.unwrap_or(None)) }
@@ -186,15 +197,15 @@ verus! {
 
     // Short-circuiting at the first failed declaration preserves exactly the
     // layouts that fit, in declaration order.
-    proof fn prefix_law<S:Source>(cap:Capacity, ds:Seq<Declaration>, n:nat)
+    proof fn prefix_law(cap:Capacity, ds:Seq<Declaration>, n:nat)
         requires n <= ds.len(),
-        ensures prefix::<S>(cap,ds,n).is_ok() == fits_storage(cap,ds.take(n as int)),
-            prefix::<S>(cap,ds,n) matches Ok(rs) ==> rs == layout(ds.take(n as int)),
+        ensures prefix(cap,ds,n).is_ok() == fits_storage(cap,ds.take(n as int)),
+            prefix(cap,ds,n) matches Ok(rs) ==> rs == layout(ds.take(n as int)),
         decreases n,
     {
         if n == 0 { return; }
         let i = n-1;
-        prefix_law::<S>(cap,ds,i as nat);
+        prefix_law(cap,ds,i as nat);
         ds.lemma_filter_map_take_succ(|d:Declaration| d.unwrap_or(None),i);
         let before = layout(ds.take(i));
         let after = layout(ds.take(n as int));
@@ -215,29 +226,29 @@ verus! {
                 planned_region(h.section_headers.start,h.section_headers.end,false),
                 planned_region(h.program_headers.start,h.program_headers.end,false)] + self.rows.map_values(|row:Seq<u8>|
                 match crate::elf_wire_rows::observation(row,self.names) {
-                    Err(()) => Err(Fault::Malformed),
+                    Err(()) => Err(Error::Malformed),
                     Ok(Some((name,Some(range),compressed))) =>
-                        if name == target && compressed { Err(Fault::Compressed) }
+                        if name == target && compressed { Err(Error::CompressedSection) }
                         else { region(size,range,name == target) },
                     _ => Ok(None),
                 })
         }
 
-        spec fn collect<S: Source>(&self, cap:Capacity, target:Seq<u8>, n:nat) -> Result<Seq<Region>,S::Error> {
-            prefix::<S>(cap,self.declarations(target),n+3)
+        spec fn collect(&self, cap:Capacity, target:Seq<u8>, n:nat) -> Result<Seq<Region>,Error> {
+            prefix(cap,self.declarations(target),n+3)
         }
 
-        proof fn first_error<S: Source>(&self, cap:Capacity, target: Seq<u8>, first: nat, last: nat)
+        proof fn first_error(&self, cap:Capacity, target: Seq<u8>, first: nat, last: nat)
             requires first <= last <= self.rows.len(),
-            ensures self.collect::<S>(cap,target,first) matches Err(e) ==> self.collect::<S>(cap,target,last) == Err(e),
+            ensures self.collect(cap,target,first) matches Err(e) ==> self.collect(cap,target,last) == Err(e),
             decreases last-first,
         {
-            if first < last { self.first_error::<S>(cap,target,first,(last-1) as nat); }
+            if first < last { self.first_error(cap,target,first,(last-1) as nat); }
         }
 
-        pub(super) closed spec fn plan<S: Source>(&self, cap:Capacity, target: Seq<u8>) -> Result<Seq<Extent>, S::Error> {
-            then(self.collect::<S>(cap,target,self.rows.len()), |regions: Seq<Region>|
-                if isolated(regions) { Ok(selection(regions)) } else { Err(S::diagnostic(Fault::Malformed)) })
+        pub(super) closed spec fn plan(&self, cap:Capacity, target: Seq<u8>) -> Result<Seq<Extent>, Error> {
+            then(self.collect(cap,target,self.rows.len()), |regions: Seq<Region>|
+                if isolated(regions) { Ok(selection(regions)) } else { Err(Error::Malformed) })
         }
 
         pub(super) closed spec fn eligible(&self, cap:Capacity, target:Seq<u8>) -> Option<Seq<Extent>> {
@@ -247,22 +258,21 @@ verus! {
             } else { None }
         }
 
-        proof fn plan_law<S:Source>(&self, cap:Capacity, target:Seq<u8>)
-            ensures self.eligible(cap,target) == self.plan::<S>(cap,target).ok(),
+        proof fn plan_law(&self, cap:Capacity, target:Seq<u8>)
+            ensures self.eligible(cap,target) == self.plan(cap,target).ok(),
         {
             let ds = self.declarations(target);
-            prefix_law::<S>(cap,ds,ds.len());
+            prefix_law(cap,ds,ds.len());
             assert(ds.take(ds.len() as int) =~= ds);
         }
     }
 
-    pub(super) open spec fn prepared<S:Source>(source:&S, target:Seq<u8>,
-        observed:Result<TableValues,S::Error>, planned:Result<Seq<Extent>,S::Error>,
+    pub(super) open spec fn prepared(cap:Capacity, target:Seq<u8>,
+        observed:Result<TableValues,Error>, planned:Result<Seq<Extent>,Error>,
     ) -> bool {
-        let cap = capacity(source);
         match observed {
             Err(e) => planned == Err(e),
-            Ok(t) => planned == t.plan::<S>(cap,target) && t.eligible(cap,target) == planned.ok(),
+            Ok(t) => planned == t.plan(cap,target) && t.eligible(cap,target) == planned.ok(),
         }
     }
 
@@ -299,31 +309,32 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires source.ready(), span.start <= span.end <= source.image().len(),
-        old(targets)@ == selection(old(regions)@), fits(old(targets)@,source.image().len()),
+    requires span.start <= span.end <= size@,
+        old(targets)@ == selection(old(regions)@), fits(old(targets)@,size@),
         old(targets).len() == 0 ==> unselected(old(regions)@),
         forall|i:int| 0 <= i < old(regions).len() ==> (#[trigger] old(regions)@[i]).start <= old(regions)@[i].end,
-    ensures match retain::<S>(capacity(source),old(regions)@,planned_region(span.start,span.end,edit)) {
+    ensures match retain(capacity(alloc),old(regions)@,planned_region(span.start,span.end,edit)) {
         Err(e) => r == Err(e),
         Ok(planned) => r is Ok && planned == final(regions)@ && final(targets)@ == selection(planned) &&
-            fits(final(targets)@,source.image().len()) &&
+            fits(final(targets)@,size@) &&
             (final(targets).len() == 0 ==> unselected(planned)) &&
             forall|i:int| 0 <= i < final(regions).len() ==> (#[trigger] final(regions)@[i]).start <= final(regions)@[i].end,
     },
 ))]
-fn append<S: Source>(
-    source: &S,
+fn append<#[cfg(verus_keep_ghost)] B: Reservations>(
+    #[cfg(verus_keep_ghost)] alloc: &B,
+    #[cfg(verus_keep_ghost)] size: Ghost<nat>,
     regions: &mut Vec<Region>,
     targets: &mut Vec<Extent>,
     span: Range<u64>,
     edit: bool,
-) -> Result<(), S::Error> {
+) -> Result<(), Error> {
     let Range { start, end } = span;
     if start != end || edit {
-        source.reserve(regions)?;
+        with_actor!(alloc, reserve(regions))?;
         regions.push(Region { start, end, edit });
         if edit {
-            source.reserve(targets)?;
+            with_actor!(alloc, reserve(targets))?;
             targets.push((start, end - start));
         }
         proof! {
@@ -337,52 +348,63 @@ fn append<S: Source>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires source.ready(), admitted matches Ok(table) ==> table.headers.valid() && table.headers.size == source.image().len(),
-    ensures prepared(source,target@,values(admitted),meaning(r)),
-        r matches Ok(p) ==> fits(p@,source.image().len()) && disjoint(p@),
+    requires admitted matches Ok(table) ==> table.headers.valid() && table.headers.size == size@,
+    ensures prepared(capacity(alloc),target@,values(admitted),meaning(r)),
+        r matches Ok(p) ==> fits(p@,size@) && disjoint(p@),
 ))]
-pub(super) fn prepare<S: Source>(
-    source: &S,
+pub(super) fn prepare<#[cfg(verus_keep_ghost)] B: Reservations>(
+    #[cfg(verus_keep_ghost)] alloc: &B,
+    #[cfg(verus_keep_ghost)] size: Ghost<nat>,
     target: &[u8],
-    admitted: Result<Tables<'_>, S::Error>,
-) -> Result<Plan, S::Error> {
-    proof! { if let Ok(t) = &admitted { t@.plan_law::<S>(capacity(source),target@); } }
-    project(source, target, admitted?)
+    admitted: Result<Tables<'_>, Error>,
+) -> Result<Plan, Error> {
+    proof! { if let Ok(t) = &admitted { t@.plan_law(capacity(alloc),target@); } }
+    with_actor!((alloc, size), project(target, admitted?))
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires source.ready(), table.headers.valid(), table.headers.size == source.image().len(),
-    ensures meaning(r) == table@.plan::<S>(capacity(source),target@),
-        r matches Ok(p) ==> fits(p@,source.image().len()) && disjoint(p@),
+    requires table.headers.valid(), table.headers.size == size@,
+    ensures meaning(r) == table@.plan(capacity(alloc),target@),
+        r matches Ok(p) ==> fits(p@,size@) && disjoint(p@),
 ))]
-pub(super) fn project<S: Source>(
-    source: &S,
+pub(super) fn project<#[cfg(verus_keep_ghost)] B: Reservations>(
+    #[cfg(verus_keep_ghost)] alloc: &B,
+    #[cfg(verus_keep_ghost)] size: Ghost<nat>,
     target: &[u8],
     table: Tables<'_>,
-) -> Result<Plan, S::Error> {
+) -> Result<Plan, Error> {
     let h = table.headers;
     let mut regions = Vec::new();
     let mut targets = Vec::new();
     proof! {
-        table@.first_error::<S>(capacity(source),target@,0,table.rows.len() as nat);
+        table@.first_error(capacity(alloc),target@,0,table.rows.len() as nat);
         reveal_with_fuel(prefix,4);
     }
-    append(source, &mut regions, &mut targets, 0..h.header_size, false)?;
-    append(source, &mut regions, &mut targets, h.section_headers, false)?;
-    append(source, &mut regions, &mut targets, h.program_headers, false)?;
+    with_actor!(
+        (alloc, size),
+        append(&mut regions, &mut targets, 0..h.header_size, false)
+    )?;
+    with_actor!(
+        (alloc, size),
+        append(&mut regions, &mut targets, h.section_headers, false)
+    )?;
+    with_actor!(
+        (alloc, size),
+        append(&mut regions, &mut targets, h.program_headers, false)
+    )?;
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant source.ready(), h == table.headers, h.size == source.image().len(), i <= table.rows.len(),
-            table@.collect::<S>(capacity(source),target@,i as nat) == Ok(regions@),
-            targets@ == selection(regions@), fits(targets@,source.image().len()),
+        invariant h == table.headers, h.size == size@, i <= table.rows.len(),
+            table@.collect(capacity(alloc),target@,i as nat) == Ok(regions@),
+            targets@ == selection(regions@), fits(targets@,size@),
             targets.len() == 0 ==> unselected(regions@),
             forall|j:int| 0 <= j < regions.len() ==> (#[trigger] regions@[j]).start <= regions@[j].end,
         decreases table.rows.len() - i,
     ))]
     while i < table.rows.len() {
-        proof! { table@.first_error::<S>(capacity(source),target@,(i+1) as nat,table.rows.len() as nat); }
+        proof! { table@.first_error(capacity(alloc),target@,(i+1) as nat,table.rows.len() as nat); }
         let Ok(row) = object_row::observe(&table.rows[i], table.names) else {
-            return Err(source.error(Fault::Malformed));
+            return Err(malformed_elf());
         };
         if let Some(Observed {
             name,
@@ -392,20 +414,23 @@ pub(super) fn project<S: Source>(
         {
             let edit = crate::bytes::equal(name, target);
             if edit && compressed {
-                return Err(source.error(Fault::Compressed));
+                return Err(compressed_section());
             }
             proof! { assert(table@.declarations(target@)[i+3] == region(h.size as nat,range,edit)); }
             let (start, len) = range;
             let Some(end) = range_end(start, len, h.size) else {
-                return Err(source.error(Fault::Malformed));
+                return Err(malformed_elf());
             };
-            append(source, &mut regions, &mut targets, start..end, edit)?;
+            with_actor!(
+                (alloc, size),
+                append(&mut regions, &mut targets, start..end, edit)
+            )?;
         }
         i += 1;
     }
     proof_decl! { let ghost entry = regions@; }
     if !targets.is_empty() && !isolated_after_sort(&mut regions) {
-        return Err(source.error(Fault::Malformed));
+        return Err(malformed_elf());
     }
     proof! { disjoint_targets(entry,targets@); }
     Ok(Plan(targets))

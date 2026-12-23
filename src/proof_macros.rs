@@ -29,7 +29,6 @@ macro_rules! verus_exec_expr {
 
 // Pass the observer and its context through a shared driver. Erasure
 // leaves the callee and all runtime operands in the call.
-#[cfg(any(verus_keep_ghost, feature = "wrapper"))]
 macro_rules! with_actor {
     ($actor:ident, $($callee:ident)::+($($arg:expr),* $(,)?)) => {
         with_actor!(($actor), $($callee)::+($($arg),*))

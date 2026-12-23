@@ -341,4 +341,14 @@ resize and write outcomes. The [native model](../proof/native_artifact.rs)
 keeps descriptor identity, mode, image and reservation observations for
 these operations. The [checks and counts](verification.md#response-artifact-lease-and-supervision-changes)
 include this cost. The filtered artifact module fell from 957 lines at
-`0c38e00` to 893. The prototype's 755 lines remain an incomplete comparison.
+`0c38e00` through 893 at `408beb4` to 847. The prototype's 755 lines
+remain an incomplete comparison.
+
+Both [public ELF functions](../src/artifact/sections.rs) now run in the
+proof. A borrowed image supplies the section and name tables. The
+[selector](../src/artifact/elf.rs) needs no file handle. The proof
+records the actual requests and the end of the borrow, so the first
+payload operation starts from the descriptor state left by metadata
+inspection. The [compiled check](../verification/tests/editor-unwind.py)
+ties those borrows to the original output and follows the answer back
+through the wrapper under both panic strategies.

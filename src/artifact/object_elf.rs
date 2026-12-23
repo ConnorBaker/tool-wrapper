@@ -1,45 +1,36 @@
-//! Back each ELF window with a direct memory borrow or one owned file read.
+//! Rust errors reported by ELF inspection and editing.
 
-use super::table_driver::{Rejection, Source, memory};
-use super::{Artifact, malformed_elf};
-use std::io;
+use std::io::{Error, ErrorKind};
 
 #[cfg(kani)]
 #[path = "../../proof/object_elf.rs"]
 mod kani_proofs;
 
-impl Source for Artifact<'_> {
-    type Error = io::Error;
+pub(super) fn malformed_elf() -> Error {
+    Error::other("the output is a malformed ELF file")
+}
 
-    fn length(&self) -> u64 {
-        self.size()
-    }
+pub(super) fn identification() -> Error {
+    Error::other("the output isn't a 64-bit little-endian ELF file")
+}
 
-    fn read<'a>(&'a self, at: u64, count: u64, storage: &'a mut Vec<u8>) -> io::Result<&'a [u8]> {
-        match self {
-            Self::Bytes(bytes) => Ok(memory(bytes, at, count)),
-            Self::File(_) if count == 0 => Ok(&[]),
-            Self::File(open) => {
-                *storage = super::read_owned(open.file, at, count)?;
-                Ok(storage)
-            }
-        }
-    }
+pub(super) fn unsupported_version() -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        "unsupported ELF object-file version",
+    )
+}
 
-    fn reject(fault: Rejection) -> io::Error {
-        match fault {
-            Rejection::Identification => {
-                io::Error::other("the output isn't a 64-bit little-endian ELF file")
-            }
-            Rejection::Malformed => malformed_elf(),
-            Rejection::UnsupportedVersion => io::Error::new(
-                io::ErrorKind::Unsupported,
-                "unsupported ELF object-file version",
-            ),
-            Rejection::CompressedNames => io::Error::new(
-                io::ErrorKind::Unsupported,
-                "cannot read compressed ELF section names",
-            ),
-        }
-    }
+pub(super) fn compressed_names() -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        "cannot read compressed ELF section names",
+    )
+}
+
+pub(super) fn compressed_section() -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        "cannot edit a compressed ELF section in place",
+    )
 }

@@ -427,7 +427,7 @@ Panic and abort inside the standard library remain outside this contract.
 ### Artifact layout and byte transforms
 
 The [reversed-section check](../verification/tests/producer_effects.py)
-exercises the [public editor](../src/artifact.rs) through the
+exercises the [public editor](../src/artifact/sections.rs) through the
 [compiled probe](../verification/tests/contracts.rs). A short write
 at the first match must stop the visit and leave a lower-addressed
 second match untouched. Sorting writes by offset failed this check
@@ -442,8 +442,9 @@ has to establish that both borrows are of the same output.
 
 The [compiled ELF check](../verification/tests/editor-unwind.py) follows
 the public name, policy, output, editor, admitted table and resulting
-plan in [the installed caller](../src/artifact.rs). Substituting an empty
-name or sending a valid plan to a different output fails with either
+plan into the [installed edit](../src/artifact/sections.rs), then checks
+that its answer reaches the caller. Substituting an empty name, sending a
+valid plan to a different output or discarding the answer fails with either
 panic strategy. The [writer harness](../proof/object_elf.rs)
 `writes_keep_the_admitted_file` follows the [ELF](../src/artifact/sections.rs)
 and [archive](../src/artifact/metadata.rs) writer calls through
@@ -463,7 +464,7 @@ branches have the narrower [coverage recorded separately](artifact-workflows.md#
 | Reads return the requested interval or the first error. Reject reads and writes outside the recorded size before allocation or I/O. Short magic probes skip I/O. | The [public methods](../src/artifact/storage.rs) prove the interval, reservation, cursor and write-prefix laws directly. [Native transfers](../proof/native_artifact.rs) supply the descriptor observations. The [magic probe](../proof/artifact_read.rs) uses the same storage. Whole rewrites read the same range at zero. | [Tests](../src/artifact.rs) exercise reads and writes on memory and files at EOF and at overflowing offsets, checking contents, size and cursor. Verus rejects a write redirected to byte zero. Checking a read against `u64::MAX` instead of the recorded extent fails Verus and panics in the empty-buffer test. [Kani](../proof/elf_allocation.rs) rejects reading after a refused allocation. The [MIR check](../verification/tests/editor-unwind.py) requires the original file, zero offset and its recorded length. |
 | Reject append mode for edits. Use the inspected descriptor and sampled length for the editor and preserve partial effects on failure. A mode or snapshot rejection retires the unused editor with its file still borrowed and preserves the original error. | [Admission](../src/artifact/admission.rs), [shared rewrite](../src/artifact/rewrite.rs), [native composition](../proof/native_artifact.rs) and [raw transfer law](../proof/transfers.rs). | [MIR](../verification/tests/editor-unwind.py) rejects taking the snapshot before the mode check. Both panic modes check the original editor goes to the callback or to `drop`. Unwinding through that drop releases the saved error. [Kani](../proof/positioned_io.rs) checks signed offsets and errno. [Native writes](../verification/tests/response.py) distinguish a short write followed by failure. [Artifact tests](../src/tests.rs) observe length after partial rewrite. |
 | Admit ELF64 from an ordered prefix of up to four ranges. Declared table extents must fit, including an end exactly at EOF. Reject before editing or visit matching sections in order, including empty matches. | [Wire law](../proof/elf_wire_tables.rs), [table driver](../src/artifact/table_driver.rs), [row observation](../src/artifact/object_row.rs), [plan](../src/artifact/elf.rs), [editing](../src/artifact/sections.rs) and [admission proof](../proof/elf_wire_admission.rs). | [Native comparisons](../src/tests.rs) use pinned `object` to check [wire coordinates](../src/artifact/object_layout.rs) and all eight numbering combinations. The wire proof checks table shape and endpoints with mathematical byte counts. Verus rejects an incorrect memory offset and a scan that rejects touching ranges. The sorted scan uses the same pairwise isolation rule as planning. [Kani](../proof/object_elf.rs) checks the native error prefix. For memory images up to nine bytes it checks the exact borrowed address, including an empty range at EOF, for arbitrary 64-bit offsets and lengths. [Injected failures](../verification/tests/producer_effects.py) exercise distinct overlapping requests and [allocation refusal](../proof/elf_allocation.rs). [Compiled MIR](../verification/tests/editor-unwind.py) checks the mode gate and plan before editing. |
-| Consult the version policy once for an identified header with a file version above one. Use its returned decision before reading tables. | [Admission](../src/artifact/table_driver.rs) invokes the supplied `FnOnce`. The [wire law](../proof/elf_wire_tables.rs) determines its input and when a call is due. [Composition](../proof/elf_wire_admission.rs) ties the response to the actual call and proves that the default policy never admits an extension. | Verus rejects inverting the callback's decision. [Kani](../proof/object_elf.rs) checks the decoded fields, both answers and the ordering between header and table reads. [MIR](../verification/tests/editor-unwind.py) checks transfer of the original policy, its consumption or release, and editor retirement first on a failed mode check. |
+| Consult the version policy once for an identified header with a file version above one. Use its returned decision before reading tables. | [Admission](../src/artifact/table_driver.rs) invokes the supplied `FnOnce`. The [wire law](../proof/elf_wire_tables.rs) determines its input and when a call is due. [The public editor](../src/artifact/sections.rs) ties the response to the actual call and proves that the default policy never admits an extension. | Verus rejects inverting the callback's decision. [Kani](../proof/object_elf.rs) checks the decoded fields, both answers and the ordering between header and table reads. [MIR](../verification/tests/editor-unwind.py) checks transfer of the original policy, its consumption or release, and editor retirement first on a failed mode check. |
 | Traverse physical headers through the first break or failure. Report every GNU thin member in order with its physical offset. | [Opening](../src/archive/read.rs), [layout](../src/archive/layout.rs), [thin walk](../src/archive/thin.rs), [name decoding](../src/archive/index.rs), and [call prefixes](../proof/archive_thin_api.rs). | [Public traces](../src/archive.rs) distinguish a skipped repeat, a read after a break or callback error, a duplicate table, a pad byte included in the table and a lost read error. The [interruption matrix](../src/archive.rs) cuts a GNU fixture at every request and callback, with or without a short tail. [Symbolic magic and fields](../proof/archive_fields.rs) and [borrow checks](../proof/kani_object.rs) check addresses and whole entries. [Native cases](../src/archive/object_cases.rs) compare the common GNU subset with the pinned reader. |
 | Normalize only after validation. A failed scan preserves its original error and the entire image. A failed write retains its effects. A second successful normalization needs no writes. | [Normalization](../src/artifact/metadata.rs) relates the mode check, read and reservation failures, write history and final image to one plan from the initial bytes. [Native refinement](../proof/archive_metadata.rs) · [Idempotence](../proof/archive_normal_form.rs) | Verus rejects replacing a failed header read with a malformed-input error. [Fault tests](../src/artifact/metadata.rs) check reads, reservation failures and partial writes in order. |
 | Preserve untouched bytes, escape order and last matching prefix. Detect store hashes across read boundaries. Require a whole-component store prefix and reject later `..`. | [Splicing](../src/byte_edits.rs), [quoting](../src/quoting.rs) and [prefix maps](../proof/public_values.rs) check their byte laws. The [public scan](../src/nix_store.rs) and [block law](../src/nix_store/positioned.rs) partition one raw pread history on the borrowed description under the [pinned FileExt contract](io-model.md#artifact-source-offsets). [Store path and hash](../src/nix_store.rs) under the [Unix path contract](io-model.md#unix-path-coordinates) and [blanking](../src/nix_store/blank.rs). | Verus and the [native store tests](../src/nix_store.rs) reject restarting each block at zero. Native checks also exercise component spelling, truncation, early stop and seek preservation. |
@@ -505,7 +506,7 @@ that handoff. Check that changing the handoff can fail the composed proof.
 | Calling thread signals | Tie each installed libc reply and saved or restored signal state to the calling task used by spawn, supervision and cleanup. An errno observation belongs to the failed call on that task. The [returning signal model](../proof/native_signals.rs) and [installed adapter](../src/process/linux.rs) still use separate actors. [Linux and libc contracts](io-model.md#process-effects) |
 | Scratch acquisition | Prove the [listing contract](../proof/scratch_acquire.rs) for the installed open, cursor and retirement on the [directory actor](../proof/native_dirstream.rs). The [installed sample](../src/scratch/cursor.rs) and the [acquisition driver](../src/scratch/acquire.rs) check the same descriptor-status fields. The compiled adapter still needs to connect all the replies and descriptor lifetimes to a single execution. |
 | Staged command lifetime | Join the mutable capture of the actual std callback with the ordered restoration and File close observations on that command. Pinned Verus rejects a mutable closure capture, including a move capture. [Pinned Verus regression](https://github.com/verus-lang/verus/blob/f823b28ad5034dfc7cd88674241558cf543682e0/source/rust_verify_test/tests/mut_refs_closures.rs#L7-L20) · [Retirement proof](../proof/command_drop.rs) · [Rust drop contract](io-model.md#retiring-a-batch) · [Native descriptor trace](../verification/tests/descriptor_effects.py) |
-| ELF adapter | [Wire admission](../proof/elf_wire_admission.rs) derives the result, policy visit and read prefix from the original bytes for both sources. The [memory borrow](../src/artifact/table_driver.rs) uses the same verified offset calculation in both. The [installed adapter](../src/artifact/object_elf.rs) still needs unbounded composition of descriptor transfers and Rust error projection. Memory reborrows and fixed-width row addresses rely on [standard-library contracts](io-model.md#artifact-source-offsets) and [bounded native evidence](../proof/object_elf.rs). |
+| ELF adapter | [The public functions](../src/artifact/sections.rs) prove the [admission and edit law](../proof/elf_wire_admission.rs). The [shared reader](../src/artifact/table_driver.rs) borrows a memory interval or reads the actual descriptor under the stable image contract. Removing the link between the borrowed file's final state and the caller's handle loses the descriptor postcondition. [Rust errors](../src/artifact/object_elf.rs), [native transfer contracts](io-model.md#artifact-source-offsets) and fixed-width row addresses still require dependency assumptions and [bounded native evidence](../proof/object_elf.rs). |
 | Adjacent installer | Compose the [installation law](design.md#adjacent-installation) with Bash and utility effects for all admitted histories. Native faults cover selected histories. |
 | Target check | All four [suites](#choice-of-verifier) passed on AArch64 and x86-64 Linux at the rewrite checkpoint and after [group selection](launch-groups.md), [launch](launch-lifecycle.md) and [process interface changes](#process-interfaces). The [lookup test](../src/files.rs) compares the reported error for a non-UTF-8 name with the filesystem's own reply. [Scratch traces](../verification/tests/process_lifecycle.py) recognize direct `lstat` as well as no-follow `*at` calls. The [package](../nix/package.nix) permits RPATH fixup on both images and forbids store references in both. |
 
@@ -654,10 +655,11 @@ The two measures overlap.
 | `2e0fabc` | 6,106 | 6,668 | 29,075 | 33,132 | 6,811 |
 | `81e918c` | 6,099 | 6,661 | 29,072 | 33,030 | 6,812 |
 | `0c38e00` | 6,099 | 6,661 | 29,045 | 33,030 | 6,812 |
-| Artifact transfers | 6,035 | 6,597 | 28,910 | 32,877 | 6,819 |
+| `408beb4` | 6,035 | 6,597 | 28,910 | 32,877 | 6,819 |
+| ELF entry points | 5,989 | 6,551 | 29,060 | 32,586 | 6,824 |
 
-Since `a99117f` the filtered wrapper shrank by 1,098 lines. The three
-physical columns went from 76,033 to 68,606 lines, including 512 more
+Since `a99117f` the filtered wrapper shrank by 1,144 lines. The three
+physical columns went from 76,033 to 68,470 lines, including 517 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
 
@@ -719,6 +721,19 @@ between blocks broke the invariant. This cost 10.1 million for the scanner
 and 381,562,653 overall, 1.7% above `0c38e00`. These are whole-root runs
 with four threads on AArch64 Linux. Solver work can change even for
 untouched modules.
+
+The [ELF entry points](../src/artifact/sections.rs) now establish the
+[effect and progress laws](../proof/elf_wire_admission.rs) using the
+[production reader](../src/artifact/table_driver.rs) for both backings.
+The plan needs only the admitted tables, target and reservation budgets.
+The proof no longer executes a separate editor or two reader implementations.
+Compared with `408beb4`, the separate proof directory lost 291 lines.
+The source directory grew by 150, including inline contracts and proof
+steps, and the compiled checks grew by five. This saves 136 physical lines
+and 46 filtered wrapper lines. Whole-root work rose to 392,988,676 units
+in the first shared version. Limiting expansion of the file history and
+snapshot, and using the artifact errors directly, brought it to 384,571,098.
+This still costs 0.8% more than `408beb4`.
 
 The [consumer fixtures](consumer-runtime.md#what-real-calls-require) used
 the same CUDA and tujob source including the baseline API adaptations.

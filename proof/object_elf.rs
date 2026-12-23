@@ -436,11 +436,7 @@ fn native_tables_from_symbolic_sized_image() {
 
 // The public editor calls project immediately after the metadata reader succeeds.
 // A reachable replacement would itself fail model checking.
-fn impossible_tables<S: elf::Source>(
-    _: &S,
-    _: &[u8],
-    _: elf::Tables<'_>,
-) -> Result<elf::Plan, S::Error> {
+fn impossible_tables(_: &[u8], _: elf::Tables<'_>) -> io::Result<elf::Plan> {
     panic!("impossible section tables reached projection")
 }
 #[kani::proof]

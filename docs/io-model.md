@@ -279,7 +279,7 @@ The [admission proof](../proof/elf_wire_admission.rs) relates this prefix to
 physical reads. The version predicate may consume local state. Its single
 reply determines whether a recognized extension proceeds. The proof assumes
 a stable image through callback and destructor effects and the error conversion in
-the [storage adapter](../src/artifact/object_elf.rs).
+the [ELF error constructors](../src/artifact/object_elf.rs).
 
 | Boundary | Contract |
 | --- | --- |
