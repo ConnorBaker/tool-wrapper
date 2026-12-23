@@ -229,7 +229,7 @@ Remove the temporary directory with `rm -r -- "$demo"` after the demos.
 
 Use `Tool::exec` to replace the shim at the same PID. If it returns, **return
 its 127 immediately**. Hooks may already have changed the process.
-Close-on-exec restoration for staged inputs is attempted. Standard slots
+Dropping the command closes each staged input directly. Standard slots
 closed at startup close on ordinary exec, including after redirection.
 
 `process::run_command` returns the raw `RunReport`. Inspect `restoration` even

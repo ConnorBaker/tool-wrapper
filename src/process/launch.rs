@@ -315,15 +315,6 @@ verus! {
         if let Some((slot,_)) = peers.1 { table.remove(slot as u32) } else { table }
     }
 
-    pub(super) open spec fn registrations<M,E>(
-        original:&Program, command:&Program, leased:bool, stage:Stage<M,E>,
-    ) -> bool {
-        let prior = original.hooks@;
-        let now = command.hooks@;
-        if stage is Initial || stage is LeaseFailed || !leased { now == prior }
-        else { inheritance::appended(prior,now,command.captures().last().owners()) }
-    }
-
     // At command retirement only a successfully installed lease can add
     // a new descriptor. Its owner is in the final file action.
     pub(super) open spec fn placement<M,E>(
@@ -332,10 +323,10 @@ verus! {
     ) -> bool {
         match (stage,lease) {
             (Stage::Initial,_) | (Stage::LeaseFailed(_,_),_) | (_,None) =>
-                command.captures() == original.captures() && after == before,
+                command.hooks@ == original.hooks@ && after == before,
             (_,Some(file)) => {
-                let owners = command.captures().last().owners();
-                &&& inheritance::lease_capture(file,original.captures(),command.captures())
+                let owners = command.hooks@.last().owners();
+                &&& inheritance::lease_capture(file,original.hooks@,command.hooks@)
                 &&& inheritance::duplicated_table::<Lease,E>(before,after,&file,Ok(owners[0]))
             },
         }
@@ -359,10 +350,10 @@ verus! {
         &&& stage matches Stage::Spawned(admission,_) ==> {
             let table = last_origin(&after.pipes.kernel)->Some_0.2;
             &&& last_origin(&after.pipes.kernel) matches Some(origin) && origin.0 == (admission.handle,admission.pid)
-            &&& inheritance::captured_bindings(command.captures(),table)
+            &&& inheritance::captured_bindings(command.hooks@,table)
             &&& match lease {
                 Some(file) => {
-                    let copy = command.captures().last().owners()[0];
+                    let copy = command.hooks@.last().owners()[0];
                     table[copy.slot()] == (inheritance::Descriptor { description: file.description(), close_on_exec: true })
                 },
                 None => true,
@@ -444,7 +435,6 @@ verus! {
         before:&K, after:&K, stage:Stage<Mask,Error>, original:&Program, command:&Program,
         leased:bool, prior:&LinuxSignalIo<S,MUSL>, signals:&LinuxSignalIo<S,MUSL>, parent:i32, watched:Mask, report:Report<Error>,
     ) -> bool {
-        &&& registrations(original,command,leased,stage)
         &&& reported(stage,watched,Error::ImplicitPipes,report,signals)
         &&& channel_result(before,after,stage)
         &&& stream_report(before,after,original.stdio(),original.rejects_input(),stage)
@@ -478,7 +468,7 @@ verus! {
     requires old(io).stage@ is Initial,
         old(signals).native is Some, watched.members() == crate::native_delivery::watched(),
         LinuxSignalIo::<K::Child,MUSL>::members(*watched).contains(17),
-        inheritance::captured_bindings(old(command).captures(),old(io).pipes.kernel.table()),
+        inheritance::captured_bindings(old(command).hooks@,old(io).pipes.kernel.table()),
     ensures lease_report(old(io),final(io),old(command),final(command),lease,r),
         session(&old(io).pipes.kernel,&final(io).pipes.kernel,final(io).stage@,old(command),final(command),
             lease is Some,old(signals),final(signals),parent,*watched,r),
@@ -543,7 +533,7 @@ impl Drop for RestoreOnUnwind<'_> {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).stage@ is Initial, watched.members() == crate::native_delivery::watched(),
         LinuxSignalIo::<K::Child,MUSL>::members(*watched).contains(17),
-        inheritance::captured_bindings(old(command).captures(),old(io).pipes.kernel.table()),
+        inheritance::captured_bindings(old(command).hooks@,old(io).pipes.kernel.table()),
         signals::prepared(&prior@,old(signals),*watched,setup.saved().1,setup.saved().2),
     ensures lease_report(old(io),final(io),old(command),final(command),lease,r),
         session(&old(io).pipes.kernel,&final(io).pipes.kernel,final(io).stage@,old(command),final(command),
@@ -599,7 +589,7 @@ fn run_blocked<
             proof! {
                 if let Some(file) = lease {
                     inheritance::duplicate_capture::<Error>(
-                        old(command).captures(),command.captures().last().owners(),old(io).pipes.kernel.table(),attached_actor.table(),file);
+                        old(command).hooks@,command.hooks@.last(),old(io).pipes.kernel.table(),attached_actor.table(),file);
                 }
             }
             with_actor!(
@@ -618,7 +608,7 @@ fn run_blocked<
         crate::native_commit::retain(&selected,&attached_actor,&io.pipes.kernel);
         crate::native_commit::retain(&old(io).pipes.kernel,&selected,&attached_actor);
         if started is Ok {
-            inheritance::preserve_captures(command.captures(),attached_actor.table(),last_origin(&io.pipes.kernel)->Some_0.2);
+            inheritance::preserve_captures(command.hooks@,attached_actor.table(),last_origin(&io.pipes.kernel)->Some_0.2);
         }
     }
     proof_decl! {

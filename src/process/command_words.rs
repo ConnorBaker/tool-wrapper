@@ -5,7 +5,6 @@ use super::CallerState;
 use super::tool::{PreparedArgs, Tool};
 #[cfg(verus_keep_ghost)]
 use crate::caller::CallerState;
-use crate::inheritance::Hook;
 #[cfg(verus_keep_ghost)]
 use crate::native_arguments::byte_words;
 #[cfg(verus_keep_ghost)]
@@ -217,14 +216,17 @@ impl Tool {
         }
         state.restore(&mut command);
         if !files.is_empty() {
-            let hook = Hook::capture(files);
             // The native proof runs the retained hook against the child descriptor table.
             #[cfg(verus_keep_ghost)]
             {
-                staged = Some(hook);
+                staged = Some(files);
             }
             #[cfg(not(verus_keep_ghost))]
-            hook.install(&mut command);
+            // SAFETY: The callback owns every File and only clears descriptor
+            // flags with async-signal-safe fcntl after fork.
+            unsafe {
+                crate::process::register_hook(&mut command, crate::inheritance::callback(files));
+            }
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
             invariant iter.iter.obeys_prophetic_iter_laws(), iter.iter.decrease() is Some,

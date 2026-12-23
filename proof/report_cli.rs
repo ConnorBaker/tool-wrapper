@@ -81,7 +81,7 @@ verus! {
         where K:StderrActor<Child=S>, K::Stderr:WriteLine<Error>,
             S:native_child::Kernel+Boundary, P:ProcessId<Task=K::Task>,
         requires io.signals.native is Some, io.exit@ is None,
-            files::captured_bindings(command.captures(),pipes.table()), crate::native_task::matches_target::<K>(target,MUSL),
+            files::captured_bindings(command.hooks@,pipes.table()), crate::native_task::matches_target::<K>(target,MUSL),
         ensures ({
             let (report,release,retired,diagnostic) = r.2@;
             &&& release.returned(&pipes,&command,native_parent::borrowed(lease),&io.signals,report,&retired)

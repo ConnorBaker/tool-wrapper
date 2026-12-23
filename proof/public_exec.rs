@@ -1,24 +1,22 @@
 //! Public Tool overlay with arbitrary caller hooks and a whole Rust error.
 
 use crate::caller;
-use crate::command_drop::{self, Receipt};
+use crate::command_drop;
 use crate::command_runtime::native_word;
 use crate::diagnostic::Line;
 use crate::diagnostic_exit::WriteResult;
 use crate::execvp::Observed;
-use crate::inheritance::{self, DescriptorTable, Table};
+use crate::inheritance::Table;
 use crate::native_commit;
 use crate::native_diagnostic::{self as diag, FormatError, Linux, WriteLine};
 use crate::native_directory::descriptors;
 use crate::native_invocation::Linux as Invocation;
 use crate::native_invocation::{self, Errno, Running, libc::SIG_ERR};
-use crate::native_pipes::Lease;
-use crate::native_pipes::{self, Command as NativeCommand};
+use crate::native_pipes::Command as NativeCommand;
 use crate::native_stdio_guard::{Bounds, LaunchError};
 use crate::native_task::Current;
 use crate::public_producer::tool_image;
 use crate::quoting::word_bytes;
-use crate::response_stage::SetFd;
 use crate::staged::{InputFiles, OpenFile};
 use crate::std_os_str::os_bytes;
 use crate::supervised_command::{self as native, ChildState, End, Failure, InPlace};
@@ -56,7 +54,7 @@ pub(super) trait Kernel: InPlace + WriteLine<<Self as InPlace>::Error> {
         requires usable(&before), before.history().is_prefix_of(self.history()),
             native::in_place(&before,self,command,
                 self.history().skip(before.history().len() as int),End::Failure(failure)),
-            native::refreshed(command,updated,self.history().skip(before.history().len() as int)),
+            native::refreshed(command,updated),
         ensures usable(self);
 
     fn destruction_scope(&self) -> (scope:Self::Destruction)
@@ -64,13 +62,8 @@ pub(super) trait Kernel: InPlace + WriteLine<<Self as InPlace>::Error> {
         ensures scope == self.destruction(), scope.pid() == self.tail().pid(), scope.table() == self.tail().table();
 
     // Rejoin the actual process after the boxed closures and stdio owners.
-    fn finish_destruction(&mut self, cmd: Ghost<NativeCommand>, scope:Self::Destruction, drop:Ghost<(Seq<Receipt>,DescriptorTable)>)
-        requires usable(old(self)), scope.pid() == old(self).tail().pid(),
-            command_drop::complete(cmd@.hooks@,drop@.0,old(self).tail().table(),drop@.1),
-            command_drop::respected::<Self::Destruction>(drop@.0),
-            scope.table() == native_pipes::retire_configured_stdio(drop@.1,&cmd@),
-            native_commit::retains(&old(self).destruction(),&scope),
-            scope.flag_frame() == old(self).destruction().flag_frame() + native_pipes::retired_stdio(&cmd@),
+    fn finish_destruction(&mut self, cmd:Ghost<NativeCommand>, scope:Self::Destruction)
+        requires usable(old(self)), command_drop::retired(&old(self).destruction(),&scope,&cmd@),
         ensures usable(final(self)), final(self).destruction() == scope,
             final(self).tail().table() == scope.table(),
             retained_attempt(old(self),final(self));
@@ -105,11 +98,8 @@ pub(super) open spec fn command_released<K:Kernel>(before:&K, after:&K, cmd:Nati
     &&& retained_attempt(before,after) && native_commit::retains(&start,&end)
     &&& before.image().0 == descriptors(native_commit::current_slots(&start))
     &&& after.image().0 == descriptors(native_commit::current_slots(&end))
-    &&& end.flag_frame() == start.flag_frame() + native_pipes::retired_stdio(&cmd)
-    &&& exists|trace:Seq<Receipt>, table:DescriptorTable|
-        #[trigger] command_drop::complete(cmd.hooks@,trace,before.tail().table(),table)
-        && command_drop::respected::<K::Destruction>(trace)
-        && after.tail().table() == native_pipes::retire_configured_stdio(table,&cmd)
+    &&& end.table() == after.tail().table()
+    &&& command_drop::retired(&start,&end,&cmd)
 }
 
 pub(super) fn drop_command<K:Kernel>(kernel:&mut K, command:NativeCommand)
@@ -120,9 +110,9 @@ pub(super) fn drop_command<K:Kernel>(kernel:&mut K, command:NativeCommand)
     let ghost retired = command;
     let scope = kernel.destruction_scope();
     proof { scope.descriptor_cut(); }
-    let (scope,trace) = command_drop::release(scope,command);
+    let scope = command_drop::release(scope,command);
     proof { scope.descriptor_cut(); }
-    kernel.finish_destruction(Ghost(retired),scope,trace);
+    kernel.finish_destruction(Ghost(retired),scope);
     proof { kernel.observe_process(); }
 }
 
@@ -205,7 +195,7 @@ pub(super) open spec fn outcome<K:Kernel>(io:&Overlay<K>,command:NativeCommand,r
                 let error = project(failure,K::Error::embedded_nul());
                 &&& failure is Nul ==> error.os_errno() is None
                 &&& updated.identity@ == command.identity@ && updated.line.program() == command.line.program()
-                &&& native::refreshed(command,updated,steps)
+                &&& native::refreshed(command,updated)
                 &&& reported(&after,&io.final_actor(),updated,io.diagnostic_name(),error,
                     (io.before_diagnostic(),io.diagnostic()))
             }
@@ -235,7 +225,6 @@ impl Tool {
                 proof {
                     kernel.returned(started,supplied,updated,failure);
                     kernel.observe_process();
-                    native::retained_command(supplied,updated,kernel.history().skip(started.history().len() as int));
                 }
                 let error = match failure {
                     Failure::Native(error) => error,
@@ -334,7 +323,7 @@ pub(crate) proof fn prepared_forward<K:Kernel>(
     let all = owners.0@;
     let first = if restore is Some {1int} else {0int};
     if all.len() > 0 {
-        assert(cmd.captures()[first] == native_pipes::Capture::Lease(all));
+        assert(cmd.hooks@[first].owners() == all);
     }
     assert(cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) });
     match result {
@@ -346,14 +335,8 @@ pub(crate) proof fn prepared_forward<K:Kernel>(
                 let updated = io.returned()->Some_0.1;
                 let before = io.after_exec();
                 let after = io.before_diagnostic();
-                native::retained_command(cmd,updated,io.attempt_steps());
-                let (trace,table) = choose|trace:Seq<Receipt>,table:DescriptorTable|
-                    #[trigger] command_drop::complete(updated.hooks@,trace,before.tail().table(),table)
-                        && command_drop::respected::<K::Destruction>(trace)
-                        && after.tail().table() == native_pipes::retire_configured_stdio(table,&updated);
-                assert(updated.hooks@.last().capture() == native_pipes::Capture::Lease(all));
-                command_drop::last_hook_releases(updated.hooks@,trace,before.tail().table(),table,all);
-                assert(after.tail().table()==table);
+                assert(updated.hooks@.last().owners() == all);
+                command_drop::last_hook_releases(&before.destruction(),&after.destruction(),&updated);
             }
         },
         Err(end) => {

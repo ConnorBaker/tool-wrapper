@@ -862,18 +862,20 @@ def command_registration(mir):
     assert f"{restore[1]} = &mut {new[1]};" in moves
     test, moves, empty = body.site(r"::is_empty\(", rf"(_\d+) = Vec::<File>::is_empty\({PLACE}\)")
     assert f"{empty[2]} = &_3;" in moves and list(body.at(test, before=("::restore(",)))
-    _, moves, take = body.site(r"Hook::capture\(", rf"(_\d+) = Hook::capture\({PLACE}\)")
+    _, moves, take = body.site(r"= callback\(", rf"(_\d+) = callback\({PLACE}\)")
     assert forwarded(moves, take[2], "_3")
-    install, moves, add = body.site(r"Hook::install\(", rf"Hook::install\({PLACE}, {PLACE}\)")
-    assert add[1] == take[1] and f"{add[2]} = &mut {new[1]};" in moves
+    install, _, add = body.site("register_hook::<", rf"register_hook::<.*>\({PLACE}, move (_\d+)\)")
+    assert f"{add[1]} = &mut {new[1]};" in moves and add[2] == take[1]
     assert re.search(RETURN, take.string)[1] == install
     decision = re.search(RETURN, empty.string)[1]
     args = body.call(r"::into_iter\(")
-    assert list(body.at(args, before=("Hook::install(",), entry=(decision, {empty[1]: 0})))
-    assert list(body.at(args, forbidden=("Hook::capture(", "Hook::install("), entry=(decision, {empty[1]: 1})))
-    Body(mir, r"^inheritance::.*::install\(_1: Hook,").returning(
-        r"_4 = Hook::callback\(copy _1\)",
-        r"_3 = register_hook::<.*>\(copy _2, move _4\)",
+    assert list(body.at(args, before=("register_hook::<",), entry=(decision, {empty[1]: 0})))
+    assert list(body.at(args, forbidden=("= callback(", "register_hook::<"), entry=(decision, {empty[1]: 1})))
+    capture = Body(mir, r"^callback\(_1: Vec<File>")
+    assert re.fullmatch(r"_0 = \{closure@[^}]+\} \{ files: move _1 \}; return;", " ".join(capture.blocks["bb0"][1]))
+    Body(mir, r"^callback::\{closure#0\}\(_1: &\{closure@src/files/inheritance").returning(
+        r"_3 = &\(\(\*_1\).0: std::vec::Vec<std::fs::File>\); _2 = <Vec<File> as Deref>::deref\(copy _3\)",
+        r"_0 = enable\(copy _2\)",
     )
 
 

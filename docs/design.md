@@ -478,12 +478,16 @@ and transfer. This keeps a spawn error channel usable until exec. Restore an
 observed ignored `SIGPIPE` after the slot checks.
 
 [Staged inputs](../src/files/inheritance.rs) must retain their open
-descriptions across exec. On returning overlay failure, the armed hook
-attempts to restore close-on-exec for every staged owner, then the command
-closes the staged slots in order. Those closes precede later capture
-destructors, the SIGPIPE guard and any diagnostic. When launch rejects the
-command before its hook runs, it closes the slots directly. A borrowed
-scratch lease adds a separate command-owned duplicate above stderr. A
+descriptions across exec. Enable in order, stopping on the first failure
+and reporting its errno. The successful prefix stays inheritable until the
+command drops unless a later hook changes those flags. Dropping the staged
+callback closes its slots once in order, without further flag changes,
+even after partial setup or no invocation. Those closes precede later
+capture destructors, the SIGPIPE guard and any diagnostic. This requires
+exclusive control over the slots and a Linux close that consumes its
+descriptor.
+
+A borrowed scratch lease adds a command-owned duplicate above stderr. A
 caller hook may close or replace the source slot in the child. The child
 must still inherit the original open description. Hooks must preserve the
 private duplicate and any staged slots they follow. A child or another

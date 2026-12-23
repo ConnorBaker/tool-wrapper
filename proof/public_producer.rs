@@ -17,7 +17,7 @@ use crate::{
     native_exit_signal::{self, Boundary, CliResult, Frame as Signals, Receipt as ExitReceipt},
     native_fcntl::Target,
     native_pipes::native_parent::{self, ParentRelease, StderrActor, StderrWriter},
-    native_pipes::{Capture, Command as NativeCommand, Lease, captured_lease},
+    native_pipes::{Command as NativeCommand, Lease, captured_lease},
     native_signals,
     native_wait::Error,
     public_exec::Tool,
@@ -153,7 +153,7 @@ verus! {
         where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+Boundary, P:ProcessId<Task=K::Task>,
         requires old(signals).native is Some,
             crate::native_task::matches_target::<K>(target,MUSL),
-            files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
+            files::captured_bindings(command.hooks@,pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
             separate::<K>(&command,scratch), release_spelling(scratch), complete.callable(),
         ensures settled(&pipes,old(signals),command,scratch,name,complete,final(signals),final(exit)@,r),
             r.2@.1.stage matches Stage::Spawned(admission,_) ==>
@@ -194,9 +194,8 @@ verus! {
         &&& files::captured_bindings(hooks,origin.2)
         &&& origin.1.4 is Some && native_parent::no_callers(hooks)
         &&& exists|state:caller::CallerState| #[trigger] caller::decodes(capture,state) && {
-            let first = if caller::restore_needed(state) {seq![Capture::Restore(state)]} else {Seq::empty()};
-            let inputs = if owners.len() == 0 {Seq::empty()} else {seq![Capture::Lease(owners)]};
-            prefix == first + inputs
+            &&& crate::native_pipes::tool_actions(prefix,if caller::restore_needed(state) {Some(state)} else {None})
+            &&& captured_lease(prefix,0) == if owners.len() == 0 { None } else { Some(owners) }
         }
         &&& lease matches Some(file) ==> captured_lease(hooks,0) matches Some(extra) && {
             &&& extra.len() == 1 && crate::staged::duplicate_of(&file,&extra[0])
@@ -224,17 +223,17 @@ verus! {
             && cmd.tool_caller(if caller::restore_needed(s) {Some(s)} else {None});
         if lease is Some {
             let all = owners;
-            let actual = release.command.captures();
+            let actual = release.command.hooks@;
             let extra = actual.last().owners();
-            assert(origin.1.1.drop_last() =~= cmd.captures());
+            assert(origin.1.1.drop_last() =~= cmd.hooks@);
             assert forall|j:int| 0 <= j < all.len() implies
                 (#[trigger] all[j]).slot() != extra[0].slot() by {
-                assert(cmd.captures()[cmd.captures().len()-1].owners()[j] == all[j]);
+                assert(cmd.hooks@[cmd.hooks@.len()-1].owners()[j] == all[j]);
             }
         }
         let hooks = origin.1.1;
         assert forall|i:int| 0 <= i < hooks.len() implies !(#[trigger] hooks[i] is Caller) by {
-            if i < cmd.captures().len() { assert(hooks[i] == cmd.captures()[i]); }
+            if i < cmd.hooks@.len() { assert(hooks[i] == cmd.hooks@[i]); }
         }
     }
     impl Tool {

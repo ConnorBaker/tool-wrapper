@@ -205,7 +205,7 @@ survives a crash.
 | --- | --- | --- |
 | Preserve original Unix argument bytes and select the adjacent executable. A launcher error attempts one diagnostic and returns 1. | [Preparation](../src/process/entry.rs) reads the [argument cursor](../src/process/arguments.rs) and constructs the [Tool](../src/process/tool.rs). The [library](../proof/library_entry.rs) and [static](../proof/exec_runtime.rs) proofs consume either the standalone lookup or the [launcher partition](../src/process/command_words.rs). Only the error path samples the diagnostic writer. | Verus and the compiled launcher reject dropping argument zero or losing the launcher's diagnostic basename. [Kani](../proof/completion_kani.rs) checks callback selection, error identity and status for arbitrary preparation and adapter replies. It rejects skipping the diagnostic. [Traced invocations](../verification/tests/supervision.py) reject a procfs executable lookup for either a valid or an invalid launcher operand. [Compiled launcher](../verification/tests/launcher-entry.rs) exercises a supplied argument zero, non-UTF-8 operands, adapter errors and absent descriptors. |
 | The static shim uses the captured caller state. Lookup failure returns 1, overlay failure returns 127, and success replaces the image. | The [static proof](../proof/exec_runtime.rs) composes the [startup dispatcher](../src/process/entry.rs), the [public forward proof](../proof/public_exec.rs), the [musl literal-path law](../proof/execvp.rs) and [shutdown](../proof/static_exit.rs). The startup cut supplies the original active environment pointer and inherited process frame. The [capture proof](../proof/native_invocation.rs) computes a byte from the query suffix. The startup contract identifies the later load’s source. | [Linked images](../verification/tests/linked-startup.rs) check capture and the AArch64 call to `Tool::forward`. [Kani](../proof/caller_state.rs) checks the restoration mask under symbolic replies and replacement after repeated saves. [Verus](../src/process/caller_hook.rs) rejects swallowing a non-EBADF flag error. [Native traces](../verification/tests/startup_hooks.py) distinguish a lost argument zero and a restore failure that incorrectly reaches the vendor. |
-| Direct exec preserves command settings and hook order. On returning failure it copies the program name before releasing the command and attempts to restore descriptor flags. | [Command construction](../src/process/tool.rs), [installed Unix command assembly](../src/process/command_words.rs) and its [byte and hook law](../proof/command_runtime.rs), [installed exec return](../src/process/entry.rs), [public exec](../proof/public_exec.rs), [libc lookup](../proof/execvp.rs) and [stderr](../proof/native_diagnostic.rs). | Verus rejects changing argument zero or dropping the captured environment before lookup. [GNU and musl fixtures](../verification/tests/exec-lookup.py) distinguish inherited rows during the hook, the override during lookup, and restoration of the original environment pointer on return. [Direct descriptor faults](../verification/tests/descriptor_effects.py) distinguish the slot left enabled after a failed restoration. |
+| Direct exec preserves command settings and hook order. On returning failure it copies the program name before releasing the command and closes its staged files directly. | [Command construction](../src/process/tool.rs), [installed Unix command assembly](../src/process/command_words.rs) and its [byte and hook law](../proof/command_runtime.rs), [installed exec return](../src/process/entry.rs), [public exec](../proof/public_exec.rs), [libc lookup](../proof/execvp.rs) and [stderr](../proof/native_diagnostic.rs). | Verus rejects changing argument zero or dropping the captured environment before lookup. [GNU and musl fixtures](../verification/tests/exec-lookup.py) distinguish inherited rows during the hook, the override during lookup, and restoration of the original environment pointer on return. [Direct descriptor faults](../verification/tests/descriptor_effects.py) check which slots are inheritable at each failure and the order in which drop closes them. |
 
 The [installed return path](../src/process/exec.rs) uses the original
 error and the program copied from the returned command. [MIR](../verification/tests/editor-unwind.py)
@@ -441,28 +441,34 @@ uses the same flag pass law for one File and a batch. Identifying the
 live child observations at dispatch still relies on the
 [std and platform contracts](io-model.md#retiring-a-batch).
 
-A prepared command takes sole ownership of its staged files. Its
-[destructor](../src/files/inheritance.rs) restores flags before releasing the files.
-The [retirement proof](../proof/command_drop.rs) derives the restored table
-from the [checked flag pass](../src/files/inheritance.rs) and uses one ordered
-owner law for the batch and a private copy under the [Rust drop contract](io-model.md#retiring-a-batch).
-One induction over callback drops covers both descriptor lifetimes. The
-borrowed original must survive the whole sequence. Its fresh copy need
-only survive the prefix before its own destructor. For arbitrary caller
-destructors, both conclusions require preservation of the relevant binding.
-Verus rejects a lease destructor allowed to close an unrelated descriptor.
+The [prepared command](../src/process/command_words.rs) transfers its
+file vector into an immutable closure. [MIR](../verification/tests/editor-unwind.py)
+checks which command receives that closure, that it captures the original
+vector and that it returns the result of enabling those files.
+The [flag pass](../src/files/inheritance.rs) establishes the first error,
+successful prefix and unchanged unrelated bindings. A failed raw exec
+can leave files inheritable until the caller drops the command.
+
+The [retirement proof](../proof/command_drop.rs) uses the same ordered
+captures and the native descriptor history. Each vector contributes one
+close per owner, including after partial or skipped setup. An opaque
+destructor can stop the sequence. A borrowed original must survive the
+entire sequence. Its fresh copy need only survive the earlier captures.
+Both conclusions require the relevant caller destructors to preserve
+that binding. [Rust drop and Linux close assumptions](io-model.md#retiring-a-batch)
+include exclusive access and consumption of live descriptors.
+
 [Native tests](../src/process/tests.rs) check repeated launch and independent
 command retirement. The [prepared command test](../src/process/invocation.rs)
-keeps the original inode alive and checks device and inode after drop, so
-immediate slot reuse cannot mimic a leaked owner. The
-[descriptor fault trace](../verification/tests/descriptor_effects.py)
-distinguishes skipped restoration and lost closes after partial enable.
-The [bounded closure check](../proof/command_hook.rs) constructs three
-real Rust file owners from modeled slots. It runs the production callback
-and destructor with stubs at rustix flag setting and the owned descriptor
-drop. It distinguishes the three failure positions and exact errno, an
-uncalled closure, and restoration after partial setup or failed restoration.
-Leaving the hook unarmed fails at the first close.
+keeps the original inode alive and checks device and inode after drop.
+The [descriptor fault trace](../verification/tests/descriptor_effects.py)
+injects failure at each of three enable calls. It checks the exact errno,
+pre-drop flags and close order, including the absence of later flag writes.
+The [bounded closure check](../proof/command_hook.rs) constructs three real
+Rust File owners, models flag replies and intercepts OwnedFd destruction.
+It checks the same order, exact error and the uncalled case. Reversing
+only the staged closes failed Kani and the native trace. Swapping the
+stdin and stderr drops failed Verus at the ordered stream close.
 
 The [Unix builder](../src/process/command_words.rs) selects the current or
 replacement arguments and the corresponding owners. Its verified loop
@@ -800,7 +806,7 @@ that handoff. Check that changing the handoff can fail the composed proof.
 | Parent spawn | Supply the [conditional proofs](../proof/launch_channel.rs) with observations from one live std call. Join the [fork](../proof/std_child.rs) to the [descriptor history](../src/process/stdio.rs), reader close, native setup logs and observed child path. Account for stream-owner cleanup after a failure. Bind callback dispatch, the registered closure’s signals and image replacement to that child. [Native traces](../verification/tests/credential_setup.py) cover selected failures. |
 | Calling thread signals | Tie each installed libc reply and saved or restored signal state to the calling task used by spawn, supervision and cleanup. An errno observation belongs to the failed call on that task. The [returning signal model](../proof/native_signals.rs) and [installed adapter](../src/process/linux.rs) still use separate actors. [Linux and libc contracts](io-model.md#process-effects) |
 | Scratch acquisition | Prove the [listing contract](../proof/scratch_acquire.rs) for the installed open, initial marker sample, enumeration and retirement on the [directory actor](../proof/native_dirstream.rs). The [installed sample](../src/scratch/cursor.rs) and the [acquisition driver](../src/scratch/acquire.rs) check the same descriptor-status fields. The compiled adapter still needs to connect all the replies and descriptor lifetimes to a single execution. |
-| Staged command lifetime | Join the mutable capture of the actual std callback with the ordered restoration and File close observations on that command. Pinned Verus rejects a mutable closure capture, including a move capture. [Pinned Verus regression](https://github.com/verus-lang/verus/blob/f823b28ad5034dfc7cd88674241558cf543682e0/source/rust_verify_test/tests/mut_refs_closures.rs#L7-L20) · [Retirement proof](../proof/command_drop.rs) · [Rust drop contract](io-model.md#retiring-a-batch) · [Native descriptor trace](../verification/tests/descriptor_effects.py) |
+| Staged command lifetime | Relate the installed std callback identity and live dispatch table directly to the [verified enable](../src/files/inheritance.rs) and [retirement](../proof/command_drop.rs) on the same command. [MIR](../verification/tests/editor-unwind.py), [Kani](../proof/command_hook.rs) and [native traces](../verification/tests/descriptor_effects.py) check the compiled capture and its use under the [drop contract](io-model.md#retiring-a-batch). |
 | ELF adapter | [The public functions](../src/artifact/sections.rs) prove the [admission and edit law](../proof/elf_wire_admission.rs). The [reader](../src/artifact/table_driver.rs) carries the same file through the last metadata read and the first payload read under the stable image contract. [Rust errors](../src/artifact/object_elf.rs), [native transfer contracts](io-model.md#artifact-source-offsets) and fixed-width row addresses still require dependency assumptions and [bounded native evidence](../proof/object_elf.rs). |
 | Adjacent installer | Compose the [installation law](design.md#adjacent-installation) with Bash and utility effects for all admitted histories. Native faults cover selected histories. |
 | Target check | All four [suites](#choice-of-verifier) passed on AArch64 and x86-64 Linux at the rewrite checkpoint and after [group selection](launch-groups.md), [launch](launch-lifecycle.md) and [process interface changes](#process-interfaces). The [lookup test](../src/files.rs) compares the reported error for a non-UTF-8 name with the filesystem's own reply. [Scratch traces](../verification/tests/process_lifecycle.py) recognize direct `lstat` as well as no-follow `*at` calls. The [package](../nix/package.nix) permits RPATH fixup on both images and forbids store references in both. |
@@ -1281,7 +1287,7 @@ lines under `src/`, 32,960 under `proof/` and 6,772 under `verification/`.
 The net reduction is 332 lines. The [descriptor proof](../src/files/inheritance.rs)
 needed an explicit witness that the last call failed. Without it, the
 exec change alone and the combined change both failed to establish
-`flag_pass`. The assertion leaves expanded Rust unchanged.
+the then-current `flag_pass` predicate. The assertion leaves expanded Rust unchanged.
 
 The total solver reduction is sensitive to context. The unchanged
 `replay::walk` alone fell from 35.48 to 22.59 million units. The entry,

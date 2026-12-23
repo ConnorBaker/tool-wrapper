@@ -141,9 +141,9 @@ impl Tool {
 
     /// Replace the wrapper with the configured command.
     ///
-    /// On failure, drops this command and returns 127. If its staged-input
-    /// hook ran, dropping it attempts to restore close-on-exec before closing
-    /// its staged files. Pre-exec hooks may have already changed the
+    /// On failure, drops this command and returns 127. Dropping it closes
+    /// its staged files in order, including after partial setup.
+    /// Pre-exec hooks may have already changed the
     /// wrapper's standard-descriptor flags and signal dispositions. Return the
     /// status from the adapter so the wrapper exits with it.
     #[must_use = "return the failed-exec status from the adapter"]

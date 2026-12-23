@@ -139,7 +139,7 @@ pub(super) open spec fn unused_builder_dropped<M:native_commit::Observations + ?
 }
 
 pub(super) open spec fn command_bindings<M:native_commit::Observations + ?Sized>(at_return:&M,command:&Command) -> bool {
-    captured_bindings(command.captures(),descriptors(native_commit::current_slots(at_return)))
+    captured_bindings(command.hooks@,descriptors(native_commit::current_slots(at_return)))
 }
 
 #[verifier::prophetic]

@@ -19,7 +19,6 @@ use super::stdio_guard::{
     Cut, Supervised, admit, child_pid, extended, has_output, occupied, prepared as guarded,
     protect, same_stdio,
 };
-use crate::inheritance::Hook;
 use crate::launch::ChildSetup;
 use crate::native_delivery::Mask;
 use crate::native_signals::Action;
@@ -81,21 +80,15 @@ pub(super) struct ChildPipes {
 
 pub(super) type Lease = std::fs::File;
 
-pub(super) enum CommandHook {
+pub(super) enum Capture {
     Caller(Ghost<int>),
     Restore(crate::caller::CallerState),
-    Lease(Hook),
-}
-
-pub(super) enum Capture {
-    Caller(int),
-    Restore(crate::caller::CallerState),
-    Lease(Seq<Lease>),
+    Lease(Vec<Lease>),
 }
 
 impl Capture {
     pub(super) open spec fn owners(self) -> Seq<Lease> {
-        match self { Self::Lease(files) => files, _ => Seq::empty() }
+        match self { Self::Lease(files) => files@, _ => Seq::empty() }
     }
 }
 
@@ -103,20 +96,16 @@ pub(super) open spec fn captured_lease(hooks: Seq<Capture>, trailing: int) -> Op
     let ordinal = hooks.len() - 1 - trailing;
     if 0 <= ordinal < hooks.len() {
         match hooks[ordinal] {
-            Capture::Lease(owners) => Some(owners),
+            Capture::Lease(owners) => Some(owners@),
             _ => None,
         }
     } else { None }
 }
 
-impl CommandHook {
-    pub(super) open spec fn capture(&self) -> Capture {
-        match self {
-            Self::Caller(key) => Capture::Caller(key@),
-            Self::Restore(state) => Capture::Restore(*state),
-            Self::Lease(hook) => Capture::Lease(hook.owners()),
-        }
-    }
+pub(super) open spec fn tool_actions(hooks: Seq<Capture>,restore:Option<crate::caller::CallerState>) -> bool {
+    let first = if restore is Some { 1int } else { 0int };
+    &&& restore matches Some(state) ==> hooks[0] == Capture::Restore(state)
+    &&& hooks.len() == first || (hooks.len() == first + 1 && hooks[first] is Lease)
 }
 
 pub(super) struct ChildSettings {
@@ -138,7 +127,7 @@ pub(super) struct Command {
     pub(super) stdin: Option<Stdio>,
     pub(super) stdout: Option<Stdio>,
     pub(super) stderr: Option<Stdio>,
-    pub(super) hooks: Vec<CommandHook>,
+    pub(super) hooks: Vec<Capture>,
     pub(super) setup: Option<ChildSetup>,
     pub(super) identity: Ghost<int>,
 }
@@ -155,28 +144,16 @@ impl Command {
         (fields.1,fields.2,fields.3)
     }
 
-    pub(super) open spec fn with_lease(image:LaunchImage,owners:Seq<Lease>) -> LaunchImage {
-        (image.0.push(Capture::Lease(owners)),image.1,image.2)
-    }
-
     pub(super) open spec fn invocation(&self) -> (int,Option<i32>) { (self.identity@,self.pgroup()) }
 
-    pub(super) open spec fn captures(&self) -> Seq<Capture> {
-        self.hooks@.map_values(|entry:CommandHook| entry.capture())
-    }
-}
-
-impl Command {
     pub(super) open spec fn pgroup(&self) -> Option<i32> { self.line.pgroup() }
     pub(super) open spec fn tool_caller(&self,restore:Option<crate::caller::CallerState>) -> bool {
-        let first = match restore { Some(state) => seq![Capture::Restore(state)], None => Seq::empty() };
-        let last = match self.lease_hook(0) { Some(files) => seq![Capture::Lease(files)], None => Seq::empty() };
-        self.captures() == first + last
+        tool_actions(self.hooks@,restore)
     }
 
     pub(super) fn from_tool(
         line:crate::command_runtime::CommandLine,
-        restore:Option<crate::caller::CallerState>, staged:Option<Hook>, identity:Ghost<int>,
+        restore:Option<crate::caller::CallerState>, staged:Option<Vec<Lease>>, identity:Ghost<int>,
     ) -> (r:Self)
         ensures r.line == line, r.saw_nul@ == line.rejects(), r.identity@ == identity@,
             supervised_command::environment(&r.env,None), r.pgroup() == line.pgroup() && r.cwd is None,
@@ -184,34 +161,26 @@ impl Command {
             r.stdin is None && r.stdout is None && r.stderr is None,
             r.tool_caller(restore), r.setup is None,
             r.hooks@.len() == (if restore is Some {1nat} else {0nat}) + (if staged is Some {1nat} else {0nat}),
-            r.lease_hook(0) == match staged { Some(hook) => Some(hook.owners()), None => None },
+            r.lease_hook(0) == match staged { Some(hook) => Some(hook@), None => None },
     {
         let mut hooks = Vec::new();
         if let Some(state) = restore {
-            hooks.push(CommandHook::Restore(state));
+            hooks.push(Capture::Restore(state));
         }
         if let Some(hook) = staged {
-            hooks.push(CommandHook::Lease(hook));
+            hooks.push(Capture::Lease(hook));
         }
-        let result = Self { line, env:supervised_command::Environment::inherited(), saw_nul:Ghost(line.rejects()),
+        Self { line, env:supervised_command::Environment::inherited(), saw_nul:Ghost(line.rejects()),
             credentials:crate::command_setup::Credentials { uid:None,gid:None },
-            cwd:None,stdin:None,stdout:None,stderr:None,hooks,identity,setup:None };
-        proof {
-            if restore is Some { assert(result.captures()[0] == Capture::Restore(restore->Some_0)); }
-            if staged is Some { assert(result.captures().last() == Capture::Lease(staged->Some_0.owners())); }
-            let first = if restore is Some {seq![Capture::Restore(restore->Some_0)]} else {Seq::empty()};
-            let last = if staged is Some {seq![Capture::Lease(staged->Some_0.owners())]} else {Seq::empty()};
-            assert(result.captures() =~= first + last);
-        }
-        result
+            cwd:None,stdin:None,stdout:None,stderr:None,hooks,identity,setup:None }
     }
 
     pub(super) open spec fn lease_hook(&self,trailing:int) -> Option<Seq<Lease>> {
-        captured_lease(self.captures(),trailing)
+        captured_lease(self.hooks@,trailing)
     }
 
     pub(super) open spec fn fork_fields(&self) -> ForkFields {
-        (self.invocation(),self.captures(),
+        (self.invocation(),self.hooks@,
             (self.line.program(),self.line.argv()),
             ChildSettings { credentials:self.credentials, cwd:self.cwd_bytes(), env:self.env },self.setup)
     }

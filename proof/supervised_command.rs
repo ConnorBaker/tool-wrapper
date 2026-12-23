@@ -314,25 +314,19 @@ pub(super) fn in_place_exec<L: InPlace>(command: Command,io: &mut L)
     requires admissible_native(&command), old(io).tail().pid() > 0,
     ensures old(io).history().is_prefix_of(final(io).history()),
         in_place(old(io),final(io),command,final(io).history().skip(old(io).history().len() as int),r.0),
-        refreshed(command,r.1,final(io).history().skip(old(io).history().len() as int)),
+        refreshed(command,r.1),
 {
     let ghost start = io.history();
-    let ghost initial = command;
     let (command,admitted) = io.admit_overlay(command);
     let (parent,child,env,guard) = match admitted {
         Ok(ready) => ready,
-        Err(failure) => {
-            proof { native_parent::no_hooks(&initial,&command); }
-            return (End::Failure(failure),command);
-        }
+        Err(failure) => return (End::Failure(failure),command),
     };
     let ghost prepared = io.tail().table();
-    let ghost captured = command;
-    let (end,command,run) = run_in_place(io,command,child,env.as_ref(),&guard);
+    let (end,run) = run_in_place(io,&command,child,env.as_ref(),&guard);
     io.finish(parent,guard,&end);
     proof {
         check_run(start,io.history(),&command.env,prepared,env,parent,child,guard,end,run);
-        native_parent::same_hooks(&initial,&captured,&command,run@.hooks);
     }
     (end,command)
 }
@@ -364,24 +358,8 @@ pub(crate) proof fn tool_admissible(command:&Command,file:Seq<u8>,first:Seq<u8>,
     }
 }
 
-pub(crate) proof fn retained_command<E,C:DirectTail>(initial:Command, current:Command, steps:Seq<ExecStep<E,C>>)
-    requires refreshed(initial,current,steps),
-    ensures same_configuration(initial,current),
-{}
-
-pub(super) open spec fn same_configuration(prior:Command, current:Command) -> bool {
-    current == (Command { saw_nul: current.saw_nul, hooks: current.hooks, ..prior })
-        && current.fork_fields().1 == prior.fork_fields().1
-        && current.hooks@.len() == prior.hooks@.len()
-}
-
-pub(super) closed spec fn refreshed<E,C:DirectTail>(old:Command, new:Command, steps:Seq<ExecStep<E,C>>) -> bool {
-    let log = if steps.len() >= 3 {
-        match steps[2] { ExecStep::Run(_,_,_,run,_) => run@.hooks, _ => Seq::empty() }
-    } else { Seq::empty() };
-    &&& same_configuration(old,new)
-    &&& new.saw_nul@ == rejected(old)
-    &&& native_parent::armed_after(&old,&new,log)
+pub(super) open spec fn refreshed(old:Command, new:Command) -> bool {
+    new == (Command { saw_nul: Ghost(rejected(old)), ..old })
 }
 
 impl Command {
@@ -605,7 +583,7 @@ pub(super) trait DirectTail: CallerHooks + command_setup::Linux + native_group::
 }
 
 pub(super) open spec fn failed_caller(command:&Command, effects:Seq<Effect>) -> bool {
-    let hooks = command.captures();
+    let hooks = command.hooks@;
     &&& effects.len() > 0
     &&& effects.last() matches Effect::Hook(index,_,_,_,Err(_))
         && index < hooks.len() && hooks[index as int] is Caller
@@ -704,7 +682,7 @@ impl<C:DirectTail> Run<C> {
             Ok(()) => {
                 &&& image == (live.table(),live.exec_context().ready.1)
                 &&& hook_run(log,command.hooks.len(),self.hook_reply())
-                &&& native_parent::restore_history(command.captures(),log,image)
+                &&& native_parent::restore_history(command.hooks@,log,image)
                 &&& (if log.len()==0 { image } else { log[0]->Hook_3.0 }) == ready.image()
                 &&& log.len()>0 ==> log.last()->Hook_3.1 == image
                 &&& match self.hook_reply() {
@@ -772,8 +750,8 @@ pub(super) proof fn plain_prefix<L:InPlace>(before:&L,after:&L,command:&Command,
             &&& effects.len() > 0 && effects[0] is Hook ==> {
                 let observed = effects[0];
                 &&& observed->Hook_3.0 == (before.tail().table(),libc::SIG_DFL)
-                &&& native_parent::matching_capture(command.captures(),observed)
-                &&& native_parent::callback_effect(command.captures()[0],observed->Hook_3.0,
+                &&& native_parent::matching_capture(command.hooks@,observed)
+                &&& native_parent::callback_effect(command.hooks@[0],observed->Hook_3.0,
                     observed->Hook_3.1,observed->Hook_4)
             }
             &&& run.reset() matches Some(reset) && {
@@ -813,10 +791,10 @@ pub(super) proof fn plain_prefix<L:InPlace>(before:&L,after:&L,command:&Command,
     assert(hooks.len() <= k);
     if hooks.len() > 0 {
         reveal(native_parent::restore_history);
-        assert(native_parent::matching_capture(command.captures(),hooks[0]));
-        assert(native_parent::callback_effect(command.captures()[0],hooks[0]->Hook_3.0,
+        assert(native_parent::matching_capture(command.hooks@,hooks[0]));
+        assert(native_parent::callback_effect(command.hooks@[0],hooks[0]->Hook_3.0,
             hooks[0]->Hook_3.1,hooks[0]->Hook_4));
-        assert(command.captures()[0] is Restore);
+        assert(command.hooks@[0] is Restore);
     }
     if run.hook_reply() is Err {
         assert(!failed_caller(command,hooks));
@@ -863,7 +841,7 @@ pub(crate) proof fn direct_replacement<L:InPlace>(before:&L,after:&L,command:&Co
     if failed_caller(command,run.hooks) {
         let i = run.hooks.last()->Hook_0 as int;
         let first = if restore is Some {1int} else {0int};
-        if i >= first { assert(command.captures()[i] == native_pipes::Capture::Lease(command.lease_hook(0)->Some_0)); }
+        if i >= first { assert(command.hooks@[i] is Lease); }
         assert(false);
     }
     assert(end is Replaced);
@@ -874,39 +852,35 @@ pub(crate) proof fn direct_replacement<L:InPlace>(before:&L,after:&L,command:&Co
 }
 
 #[verifier::spinoff_prover]
-fn run_in_place<L:InPlace>(io:&mut L, command:Command, prepared:ChildPipes, rows:Option<&Env>,
-    guard:&usize) -> (r:(End<L::Error>,Command,Ghost<Run<L::Tail>>))
-    requires old(io).history().len() > 0, old(io).history().last() == ExecStep::Lock(*guard), admissible_native(&command), !command.saw_nul@,
+fn run_in_place<L:InPlace>(io:&mut L, command:&Command, prepared:ChildPipes, rows:Option<&Env>,
+    guard:&usize) -> (r:(End<L::Error>,Ghost<Run<L::Tail>>))
+    requires old(io).history().len() > 0, old(io).history().last() == ExecStep::Lock(*guard), admissible_native(command), !command.saw_nul@,
         old(io).tail().pid() > 0, live_override(rows),
     ensures final(io).stdio_cut() == old(io).stdio_cut(),
-        same_configuration(command,r.1), r.1.saw_nul@ == command.saw_nul@,
         ({
-            let run = r.2@;
+            let run = r.1@;
             &&& final(io).history() == old(io).history().push(
-                ExecStep::Run(prepared,borrowed(rows),*guard,r.2,r.0))
+                ExecStep::Run(prepared,borrowed(rows),*guard,r.1,r.0))
             &&& run.entry == old(io).tail()
-            &&& run.finished(&prepared,&command,borrowed(rows),r.0)
+            &&& run.finished(&prepared,command,borrowed(rows),r.0)
             &&& run.terminal.pid() == final(io).tail().pid() && run.terminal.pid() == old(io).tail().pid()
             &&& final(io).tail().table() == child_return(run.terminal.table(),&prepared,r.0)
             &&& final(io).tail().hook_end() == run.terminal.hook_end()
             &&& final(io).tail().trace() == run.terminal.trace()
             &&& final(io).tail().native_calls() == run.terminal.native_calls()
-            &&& native_parent::armed_after(&command,&r.1,run.hooks)
         }),
 {
     let mut tail = io.scope(&prepared,guard);
     let ghost entry = tail;
-    let ghost original = command;
     let mut stop = Ghost(None);
-    let setup = tail.prepare_overlay(&prepared,&command,&mut stop);
+    let setup = tail.prepare_overlay(&prepared,command,&mut stop);
     let ghost ready = tail;
-    let (tail,command,end,cut,visited) = match setup {
+    let (tail,end,cut,visited) = match setup {
         Err(e) => {
-            proof { native_parent::no_hooks(&command,&command); }
-            (tail,command,End::Failure(Failure::Native(L::Error::from_errno(e))),Ghost(ready),Ghost(Seq::empty()))
+            (tail,End::Failure(Failure::Native(L::Error::from_errno(e))),Ghost(ready),Ghost(Seq::empty()))
         },
         Ok(()) => {
-            let (result,command,mut tail,visited,caller) =
+            let (result,mut tail,visited,caller) =
                 native_parent::run_native_hooks(command,tail,Ghost(None));
             let cut = Ghost(tail);
             proof {
@@ -922,12 +896,12 @@ fn run_in_place<L:InPlace>(io:&mut L, command:Command, prepared:ChildPipes, rows
                 Ok(()) => match child_exec(&mut tail,&command.line,rows) {
                     Err(e) => End::Failure(Failure::Native(L::Error::from_errno(e))),
                     Ok(()) => {
-                        proof { install_direct(&original,tail.table(),installed_image(&tail)); }
+                        proof { install_direct(command,tail.table(),installed_image(&tail)); }
                         End::Replaced(Ghost(installed_image(&tail)))
                     },
                 },
             };
-            (tail,command,end,cut,visited)
+            (tail,end,cut,visited)
         },
     };
     let run = Ghost(Run { entry, ready, setup, stop:stop@, hooks:visited@, hooked:cut@, terminal:tail });
@@ -940,9 +914,9 @@ fn run_in_place<L:InPlace>(io:&mut L, command:Command, prepared:ChildPipes, rows
             #[trigger] entry.trace()[i] == tail.trace()[i] by {
             assert(ready.trace()[i] == cut@.trace()[i]);
         }
-        assert(run@.finished(&prepared,&original,borrowed(rows),end));
+        assert(run@.finished(&prepared,command,borrowed(rows),end));
     }
     io.record(&prepared,rows,guard,tail,run,&end);
-    (end,command,run)
+    (end,run)
 }
 }

@@ -107,8 +107,8 @@ pub(crate) fn install<
                     let calls = flags(files.history()).skip(start.1.history().len() as int);
                     assert(calls =~= seq![(file.slot(),attempt)]);
                     let table = start.1.table();
-                    assert(table =~= crate::inheritance::after_pass::<crate::native_wait::Error>(table,Seq::empty(),false));
-                    crate::inheritance::extend(table,table,Seq::empty(),file.slot(),false,attempt);
+                    assert(table =~= crate::inheritance::after_pass::<crate::native_wait::Error>(table,Seq::empty()));
+                    crate::inheritance::extend(table,table,Seq::empty(),file.slot(),attempt);
                     assert(crate::inheritance::enabled(seq![*file],start.1.table(),files.table(),calls,attempt));
                 }
                 #[cfg(verus_keep_ghost)]

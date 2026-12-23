@@ -444,11 +444,8 @@ type Run<K,S> = Option<(Report,ParentRelease<S,K>)>;
 spec fn preflight_retired<K:PathIo+command_drop::Runtime,C:Editor<Io=K>>(
     command:NativeCommand,editor:C,before:&K,after:&K,
 ) -> bool {
-    exists|middle:K,hooks:Seq<command_drop::Receipt>,table:crate::inheritance::DescriptorTable|
-        editor.retired(before,&middle,None) && retains(before,&middle) && retains(&middle,after)
-        && #[trigger] command_drop::complete(command.hooks@,hooks,middle.table(),table)
-        && command_drop::respected::<K>(hooks)
-        && after.table() == crate::native_pipes::retire_configured_stdio(table,&command)
+    exists|middle:K| editor.retired(before,&middle,None) && retains(before,&middle)
+        && #[trigger] command_drop::retired(&middle,after,&command)
 }
 
 spec fn retained_launch<K,S,C,const MUSL:bool>(
@@ -573,7 +570,7 @@ fn edit_output_native<K,S,P,F,const MUSL:bool>(
     where K:EditIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId<Task=K::Task>,
         F:FnOnce(&mut Input<K>)->Result<(),FileError>,
     requires old(signals).native is Some,
-        crate::native_task::matches_target::<K>(target,MUSL),captured_bindings(command.captures(),actor.table()),
+        crate::native_task::matches_target::<K>(target,MUSL),captured_bindings(command.hooks@,actor.table()),
         accepts::<K,F>(f,claim@),
     ensures observed(&actor,command,User(f,claim),coordinate(command.cwd_bytes(),output@),old(signals),final(signals),target,r),
         promised(&r.1,claim@,produced_reply(r.0)),
@@ -591,11 +588,11 @@ fn edit_output_native<K,S,P,F,const MUSL:bool>(
         Err(error) => {
             actor.drop_capture(f,None);
             let ghost middle = actor;
-            let (after,retired) = command_drop::release(actor,command);
+            let after = command_drop::release(actor,command);
             proof {
                 retain(&preflight,&middle,&after);
                 retain(&initial,&preflight,&after);
-                assert(command_drop::complete(command.hooks@,retired@.0,middle.table(),retired@.1));
+                assert(command_drop::retired(&middle,&after,&command));
                 assert(preflight_retired(command,User(f,claim),&preflight,&after));
             }
             return (Err(error),after,Ghost((seen,preflight,None,after)));

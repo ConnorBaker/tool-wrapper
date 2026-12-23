@@ -46,8 +46,16 @@ pub(super) fn probe(mut tool: Tool, missing: &Path) -> io::Result<i32> {
     tool.set_vendor(missing.to_owned());
     let mut command = tool.command_prepared(Some(PreparedArgs::new(Vec::new(), files)));
     let error = command.exec();
+    let mut inherited = 0;
+    for (i, &slot) in slots.iter().enumerate() {
+        // SAFETY: The returning command still owns each registered descriptor.
+        let file = unsafe { BorrowedFd::borrow_raw(slot) };
+        if rustix::io::fcntl_getfd(file)?.is_empty() {
+            inherited |= 1 << i;
+        }
+    }
     drop(command);
-    print!("exec {}", error.raw_os_error().unwrap());
+    print!("exec {} {inherited}", error.raw_os_error().unwrap());
     for slot in slots {
         // SAFETY: F_GETFD reports a closed slot as EBADF.
         assert_eq!(unsafe { libc::fcntl(slot, libc::F_GETFD) }, -1);

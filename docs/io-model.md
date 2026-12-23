@@ -195,23 +195,22 @@ every acceptance. [Retention law](design.md#retaining-an-input) ·
 
 ### Retained owners and command hooks
 
-Each prepared command carries its staged owners. The hook arms cleanup before
-clearing close-on-exec in order. The first setup failure stops clearing, and
-armed drop tries to set the bit for every capture even after partial setup.
-A fork has its own table. Failed in-place exec can leave changed flags until
-command drop, and raw `CommandExt::exec` leaves the command with its caller
-on failure.
+Each prepared command owns its staged files. Its callback clears
+close-on-exec in order until the first failure. A spawned child has its own
+descriptor table. A failed raw `CommandExt::exec` leaves the command with
+its caller and may have made a prefix inheritable. Drop that command before
+starting another program. `Tool::exec` does this before reporting failure.
 [Inheritance law](design.md#deriving-command-descriptor-inheritance) · [Hook](../src/files/inheritance.rs)
 
 ### Retiring a batch
 
 A staged input has one File owner. Preparing a command transfers its ordered
-owners into the callback. On retirement the callback attempts every staged
-flag restoration if armed, then drops its initialized Files in order.
-Enable returns the first failure. Restoration has no returned error and
-continues after each failure. The descriptor map before close follows from
-the successful replies in that callback's flag interval. The ordered owner list determines the close
-attempts and the slots removed. A scratch lease uses a separate command-owned slot. Returning overlay failure releases the
+owners into the callback. Drop closes each file once in order. The old
+best-effort flag writes immediately before those closes are gone. Syscall
+observers can see this change. The contract assumes exclusive control of
+the slots and that close consumes a live descriptor even on a late error.
+An interposer that suppresses close can leave an inheritable file open and
+falls outside this contract. A scratch lease uses a separate command-owned slot. Returning overlay failure releases the
 command and its owners before the SIGPIPE guard and diagnostic attempt.
 Supervision samples signal restoration and prepares the report before
 command retirement. An optional launch diagnostic runs with the command
@@ -226,7 +225,7 @@ file. A command borrowing that lease gets one new descriptor from the
 [final callback](../src/process/linux/child_hook.rs) captures this File
 directly. In the child it clears the duplicate's close-on-exec flag before
 parent-death registration. In the parent the flag never changes. Dropping
-this capture therefore has the same close history as an unarmed batch
+this capture therefore has the same close history as a batch
 of one. Both paths assume successful parent allocation and exclusive
 control of the slots for the ordered close suffix.
 [Pinned Vec destruction](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/vec/mod.rs#L4350-L4362) · [Command destruction](../proof/command_drop.rs)
@@ -1057,7 +1056,7 @@ the callback observations to the live invocation remain assumptions.
   a diagnostic attempt exactly when that guard succeeds. A write failure
   can leave a prefix even though the caller receives 127.
   Hook panics follow Rust's panic mode. [Native invocation cases](../src/process/invocation.rs),
-  [failed exec and flag restoration](../verification/tests/descriptor_effects.py)
+  [failed exec and staged file release](../verification/tests/descriptor_effects.py)
 
 ### Program lookup and image replacement
 

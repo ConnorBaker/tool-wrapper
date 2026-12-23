@@ -1,37 +1,34 @@
 //! Exercise the installed closure with real File owners. Only the
 //! returning fcntl results and OwnedFd destructor are modeled.
 
-use super::Hook;
+use super::callback;
 use rustix::io::{Errno, FdFlags};
 use std::fs::File;
 use std::ops::Drop;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-static FAIL: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
-static CALLS: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
+static FAIL: AtomicU8 = AtomicU8::new(0);
+static CALLS: AtomicU8 = AtomicU8::new(0);
 static INHERITED: AtomicU8 = AtomicU8::new(0);
 static CLOSED: AtomicU8 = AtomicU8::new(0);
-static EXPECTED: AtomicU8 = AtomicU8::new(0);
 
 fn set<F: AsFd>(file: F, flags: FdFlags) -> Result<(), Errno> {
     let fd = file.as_fd().as_raw_fd();
-    assert!(flags == FdFlags::empty() || flags == FdFlags::CLOEXEC);
-    let close = flags == FdFlags::CLOEXEC;
-    let pass = usize::from(close);
+    assert_eq!(flags, FdFlags::empty());
     assert_eq!(CLOSED.load(Relaxed), 0);
-    assert_eq!(fd, 3 + i32::from(CALLS[pass].fetch_add(1, Relaxed)));
+    assert_eq!(fd, 3 + i32::from(CALLS.fetch_add(1, Relaxed)));
     let bit = 1u8 << fd;
-    if FAIL[pass].load(Relaxed) & bit != 0 {
+    if FAIL.load(Relaxed) & bit != 0 {
         return Err(Errno::from_raw_os_error(fd));
     }
     let prior = INHERITED.load(Relaxed);
-    INHERITED.store(if close { prior & !bit } else { prior | bit }, Relaxed);
+    INHERITED.store(prior | bit, Relaxed);
     Ok(())
 }
 
 fn close(owner: &mut OwnedFd) {
-    assert_eq!(CALLS[1].load(Relaxed), EXPECTED.load(Relaxed));
+    INHERITED.fetch_and(!(1 << owner.as_raw_fd()), Relaxed);
     assert_eq!(
         owner.as_raw_fd(),
         3 + i32::from(CLOSED.fetch_add(1, Relaxed))
@@ -43,10 +40,8 @@ fn close(owner: &mut OwnedFd) {
 #[kani::stub(rustix::io::fcntl_setfd, set)]
 #[kani::stub(<OwnedFd as Drop>::drop, close)]
 fn command_closure_retains_and_releases_its_files() {
-    let (enable, restore, called): (u8, u8, bool) = kani::any();
-    FAIL[0].store(enable, Relaxed);
-    FAIL[1].store(restore, Relaxed);
-    EXPECTED.store(if called { 3 } else { 0 }, Relaxed);
+    let (enable, called): (u8, bool) = kani::any();
+    FAIL.store(enable, Relaxed);
     // SAFETY: The model transfers three distinct live slots to the closure.
     let files = unsafe {
         vec![
@@ -55,7 +50,7 @@ fn command_closure_retains_and_releases_its_files() {
             File::from_raw_fd(5),
         ]
     };
-    let mut callback = Hook::capture(files).callback();
+    let callback = callback(files);
     let (errno, inherited, attempts) = match (called, enable & 56) {
         (false, _) => (None, 0, 0),
         (true, 0) => (None, 56, 3),
@@ -72,20 +67,13 @@ fn command_closure_retains_and_releases_its_files() {
         kani::cover!(errno == Some(5), "failure at third descriptor");
     }
     assert_eq!(INHERITED.load(Relaxed), inherited);
-    assert_eq!(CALLS[0].load(Relaxed), attempts);
-    assert_eq!(CALLS[1].load(Relaxed), 0);
+    assert_eq!(CALLS.load(Relaxed), attempts);
     assert_eq!(CLOSED.load(Relaxed), 0);
     drop(callback);
-    assert_eq!(CALLS[1].load(Relaxed), EXPECTED.load(Relaxed));
     assert_eq!(CLOSED.load(Relaxed), 3);
-    assert_eq!(INHERITED.load(Relaxed), inherited & restore);
+    assert_eq!(CALLS.load(Relaxed), attempts);
+    assert_eq!(INHERITED.load(Relaxed), 0);
     kani::cover!(!called, "uncalled hook dropped");
-    kani::cover!(
-        inherited == 56 && INHERITED.load(Relaxed) == 8,
-        "later restores succeed after the first fails"
-    );
-    kani::cover!(
-        errno == Some(3) && CALLS[1].load(Relaxed) == 3,
-        "partial enable still restores every owner"
-    );
+    kani::cover!(inherited == 56, "all three enabled");
+    kani::cover!(inherited == 8, "partial activation closes all three");
 }

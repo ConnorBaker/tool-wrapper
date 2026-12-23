@@ -38,8 +38,8 @@ def trace(probe, directory, inject=None):
 
 def check(probe, directory):
     events, output, closes = trace(probe, directory)
-    assert output == f"exec {errno.ENOENT}", output
-    assert len(events) == 12, events
+    assert output == f"exec {errno.ENOENT} 7", output
+    assert len(events) == 9, events
     slots = []
     for i, name in enumerate(["hook-a", "hook-b", "hook-c"]):
         create, duplicate = events[2*i:2*i + 2]
@@ -50,21 +50,20 @@ def check(probe, directory):
         slots.append(duplicate[2])
     assert len(set(slots)) == 3, slots
     assert [fd for fd in closes if fd in slots] == slots, closes
-    expected = [("fcntl", f"{fd}, F_SETFD, {flag}", 0, None)
-                for flag in ["0", "FD_CLOEXEC"] for fd in slots]
+    expected = [("fcntl", f"{fd}, F_SETFD, 0", 0, None) for fd in slots]
     assert [event[:4] for event in events[6:]] == expected, events
 
     # A failed reserve stops before another owner or hook can be registered.
     # The same errno can arise on either operation.
-    # Enable stops on its first failure. Drop attempts every restoration even
-    # after an error, before the staged files close.
+    # Inspect the exact inheritable prefix before drop and all three closes after.
     for index, error, kept, reply in [
         (2, "ENOMEM", range(3), f"reserve Create {errno.ENOMEM}"),
         (2, "EMFILE", range(3), f"reserve Create {errno.EMFILE}"),
         (3, "EMFILE", range(4), f"reserve Duplicate {errno.EMFILE}"),
         (3, "EINTR", range(4), f"reserve Duplicate {errno.EINTR}"),
-        (7, "EACCES", [*range(8), 9, 10, 11], f"exec {errno.EACCES}"),
-        (10, "EIO", range(12), f"exec {errno.ENOENT}"),
+        (6, "EPERM", range(7), f"exec {errno.EPERM} 0"),
+        (7, "EACCES", range(8), f"exec {errno.EACCES} 1"),
+        (8, "EIO", range(9), f"exec {errno.EIO} 3"),
     ]:
         syscall, _, _, _, ordinal = events[index]
         observed, output, closes = trace(probe, directory, f"{syscall}:error={error}:when={ordinal}")

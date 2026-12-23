@@ -166,8 +166,8 @@ fn run_child_hooks<C:CallerHooks,
         old(signals).native is Some,
     ensures r.0.fork_fields() == command.fork_fields(), r.1.pid() == child.pid(),
         hook_frame(&child,&r.1,r.2@,writer),
-        native_parent::restore_history(command.captures(),r.2@,r.1.image()),
-        native_parent::no_callers(command.captures()) ==> r.1.environ() == child.environ(),
+        native_parent::restore_history(command.hooks@,r.2@,r.1.image()),
+        native_parent::no_callers(command.hooks@) ==> r.1.environ() == child.environ(),
         (if r.2@.len() == 0 { r.1.image() } else { r.2@[0]->Hook_3.0 }) == child.image(),
         match r.3 {
             None => r.2@.last() matches Effect::Hook(_,_,_,_,Err(e)) &&
@@ -181,7 +181,7 @@ fn run_child_hooks<C:CallerHooks,
 {
     proof { native_parent::outside_prefix(&command,child.table().remove(writer),writer); }
     child.observe_restore_frame();
-    let (prefix,command,child,hooks,_) = native_parent::run_native_hooks(command,child,Ghost(Some(writer)));
+    let (prefix,child,hooks,_) = native_parent::run_native_hooks(&command,child,Ghost(Some(writer)));
     let step = if prefix.is_ok() {
         let parent = crate::child_hook::registered_parent();
         *sampled = Ghost(Some(parent));
@@ -218,7 +218,7 @@ spec fn installed_hooks<C:Child>(child:&C, fork:native_pipes::ForkFields, hooks:
 spec fn builtins(captures:Seq<Capture>, fd:u32) -> bool {
     forall|i:int| 0 <= i < captures.len() ==> match #[trigger] captures[i] {
         Capture::Restore(_) => i == 0,
-        Capture::Lease(files) => !crate::inheritance::captured(files,fd),
+        Capture::Lease(files) => !crate::inheritance::captured(files@,fd),
         _ => false,
     }
 }
@@ -232,9 +232,9 @@ spec fn caller_closed(captures:Seq<Capture>, fd:u32) -> bool {
 }
 proof fn tool_registration(command:&native_pipes::Command, captures:Seq<Capture>, state:crate::caller::CallerState,
     table:DescriptorTable, fd:u32)
-    requires fd < 3, captures == command.captures(),
+    requires fd < 3, captures == command.hooks@,
         command.tool_caller(if crate::caller::restore_needed(state) {Some(state)} else {None}),
-        crate::inheritance::captured_bindings(command.captures(),table),
+        crate::inheritance::captured_bindings(command.hooks@,table),
     ensures builtins(captures,fd), caller_closed(captures,fd) == state.closed_stdio@[fd as int],
         caller_pipe(captures) == if state.sigpipe_ignored { native_invocation::libc::SIG_IGN }
             else { native_invocation::libc::SIG_DFL },
@@ -242,15 +242,15 @@ proof fn tool_registration(command:&native_pipes::Command, captures:Seq<Capture>
     let first = if crate::caller::restore_needed(state) { 1int } else { 0int };
     assert forall|i:int| 0 <= i < captures.len() implies match #[trigger] captures[i] {
         Capture::Restore(_) => i == 0,
-        Capture::Lease(files) => !crate::inheritance::captured(files,fd),
+        Capture::Lease(files) => !crate::inheritance::captured(files@,fd),
         _ => false,
     } by {
-        assert(captures[i] == command.captures()[i]);
+        assert(captures[i] == command.hooks@[i]);
         if i >= first {
-            let files = command.captures()[i].owners();
-            assert(captures[i] == Capture::Lease(files));
+            let files = command.hooks@[i].owners();
+            assert(captures[i] is Lease);
             assert forall|j:int| 0 <= j < files.len() implies (#[trigger] files[j].slot()) >= 3 by {
-                assert(command.captures()[i].owners()[j].slot() >= 3);
+                assert(command.hooks@[i].owners()[j].slot() >= 3);
             }
         }
     }
@@ -278,7 +278,7 @@ proof fn builtin_prefix(captures:Seq<Capture>, log:Seq<Effect>, end:native_invoc
         Capture::Restore(_) => { assert(i == 0); },
         Capture::Lease(files) => {
             let (before,after) = log[i]->Hook_3;
-            assert(!crate::inheritance::captured(files,fd));
+            assert(!crate::inheritance::captured(files@,fd));
             assert(before.0.contains_key(fd) ==> after.0[fd] == before.0[fd]);
         },
         _ => { assert(false); },
@@ -914,14 +914,15 @@ pub(crate) proof fn installed_command<K,S,C,const MUSL:bool>(
         },
         state.1.hooks@.len() == command.hooks@.len() + (if lease is Some {1int} else {0int}),
         lease matches Some(file) ==> state.1.lease_hook(0) matches Some(extra) && {
-            &&& extra == release.command.captures().last().owners() && extra.len() == 1
+            &&& extra == release.command.hooks@.last().owners() && extra.len() == 1
             &&& crate::staged::duplicate_of(&file,&extra[0])
             &&& crate::inheritance::marked(extra[0],origin.2,true) && installed_owner(extra[0],&state.0)
         },
         0 <= index < command.hooks@.len() ==> {
-            let entry = command.hooks@[index].capture();
-            &&& state.1.hooks@[index].capture() == entry
-            &&& entry matches Capture::Lease(files) ==> forall|j:int| 0 <= j < files.len()
+            let entry = command.hooks@[index];
+            let files = entry.owners();
+            &&& state.1.hooks@[index] == entry
+            &&& forall|j:int| 0 <= j < files.len()
                 && native_parent::preserved_later(origin.1.1,state.2,index,(#[trigger] files[j]).slot())
                 ==> installed_owner(files[j],&state.0)
         },
@@ -936,17 +937,16 @@ pub(crate) proof fn installed_command<K,S,C,const MUSL:bool>(
     install_observed(before.table(),origin,input,output,start,ready,state);
     installed_inputs(state,origin);
     let hooks = origin.1.1;
-    assert(command.captures().len() == command.hooks@.len());
     if lease is Some {
-        assert(hooks.drop_last() =~= command.captures());
+        assert(hooks.drop_last() =~= command.hooks@);
     }
     assert(hooks.len() == command.hooks@.len() + (if lease is Some {1int} else {0int}));
     if 0 <= index < command.hooks@.len() {
-        assert(hooks[index] == command.captures()[index]);
-        assert(state.1.hooks@[index].capture() == hooks[index]);
-        assert(command.hooks@[index].capture() == hooks[index]);
+        assert(hooks[index] == command.hooks@[index]);
+        assert(state.1.hooks@[index] == hooks[index]);
         let trailing = hooks.len()-1-index;
-        if let Capture::Lease(files) = hooks[index] {
+        if let Capture::Lease(batch) = hooks[index] {
+            let files = batch@;
             assert(native_pipes::captured_lease(hooks,trailing) == Some(files));
             assert forall|j:int| 0 <= j < files.len() && native_parent::preserved_later(hooks,state.2,
                 index,(#[trigger] files[j]).slot()) implies installed_owner(files[j],&state.0) by {

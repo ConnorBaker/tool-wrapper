@@ -95,7 +95,7 @@ pub(crate) open spec fn admitted<K:ForkTimeline,S>(
         && origin.0 == (admission.handle,admission.pid)
         && origin.1 == release.command.fork_fields()
         && origin.1.0 == (command.identity@,Some(admission.group.configured()))
-        && files::captured_bindings(release.command.captures(),origin.2)
+        && files::captured_bindings(release.command.hooks@,origin.2)
 }
 pub(crate) open spec fn borrowed(lease:Option<&Lease>) -> Option<Lease> {
     match lease { Some(file) => Some(*file), None => None }
@@ -109,10 +109,10 @@ pub(crate) open spec fn launched<K:ForkTimeline,S>(
     let image = files::supplied_image(command,actual,lease is Some);
     &&& release.stage matches Stage::Spawned(a,_) && a == admission
     &&& admitted(release,command,admission)
-    &&& files::captured_bindings(command.captures(),before.table())
+    &&& files::captured_bindings(command.hooks@,before.table())
     &&& original_image(&release.retiring,image)
     &&& launch::placement(before.table(),release.retiring.table(),command,actual,lease,release.stage)
-    &&& lease is Some ==> files::marked(actual.captures().last().owners()[0],origin.2,true)
+    &&& lease is Some ==> files::marked(actual.hooks@.last().owners()[0],origin.2,true)
 }
 pub(crate) struct LinuxLaunch<K:ForkTimeline> {
     pub(crate) pipes: Guarded<K>,
@@ -129,7 +129,7 @@ pub(crate) fn configure(command:&mut Command,group:Group)
 }
 
 // The scratch action and the saved child setup belong to one callback.
-// A single File has the same pass and retirement laws as an unarmed singleton.
+// A single File has the same pass and retirement laws as a singleton.
 pub(crate) fn install(command:&mut Command,setup:ChildSetup,copy:Option<Lease>)
     ensures final(command).invocation() == old(command).invocation(),
         final(command).stdio() == old(command).stdio(), final(command).rejects_input() == old(command).rejects_input(),
@@ -137,20 +137,15 @@ pub(crate) fn install(command:&mut Command,setup:ChildSetup,copy:Option<Lease>)
         final(command).image() == files::supplied_image(old(command),final(command),copy is Some),
         match copy {
             None => final(command).hooks@ == old(command).hooks@,
-            Some(file) => files::appended(old(command).hooks@,final(command).hooks@,seq![file])
-                && final(command).captures() == old(command).captures().push(Capture::Lease(seq![file])),
+            Some(file) => final(command).hooks@.len() > 0 && final(command).hooks@.drop_last() == old(command).hooks@
+                && final(command).hooks@.last().owners() == seq![file],
         },
 {
     if let Some(file) = copy {
         let single = vec![file];
         assert(single@ =~= seq![file]);
-        let hook = Hook::capture(single);
-        command.hooks.push(CommandHook::Lease(hook));
-        proof {
-            assert(command.hooks@.drop_last() =~= old(command).hooks@);
-            broadcast use Seq::lemma_push_map_commute;
-            assert(command.captures() =~= old(command).captures().push(Capture::Lease(seq![file])));
-        }
+        command.hooks.push(Capture::Lease(single));
+        assert(command.hooks@.drop_last() =~= old(command).hooks@);
     }
     command.setup = Some(setup);
 }
@@ -290,25 +285,6 @@ pub(crate) fn release<K:ForkTimeline,const MUSL:bool>(
     stop
 }
 
-pub(super) fn enable_lease<K: response_stage::SetFd>(
-    entry: &mut CommandHook, flags: &mut K,
-) -> (r: Result<(),Error>)
-    requires (*old(entry)) is Lease,
-    ensures (*final(entry)) is Lease, (*final(entry))->Lease_0.owners() == (*old(entry))->Lease_0.owners(),
-        final(flags).flag_frame() == old(flags).flag_frame(), final(flags).pid()==old(flags).pid(),
-        native_commit::retains(old(flags),final(flags)),
-        (*final(entry))->Lease_0.armed(), r is Ok || r matches Err(Error::Os(_)),
-        files::enabled((*old(entry))->Lease_0.owners(),old(flags).table(),final(flags).table(),response_stage::flags(final(flags).history().skip(old(flags).history().len() as int)),r),
-        files::hook_effect((*old(entry))->Lease_0.owners(),old(flags).table(),final(flags).table(),false,r is Ok),
-{
-    let CommandHook::Lease(hook) = entry else { unreachable!() };
-    let r = hook.enable(flags);
-    proof {
-        let start = old(flags).history().len() as int;
-        assert(response_stage::flags(flags.history()).skip(start) =~= response_stage::flags(flags.history().skip(start)));
-    }
-    r
-}
 pub(crate) type LeaseFrame = (Seq<Effect>,usize,usize,Seq<Move>,usize,bool);
 pub(crate) trait CallerHooks: Child + Invocation<Auxiliary=supervised_command::SignalFrame> + response_stage::SetFd<FlagFrame=LeaseFrame> {
     // None for the in-place caller. A forked actor retains its birth across effects.
@@ -346,9 +322,9 @@ pub(crate) trait CallerHooks: Child + Invocation<Auxiliary=supervised_command::S
 }
 spec fn prefix_captures(command: &Command, admissible: spec_fn(Lease) -> bool) -> bool {
     forall|i:int| 0 <= i < command.hooks@.len() ==>
-        match #[trigger] command.hooks@[i].capture() {
+        match #[trigger] command.hooks@[i] {
             Capture::Caller(_) | Capture::Restore(_) => true,
-            Capture::Lease(owners) => forall|j:int| 0 <= j < owners.len() ==> admissible(#[trigger] owners[j]),
+            Capture::Lease(owners) => forall|j:int| 0 <= j < owners@.len() ==> admissible(#[trigger] owners@[j]),
         }
 }
 pub(crate) closed spec fn ignores_channel(command: &Command, private: u32) -> bool {
@@ -375,52 +351,15 @@ pub(crate) enum Observation {
 pub(crate) open spec fn matching_capture(captures:Seq<Capture>, event:Effect) -> bool {
     event matches Effect::Hook(index,source,_,images,reply) ==>
         index < captures.len() && match (captures[index as int],source) {
-            (Capture::Caller(key), Observation::Caller(actual)) => key == actual,
+            (Capture::Caller(key), Observation::Caller(actual)) => key@ == actual,
             (Capture::Restore(state), Observation::Restore(errno,target,before,after)) =>
                 native_invocation::restore_calls(target,before,after,images.0,images.1,state,reply)
                 && (reply matches Err(e) ==> errno == native_invocation::Errno::Read(e)),
             (Capture::Lease(owners), Observation::Lease(calls)) =>
-                files::enabled(owners,images.0.0,images.1.0,calls,
+                files::enabled(owners@,images.0.0,images.1.0,calls,
                     match reply { Ok(_) => Ok(()), Err(e) => Err(Error::Os(e)) }),
             _ => false,
         }
-}
-pub(crate) closed spec fn armed_after(before:&Command, after:&Command, hooks:Seq<Effect>) -> bool {
-    &&& forall|i:int| 0 <= i < hooks.len() ==> {
-        let event = #[trigger] hooks[i];
-        event is Hook && event->Hook_0 == i && matching_capture(before.captures(),event)
-    }
-    &&& forall|i:int| 0 <= i < before.hooks@.len() ==> {
-        let entry = #[trigger] after.hooks@[i];
-        if i < hooks.len() {
-            before.hooks@[i] is Lease ==> entry is Lease && entry->Lease_0.armed()
-        } else { entry == before.hooks@[i] }
-    }
-}
-pub(crate) proof fn no_hooks(before:&Command, after:&Command)
-    requires before.hooks@ == after.hooks@,
-    ensures armed_after(before,after,Seq::empty()),
-{}
-pub(crate) proof fn same_hooks(before:&Command, source:&Command, after:&Command, log:Seq<Effect>)
-    requires before.hooks@ == source.hooks@, armed_after(source,after,log),
-    ensures armed_after(before,after,log),
-{}
-proof fn arm_next(original:&Command,before:&Command,after:&Command,log:Seq<Effect>,event:Effect,index:usize)
-    requires
-        armed_after(original,before,log),
-        event is Hook, event->Hook_0 == index, index == log.len(),
-        matching_capture(original.captures(),event), index < original.hooks@.len(),
-        original.hooks@[index as int] is Lease ==> (after.hooks@[index as int] matches CommandHook::Lease(hook) && hook.armed()),
-        forall|i:int| 0 <= i < original.hooks@.len() && i != index ==> #[trigger] after.hooks@[i] == before.hooks@[i],
-    ensures armed_after(original,after,log.push(event)),
-{
-    let hooks = log.push(event);
-    assert forall|i:int| 0 <= i < hooks.len() implies {
-        let h = #[trigger] hooks[i];
-        h is Hook && h->Hook_0 == i && matching_capture(original.captures(),h)
-    } by {
-        if i < log.len() { assert(hooks[i] == log[i]); }
-    }
 }
 #[verifier::opaque]
 pub(crate) open spec fn callback_effect(capture:Capture, before:native_invocation::Image,
@@ -429,7 +368,7 @@ pub(crate) open spec fn callback_effect(capture:Capture, before:native_invocatio
         Capture::Caller(_) => true,
         Capture::Restore(state) => native_invocation::restore_effect(before,after,state,reply),
         Capture::Lease(owners) => before.1 == after.1
-            && files::hook_effect(owners,before.0,after.0,false,reply is Ok),
+            && files::hook_effect(owners@,before.0,after.0,reply is Ok),
     }
 }
 #[verifier::opaque]
@@ -493,17 +432,17 @@ proof fn retained_prefix(
 )
     requires count <= captures.len(), supervised_command::hook_run(log,count,Ok(())),
         restore_history(captures,log,end),
-        0 <= index <= k < log.len(), captures[index] matches Capture::Lease(files) && 0 <= j < files.len(),
-        preserved_later(captures,log,index,captures[index]->Lease_0[j].slot()),
-    ensures files::marked(captures[index]->Lease_0[j],log[k]->Hook_3.1.0,false),
+        0 <= index <= k < log.len(), 0 <= j < captures[index].owners().len(),
+        preserved_later(captures,log,index,captures[index].owners()[j].slot()),
+    ensures files::marked(captures[index].owners()[j],log[k]->Hook_3.1.0,false),
     decreases k-index,
 {
     successful_step(captures,log,end,count,k);
-    let owner = captures[index]->Lease_0[j];
+    let owner = captures[index].owners()[j];
     let (before,after) = log[k]->Hook_3;
     if k == index {
         reveal(callback_effect);
-        assert(files::marked(captures[k]->Lease_0[j],after.0,false));
+        assert(files::marked(captures[k].owners()[j],after.0,false));
     } else {
         retained_prefix(captures,log,end,count,index,j,k-1);
         retained_step(captures[k],before,after,owner);
@@ -514,9 +453,9 @@ pub(crate) proof fn retained_owner(
 )
     requires count <= captures.len(), supervised_command::hook_run(log,count,Ok(())),
         restore_history(captures,log,end),
-        0 <= index < log.len(), captures[index] matches Capture::Lease(owners) && 0 <= j < owners.len(),
-        preserved_later(captures,log,index,captures[index]->Lease_0[j].slot()),
-    ensures files::marked(captures[index]->Lease_0[j],end.0,false),
+        0 <= index < log.len(), 0 <= j < captures[index].owners().len(),
+        preserved_later(captures,log,index,captures[index].owners()[j].slot()),
+    ensures files::marked(captures[index].owners()[j],end.0,false),
 {
     reveal(restore_history);
     retained_prefix(captures,log,end,count,index,j,log.len()-1);
@@ -529,7 +468,6 @@ pub(crate) open spec fn no_callers(captures:Seq<Capture>) -> bool {
     forall|i:int| 0 <= i < captures.len() ==> !(#[trigger] captures[i] is Caller)
 }
 struct NativeHooks<K: CallerHooks> {
-    command: Command,
     kernel: K,
     visited: Ghost<Seq<Effect>>,
     // A user closure can return an error without an errno. Keep its full
@@ -546,30 +484,26 @@ impl<K: CallerHooks> NativeHooks<K> {
             Some(self.kernel.hook_end())
         } else { None }
         &&& (if self.visited@.len() == 0 { self.kernel.image() } else { self.visited@[0]->Hook_3.0 }) == first.image()
-        &&& restore_history(command.captures(),self.visited@,self.kernel.image())
+        &&& restore_history(command.hooks@,self.visited@,self.kernel.image())
         &&& supervised_command::caller_receipt(&command,self.visited@,self.kernel.hook_end())
-        &&& supervised_command::same_configuration(command,self.command)
-        &&& self.command.saw_nul@ == command.saw_nul@
-        &&& self.command.fork_fields() == command.fork_fields() && self.command.line.live() == command.line.live()
-        &&& armed_after(&command,&self.command,self.visited@)
         &&& self.kernel.pid() == first.pid()
-        &&& no_callers(command.captures()) ==> self.kernel.directory() == first.directory()
+        &&& no_callers(command.hooks@) ==> self.kernel.directory() == first.directory()
             && self.kernel.environ() == first.environ()
         &&& match channel {
-            Some(slot) => slot >= 3 && ignores_channel(&self.command,slot)
+            Some(slot) => slot >= 3 && ignores_channel(&command,slot)
                 && self.kernel.table().contains_key(slot) && self.kernel.table()[slot] == first.table()[slot],
             None => true,
         }
     }
 
     #[verifier::spinoff_prover]
-    fn visit(self,index:usize,origin:Ghost<(Command,K,Option<u32>)>) -> (r:(Self,Result<(),i32>))
-        requires self.valid(origin@), index == self.visited@.len(),
+    fn visit(self,index:usize,command:&Command,origin:Ghost<(Command,K,Option<u32>)>) -> (r:(Self,Result<(),i32>))
+        requires self.valid(origin@), *command==origin@.0, index == self.visited@.len(),
             index < origin@.0.hooks@.len(),
         ensures r.0.valid(origin@), r.0.visited@ == self.visited@.push(r.0.visited@.last()),
             r.0.visited@.last() matches Effect::Hook(observed,_,_,_,reply) && observed == index && reply == r.1,
     {
-        let Self { mut command, mut kernel, visited, .. } = self;
+        let Self { mut kernel, visited, .. } = self;
         let mut caller = None;
         let ghost calls = kernel.trace();
         let ghost cut = kernel.history().len();
@@ -577,17 +511,14 @@ impl<K: CallerHooks> NativeHooks<K> {
         let ghost environ = kernel.environ();
         kernel.observe_restore_frame();
         let ghost initial = kernel.image();
-        let ghost prior_command = command;
-        let ghost before = command.hooks@;
-        let ghost captures = command.captures();
-        let ghost observed = visited@;
-        let ghost selected = before[index as int].capture();
+        let ghost captures = command.hooks@;
+        let ghost selected = captures[index as int];
         let ghost prior = kernel.table();
         let ghost private = origin@.2;
         proof {
             assert(index < command.hooks.len());
-            assert(captures[index as int] == selected);
-            if let (Some(private),Capture::Lease(owners)) = (private,selected) {
+            if let (Some(private),Capture::Lease(batch)) = (private,selected) {
+                let owners = batch@;
                 assert(!files::captured(owners,private)) by {
                     if files::captured(owners,private) {
                         let i = choose|i:int| 0 <= i < owners.len() && owners[i].slot() == private;
@@ -597,8 +528,8 @@ impl<K: CallerHooks> NativeHooks<K> {
             }
         }
         let ghost prior_controls = native_invocation::controls(&kernel);
-        let result = match &mut command.hooks[index] {
-            CommandHook::Caller(key) => match kernel.caller_hook(index,*key,Ghost(private)) {
+        let result = match &command.hooks[index] {
+            Capture::Caller(key) => match kernel.caller_hook(index,*key,Ghost(private)) {
                 Ok(()) => Ok(()),
                 Err((raw,end)) => {
                     caller = Some(end);
@@ -606,7 +537,7 @@ impl<K: CallerHooks> NativeHooks<K> {
                     Err(raw.unwrap_or(crate::pre_exec::EINVAL))
                 },
             },
-            CommandHook::Restore(state) => {
+            Capture::Restore(state) => {
                 let (restored,r) = native_invocation::call_restore(kernel,*state);
                 kernel = restored;
                 kernel.observe_restore_frame();
@@ -623,10 +554,9 @@ impl<K: CallerHooks> NativeHooks<K> {
                 }
                 r
             },
-            entry @ CommandHook::Lease(_) => {
-                proof { assert((*entry).capture() == selected); }
+            Capture::Lease(files) => {
                 kernel.observe_lease_frame();
-                let r = enable_lease(entry,&mut kernel);
+                let r = files::enable(&mut kernel,files.as_slice());
                 kernel.observe_lease_frame();
                 proof {
                     assert(kernel.directory() == directory && kernel.environ() == environ);
@@ -650,7 +580,7 @@ impl<K: CallerHooks> NativeHooks<K> {
             Capture::Lease(_) => Observation::Lease(response_stage::flags(kernel.history().skip(cut as int))),
             Capture::Restore(_) => Observation::Restore(kernel.errno_state(),K::fcntl_target(),
                 prior_controls,native_invocation::controls(&kernel)),
-            Capture::Caller(key) => Observation::Caller(key),
+            Capture::Caller(key) => Observation::Caller(key@),
         };
         let ghost event = Effect::Hook(index,source,(directory,environ),(initial,end),result);
         assert(matching_capture(captures,event)) by { reveal(matching_capture); }
@@ -660,16 +590,13 @@ impl<K: CallerHooks> NativeHooks<K> {
         assert(origin@.1.trace().is_prefix_of(kernel.trace()));
         let ghost next = visited@.push(event);
         proof {
-            let after = command.hooks@.map_values(|entry:CommandHook| entry.capture());
-            assert(captures =~= after);
-            arm_next(&origin@.0,&prior_command,&command,observed,event,index);
             reveal(restore_history);
-            assert(restore_history(origin@.0.captures(),next,kernel.image()));
+            assert(restore_history(origin@.0.hooks@,next,kernel.image()));
             if let Some(slot) = private {
                 assert(kernel.table().contains_key(slot) && kernel.table()[slot] == prior[slot]);
             }
         }
-        (Self { command, kernel, visited: Ghost(next), caller },result)
+        (Self { kernel, visited: Ghost(next), caller },result)
     }
 }
 pub(crate) open spec fn last_enabled(command:&Command,table:DescriptorTable) -> bool {
@@ -680,13 +607,13 @@ pub(crate) open spec fn last_enabled(command:&Command,table:DescriptorTable) -> 
 // A final file action has no later caller to change the enabled bindings.
 proof fn last_retained(command:&Command,log:Seq<Effect>,end:native_invocation::Image,count:usize)
     requires count == command.hooks@.len(), supervised_command::hook_run(log,count,Ok(())),
-        restore_history(command.captures(),log,end),
+        restore_history(command.hooks@,log,end),
     ensures last_enabled(command,end.0),
 {
     supervised_command::successful_hooks(log,count);
-    let captures = command.captures();
+    let captures = command.hooks@;
     if let Some(owners) = command.lease_hook(0) {
-        assert(captures[count-1] == Capture::Lease(owners));
+        assert(captures[count-1].owners() == owners);
         assert forall|i:int| 0 <= i < owners.len() implies files::marked(#[trigger] owners[i],end.0,false) by {
             retained_owner(captures,log,end,count,count-1,i);
         }
@@ -695,50 +622,47 @@ proof fn last_retained(command:&Command,log:Seq<Effect>,end:native_invocation::I
 // Both paths run the same actions. A fork also has a private error writer.
 #[verifier::spinoff_prover]
 pub(crate) fn run_native_hooks<K: CallerHooks>(
-    command: Command, kernel: K, private: Ghost<Option<u32>>,
-) -> (r: (Result<(),i32>,Command,K,Ghost<Seq<Effect>>,Option<supervised_command::End<K::Error>>))
+    command: &Command, kernel: K, private: Ghost<Option<u32>>,
+) -> (r: (Result<(),i32>,K,Ghost<Seq<Effect>>,Option<supervised_command::End<K::Error>>))
     requires !(kernel.errno_state() is Pending),
         match private@ {
             Some(slot) => slot >= 3
-                && ignores_channel(&command,slot) && kernel.table().contains_key(slot),
+                && ignores_channel(command,slot) && kernel.table().contains_key(slot),
             None => true,
         },
-    ensures supervised_command::same_configuration(command,r.1), r.1.saw_nul@ == command.saw_nul@,
-        r.1.fork_fields() == command.fork_fields(), r.1.line.live() == command.line.live(),
-        r.1.hooks@.len() == command.hooks@.len() <= usize::MAX,
-        kernel.trace().is_prefix_of(r.2.trace()),
-        r.4 == if supervised_command::failed_caller(&command,r.3@) { Some(r.2.hook_end()) } else { None },
-        r.2.pid() == kernel.pid(), r.2.image() == (r.2.table(),r.2.exec_context().ready.1),
-        no_callers(command.captures()) ==> r.2.directory() == kernel.directory() && r.2.environ() == kernel.environ(),
-        restore_history(command.captures(),r.3@,r.2.image()),
-        r.3@.len() > 0 ==> r.3@.last()->Hook_3.1 == r.2.image(),
-        (if r.3@.len() == 0 { r.2.image() } else { r.3@[0]->Hook_3.0 }) == kernel.image(),
-        supervised_command::hook_run(r.3@,command.hooks@.len() as usize,r.0),
-        r.0 is Ok ==> last_enabled(&command,r.2.table()),
-        armed_after(&command,&r.1,r.3@),
-        supervised_command::caller_receipt(&command,r.3@,r.2.hook_end()),
+    ensures command.hooks@.len() <= usize::MAX,
+        kernel.trace().is_prefix_of(r.1.trace()),
+        r.3 == if supervised_command::failed_caller(command,r.2@) { Some(r.1.hook_end()) } else { None },
+        r.1.pid() == kernel.pid(), r.1.image() == (r.1.table(),r.1.exec_context().ready.1),
+        no_callers(command.hooks@) ==> r.1.directory() == kernel.directory() && r.1.environ() == kernel.environ(),
+        restore_history(command.hooks@,r.2@,r.1.image()),
+        r.2@.len() > 0 ==> r.2@.last()->Hook_3.1 == r.1.image(),
+        (if r.2@.len() == 0 { r.1.image() } else { r.2@[0]->Hook_3.0 }) == kernel.image(),
+        supervised_command::hook_run(r.2@,command.hooks@.len() as usize,r.0),
+        r.0 is Ok ==> last_enabled(command,r.1.table()),
+        supervised_command::caller_receipt(command,r.2@,r.1.hook_end()),
         match private@ {
-            Some(slot) => r.2.table().contains_key(slot) && r.2.table()[slot] == kernel.table()[slot],
+            Some(slot) => r.1.table().contains_key(slot) && r.1.table()[slot] == kernel.table()[slot],
             None => true,
         },
 {
     let count = command.hooks.len();
-    let origin = Ghost((command,kernel,private@));
+    let origin = Ghost((*command,kernel,private@));
     proof {
-        empty_history(origin@.0.captures(),kernel.image());
+        empty_history(origin@.0.hooks@,kernel.image());
     }
-    let mut batch = NativeHooks { command, kernel, visited:Ghost(Seq::empty()), caller:None };
+    let mut batch = NativeHooks { kernel, visited:Ghost(Seq::empty()), caller:None };
     let mut index = 0;
     let mut result: Result<(),i32> = Ok(());
     while index < count && result.is_ok()
-        invariant batch.valid(origin@), index <= count,
+        invariant batch.valid(origin@), *command == origin@.0, index <= count,
             count == origin@.0.hooks@.len(),
             batch.visited@.len() == index,
             if result is Ok { hook_prefix(batch.visited@,count) } else { hook_run(batch.visited@,count,result) },
         decreases count-index,
     {
         let ghost before = batch.visited@;
-        let (next,reply) = batch.visit(index,origin);
+        let (next,reply) = batch.visit(index,command,origin);
         batch = next;
         proof {
             let after = batch.visited@;
@@ -756,7 +680,7 @@ pub(crate) fn run_native_hooks<K: CallerHooks>(
         index += 1;
         result = reply;
     }
-    let NativeHooks { command, kernel, visited, caller } = batch;
+    let NativeHooks { kernel, visited, caller } = batch;
     kernel.observe_restore_frame();
     proof {
         if visited@.len() > 0 {
@@ -768,7 +692,7 @@ pub(crate) fn run_native_hooks<K: CallerHooks>(
             last_retained(&origin@.0,visited@,kernel.image(),count);
         }
     }
-    (result,command,kernel,visited,caller)
+    (result,kernel,visited,caller)
 }
 pub(crate) open spec fn lease_denied<K:ForkTimeline>(before:&K,after:&K,slot:u32,error:Error) -> bool {
     error matches Error::Os(errno) && 1 <= errno <= 4095 && after.history() == before.history().push((
@@ -835,7 +759,6 @@ pub(crate) struct ParentRelease<S,K> {
     pub(crate) supervised: K,
     pub(crate) retiring: K,
     pub(crate) diagnostic: Option<(ProgramDiagnostic,WriteResult)>,
-    pub(crate) callbacks: (Seq<command_drop::Receipt>,DescriptorTable),
 }
 impl<S,K: ForkTimeline> ParentRelease<S,K> {
     pub(crate) open spec fn lease_failure(&self,before:&K,command:&Command,lease:Option<Lease>,report:Report<Error>) -> bool {
@@ -869,20 +792,15 @@ impl<S:crate::raw_sigaction::Kernel,K:ForkTimeline,const MUSL:bool> ParentReleas
         &&& self.lease_failure(before,original,lease,report)
         &&& launch::placement(before.table(),self.retiring.table(),original,&self.command,lease,self.stage)
         &&& self.stage matches Stage::Spawned(admission,_) ==> launched(before,original,lease,self,admission)
-        &&& command_drop::respected::<K>(self.callbacks.0)
-        &&& command_drop::complete(self.command.hooks@,self.callbacks.0,self.retiring.table(),self.callbacks.1)
-        &&& after.table() == retire_configured_stdio(self.callbacks.1,&self.command)
+        &&& command_drop::retired(&self.retiring,after,&self.command)
         &&& native_commit::retains(before,&self.retiring) && native_commit::retains(&self.retiring,after)
         &&& lease matches Some(file) ==> {
             &&& K::borrowed(file.slot()) && command_drop::apart(original,file.slot()) ==>
                 command_drop::binding(before.table(),file.slot()) == command_drop::binding(after.table(),file.slot())
             &&& !(self.stage is Initial || self.stage is LeaseFailed) ==> {
-                let slot=self.command.captures().last().owners()[0].slot();
-                let i=original.hooks@.len() as int;
+                let slot=self.command.hooks@.last().owners()[0].slot();
                 &&& slot <= i32::MAX && !current_slots(after).contains_key(slot)
-                &&& command_drop::before_copy(self.callbacks.0,i,slot,Some(file.description()))
-                &&& command_drop::closed_copy(after,self.retiring.history().len(),
-                    retired_stdio(original).len(),slot,self.callbacks.0[i])
+                &&& command_drop::copy_closed(&self.retiring,after,&self.command,slot,file.description())
             }
         }
     }
@@ -919,7 +837,7 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
     requires diagnostic_name is Some ==> diagnostic.enabled(),
         crate::native_task::matches_target::<K>(target,MUSL),
         old(signals).native is Some,
-        files::captured_bindings(command.captures(),pipes.table()),
+        files::captured_bindings(command.hooks@,pipes.table()),
     ensures r.1@.returned(&pipes,&command,borrowed(lease),old(signals),r.0,&r.2),
         *final(signals) == r.1@.restored, final(signals).native is Some,
         final(process).queries() == old(process).queries().push(delivery::getpid_opcode(target.abi())),
@@ -955,7 +873,7 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
     };
     let retire = command_drop::release::<K>;
     let mut retiring = Ghost(actor);
-    let (written,(after,callbacks)) = crate::producer::retire_command(
+    let (written,after) = crate::producer::retire_command(
         actor,command,diagnostic_name,&report,write,retire,&mut retiring,
     );
     proof {
@@ -966,20 +884,20 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
         diagnostic:match written {
             Some(reply) => Some((launch_message(diagnostic_name,owned.line.program(),report).unwrap(),reply)),
             None => None,
-        }, callbacks:callbacks@ });
+        } });
     proof {
         launch_channel::reported_child(&pipes,&receipt@,report);
         after.descriptor_cut();
         same_stream_owners(&supplied,&owned);
         if let Some(file) = lease {
             if !(stage is Initial || stage is LeaseFailed) {
-                let copy=owned.captures().last().owners()[0];
-                command_drop::prior_drops(&supplied,pipes.table(),owned.hooks@,callbacks@.0,
-                    retiring@.table(),callbacks@.1,copy.slot(),supplied.hooks@.len() as int);
+                let copy=owned.hooks@.last().owners()[0];
+                assert(owned.hooks@.last().owners() =~= seq![copy]);
+                command_drop::prior_drops(&supplied,pipes.table(),&owned,&retiring@,&after,copy);
             }
             if K::borrowed(file.slot()) && command_drop::apart(&supplied,file.slot()) {
                 command_drop::original_survives(pipes.table(),&supplied,&owned,*file,stage,
-                    retiring@.table(),callbacks@.0,callbacks@.1,after.table());
+                    &retiring@,&after);
             }
         }
     }
@@ -992,7 +910,7 @@ pub(crate) fn run_public<K,S,P,const MUSL:bool>(
 ) -> (r:(Report<Error>,Ghost<ParentRelease<Restored<S,MUSL>,K>>,K))
     where K:ForkTimeline<Child=S>+command_drop::Runtime, S:native_child::Kernel, P:ProcessId<Task=K::Task>,
     requires old(signals).native is Some,
-        files::captured_bindings(command.captures(),pipes.table()), crate::native_task::matches_target::<K>(target,MUSL),
+        files::captured_bindings(command.hooks@,pipes.table()), crate::native_task::matches_target::<K>(target,MUSL),
     ensures r.1@.returned(&pipes,&command,borrowed(lease),old(signals),r.0,&r.2),
         *final(signals) == r.1@.restored,
         r.0.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(r.1@.stage,&r.1@.restored,r.0,status),
