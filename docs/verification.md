@@ -668,7 +668,12 @@ symbolic extended counts, including the largest valid row index. A separate
 check takes arbitrary nonempty representable intervals through the production
 window and verifies allocation identity and file coordinates. The ordered
 file fixture checks overlapping reads, two equal name tables, bad termination
-and failure at each request. Below 131 bytes, permitting inconsistent reads
+and failure at each request. Redirecting the second name table to the
+first failed the request check even with identical bytes. Redirecting the
+installed owned read to zero failed the `FileExt` offset check. Verus
+also rejected redirecting the read loan or metadata request to zero.
+
+Below 131 bytes, permitting inconsistent reads
 except at the shared section-type byte still rules out every successful
 admission. The [131-byte fixture](../src/tests.rs) checks the boundary.
 
