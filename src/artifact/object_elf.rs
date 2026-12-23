@@ -1,6 +1,5 @@
 //! Back each ELF window with a direct memory borrow or one owned file read.
 
-use super::storage::Positioned;
 use super::table_driver::{Rejection, Source, memory};
 use super::{Artifact, malformed_elf};
 use std::io;
@@ -21,8 +20,7 @@ impl Source for Artifact<'_> {
             Self::Bytes(bytes) => Ok(memory(bytes, at, count)),
             Self::File(_) if count == 0 => Ok(&[]),
             Self::File(open) => {
-                let mut file = open.file;
-                *storage = file.read_owned(at, count)?;
+                *storage = super::read_owned(open.file, at, count)?;
                 Ok(storage)
             }
         }

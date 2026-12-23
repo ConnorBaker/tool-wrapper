@@ -1,24 +1,35 @@
 //! Apply a whole-artifact callback to a fixed buffer or a positioned file snapshot.
 
-#[cfg(not(verus_keep_ghost))]
-use super::storage::{FileStorage, Positioned};
-#[cfg(verus_keep_ghost)]
-use crate::artifact_storage::{FileStorage, Positioned};
 #[cfg(verus_keep_ghost)]
 use crate::file_bytes::positioned_write;
 #[cfg(verus_keep_ghost)]
+use crate::{
+    elf_exact_read::Allocator,
+    native_artifact::{
+        Backing, Error, FileArtifact, Kernel, check_mode, read_owned, resize, write_range,
+    },
+};
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(not(verus_keep_ghost))]
+use {
+    super::{FileArtifact, check_mode, read_owned, resize, write_range},
+    std::io::Error,
+};
 
 pub(super) type Decision<E> = Result<Option<Vec<u8>>, E>;
 
-proof_trait! {
-    trait FixedSizeError: Sized {
-        spec { spec fn length_error() -> Self; }
-        fn wrong_length() -> (r: Self) { ensures r == Self::length_error(), }
-    }
+#[cfg(not(verus_keep_ghost))]
+fn wrong_length() -> Error {
+    Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "cannot resize a borrowed artifact",
+    )
 }
 
 verus! {
+    fn wrong_length() -> (e:Error) ensures e == Error::WrongLength { Error::WrongLength }
+
     // No receipt means that the mode check or snapshot failed before the call.
     pub(super) type Actual<E> = Option<(Seq<u8>, Decision<E>)>;
 
@@ -33,15 +44,15 @@ verus! {
     }
 
     #[verifier::prophetic]
-    pub(super) open spec fn fixed<E:FixedSizeError,C:FnOnce(&[u8])->Decision<E>>(
-        edit:C, actual:Actual<E>, before:Seq<u8>, after:Seq<u8>, r:Result<(),E>,
+    pub(super) open spec fn fixed<C:FnOnce(&[u8])->Decision<Error>>(
+        edit:C, actual:Actual<Error>, before:Seq<u8>, after:Seq<u8>, r:Result<(),Error>,
     ) -> bool {
         actual matches Some((input,reply)) && input == before && returned(edit,input,reply) && match reply {
             Err(e) => r == Err(e) && after == before,
             Ok(None) => r == Ok(()) && after == before,
             Ok(Some(bytes)) => if bytes.len() == before.len() {
                 r == Ok(()) && after == bytes@
-            } else { r == Err(E::length_error()) && after == before },
+            } else { r == Err(Error::WrongLength) && after == before },
         }
     }
 }
@@ -64,11 +75,11 @@ fn call<E, C: FnOnce(&[u8]) -> Decision<E>>(
     requires callable(edit,old(output)@), old(actual)@ is None,
     ensures fixed(edit,final(actual)@,old(output)@,final(output)@,r),
 ))]
-pub(super) fn borrowed<E: FixedSizeError, C: FnOnce(&[u8]) -> Decision<E>>(
+pub(super) fn borrowed<C: FnOnce(&[u8]) -> Decision<Error>>(
     output: &mut [u8],
     edit: C,
-    #[cfg(verus_keep_ghost)] actual: &mut Ghost<Actual<E>>,
-) -> Result<(), E> {
+    #[cfg(verus_keep_ghost)] actual: &mut Ghost<Actual<Error>>,
+) -> Result<(), Error> {
     if let Some(bytes) = call(
         edit,
         output,
@@ -76,7 +87,7 @@ pub(super) fn borrowed<E: FixedSizeError, C: FnOnce(&[u8]) -> Decision<E>>(
         actual,
     )? {
         if bytes.len() != output.len() {
-            return Err(E::wrong_length());
+            return Err(wrong_length());
         }
         output.copy_from_slice(&bytes);
     }
@@ -91,17 +102,17 @@ verus! {
 
 #[cfg(verus_keep_ghost)]
 proof_trait! {
-    trait RetireEditor<F: Positioned, C> {
+    trait RetireEditor<K: Kernel, A: Allocator, C> {
         spec {
             spec fn ready(&self, loan: &Self::Loan, descriptor: Option<(u32,int,int,bool)>) -> bool;
-            spec fn completed(&self, end: &Self, loan: &Self::Loan, file: &F, unused: Option<C>) -> bool;
+            spec fn completed(&self, end: &Self, loan: &Self::Loan, file: &Backing<K,A>, unused: Option<C>) -> bool;
         }
         type Loan;
-        fn discard(&mut self, loan: &Self::Loan, file: &F, edit: C) -> (r: ()) {
+        fn discard(&mut self, loan: &Self::Loan, file: &Backing<K,A>, edit: C) -> (r: ()) {
             requires old(self).ready(loan,file.descriptor()),
             ensures old(self).completed(final(self), loan, file, Some(edit)),
         }
-        fn finish(&mut self, loan: &Self::Loan, file: &F) -> (r: ()) {
+        fn finish(&mut self, loan: &Self::Loan, file: &Backing<K,A>) -> (r: ()) {
             requires old(self).ready(loan,file.descriptor()),
             ensures old(self).completed(final(self), loan, file, None),
         }
@@ -110,18 +121,18 @@ proof_trait! {
 
 verus! {
     #[verifier::prophetic]
-    pub(super) open spec fn file_finished<F:Positioned,C:FnOnce(&[u8])->Decision<F::Error>>(
-        before:&FileStorage<F>, after:&FileStorage<F>, edit:C, actual:Actual<F::Error>, r:Result<(),F::Error>,
+    pub(super) open spec fn file_finished<K:Kernel,A:Allocator,C:FnOnce(&[u8])->Decision<Error>>(
+        before:&FileArtifact<K,A>, after:&FileArtifact<K,A>, edit:C, actual:Actual<Error>, r:Result<(),Error>,
     ) -> bool {
         &&& before.file.descriptor() == after.file.descriptor()
         &&& before.file.buffered() == after.file.buffered()
         &&& before.file.retained(&after.file)
-        &&& exists|checked:F,gate:Result<(),F::Error>|
+        &&& exists|checked:Backing<K,A>,gate:Result<(),Error>|
             #[trigger] before.file.mode_checked(&checked,gate) &&
             match gate {
                 Err(e) => r == Err(e) && after.file == checked && after.size == before.size && actual is None
                     && after.file.image() == before.file.image(),
-                Ok(()) => exists|snap:F,read:Result<Vec<u8>,F::Error>|
+                Ok(()) => exists|snap:Backing<K,A>,read:Result<Vec<u8>,Error>|
                     #[trigger] checked.range_read(&snap,0,before.size,read) &&
                     match read {
                         Err(e) => r == Err(e) && after.file == snap && after.size == before.size && actual is None
@@ -132,16 +143,16 @@ verus! {
                                     && after.file.image() == before.file.image(),
                                 Ok(None) => r == Ok(()) && after.file == snap && after.size == before.size
                                     && after.file.image() == before.file.image(),
-                                Ok(Some(bytes)) => exists|sized:F,resize:Result<(),F::Error>|
+                                Ok(Some(bytes)) => exists|sized:Backing<K,A>,resize:Result<(),Error>|
                                     #[trigger] replacement(before,after,&snap,&sized,resize,bytes@,r),
                             },
                     },
             }
     }
 
-    pub(super) open spec fn replacement<F:Positioned>(
-        before:&FileStorage<F>, after:&FileStorage<F>, snap:&F, sized:&F,
-        resize:Result<(),F::Error>, bytes:Seq<u8>, r:Result<(),F::Error>,
+    pub(super) open spec fn replacement<K:Kernel,A:Allocator>(
+        before:&FileArtifact<K,A>, after:&FileArtifact<K,A>, snap:&Backing<K,A>, sized:&Backing<K,A>,
+        resize:Result<(),Error>, bytes:Seq<u8>, r:Result<(),Error>,
     ) -> bool {
         let wanted = bytes.len() as u64;
         &&& if wanted == before.size { *sized == *snap && resize is Ok }
@@ -162,20 +173,21 @@ verus! {
         old(on).completed(final(on),loan,&final(open).file,if final(actual)@ is None { Some(edit) } else { None }),
 ))]
 pub(super) fn file<
-    F: Positioned,
-    C: FnOnce(&[u8]) -> Decision<F::Error>,
-    #[cfg(verus_keep_ghost)] R: RetireEditor<F, C>,
+    #[cfg(verus_keep_ghost)] K: Kernel,
+    #[cfg(verus_keep_ghost)] A: Allocator,
+    C: FnOnce(&[u8]) -> Decision<Error>,
+    #[cfg(verus_keep_ghost)] R: RetireEditor<K, A, C>,
 >(
-    open: &mut FileStorage<F>,
+    open: &mut artifact!(file),
     edit: C,
     #[cfg(verus_keep_ghost)] on: &mut R,
     #[cfg(verus_keep_ghost)] loan: &R::Loan,
-    #[cfg(verus_keep_ghost)] actual: &mut Ghost<Actual<F::Error>>,
-) -> Result<(), F::Error> {
-    let gate = open.file.check_mode();
+    #[cfg(verus_keep_ghost)] actual: &mut Ghost<Actual<Error>>,
+) -> Result<(), Error> {
+    let gate = check_mode(artifact!(borrow open.file));
     proof_decl! { let ghost checked = open.file; }
     let snapshot = match gate {
-        Ok(()) => open.file.read_owned(0, open.size),
+        Ok(()) => read_owned(artifact!(borrow open.file), 0, open.size),
         Err(error) => Err(error),
     };
     proof_decl! { let ghost snap = open.file; }
@@ -189,7 +201,6 @@ pub(super) fn file<
             proof! {
                 assert(old(open).file.mode_checked(&checked,gate));
                 if gate is Ok {
-                    old(open).file.retained_through(&checked,&snap);
                     assert(checked.range_read(&snap,0,old(open).size,Err(error)));
                 }
             }
@@ -199,7 +210,6 @@ pub(super) fn file<
     proof! {
         assert(gate is Ok);
         assert(checked.range_read(&snap,0,old(open).size,Ok(snapshot)));
-        old(open).file.retained_through(&checked,&snap);
         assert(snapshot@ =~= old(open).file.image());
     }
     let reply = call(
@@ -217,22 +227,18 @@ pub(super) fn file<
             let resize = if open.size == new_size {
                 Ok(())
             } else {
-                open.file.resize(new_size)
+                resize(artifact!(borrow open.file), new_size)
             };
             proof_decl! { let ghost sized = open.file; }
             let res = match resize {
                 Err(error) => Err(error),
                 Ok(()) => {
                     open.size = new_size;
-                    open.file.write_range(0, &bytes)
+                    write_range(artifact!(borrow open.file), 0, &bytes)
                 }
             };
             proof! {
-                if old(open).size != new_size {
-                    old(open).file.retained_through(&snap,&sized);
-                }
                 if resize is Ok {
-                    old(open).file.retained_through(&sized,&open.file);
                     assert(sized.image() =~= resized(old(open).file.image(),new_size));
                 }
                 assert(replacement(old(open),open,&snap,&sized,resize,bytes@,res));

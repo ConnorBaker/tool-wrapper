@@ -408,7 +408,7 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
     body = Body(mir, signature)
     target = body.call(call)
     _, (*statements, exit) = body.blocks[target]
-    if signature.startswith((r"^file\(", r"^rewrite::borrowed\(", r"::rewrite\(_1: &mut Storage")):
+    if signature.startswith((r"^rewrite::borrowed\(", r"::rewrite\(_1: &mut Storage")):
         # Every direct byte callback must pass through the checked receipt.
         assert ">::call_once(" not in body.body, (body.name, "unrecorded rewrite callback")
     if file:
@@ -467,9 +467,7 @@ def boundary(mir, abort, signature, call, drops=(), *, file=False):
         resume, reply = body.retirement(re.search(RETURN, drop)[1], re.escape(owner), operation)
         body.staging_report(resume, reply)
 
-    before = (">::read_owned(",) if signature.startswith(r"^file\(") else ()
-    forbidden = (">::resize(", ">::write_range(") if before else ()
-    body.check_unwind(target, abort, drops, before=before, forbidden=forbidden)
+    body.check_unwind(target, abort, drops)
 
 
 PUBLICATION = r"^publication::publish\(_1: &mut I"
@@ -955,9 +953,8 @@ def check(path, abort):
         (r"::edit\(_1: Tracked<P>,", r"\bdirect::edit::<P, H, C,", ("(_1.0: P)",)),
         (r"::rewrite_text\(_1: GeneratedFile,", r"\bGeneratedFile::edit::<", ()),
         (r"::rewrite_text::\{closure#0\}\(", r"::rewrite::<", ()),
-        (r"::rewrite\(_1: &mut Storage", r"= file::<F, C>\(copy _\d+, (?:copy|move) _2\)", ()),
-        (r"::rewrite\(_1: &mut Storage", r"= rewrite::borrowed::<E, C>\(copy _\d+, (?:copy|move) _2\)", ()),
-        (r"^file\(_1: &mut FileStorage<F>,", r"\brewrite::call::<", ("_10",)),
+        (r"::rewrite\(_1: &mut Storage", r"= file::<C>\(copy _\d+, (?:copy|move) _2\)", ()),
+        (r"::rewrite\(_1: &mut Storage", r"= rewrite::borrowed::<C>\(copy _\d+, (?:copy|move) _2\)", ()),
         (r"^rewrite::borrowed\(", r"\brewrite::call::<", ()),
         (r"^rewrite::call\(_1: C, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::update\(_1: &mut DirectOutput,", r"^_0 = edit_checked::<C>\(copy _2, copy _3, (?:copy|move) _4\)", ()),
@@ -984,7 +981,7 @@ def check(path, abort):
 def admission_dispatch(mir, abort):
     body = Body(mir, r"^edit_checked\(_1: &File, _2: u64, _3: C\)")
     admit, lines, call = body.site(
-        r"admission::admit::<", rf"(_\d+) = admission::admit::<.*>\(copy _\d+, copy _1, {PLACE}\)"
+        r"admission::admit\(", rf"(_\d+) = admission::admit\(copy _1, {PLACE}\)"
     )
     assert f"{call[2]} = Option::<u64>::Some(copy _2);" in lines, call.string
     observed, branch = call[1], re.search(RETURN, call.string)[1]
@@ -996,28 +993,38 @@ def admission_dispatch(mir, abort):
     for tag, target, drops in ((0, invoke, ()), (1, discard, (error,))):
         assert list(body.at(target, entry=(branch, {observed: tag}))), body.name
         assert not list(body.at(target, entry=(branch, {observed: 1 - tag}))), body.name
-        body.check_unwind(target, abort, drops, before=("admission::admit::<",))
+        body.check_unwind(target, abort, drops, before=("admission::admit(",))
     body.check_unwind(admit, abort, ("_3",))
 
 
 def byte_rewrite_dispatch(mir, abort):
-    body = Body(mir, r"^file\(_1: &mut FileStorage<F>,")
+    body = Body(mir, r"^file\(_1: &mut FileStorage<&File>,")
     sample, statements, snapshot = body.site(
-        r"Positioned>::read_owned\(",
-        r"Positioned>::read_owned\((?:move|copy) (_\d+), const 0_u64, (?:move|copy) (_\d+)\)",
+        r"read_owned\(",
+        r"(?P<result>_\d+) = read_owned\((?:move|copy) (_\d+), const 0_u64, (?:move|copy) (_\d+)\)",
     )
-    assert f"{snapshot[1]} = &mut ((*_1).0: F);" in statements, (body.name, "wrong snapshot file")
-    assert f"{snapshot[2]} = copy ((*_1).1: u64);" in statements, (body.name, "wrong snapshot length")
-    assert list(body.at(sample, before=("Positioned>::check_mode(",))), (body.name, "snapshot before mode")
-    invoke = body.call(r"\brewrite::call::<")
+    assert f"{snapshot[2]} = no_retag copy ((*_1).0: &std::fs::File);" in statements, (body.name, "wrong snapshot file")
+    assert f"{snapshot[3]} = copy ((*_1).1: u64);" in statements, (body.name, "wrong snapshot length")
+    for call in ("check_mode", "resize", "write_range"):
+        _, _, target = body.site(rf"= {call}\(", rf"= {call}\({PLACE}")
+        source = unique(re.findall(rf"^ +{target[1]} = (.*);$", body.body, re.M), call)
+        assert source == "no_retag copy ((*_1).0: &std::fs::File)", (body.name, call, "wrong descriptor")
+    assert list(body.at(sample, before=("check_mode(",))), (body.name, "snapshot before mode")
+    invoke, _, callback = body.site(r"\brewrite::call::<", rf"rewrite::call::<.*>\({PLACE}, {PLACE}\)")
+    buffer = unique(re.findall(rf"(_\d+) = move \(\({snapshot['result']} as Ok\)\.0: std::vec::Vec<u8>\);", body.body), body.name)
+    owner = unique(re.findall(rf"(_\d+) = move {buffer};", body.body), body.name)
+    address = unique(re.findall(rf"(_\d+) = &{owner};", body.body), body.name)
+    assert f"{callback[2]} = <Vec<u8> as Deref>::deref(copy {address})" in body.body
+    assert ">::call_once(" not in body.body
+    body.check_unwind(invoke, abort, (owner,), before=("= read_owned(",), forbidden=("= resize(", "= write_range("))
     retire, statements, call = body.site(r"std::mem::drop::<C>\(", rf"std::mem::drop::<C>\({PLACE}\)")
     assert call[1] == "_2" or f"{call[1]} = move _2;" in statements, (body.name, "wrong unused editor")
     error = unique((m[1] for line in statements if
                     (m := re.match(r"(_\d+) = move \(\(_\d+ as Err\)\.0:", line))), body.name)
     body.check_unwind(retire, abort, (error,))
-    body.check_unwind(body.call(r"Positioned>::check_mode\("), abort, ("_2",))
+    body.check_unwind(body.call(r"check_mode\("), abort, ("_2",))
     body.check_unwind(sample, abort, ("_2",))
-    for operation in (r"Positioned>::check_mode\(", r"Positioned>::read_owned\("):
+    for operation in (r"check_mode\(", r"read_owned\("):
         _, _, result = body.site(operation, r"^(_\d+) = ")
         returned = re.search(RETURN, result.string)[1]
         rejected = (returned, {result[1]: 1})

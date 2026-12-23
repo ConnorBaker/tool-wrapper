@@ -1,6 +1,5 @@
 //! Check the ELF wire coordinates, borrowing and positioned metadata requests.
 
-use crate::artifact::storage::Positioned;
 use crate::artifact::{Artifact, ElfHeaderVersion, elf, object_header, object_row, table_driver};
 use rustix::io::Errno;
 use std::cell::Cell;
@@ -17,14 +16,12 @@ fn model_file() -> ManuallyDrop<File> {
     ManuallyDrop::new(unsafe { File::from_raw_fd(DESCRIPTOR) })
 }
 
-// Kani must instantiate each stub with the same early-bound file lifetime
-// as the implementation of Positioned for &File.
-fn unexpected_metadata_read<'a: 'a>(_: &mut &'a File, _: u64, _: u64) -> io::Result<Vec<u8>> {
+fn unexpected_metadata_read(_: &File, _: u64, _: u64) -> io::Result<Vec<u8>> {
     panic!("an empty or out-of-bounds request reached the file")
 }
 
 #[kani::proof]
-#[kani::stub(<&File as Positioned>::read_owned, unexpected_metadata_read)]
+#[kani::stub(crate::artifact::read_owned, unexpected_metadata_read)]
 #[kani::unwind(7)]
 fn positioned_elf_metadata_checks_bounds_before_reading() {
     let size: u64 = kani::any();
@@ -56,7 +53,7 @@ fn positioned_elf_metadata_checks_bounds_before_reading() {
 
 // Identical bytes make an incorrect borrow invisible to a content comparison.
 #[kani::proof]
-#[kani::stub(<&File as Positioned>::read_owned, unexpected_metadata_read)]
+#[kani::stub(crate::artifact::read_owned, unexpected_metadata_read)]
 #[kani::unwind(7)]
 fn memory_requests_borrow_the_requested_interval() {
     let mut image = [0; 9];
@@ -144,7 +141,7 @@ fn native_elf_read_retries_and_finishes_the_requested_bytes() {
         ReadTail::Errno(errno)
     };
     SHORT_READ.set(Some((at, 0, tail)));
-    let result = (&*model_file()).read_owned(at, 3);
+    let result = crate::artifact::read_owned(&model_file(), at, 3);
     match (tail, result) {
         (ReadTail::Data, Ok(bytes)) => {
             assert!(bytes == [5, 6, 7]);
@@ -248,7 +245,7 @@ fn object_elf64_section_fields_match_wire_bytes() {
 }
 
 #[kani::proof]
-#[kani::stub(<&File as Positioned>::read_owned, unexpected_metadata_read)]
+#[kani::stub(crate::artifact::read_owned, unexpected_metadata_read)]
 #[kani::unwind(7)]
 fn native_tables_and_rows_preserve_name_origin() {
     const ROWS: usize = 64;
@@ -361,7 +358,7 @@ fn object_elf64_header_identification_and_fields() {
 
 #[kani::proof]
 #[kani::solver(kissat)]
-#[kani::stub(<&File as Positioned>::read_owned, unexpected_metadata_read)]
+#[kani::stub(crate::artifact::read_owned, unexpected_metadata_read)]
 #[kani::unwind(7)]
 fn native_tables_from_symbolic_sized_image() {
     let n: u32 = kani::any();
@@ -447,7 +444,7 @@ fn impossible_tables<S: elf::Source>(
     panic!("impossible section tables reached projection")
 }
 #[kani::proof]
-#[kani::stub(<&File as Positioned>::read_owned, unexpected_metadata_read)]
+#[kani::stub(crate::artifact::read_owned, unexpected_metadata_read)]
 #[kani::stub(elf::project, impossible_tables)]
 #[kani::unwind(7)]
 fn public_rejects_every_image_below_131_bytes() {
@@ -480,7 +477,7 @@ fn ordinary_file(file: &File) -> io::Result<bool> {
     Ok(false)
 }
 
-fn fail_section_read<'a: 'a>(file: &mut &'a File, at: u64, len: u64) -> io::Result<Vec<u8>> {
+fn fail_section_read(file: &File, at: u64, len: u64) -> io::Result<Vec<u8>> {
     assert_eq!(file.as_raw_fd(), DESCRIPTOR);
     if at == 0 {
         assert_eq!(len, 64);
@@ -492,7 +489,7 @@ fn fail_section_read<'a: 'a>(file: &mut &'a File, at: u64, len: u64) -> io::Resu
 
 #[kani::proof]
 #[kani::stub(crate::artifact::positioned_file::appends, ordinary_file)]
-#[kani::stub(<&File as Positioned>::read_owned, fail_section_read)]
+#[kani::stub(crate::artifact::read_owned, fail_section_read)]
 #[kani::stub(elf::project, impossible_tables)]
 #[kani::unwind(7)]
 fn public_elf_admission_precedes_table_reads() {
@@ -575,7 +572,7 @@ thread_local! {
 
 // Strings overlap row zero. The larger section request also contains the
 // extended count. Each request is independently fallible, in wire order.
-fn read_installed_sections<'a: 'a>(file: &mut &'a File, at: u64, len: u64) -> io::Result<Vec<u8>> {
+fn read_installed_sections(file: &File, at: u64, len: u64) -> io::Result<Vec<u8>> {
     let mut state = SECTION_READ.get().unwrap();
     assert_eq!(file.as_raw_fd(), DESCRIPTOR);
     let request = match (state.attempted, state.extended) {
@@ -630,7 +627,7 @@ fn read_installed_sections<'a: 'a>(file: &mut &'a File, at: u64, len: u64) -> io
 }
 
 #[kani::proof]
-#[kani::stub(<&File as Positioned>::read_owned, read_installed_sections)]
+#[kani::stub(crate::artifact::read_owned, read_installed_sections)]
 #[kani::solver(cadical)]
 #[kani::unwind(7)]
 fn positioned_requests_stop_at_the_first_error() {
@@ -711,7 +708,7 @@ fn refuse_write(file: &File, bytes: &[u8], offset: u64) -> io::Result<usize> {
 #[kani::stub(<File as std::os::unix::fs::FileExt>::write_at, refuse_write)]
 #[kani::unwind(4)]
 fn writes_keep_the_admitted_file() {
-    use crate::artifact::{FileArtifact, metadata::ArchiveEdit, sections::Edits};
+    use crate::artifact::{FileArtifact, metadata::ArchiveEdit};
     let (fd, at, size, data): (i32, u64, u64, [u8; 24]) = kani::any();
     let elf: bool = kani::any();
     let len: usize = if elf { kani::any() } else { data.len() };
@@ -731,7 +728,7 @@ fn writes_keep_the_admitted_file() {
     let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
     let mut output = Artifact::File(FileArtifact { file: &file, size });
     let result = if elf {
-        Edits::write(&mut output, at, &data[..len])
+        output.write(at, &data[..len])
     } else {
         ArchiveEdit::write(&mut output, at, &data)
     };

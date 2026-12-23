@@ -1,6 +1,5 @@
 //! Public reads, writes and rewrites share the admitted artifact's live state.
 
-use crate::artifact_storage::Positioned;
 use crate::elf_exact_read::Allocator;
 use crate::native_artifact::{self as artifact, Artifact, Error, Kernel};
 use vstd::prelude::*;

@@ -71,7 +71,7 @@ pub(super) open spec fn write_error(e:Error,source:io::Error) -> bool {
     match e {
         Error::Os(n) => n!=crate::transfers::libc::EINTR && io_errno(&source)==Some(n),
         Error::WriteZero => literal(source,Category::WriteZero,false,b"failed to write whole buffer"@),
-        Error::Other(_) => false,
+        _ => false,
     }
 }
 

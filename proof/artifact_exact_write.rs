@@ -4,21 +4,13 @@
 pub(crate) mod pwrite;
 
 use crate::file_bytes::{overwrite, positioned_write};
+pub(crate) use crate::native_artifact::Error;
 use crate::staged::same_descriptor;
 use crate::transfers;
 use pwrite::{Kernel, RawCall, observed};
 use vstd::prelude::*;
 
 verus! {
-
-#[verus::trusted]
-#[derive(Copy, Clone)]
-pub(crate) enum Error {
-    Os(i32),
-    WriteZero,
-    // The public editor may return an arbitrary error with an opaque payload.
-    Other(u64),
-}
 
 spec fn suffix(start: u64, bytes: Seq<u8>) -> spec_fn(RawCall,int) -> Option<usize> {
     |call: RawCall,at: int| if start <= at < start + bytes.len() && call.buf == bytes.skip(at-start) && call.count <= call.buf.len() {
@@ -58,7 +50,7 @@ spec fn unknown(calls: Seq<RawCall>, buffered: bool, r:Result<(),Error>) -> nat 
 pub(crate) closed spec fn write_receipt(images:(Seq<u8>,Seq<u8>),start:u64,bytes:Seq<u8>,trace:(nat,Seq<RawCall>),
     buffered:bool,r:Result<(),Error>) -> bool {
     &&& r == Err(Error::WriteZero) ==> trace.1.last().raw == 0
-    &&& r matches Err(e) ==> !(e is Other)
+    &&& r matches Err(e) ==> e is Os || e is WriteZero
     &&& cursor(trace.0,trace.1,start,bytes,r) matches Some(done)
     &&& r is Ok ==> done == bytes.len()
     &&& written(images.0,images.1,start,bytes,done,unknown(trace.1,buffered,r))
@@ -102,7 +94,7 @@ pub(crate) fn all<K: pwrite::Write>(writer: &mut K, bytes: &[u8], start: u64) ->
 // acknowledged. The installed FileExt adapter supplies the receipt.
 pub(crate) proof fn fill<K: Kernel>(before:&K, after:&K, bytes:Seq<u8>, r:Result<(),Error>)
     requires before.bytes().len()==0, before.buffered(), completed(before,after,0,bytes,r),
-    ensures same_descriptor(before,after), r matches Err(e) ==> !(e is Other),
+    ensures same_descriptor(before,after), r matches Err(e) ==> e is Os || e is WriteZero,
         r is Ok ==> after.bytes()==bytes,
         r is Err ==> after.bytes()==bytes.take(after.bytes().len() as int),
 {}

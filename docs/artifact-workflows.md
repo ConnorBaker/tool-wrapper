@@ -1,6 +1,8 @@
 # Editing a producer's output
 
-**For a standalone artifact change, keep the production implementation.**
+[Production storage](#production-storage) now uses the real artifact for
+section edits and concrete file operations for whole rewrites. The
+comparison below records how much the earlier prototypes left unproved.
 The [two-consumer comparison](consumer-runtime.md) evaluates the ordered
 plan with both process implementations, a new scratch lifetime and file authority.
 The first artifact-only prototype on `review/ordered-artifacts` saved
@@ -46,7 +48,7 @@ descriptor or process.
 
 ## Where the implementation goes
 
-The inventory charges each filtered line in the library with `publish`
+The inventory for `ce9d0362c723` charges each filtered line in the library with `publish`
 enabled once. The grouping describes responsibilities. It doesn't
 estimate the size of a particular linked binary or the savings from
 removing a feature.
@@ -255,7 +257,7 @@ remain obligations of the native model.
 ## Where the native proof composes
 
 The joined driver requires `witnessed()` on entry and keeps the entry
-record unchanged. For the native `SectionEditor`, that witness includes
+record unchanged. For the prototype’s native `SectionEditor`, that witness includes
 the completed metadata history. Immediately after the flag check, the
 metadata slot is empty. A separate Verus lemma on the original storage
 version proves that such an editor cannot satisfy the precondition.
@@ -320,16 +322,23 @@ were 422.8 million units for the baseline, 416.8 for rescan, 418.6 for
 single traversal and 422.7 for the joined driver with original storage.
 These individual runs give little evidence for a large proof saving.
 
-## Remaining obligation
+## Production storage
 
-The strongest smaller prototype is `review/artifact-storage`.
-`proof/selection.rs` checks the two format drivers under contracts.
-The previous full root still imports the removed `owned_read.rs`.
-The next useful experiment is to apply the state transition from
-`review/elf-selection` to the smaller concrete storage. Establish image,
-slot, mode, reservation, transfer and retirement facts at each actual
-primitive. Then try to delete the old simulations one at a time. A
-convincing result must
-recover the [production inventory](verification.md#artifact-layout-and-byte-transforms),
-including whole rewrites and compiled caller checks, and still shrink
-the total maintained code. The experiments so far do not establish this.
+The smaller `review/artifact-storage` branch still lacks the full native
+proof. Production now removes the generic positioned and section editor
+interfaces. [Admission](../src/artifact/admission.rs) reports the first
+failed observation directly. [The section loop](../src/artifact/sections.rs)
+takes a planned range, reads the artifact, visits the callback only after
+a successful read and writes only a selected payload. The loop keeps one
+callback history and a possible terminal read or write failure. The
+[effects law](../proof/elf_wire_admission.rs) relates that history to
+actual allocations and transfers, including a failed write's prefix.
+No intermediate editor state has to simulate the transfer sequence.
+
+[Whole rewrites](../src/artifact/rewrite.rs) still need a complete snapshot,
+the distinction between a rejected and a consumed editor, and separate
+resize and write outcomes. The [native model](../proof/native_artifact.rs)
+keeps descriptor identity, mode, image and reservation observations for
+these operations. The [checks and counts](verification.md#response-artifact-lease-and-supervision-changes)
+include this cost. The filtered artifact module fell from 957 lines at
+`0c38e00` to 893. The prototype's 755 lines remain an incomplete comparison.

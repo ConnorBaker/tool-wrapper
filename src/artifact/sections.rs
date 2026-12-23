@@ -1,10 +1,18 @@
 //! Apply a validated list of ELF section edits in section-table order.
 
-use super::elf::{self, Source};
+use super::elf;
 #[cfg(verus_keep_ghost)]
-use crate::file_bytes::positioned_write;
+use crate::{
+    elf_exact_read::Allocator,
+    elf_wire_admission::{
+        advancing, delivered, effects, loaded_payload, retained, state, visit, visited,
+    },
+    native_artifact::{Artifact, Error, Kernel},
+};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(not(verus_keep_ghost))]
+use {super::Artifact, std::io::Error};
 
 verus! {
     pub(super) struct Visit {
@@ -46,8 +54,8 @@ verus! {
     }
 
     /// A selected callback enables exactly one write, even when its bytes are unchanged.
-    pub(super) enum Payload<E> {
-        Ready, Read(u64, Seq<u8>), AwaitingWrite, ReadFailed(u64, u64, E), WriteFailed(E),
+    pub(super) enum Payload {
+        Ready, ReadFailed(u64, u64, Error), WriteFailed(Error),
     }
 
     pub(super) open spec fn prefix_at(image: Seq<u8>, visit: Visit, n: int) -> bool {
@@ -82,145 +90,114 @@ verus! {
     }
 }
 
-proof_trait! {
-    trait Edits: Source {
-        spec {
-            type Entry;
-            spec fn entry(&self) -> Self::Entry;
-            spec fn descriptor(&self) -> Option<(u32,int,int,bool)>;
-            spec fn witnessed(&self) -> bool;
-            /// Native replies so far meet the transfer conditions.
-            spec fn advancing(&self) -> bool;
-            spec fn buffered(&self) -> bool;
-            spec fn payload(&self) -> Payload<Self::Error>;
-            spec fn visits(&self) -> Seq<Visit>;
-            fn record(&mut self, visit:Ghost<Visit>)
-                requires old(self).ready(), old(self).witnessed(),
-                    old(self).payload() == Payload::Read(visit@.offset,visit@.before),
-                    visit@.after.len() == visit@.before.len(),
-                ensures final(self).ready(), final(self).witnessed(), final(self).descriptor() == old(self).descriptor(),
-                    final(self).entry() == old(self).entry(),
-                    final(self).payload() == if visit@.selected { Payload::AwaitingWrite } else { Payload::Ready },
-                    final(self).buffered() == old(self).buffered(), final(self).image() == old(self).image(),
-                    final(self).visits() == old(self).visits().push(visit@);
-        }
-        fn read(&mut self, offset:u64, size:u64) -> (r:Result<Vec<u8>,Self::Error>) {
-            requires old(self).ready(), old(self).witnessed(), old(self).payload() is Ready,
-                offset + size <= old(self).image().len(),
-            ensures final(self).ready(), final(self).witnessed(), final(self).descriptor() == old(self).descriptor(),
-                final(self).entry() == old(self).entry(),
-                final(self).image() == old(self).image(), final(self).buffered() == old(self).buffered(),
-                final(self).payload() == match r {
-                    Err(e) => Payload::ReadFailed(offset,size,e), Ok(data) => Payload::Read(offset,data@),
-                },
-                size <= usize::MAX && final(self).advancing() ==> r is Ok,
-                final(self).visits() == old(self).visits(),
-                old(self).descriptor() is None && r is Err ==> r == Err(Self::allocation_error()),
-                r matches Ok(data) ==> data@ == old(self).image().subrange(offset as int,offset+size),
-        }
-        fn write(&mut self, offset:u64, data:&[u8]) -> (r:Result<(),Self::Error>) {
-            requires old(self).ready(), old(self).witnessed(), old(self).payload() is AwaitingWrite,
-                offset + data.len() <= old(self).image().len(), old(self).visits().len() > 0, old(self).visits().last().selected,
-                offset == old(self).visits().last().offset, data@ == old(self).visits().last().after,
-            ensures final(self).ready(), final(self).witnessed(), final(self).descriptor() == old(self).descriptor(),
-                final(self).entry() == old(self).entry(),
-                final(self).buffered() == old(self).buffered(),
-                final(self).payload() == match r { Err(e) => Payload::WriteFailed(e), Ok(()) => Payload::Ready },
-                final(self).visits() == old(self).visits(),
-                final(self).advancing() ==> r is Ok,
-                old(self).descriptor() is None ==> r is Ok,
-                positioned_write(old(self).image(), offset, data@, final(self).image(), old(self).buffered(), r),
-        }
-    }
-}
-
 verus! {
-    #[verifier::prophetic]
-    pub(super) open spec fn edited<E: Edits>(before: &E, after: &E,
-        plan: Result<Seq<(u64,u64)>, E::Error>, r: Result<bool,E::Error>,
+    pub(super) open spec fn edited<K:Kernel,A:Allocator>(before:Seq<u8>, after:&Artifact<'_,K,A>,
+        visits:Seq<Visit>, stop:Payload, ranges:Seq<(u64,u64)>, progressed:bool, r:Result<bool,Error>,
     ) -> bool {
-        &&& after.ready() && after.witnessed() && after.descriptor() == before.descriptor()
-        &&& after.buffered() == before.buffered()
-        &&& edit_image(before.image(), after.image(), after.visits(),
-            after.visits().len() - (if after.payload() is WriteFailed { 1int } else { 0int }))
-        &&& match after.payload() {
-            Payload::WriteFailed(e) => before.descriptor() is Some && r == Err(e) && after.visits().len() > 0 && after.visits().last().selected &&
-                (before.buffered() ==> exists|n:int| #[trigger] prefix_at(after.image(),after.visits().last(),n)),
-            Payload::ReadFailed(_,_,e) => r == Err(e) &&
-                (before.descriptor() is None ==> e == E::allocation_error()),
-            Payload::Ready => true,
-            _ => false,
+        let n = visits.len();
+        &&& follows(visits,ranges)
+        &&& edit_image(before, after.image(), visits, n - (if stop is WriteFailed { 1int } else { 0int }))
+        &&& match stop {
+            Payload::WriteFailed(e) => after.descriptor() is Some && r == Err(e) && n > 0 && visits.last().selected &&
+                (after.buffered() ==> exists|k:int| #[trigger] prefix_at(after.image(),visits.last(),k)),
+            Payload::ReadFailed(at,len,e) => r == Err(e) && n < ranges.len() && ranges[n as int] == (at,len)
+                && (after.descriptor() is None ==> e == Error::Allocation),
+            Payload::Ready => n == ranges.len() && r == Ok(any_approved(visits)),
         }
-        &&& match plan {
-            Err(e) => r == Err(e) && after.image() == before.image() &&
-                after.visits() == before.visits() && after.payload() == before.payload(),
-            Ok(ranges) => {
-                let n = after.visits().len();
-                &&& follows(after.visits(),ranges)
-                &&& after.payload() matches Payload::ReadFailed(at,len,_) ==> n < ranges.len() && ranges[n as int] == (at,len)
-                &&& r matches Ok(changed) ==> n == ranges.len() &&
-                    changed == any_approved(after.visits())
-                &&& (r is Ok) == (after.payload() is Ready)
-                &&& after.advancing() &&
-                    (forall|i:int| 0 <= i < ranges.len() ==> (#[trigger] ranges[i]).1 <= usize::MAX)
-                    ==> r is Ok
-            }
-        }
+        &&& progressed && (forall|i:int| 0 <= i < ranges.len() ==> (#[trigger] ranges[i]).1 <= usize::MAX)
+            ==> r is Ok
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires accepts_visits(*old(update)),
-        old(io).ready(), old(io).witnessed(), old(io).visits().len() == 0, old(io).payload() is Ready,
+    requires accepts_visits(*old(update)), old(io).ready(), old(io).readable(old(alloc)),
+        old(visits)@.len() == 0, old(stop)@ is Ready,
         elf::fits(plan@,old(io).image().len()), elf::disjoint(plan@),
-    ensures edited(old(io), final(io), Ok(plan@), r),
-        callbacks(*old(update),*final(update),final(io).visits()),
-        final(io).entry() == old(io).entry(),
+    ensures final(io).ready(), final(io).readable(final(alloc)),
+        final(io).descriptor() == old(io).descriptor(), final(io).buffered() == old(io).buffered(),
+        callbacks(*old(update),*final(update),final(visits)@),
+        ({
+            let start = state(old(io),old(alloc));
+            let end = state(final(io),final(alloc));
+            &&& retained(start,end) && effects(start,end,final(visits)@,final(stop)@)
+            &&& edited(old(io).image(),final(io),final(visits)@,final(stop)@,plan@,advancing(start,end),r)
+        }),
 ))]
-pub(super) fn edit<E: Edits, F: FnMut(&mut [u8]) -> bool>(
-    io: &mut E,
+pub(super) fn edit<
+    #[cfg(verus_keep_ghost)] K: Kernel,
+    #[cfg(verus_keep_ghost)] A: Allocator,
+    F: FnMut(&mut [u8]) -> bool,
+>(
+    io: &mut artifact!(),
     update: &mut F,
     plan: elf::Plan,
-) -> Result<bool, E::Error> {
-    proof! { assert(callbacks(*update,*update,io.visits())); }
+    #[cfg(verus_keep_ghost)] alloc: &mut Option<A>,
+    #[cfg(verus_keep_ghost)] visits: &mut Ghost<Seq<Visit>>,
+    #[cfg(verus_keep_ghost)] stop: &mut Ghost<Payload>,
+) -> Result<bool, Error> {
+    proof_decl! { let ghost start = state(io,alloc); }
+    proof! { assert(callbacks(*update,*update,visits@)); }
     let ranges = plan.ranges();
     let mut i = 0;
     let mut changed = false;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant ranges@ == plan@,
             elf::fits(ranges@,old(io).image().len()), elf::disjoint(ranges@),
-            io.ready(), io.witnessed(), io.descriptor() == old(io).descriptor(), io.entry() == old(io).entry(),
-            callbacks(*old(update),*update,io.visits()),
-            accepts_visits(*old(update)),
-            io.payload() is Ready, io.buffered() == old(io).buffered(),
-            edit_image(old(io).image(), io.image(), io.visits(), i as int),
-            i == io.visits().len(), follows(io.visits(), ranges@),
-            changed == any_approved(io.visits()),
+            start == state(old(io),old(alloc)), retained(start,state(io,alloc)),
+            effects(start,state(io,alloc),visits@,stop@), stop@ is Ready,
+            io.ready(), io.readable(alloc), io.descriptor() == old(io).descriptor(), io.buffered() == old(io).buffered(),
+            callbacks(*old(update),*update,visits@), accepts_visits(*old(update)),
+            edit_image(old(io).image(), io.image(), visits@, i as int),
+            i == visits@.len(), follows(visits@, ranges@), changed == any_approved(visits@),
         decreases ranges.len() - i,
     ))]
     while i < ranges.len() {
         let (offset, size) = ranges[i];
-        let mut bytes = io.read(offset, size)?;
-        proof_decl! { let ghost prev = io.visits(); }
-        proof_decl! { let ghost before = io.image(); }
-        proof_decl! { let ghost prior = *update; let ghost original = bytes@; }
+        proof_decl! { let ghost prior = state(io,alloc); }
+        let data = io.read(
+            #[cfg(verus_keep_ghost)]
+            alloc,
+            offset,
+            size,
+        );
+        proof_decl! { let ghost read = state(io,alloc); }
+        proof! {
+            if io.memory() {
+                let log = read.1.reservations();
+                assert(log.last() == log[prior.1.reservations().len() as int]);
+            }
+            assert(loaded_payload(prior,read,offset,size,delivered(data)));
+            assert(advancing(start,read) ==> advancing(prior,read));
+            assert(retained(start,read));
+            if let Err(e) = data {
+                *stop = Ghost(Payload::ReadFailed(offset,size,e));
+                assert(visit(prior,read,visits@,stop@));
+            }
+        }
+        let mut bytes = data?;
+        proof_decl! { let ghost prev = visits@; let ghost before = io.image(); }
+        proof_decl! { let ghost callback = *update; let ghost original = bytes@; }
         proof! { assert(callable(*update)); }
         let edit = crate::invoke::one(&mut *update, bytes.as_mut_slice());
-        #[cfg(verus_keep_ghost)]
-        io.record(verus_exec_expr!(Ghost(Visit { offset, before: original, after: bytes@, selected: edit })));
         proof! {
-            assert(io.visits().drop_last() =~= prev);
-            assert(callbacks(*old(update),prior,prev));
-            assert(invoked(prior,*update,io.visits().last()));
+            *visits = Ghost(prev.push(Visit { offset, before: original, after: bytes@, selected: edit }));
+            assert(visits@.drop_last() =~= prev);
+            assert(invoked(callback,*update,visits@.last()));
             reveal_with_fuel(callbacks,2);
-            assert(callbacks(*old(update),*update,io.visits()));
+            assert(callbacks(*old(update),*update,visits@));
         }
         let written = if edit {
             io.write(offset, &bytes)
         } else {
             Ok(())
         };
-        proof! { elf::callbacks::after_section(old(io), ranges@, before, io.image(), io.visits(), io.buffered(), written); }
+        proof! {
+            let end = state(io,alloc);
+            if let Err(e) = written { *stop = Ghost(Payload::WriteFailed(e)); }
+            visited(start,prior,read,end,prev,visits@.last(),written);
+            assert(advancing(start,end) ==> advancing(read,end));
+            elf::callbacks::after_section(old(io).image(), ranges@, before, io.image(), visits@, io.buffered(), written);
+        }
         written?;
         changed |= edit;
         i += 1;

@@ -4,7 +4,7 @@
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use {
-    super::{Artifact, FileInspection, admission, admission_error},
+    super::{Artifact, admission},
     std::{fs::File as StdFile, io::Error},
 };
 
@@ -26,10 +26,13 @@ pub(crate) fn edit_checked<C: Editor>(
     expected: u64,
     editor: C,
 ) -> Result<Result<(), Error>, Error> {
-    #[cfg(not(verus_keep_ghost))]
-    let io = &mut FileInspection;
     proof_decl! { let ghost baseline = *io; }
-    let observed = admission::admit(io, file, Some(expected));
+    let observed = admission::admit(
+        #[cfg(verus_keep_ghost)]
+        io,
+        file,
+        Some(expected),
+    );
     proof_decl! { let ghost prepared = *io; }
     let result = match observed {
         Ok(size) => {
@@ -49,7 +52,7 @@ pub(crate) fn edit_checked<C: Editor>(
             editor.discard(io, Some(&descriptor(file)));
             #[cfg(not(verus_keep_ghost))]
             drop(editor);
-            Err(admission_error(error))
+            Err(error)
         }
     };
     proof! {

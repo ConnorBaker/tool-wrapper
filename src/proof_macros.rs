@@ -150,3 +150,18 @@ macro_rules! observed_trait {
     (@value borrowed $arg:ident) => { *$arg };
     (@value owned $arg:ident) => { $arg };
 }
+
+// Only the proof carries the descriptor and allocation histories in
+// the type. The public borrow and each operation stay in shared Rust.
+#[cfg(not(verus_keep_ghost))]
+macro_rules! artifact {
+    () => { Artifact<'_> };
+    (file) => { FileArtifact<'_> };
+    (borrow $handle:expr) => { $handle };
+}
+#[cfg(verus_keep_ghost)]
+macro_rules! artifact {
+    () => { Artifact<'_, K, A> };
+    (file) => { FileArtifact<K, A> };
+    (borrow $handle:expr) => { &mut $handle };
+}

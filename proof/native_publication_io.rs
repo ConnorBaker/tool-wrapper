@@ -4,7 +4,7 @@ use crate::artifact_admission::{self as admission, Inspection};
 use crate::artifact_positioned_file::{appended, flag_call};
 use crate::file_identity::{Entry, StatusSource, Version};
 use crate::installed_open as installed;
-use crate::native_artifact::{APPEND, Error, admission_error, rejected};
+use crate::native_artifact::{APPEND, Error};
 use crate::native_commit::{
     Abi, Call, DescriptorKey, File, Observations, Reply, allocated, borrowed, carries_slots,
     carry_slots, current_slots, directory, finished, released, rename_call, sync_call,
@@ -135,7 +135,7 @@ pub(super) proof fn retain_loan<I:Observations>(before:&I, during:&I, after:&I, 
     ensures retains(before,after,fd),
 {}
 
-pub(super) open spec fn admitted<K:PathIo>(before:&K,after:&K,abi:Abi,file:File,size:u64,r:Result<u64,admission::Rejection<Error>>) -> bool {
+pub(super) open spec fn admitted<K:PathIo>(before:&K,after:&K,abi:Abi,file:File,size:u64,r:Result<u64,Error>) -> bool {
     &&& crate::native_commit::retains(before,after) && unchanged_slots(before,after)
     &&& admission::admitted(preparation(abi,before.history(),after.history()),file,Some(size),r)
     &&& sampled(current_slots(after),after.history()[before.history().len() as int])
@@ -187,7 +187,7 @@ spec fn metadata(reply:Reply) -> Result<(bool,u64),Error> {
     }
 }
 
-spec fn inspection(abi:Abi, receipt:(Call,Reply)) -> admission::Observation<File,Error> {
+spec fn inspection(abi:Abi, receipt:(Call,Reply)) -> admission::Observation<File> {
     let (call,reply) = receipt;
     match call {
         Call::StatFd(_,descriptor) if call == stat_fd(abi,descriptor) && (reply is Metadata || reply is Error) =>
@@ -198,11 +198,11 @@ spec fn inspection(abi:Abi, receipt:(Call,Reply)) -> admission::Observation<File
     }
 }
 
-spec fn inspection_history(abi:Abi, h:History) -> Seq<admission::Observation<File,Error>> {
+spec fn inspection_history(abi:Abi, h:History) -> Seq<admission::Observation<File>> {
     h.map_values(|receipt:(Call,Reply)| inspection(abi,receipt))
 }
 
-pub(super) closed spec fn preparation(abi:Abi, before:History, after:History) -> Seq<admission::Observation<File,Error>> {
+pub(super) closed spec fn preparation(abi:Abi, before:History, after:History) -> Seq<admission::Observation<File>> {
     inspection_history(abi,after).skip(before.len() as int)
 }
 
@@ -224,7 +224,7 @@ pub(super) proof fn regular_input<I:PathIo>(abi:Abi,before:&I,after:&I,file:File
 {}
 
 
-impl<I:PathIo> admission::Inspection<StdFile,Error> for I {
+impl<I:PathIo> admission::Inspection<StdFile> for I {
     type Key = DescriptorKey;
     closed spec fn key(file:&StdFile) -> Self::Key { key(file) }
     closed spec fn preserved(before:&I,after:&I) -> bool {
@@ -241,7 +241,7 @@ impl<I:PathIo> admission::Inspection<StdFile,Error> for I {
             else { assert(current_slots(before) == current_slots(middle)); }
         }
     }
-    closed spec fn events(&self) -> Seq<admission::Observation<File,Error>> {
+    closed spec fn events(&self) -> Seq<admission::Observation<File>> {
         inspection_history(HOST,self.history())
     }
 
@@ -275,9 +275,8 @@ pub(super) open spec fn edit_at<C:Editor>(
 ) -> bool {
     &&& before.is_prefix_of(at.history()) && crate::native_commit::retains(at,after)
     &&& match r {
-        Err(error) => editor.retired(at,after,Some(file)) && exists|cause:admission::Rejection<Error>|
-            #[trigger] admission::admitted(preparation(abi,before,at.history()),file,Some(size),Err(cause))
-                && rejected(cause) == error,
+        Err(error) => editor.retired(at,after,Some(file)) &&
+            admission::admitted(preparation(abi,before,at.history()),file,Some(size),Err(error)),
         Ok(reply) => admission::admitted(preparation(abi,before,at.history()),file,Some(size),Ok(size))
             && editor.performed(at,after,file,size,reply),
     }

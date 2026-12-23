@@ -3,9 +3,8 @@
 use crate::{
     bytes::borrowed::{Slice, allocation, displaced},
     elf::{self as editor, Fault, Plan, TableValues},
-    elf_exact_read::{self as exact, Error as ReadFailure},
-    elf_wire_tables::{self as wire, Error},
-    native_artifact::{self as artifact, Artifact, Backing, FileArtifact, Kernel},
+    elf_exact_read as exact, elf_wire_tables as wire,
+    native_artifact::{self as artifact, Artifact, Backing, Error, FileArtifact, Kernel},
     sections,
     staged::{OpenFile, same_descriptor},
     table_driver::{
@@ -13,7 +12,7 @@ use crate::{
     },
 };
 use editor::Source as _;
-use sections::{Edits as _, Payload, Visit};
+use sections::{Payload, Visit};
 use vstd::prelude::*;
 
 verus! {
@@ -44,7 +43,7 @@ spec fn loaded<K:Kernel,A:exact::Allocator>(
     if calls.len() == 0 { origin == after && failure is None }
     else if calls.last().1 == 0 { failure is None && loaded(origin,after,calls.drop_last(),None) }
     else {
-        exists|prior:(K,A),reply:Result<Vec<u8>,ReadFailure>|
+        exists|prior:(K,A),reply:Result<Vec<u8>,Error>|
             #[trigger] exact::exact_effect(prior,after,calls.last(),reply)
             && loaded(origin,prior,calls.drop_last(),None)
             && failure == match reply { Ok(_) => None, Err(e) => Some((calls.last(),e)) }
@@ -56,7 +55,7 @@ spec fn preserves<K:Kernel,A:exact::Allocator>(before:(K,A), after:(K,A), termin
     &&& artifact::retains(&before.0,&after.0)
     &&& before.1.reservations().is_prefix_of(after.1.reservations())
     &&& artifact::readable(before.0,after.0) && artifact::reserved(before.1,after.1)
-        ==> (terminal matches Some((key,e)) ==> key.1 > usize::MAX && e == ReadFailure::AddressRange)
+        ==> (terminal matches Some((key,e)) ==> key.1 > usize::MAX && e == Error::AddressRange)
 }
 
 fn reject(fault: Rejection) -> (e: Error)
@@ -75,7 +74,7 @@ impl<K:Kernel,A:exact::Allocator> Source for FileImage<K,A> {
     type State = FileState<K,A>;
 
     closed spec fn snapshot(&self) -> Seq<u8> { self.origin@.0.bytes() }
-    closed spec fn io_error(error:ReadFailure) -> Error { Error::Io(error) }
+    closed spec fn io_error(error:Error) -> Error { error }
     closed spec fn diagnostic(fault:Rejection) -> Error { wire::diagnostic(fault) }
     closed spec fn active(&self,state:&Self::State) -> bool {
         &&& self.size == self.snapshot().len()
@@ -125,7 +124,7 @@ impl<K:Kernel,A:exact::Allocator> Source for FileImage<K,A> {
                 }
                 Ok(part.bytes())
             },
-            Err(e) => Err(Error::Io(e)),
+            Err(e) => Err(e),
         }
     }
 }
@@ -141,7 +140,7 @@ impl Source for &mut [u8] {
     type State = MemoryTrace;
 
     closed spec fn snapshot(&self) -> Seq<u8> { (*self)@ }
-    closed spec fn io_error(error:ReadFailure) -> Error { Error::Io(error) }
+    closed spec fn io_error(error:Error) -> Error { error }
     closed spec fn diagnostic(fault:Rejection) -> Error { wire::diagnostic(fault) }
     closed spec fn active(&self,_:&Self::State) -> bool { (*self)@.len() <= usize::MAX }
 
@@ -184,17 +183,33 @@ struct MemoryRun {
     version: Option<PolicyVisit>,
 }
 
-enum Admission<K> { File(K, K, Result<(),artifact::Error>), Memory }
+enum Admission<K> { File(K, K, Result<(),Error>), Memory }
 enum Metadata<K:Kernel,A> { File(MetadataRun<K,A>), Memory(MemoryRun,A) }
 type Entry<K,A> = (Option<Admission<K>>, Option<Metadata<K,A>>);
 
 // A file's metadata endpoint is the initial payload state. A borrowed
 // slice uses only the allocator. Each payload read consumes a reservation.
-type State<K,A> = (Option<K>,A);
+pub(crate) type State<K,A> = (Option<K>,A);
+
+pub(crate) open spec fn state<K:Kernel,A:exact::Allocator>(io:&Artifact<'_,K,A>,alloc:&Option<A>) -> State<K,A> {
+    match *io {
+        Artifact::File(open) => (Some(open.file.kernel),open.file.allocator),
+        Artifact::Bytes(_) => (None,alloc.unwrap()),
+    }
+}
+
+pub(crate) open spec fn retained<K:Kernel,A:exact::Allocator>(start:State<K,A>,end:State<K,A>) -> bool {
+    &&& start.1.reservations().is_prefix_of(end.1.reservations())
+    &&& match (start.0,end.0) {
+        (Some(a),Some(b)) => artifact::retains(&a,&b),
+        (None,None) => true,
+        _ => false,
+    }
+}
 
 // Conditions on the actual calls from metadata completion to the last
 // payload effect. The count of reads, writes and callbacks remains open.
-spec fn advancing<K:Kernel,A:exact::Allocator>(start:State<K,A>,end:State<K,A>) -> bool {
+pub(crate) open spec fn advancing<K:Kernel,A:exact::Allocator>(start:State<K,A>,end:State<K,A>) -> bool {
     &&& artifact::reserved(start.1,end.1)
     &&& match (start.0,end.0) {
         (Some(a),Some(b)) => artifact::readable(a,b) && artifact::writable(a,b),
@@ -203,17 +218,17 @@ spec fn advancing<K:Kernel,A:exact::Allocator>(start:State<K,A>,end:State<K,A>) 
     }
 }
 
-spec fn delivered(r:Result<Vec<u8>,Error>) -> Result<Seq<u8>,Error> {
+pub(crate) open spec fn delivered(r:Result<Vec<u8>,Error>) -> Result<Seq<u8>,Error> {
     match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }
 }
 
-spec fn loaded_payload<K:Kernel,A:exact::Allocator>(
+pub(crate) open spec fn loaded_payload<K:Kernel,A:exact::Allocator>(
     before:State<K,A>, after:State<K,A>, at:u64, size:u64, r:Result<Seq<u8>,Error>,
 ) -> bool {
     match (before.0,after.0) {
         (Some(open),Some(end)) => exists|raw:Result<Vec<u8>,exact::Error>|
             #[trigger] exact::exact_effect((open,before.1),(end,after.1),(at,size),raw)
-            && r == match raw { Ok(bytes) => Ok(bytes@), Err(e) => Err(Error::Native(artifact::read_error(e))) },
+            && r == delivered(raw),
         (None,None) => {
             let event = after.1.reservations().last();
             &&& after.1.reservations() == before.1.reservations().push(event)
@@ -221,58 +236,64 @@ spec fn loaded_payload<K:Kernel,A:exact::Allocator>(
             &&& after.1.permitted_reservations() == before.1.permitted_reservations()
             &&& after.1.permitted_reservations().contains(after.1.reservations())
             &&& match r { Ok(bytes) => event.1 is Some && bytes.len() == size,
-                Err(e) => event.1 is None && e == Error::Reserve }
+                Err(e) => event.1 is None && e == Error::Allocation }
         },
         _ => false,
     }
 }
 
-spec fn stored_payload<K:Kernel,A:exact::Allocator>(
-    before:State<K,A>, after:State<K,A>, v:Visit, r:Result<(),Error>,
+pub(crate) open spec fn applied<K:Kernel,A:exact::Allocator>(
+    read:State<K,A>, end:State<K,A>, v:Visit, r:Result<(),Error>,
 ) -> bool {
-    &&& before.1 == after.1 && v.selected
-    &&& match (before.0,after.0) {
-        (Some(open),Some(end)) => match r {
-            Ok(()) => artifact::write_attempt(open,end,v.offset,v.after,Ok(())),
-            Err(Error::Native(e)) => artifact::write_attempt(open,end,v.offset,v.after,Err(e)),
+    if !v.selected { end == read && r is Ok } else {
+        read.1 == end.1 && match (read.0,end.0) {
+            (Some(a),Some(b)) => artifact::write_attempt(a,b,v.offset,v.after,r),
+            (None,None) => r is Ok,
             _ => false,
-        },
-        (None,None) => r is Ok,
-        _ => false,
+        }
     }
 }
 
-spec fn transfer<K:Kernel,A:exact::Allocator>(
-    before:State<K,A>, end:State<K,A>, visits:Seq<Visit>, stage:Payload<Error>,
+// A visit consumes the read that supplied the callback input. Only an
+// approved callback may have a write, including a terminal failed one.
+pub(crate) open spec fn visit<K:Kernel,A:exact::Allocator>(
+    before:State<K,A>, end:State<K,A>, vs:Seq<Visit>, stop:Payload,
 ) -> bool {
-    match stage {
-        Payload::Read(at,data) => loaded_payload(before,end,at,data.len() as u64,Ok(data)),
-        Payload::ReadFailed(at,n,e) => loaded_payload(before,end,at,n,Err(e)),
-        Payload::WriteFailed(e) => stored_payload(before,end,visits.last(),Err(e)),
-        Payload::Ready => stored_payload(before,end,visits.last(),Ok(())),
-        _ => false,
+    if let Payload::ReadFailed(at,n,e) = stop {
+        loaded_payload(before,end,at,n,Err(e))
+    } else {
+        let v = vs.last();
+        let r = match stop { Payload::WriteFailed(e) => Err(e), _ => Ok(()) };
+        exists|read:State<K,A>| #[trigger] loaded_payload(before,read,v.offset,v.before.len() as u64,Ok(v.before))
+            && applied(read,end,v,r)
     }
 }
 
-// Interpret the existing visits and one pending operation on contiguous
-// states. A failed transfer is the final observation of that prefix.
-spec fn effects<K:Kernel,A:exact::Allocator>(
-    initial:State<K,A>, end:State<K,A>, visits:Seq<Visit>, stage:Payload<Error>,
+pub(crate) open spec fn effects<K:Kernel,A:exact::Allocator>(
+    start:State<K,A>, end:State<K,A>, visits:Seq<Visit>, stop:Payload,
 ) -> bool
-    decreases visits.len(), match stage { Payload::Read(_,_) | Payload::ReadFailed(_,_,_) => 2int,
-        Payload::AwaitingWrite => 0int, _ => 1int },
+    decreases visits.len(), if stop is ReadFailed { 1int } else { 0int },
 {
-    let v = visits.last();
-    match stage {
-        Payload::Ready if visits.len()==0 => initial == end,
-        Payload::Ready if !v.selected => effects(initial,end,visits.drop_last(),Payload::Read(v.offset,v.before)),
-        Payload::AwaitingWrite => visits.len()>0 && v.selected &&
-            effects(initial,end,visits.drop_last(),Payload::Read(v.offset,v.before)),
-        _ => exists|before:State<K,A>| #[trigger] transfer(before,end,visits,stage) &&
-            effects(initial,before,visits,if stage is Read || stage is ReadFailed {
-                Payload::Ready
-            } else { Payload::AwaitingWrite }),
+    if stop is Ready && visits.len() == 0 { start == end }
+    else {
+        &&& stop is ReadFailed || visits.len() > 0
+        &&& exists|prior:State<K,A>| #[trigger] visit(prior,end,visits,stop) &&
+            effects(start,prior,if stop is ReadFailed { visits } else { visits.drop_last() },Payload::Ready)
     }
+}
+
+pub(crate) proof fn visited<K:Kernel,A:exact::Allocator>(
+    start:State<K,A>, prior:State<K,A>, read:State<K,A>, end:State<K,A>, vs:Seq<Visit>, v:Visit, r:Result<(),Error>,
+)
+    requires v.before.len() <= u64::MAX, effects(start,prior,vs,Payload::Ready),
+        loaded_payload(prior,read,v.offset,v.before.len() as u64,Ok(v.before)), applied(read,end,v,r),
+    ensures effects(start,end,vs.push(v),match r { Ok(_) => Payload::Ready, Err(e) => Payload::WriteFailed(e) }),
+{
+    let stop = match r { Ok(_) => Payload::Ready, Err(e) => Payload::WriteFailed(e) };
+    if let Ok(unit) = r { assert(unit == ()); }
+    assert(vs.push(v).last() == v);
+    assert(vs.push(v).drop_last() =~= vs);
+    assert(visit(prior,end,vs.push(v),stop));
 }
 
 struct SectionEditor<'f,K:Kernel,A:exact::Allocator,B> {
@@ -280,7 +301,7 @@ struct SectionEditor<'f,K:Kernel,A:exact::Allocator,B> {
     buffer_allocator: Option<A>,
     allocation: B,
     entry: Ghost<Entry<K,A>>,
-    payload: Ghost<Payload<Error>>,
+    payload: Ghost<Payload>,
     visits: Ghost<Seq<Visit>>,
 }
 
@@ -306,10 +327,7 @@ impl<'f,K:Kernel,A:exact::Allocator,B> SectionEditor<'f,K,A,B> {
     { self.output.unwrap().file_case() }
 
 
-    spec fn state(&self) -> State<K,A> {
-        if self.file_ready() { (Some(self.current().file.kernel),self.current().file.allocator) }
-        else { (None,self.buffer_allocator.unwrap()) }
-    }
+    spec fn state(&self) -> State<K,A> { state(&self.output.unwrap(),&self.buffer_allocator) }
 
     spec fn origin(&self) -> State<K,A> {
         match self.entry@.1.unwrap() {
@@ -334,7 +352,7 @@ impl<'f,K:Kernel,A:exact::Allocator,B> SectionEditor<'f,K,A,B> {
                 &&& final(self).entry@.0 matches Some(Admission::File(before,after,raw))
                     && before == old(self).current().file.kernel
                     && after == final(self).current().file.kernel && artifact::flag_event(before,after,raw)
-                    && r == (match raw { Ok(()) => Ok(()), Err(e) => Err(Error::Native(e)) })
+                    && r == raw
             } else {
                 r == Ok(()) && final(self).entry@.0 == Some(Admission::Memory)
                     && final(self).output == old(self).output
@@ -347,63 +365,16 @@ impl<'f,K:Kernel,A:exact::Allocator,B> SectionEditor<'f,K,A,B> {
             _ => Admission::Memory,
         };
         self.entry = Ghost((Some(mode), self.entry@.1));
-        raw.map_err(native_error)
+        raw
     }
 
-    fn read_owned(&mut self, offset:u64, size:u64) -> (r:Result<Vec<u8>,Error>)
-        requires old(self).admitted(), offset + size <= old(self).output.unwrap().image().len(),
-        ensures loaded_payload(old(self).state(),final(self).state(),offset,size,delivered(r)),
-            old(self).state().1.reservations().is_prefix_of(final(self).state().1.reservations()),
-            size <= usize::MAX && advancing(old(self).state(),final(self).state()) ==> r is Ok,
-            final(self).admitted(), final(self).entry == old(self).entry,
-            final(self).payload == old(self).payload, final(self).visits == old(self).visits,
-            old(self).file_ready() ==> artifact::retains(&old(self).current().file.kernel,&final(self).current().file.kernel),
-            final(self).output.unwrap().descriptor() == old(self).output.unwrap().descriptor(),
-            final(self).output.unwrap().image() == old(self).output.unwrap().image(),
-            final(self).output.unwrap().buffered() == old(self).output.unwrap().buffered(),
-            r matches Ok(data) ==> data@ == old(self).output.unwrap().image().subrange(offset as int,offset+size),
-            old(self).output.unwrap().memory() && r is Err ==> r == Err(Error::Reserve),
-    {
-        let output = self.output.as_mut().unwrap();
-        let raw = output.read(&mut self.buffer_allocator,offset,size);
-        if let Artifact::Bytes(_) = output {
-            proof {
-                let i = old(self).state().1.reservations().len() as int;
-                let log = self.state().1.reservations();
-                assert(log.last() == log[i]);
-            }
-            raw.map_err(buffer_error)
-        } else {
-            let r = raw.map_err(native_error);
-            proof {
-                let start = old(self).state();
-                let end = self.state();
-                let v = choose|v:Result<Vec<u8>,exact::Error>|
-                    #[trigger] exact::exact_effect((start.0.unwrap(),start.1),
-                        (end.0.unwrap(),end.1),(offset,size),v)
-                    && artifact::read_result(v) == raw;
-                assert(delivered(r) == match v {
-                    Ok(bytes) => Ok(bytes@), Err(e) => Err(Error::Native(artifact::read_error(e))),
-                });
-            }
-            r
-        }
-    }
-
+    spec fn descriptor(&self) -> Option<(u32,int,int,bool)> { self.output.unwrap().descriptor() }
+    spec fn buffered(&self) -> bool { self.output.unwrap().buffered() }
+    spec fn advancing(&self) -> bool { advancing(self.origin(),self.state()) }
 }
 
-fn native_error(error: artifact::Error) -> (r: Error)
-    ensures r == Error::Native(error),
-{ Error::Native(error) }
-
-fn buffer_error(error:artifact::Error) -> (r:Error)
-    ensures r == if error == artifact::Error::Allocation { Error::Reserve } else { Error::Native(error) },
-{
-    match error { artifact::Error::Allocation => Error::Reserve, e => Error::Native(e) }
-}
-
-fn allocation_error<E>(_:E) -> (r: Error) ensures r == Error::Reserve
-{ Error::Reserve }
+fn allocation_error<E>(_:E) -> (r: Error) ensures r == Error::Allocation
+{ Error::Allocation }
 
 impl<K:Kernel,A:exact::Allocator,B:Reservations> editor::Source for SectionEditor<'_,K,A,B> {
     type Error = Error;
@@ -414,7 +385,7 @@ impl<K:Kernel,A:exact::Allocator,B:Reservations> editor::Source for SectionEdito
     closed spec fn diagnostic(fault:Fault) -> Error {
         match fault { Fault::Malformed => Error::Malformed, Fault::Compressed => Error::CompressedSection }
     }
-    closed spec fn allocation_error() -> Error { Error::Reserve }
+    closed spec fn allocation_error() -> Error { Error::Allocation }
     closed spec fn budget<T>(&self) -> nat { self.allocation.budget::<T>() }
 
     fn error(&self, fault:Fault) -> Error {
@@ -424,58 +395,6 @@ impl<K:Kernel,A:exact::Allocator,B:Reservations> editor::Source for SectionEdito
         }
     }
     fn reserve<T>(&self, items:&mut Vec<T>) -> Result<(),Error> { self.allocation.try_reserve(items,1).map_err(allocation_error) }
-}
-
-impl<K:Kernel,A:exact::Allocator,B:Reservations> sections::Edits for SectionEditor<'_,K,A,B> {
-    type Entry = Entry<K,A>;
-    closed spec fn entry(&self) -> Self::Entry { self.entry@ }
-    closed spec fn descriptor(&self) -> Option<(u32,int,int,bool)> { self.output.unwrap().descriptor() }
-    closed spec fn buffered(&self) -> bool { self.output.unwrap().buffered() }
-    closed spec fn witnessed(&self) -> bool {
-        let first = self.origin();
-        let last = self.state();
-        &&& self.entry@.1 is Some && effects(first,last,self.visits@,self.payload@)
-        &&& first.1.reservations().is_prefix_of(last.1.reservations())
-        &&& match (first.0,last.0) {
-            (Some(a),Some(b)) => artifact::retains(&a,&b),
-            (None,None) => true,
-            _ => false,
-        }
-        &&& self.file_ready() ==> (self.entry@.0 matches Some(Admission::File(open,_,_))
-            && artifact::retains(&open,&self.current().file.kernel))
-    }
-    closed spec fn advancing(&self) -> bool { advancing(self.origin(),self.state()) }
-    closed spec fn payload(&self) -> Payload<Error> { self.payload@ }
-    closed spec fn visits(&self) -> Seq<Visit> { self.visits@ }
-
-    fn read(&mut self, offset:u64, size:u64) -> (r:Result<Vec<u8>,Error>) {
-        let r = self.read_owned(offset,size);
-        self.payload = Ghost(match &r {
-            Ok(data) => Payload::Read(offset,data@),
-            Err(e) => Payload::ReadFailed(offset,size,*e),
-        });
-        proof {
-            assert(transfer(old(self).state(),self.state(),self.visits@,self.payload@));
-            assert(advancing(self.origin(),self.state()) ==> advancing(old(self).state(),self.state()));
-        }
-        r
-    }
-
-    fn record(&mut self, visit:Ghost<Visit>) {
-        self.visits = Ghost(self.visits@.push(visit@));
-        proof { assert(self.visits@.drop_last() =~= old(self).visits@); }
-        self.payload = Ghost(if visit@.selected { Payload::AwaitingWrite } else { Payload::Ready });
-    }
-
-    fn write(&mut self, offset:u64, bytes:&[u8]) -> (r:Result<(),Error>) {
-        let r = self.output.as_mut().unwrap().write(offset,bytes).map_err(native_error);
-        self.payload = Ghost(match r { Ok(()) => Payload::Ready, Err(e) => Payload::WriteFailed(e) });
-        proof {
-            assert(transfer(old(self).state(),self.state(),self.visits@,self.payload@));
-            assert(advancing(self.origin(),self.state()) ==> advancing(old(self).state(),self.state()));
-        }
-        r
-    }
 }
 
 // The reader witness is tied to the starting descriptor image and the
@@ -493,7 +412,7 @@ spec fn metadata_run<K:Kernel,A:exact::Allocator>(run:MetadataRun<K,A>) -> bool 
     &&& match run.terminal {
         Some((key,e)) => {
             &&& run.requests.is_prefix_of(expected.1) && run.requests.len() > 0 && run.requests.last() == key
-            &&& run.observed == Err(Error::Io(e)) && run.planned == Err(Error::Io(e))
+            &&& run.observed == Err(e) && run.planned == Err(e)
         },
         None => (run.observed,run.requests) == expected,
     }
@@ -593,13 +512,27 @@ fn prepare_artifact<K:Kernel,A:exact::Allocator,
     plan
 }
 
+spec fn edited<K:Kernel,A:exact::Allocator,B:Reservations>(
+    before:&SectionEditor<'_,K,A,B>, after:&SectionEditor<'_,K,A,B>,
+    plan:Result<Seq<(u64,u64)>,Error>, r:Result<bool,Error>,
+) -> bool {
+    &&& retained(after.origin(),after.state())
+    &&& effects(after.origin(),after.state(),after.visits@,after.payload@)
+    &&& match plan {
+        Err(e) => r == Err(e) && after.image() == before.image() &&
+            after.visits@ == before.visits@ && after.payload@ == before.payload@,
+        Ok(ranges) => sections::edited(before.image(),&after.output.unwrap(),after.visits@,
+            after.payload@,ranges,after.advancing(),r),
+    }
+}
+
 #[verifier::prophetic]
 spec fn finished<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations,P:FnOnce(ElfHeaderVersion)->bool>(
     before:&SectionEditor<'_,K,A,B>, after:&SectionEditor<'_,K,A,B>, first:F, last:F, name:Seq<u8>, policy:P, r:Result<bool,Error>,
 ) -> bool
 {
     &&& wire::answered(policy,after.version())
-    &&& sections::callbacks(first,last,after.visits())
+    &&& sections::callbacks(first,last,after.visits@)
     &&& after.admitted() && after.descriptor() == before.descriptor()
     &&& after.buffered() == before.buffered()
     &&& if !before.file_ready() {
@@ -608,7 +541,7 @@ spec fn finished<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservat
             && allocator == before.buffer_allocator.unwrap()
             && memory_run(before.output,run)
             && editor::prepared(before,name,run.request.0,run.planned)
-            && sections::edited(before,after,run.planned,r)
+            && edited(before,after,run.planned,r)
             && (run.planned is Err ==> after.buffer_allocator == before.buffer_allocator)
     } else {
         &&& after.file_ready()
@@ -616,15 +549,15 @@ spec fn finished<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservat
         &&& after.entry@.0 matches Some(Admission::File(open,checked,gate))
         && open == before.current().file.kernel && artifact::flag_event(open,checked,gate) && artifact::retains(&open,&checked)
         && match gate {
-            Err(e) => r == Err(Error::Native(e)) && after.entry@.1 is None
-                && after.image() == before.image() && after.visits() == before.visits()
+            Err(e) => r == Err(e) && after.entry@.1 is None
+                && after.image() == before.image() && after.visits@ == before.visits@
                 && after.current().file.kernel == checked && after.current().file.allocator == before.current().file.allocator,
             Ok(()) => after.entry@.1 matches Some(Metadata::File(run))
                 && metadata_run(run)
                 && editor::prepared(before,name,run.observed,run.planned)
                 && run.before.0 == checked && run.before.1 == before.current().file.allocator
                 && run.before.0.bytes() == before.image()
-                && sections::edited(before,after,run.planned,r)
+                && edited(before,after,run.planned,r)
                 && (run.planned is Err ==> after.current().file.kernel == run.after.0 &&
                     after.current().file.allocator == run.after.1),
         }
@@ -647,16 +580,16 @@ spec fn targets(image:Seq<u8>, cap:editor::Capacity, name:Seq<u8>, accept:bool)
 proof fn progress<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations,P:FnOnce(ElfHeaderVersion)->bool>(
     before:&SectionEditor<'_,K,A,B>, after:&SectionEditor<'_,K,A,B>, first:F, last:F, name:Seq<u8>, policy:P, r:Result<bool,Error>,
 )
-    requires before.admitted(), before.visits().len() == 0,
+    requires before.admitted(), before.visits@.len() == 0,
         finished::<K,A,F,B,P>(before,after,first,last,name,policy,r),
         usize::MAX == u64::MAX, advancing(before.state(),after.state()),
     ensures after.entry@.1 is Some, after.advancing(),
         after.entry@.1 matches Some(Metadata::File(run)) ==> run.terminal is None,
         match targets(before.image(),editor::capacity(before),name,wire::accepted(after.version())) {
-            None => r matches Err(e) && after.image() == before.image() && after.visits().len() == 0
+            None => r matches Err(e) && after.image() == before.image() && after.visits@.len() == 0
                 && editor::prepared(before,name,metadata(before.image(),wire::accepted(after.version())),Err(e)),
             Some(ranges) => {
-                let vs = after.visits();
+                let vs = after.visits@;
                 &&& r == Ok(sections::any_approved(vs))
                 &&& vs.len() == ranges.len() && sections::follows(vs,ranges)
                 &&& sections::edit_image(before.image(),after.image(),vs,vs.len() as int)
@@ -681,12 +614,13 @@ fn edit_elf_sections_with_versions<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8]
 ) -> (r:Result<bool,Error>)
     requires wire::callable(accept_additional_version), sections::accepts_visits(*old(update)),
         old(output).admitted(), old(output).entry@ == (None,None),
-        old(output).visits().len() == 0, old(output).payload() is Ready,
+        old(output).visits@.len() == 0, old(output).payload@ is Ready,
     ensures finished::<K,A,F,B,_>(old(output),final(output),*old(update),*final(update),name@,accept_additional_version,r),
 {
     output.check_edit_mode()?;
     let plan = prepare_artifact(output,name,accept_additional_version)?;
-    sections::edit(output,update,plan)
+    sections::edit(output.output.as_mut().unwrap(),update,plan,&mut output.buffer_allocator,
+        &mut output.visits,&mut output.payload)
 }
 
 fn edit_elf_sections<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Reservations>(
@@ -694,7 +628,7 @@ fn edit_elf_sections<K:Kernel,A:exact::Allocator,F:FnMut(&mut [u8])->bool,B:Rese
 ) -> (r:Result<bool,Error>)
     requires sections::accepts_visits(*old(update)),
         old(output).admitted(), old(output).entry@ == (None,None),
-        old(output).visits().len() == 0, old(output).payload() is Ready,
+        old(output).visits@.len() == 0, old(output).payload@ is Ready,
     ensures finished::<K,A,F,B,_>(old(output),final(output),*old(update),*final(update),name@,table_driver::reject_extra_version,r),
         !wire::accepted(final(output).version()),
 {

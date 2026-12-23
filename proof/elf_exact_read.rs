@@ -1,5 +1,6 @@
 //! Positioned read and reservation laws for owned artifact ranges.
 use crate::bytes::borrowed::allocation;
+pub(crate) use crate::native_artifact::Error;
 use crate::owned_read;
 use crate::staged::{OpenFile, same_descriptor};
 use crate::transfers;
@@ -7,10 +8,6 @@ use vstd::iset::ISet;
 use vstd::prelude::*;
 
 verus! {
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-#[verus::trusted]
-pub(crate) enum Error { Os(i32), UnexpectedEof, Allocation, AddressRange }
 
 #[verus::trusted]
 pub(crate) type Call = transfers::Raw<usize>;
@@ -142,6 +139,7 @@ pub(super) open spec fn exact_effect<R:Reader,A:Allocator>(
     &&& same_descriptor(&before,&after) && after.read_frame() == before.read_frame()
     &&& final_alloc.permitted_reservations() == initial.permitted_reservations()
     &&& final_alloc.permitted_reservations().contains(final_alloc.reservations())
+    &&& error matches Some(e) ==> e is Os || e is UnexpectedEof || e is Allocation || e is AddressRange
     &&& (error == Some(Error::AddressRange)) == (n as int > usize::MAX)
     &&& before.calls().is_prefix_of(after.calls())
     &&& match error {

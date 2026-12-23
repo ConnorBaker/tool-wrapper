@@ -14,6 +14,7 @@ pub(super) const EEXIST:i32 = 17;
 pub(super) const EADDRINUSE:i32 = 98;
 
 #[derive(Clone, Copy)]
+#[verus::trusted]
 pub(super) enum Error {
     InvalidPath,
     Os(i32),

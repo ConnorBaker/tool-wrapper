@@ -49,93 +49,41 @@ impl<'a> Artifact<'a> {
     /// Returns an error if descriptor inspection fails, the file is not regular,
     /// or append mode is set.
     pub fn file(file: &'a File) -> io::Result<Self> {
-        let size = admission::admit(&mut FileInspection, file, None).map_err(admission_error)?;
+        let size = admission::admit(file, None)?;
         Ok(Self::File(FileArtifact { file, size }))
     }
 }
 
-impl rewrite::FixedSizeError for io::Error {
-    fn wrong_length() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cannot resize a borrowed artifact",
-        )
-    }
+fn outside() -> io::Error {
+    io::Error::other("byte range exceeds the artifact")
 }
 
-impl storage::Positioned for &File {
-    type Error = io::Error;
-
-    fn resize(&mut self, size: u64) -> io::Result<()> {
-        positioned(self)?.set_len(size)
-    }
-
-    fn outside() -> io::Error {
-        io::Error::other("byte range exceeds the artifact")
-    }
-
-    fn check_mode(&mut self) -> io::Result<()> {
-        positioned(self).map(|_| ())
-    }
-
-    fn write_range(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        positioned(self)?.write_all_at(bytes, offset)
-    }
-
-    fn read_into(&mut self, offset: u64, into: &mut [u8]) -> io::Result<()> {
-        positioned_file::read_at(self, offset, into)
-    }
-
-    fn reserve(count: usize) -> io::Result<Vec<u8>> {
-        reserve_bytes(count)
-    }
-
-    fn read_owned(&mut self, offset: u64, count: u64) -> io::Result<Vec<u8>> {
-        owned_read::read_owned!(
-            count,
-            io::Error::other("byte range exceeds the address space"),
-            |len| reserve_bytes(len),
-            |bytes| {
-                bytes.resize(len, 0);
-                self.read_into(offset, &mut bytes)
-            }
-        )
-    }
+fn check_mode(file: &File) -> io::Result<()> {
+    admission::require_positioned(appends(file))
 }
 
-struct FileInspection;
-
-impl admission::Inspection<File, io::Error> for FileInspection {
-    fn metadata(&mut self, file: &File) -> io::Result<(bool, u64)> {
-        let entry =
-            crate::file_identity::status(crate::file_identity::StatusSource::Descriptor(file))?;
-        Ok((entry.regular, entry.version.len()))
-    }
-
-    fn appends(&mut self, file: &File) -> io::Result<bool> {
-        appends(file)
-    }
-}
-
-fn admission_error(error: admission::Rejection<io::Error>) -> io::Error {
-    match error {
-        admission::Rejection::Io(error) => error,
-        admission::Rejection::NotRegular => io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "artifact requires a regular file",
-        ),
-        admission::Rejection::Append => io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "positioned artifact edits require append mode to be disabled",
-        ),
-        admission::Rejection::ChangedLength => {
-            io::Error::other("the artifact length changed before editing")
+fn read_owned(file: &File, offset: u64, count: u64) -> io::Result<Vec<u8>> {
+    owned_read::read_owned!(
+        count,
+        io::Error::other("byte range exceeds the address space"),
+        |len| reserve_bytes(len),
+        |bytes| {
+            bytes.resize(len, 0);
+            positioned_file::read_at(file, offset, &mut bytes)
         }
-    }
+    )
+}
+
+fn write_range(file: &File, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    positioned(file)?.write_all_at(bytes, offset)
+}
+
+fn resize(file: &File, size: u64) -> io::Result<()> {
+    positioned(file)?.set_len(size)
 }
 
 fn positioned(file: &File) -> io::Result<&File> {
-    admission::require_positioned(appends(file)).map_err(admission_error)?;
+    check_mode(file)?;
     Ok(file)
 }
 
@@ -217,16 +165,6 @@ pub fn edit_elf_sections_with_versions(
         elf::prepare(output, name, tables)?
     };
     sections::edit(output, &mut update, plan)
-}
-
-impl sections::Edits for Artifact<'_> {
-    fn read(&mut self, offset: u64, size: u64) -> io::Result<Vec<u8>> {
-        Artifact::read(self, offset, size)
-    }
-
-    fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        Artifact::write(self, offset, bytes)
-    }
 }
 
 fn malformed_elf() -> io::Error {
@@ -360,7 +298,7 @@ mod tests {
         let file = tempfile::tempfile()?;
         file.write_all_at(b"x", 0)?;
         let mut bytes = [0; 2];
-        let error = storage::Positioned::read_into(&mut &file, 0, &mut bytes).unwrap_err();
+        let error = positioned_file::read_at(&file, 0, &mut bytes).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(bytes[0], b'x');
         Ok(())

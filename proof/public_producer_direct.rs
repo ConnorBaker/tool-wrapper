@@ -29,9 +29,7 @@ use crate::native_publication_io::{
 use crate::native_wait::Error as WaitError;
 use crate::signals::SignalIo as _;
 use crate::{
-    artifact_admission as admission,
-    artifact_storage::Positioned as _,
-    native_artifact,
+    artifact_admission as admission, native_artifact,
     rewrite::{self, RetireEditor as _},
 };
 use crate::{command_drop, launch, native_child, signals};
@@ -212,7 +210,7 @@ impl<K:EditIo,C:FnOnce(&[u8])->Decision> Text<K,C> {
     { Text(edit,Ghost(core::marker::PhantomData)) }
 }
 
-impl<K:EditIo,C> rewrite::RetireEditor<Buffer<K>,C> for K {
+impl<K:EditIo,C> rewrite::RetireEditor<K::Kernel,K::Allocator,C> for K {
     type Loan = File;
 
     closed spec fn ready(&self, loan:&File, descriptor:Option<(u32,int,int,bool)>) -> bool {
@@ -258,7 +256,7 @@ spec fn rewritten<K:EditIo,C:FnOnce(&[u8])->Decision>(
         before.size == initial && #[trigger] view(start,file,initial,&before.file)
         && before.file.descriptor() == after.file.descriptor() && after.file.ready()
         && #[trigger] rewrite::file_finished(&before,&after,edit,actual,r)
-        && <K as rewrite::RetireEditor<Buffer<K>,C>>::completed(start,end,&file,&after.file,
+        && <K as rewrite::RetireEditor<K::Kernel,K::Allocator,C>>::completed(start,end,&file,&after.file,
             if actual is None { Some(edit) } else { None })
 }
 
@@ -282,7 +280,7 @@ impl<K:EditIo,C:FnOnce(&[u8])->Decision> Editor for Text<K,C> {
         let mut actual = Ghost(None);
         let reply = rewrite::file(&mut open,self.0,io,file,&mut actual);
         proof {
-            assert(<K as rewrite::RetireEditor<Buffer<K>,C>>::completed(&start,io,file,&open.file,
+            assert(<K as rewrite::RetireEditor<K::Kernel,K::Allocator,C>>::completed(&start,io,file,&open.file,
                 if actual@ is None { Some(self.0) } else { None }));
         }
         reply

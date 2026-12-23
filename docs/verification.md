@@ -653,15 +653,16 @@ The two measures overlap.
 | `b302067` | 6,106 | 6,668 | 29,285 | 33,059 | 6,811 |
 | `2e0fabc` | 6,106 | 6,668 | 29,075 | 33,132 | 6,811 |
 | `81e918c` | 6,099 | 6,661 | 29,072 | 33,030 | 6,812 |
-| Launch proof | 6,099 | 6,661 | 29,045 | 33,030 | 6,812 |
+| `0c38e00` | 6,099 | 6,661 | 29,045 | 33,030 | 6,812 |
+| Artifact transfers | 6,035 | 6,597 | 28,910 | 32,877 | 6,819 |
 
-Across the entire comparison the filtered wrapper shrank by 1,034 lines.
-The three physical columns went from 76,033 to 68,887 lines, including
-505 more lines of checks under `verification/`. Most of that reduction
-predates `721355b`.
+Since `a99117f` the filtered wrapper shrank by 1,098 lines. The three
+physical columns went from 76,033 to 68,606 lines, including 512 more
+lines of checks under `verification/`. Most of that reduction predates
+`721355b`.
 
-Since `721355b`, Verus discharged 51 lemmas with their original contracts
-and empty bodies.
+Between `721355b` and `0c38e00`, Verus discharged 51 lemmas with their
+original contracts and empty bodies.
 The response traversal now composes one interval law and artifact ranges
 use the public storage directly. The [lease change](#lease-observations)
 removed two parallel protocols. [Child release](#child-release) and
@@ -695,9 +696,34 @@ descriptor-history composition steps as well took the launch module from
 [stop interval](#child-release) this brings the full proof to 375,007,138
 units. Neither compiler expansion changed in this step.
 
+The [artifact transfer change](artifact-workflows.md#production-storage)
+removed 64 filtered lines and 281 physical lines from `0c38e00`. The
+[section loop](../src/artifact/sections.rs) proves the
+[transfer history](../proof/elf_wire_admission.rs) directly. Reversing
+two planned visits, skipping a selected write, writing at zero and
+reporting a read failure as a write failure each break this proof.
+The [compiled check](../verification/tests/editor-unwind.py) follows the
+descriptor and snapshot into the editor. Passing an empty slice instead
+or sampling a constant length failed the check. The [object reader
+harness](../proof/object_elf.rs) now intercepts the direct owned read.
+The shared error and its nested directory error replace the two trusted
+transfer error declarations. These are data types. The native assumptions
+about [positioned I/O](io-model.md#file-reads) are unchanged.
+
+The first version raised solver work to 403,152,046 units. Reconstructing
+earlier blocks from cuts of the final log cost 31.5 million in the
+[store scanner](../src/nix_store/positioned.rs). Each ghost checkpoint now
+holds the transfer log at that boundary. Each successful block extends
+the preceding log, and only the final block may fail. Skipping one byte
+between blocks broke the invariant. This cost 10.1 million for the scanner
+and 381,562,653 overall, 1.7% above `0c38e00`. These are whole-root runs
+with four threads on AArch64 Linux. Solver work can change even for
+untouched modules.
+
 The [consumer fixtures](consumer-runtime.md#what-real-calls-require) used
 the same CUDA and tujob source including the baseline API adaptations.
-The filtered CUDA library remained at 1,115 lines. Selected client tests,
+The filtered CUDA library remained at 1,115 lines and the combined tujob
+and tujob-core libraries at 10,283. Selected client tests,
 the 37 predicted outcomes and the fixture workflows passed on AArch64
 Linux. These runs exercise the wrappers with controlled producers.
 

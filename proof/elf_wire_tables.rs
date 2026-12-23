@@ -2,8 +2,8 @@
 
 use crate::{
     elf::{Headers, TableValues},
-    elf_exact_read::Error as ReadFailure,
     elf_wire_rows::{self, row_kind, wire_value},
+    native_artifact::Error,
     object_header::{admitted, declaration, revision},
     object_layout as layout,
     table_driver::Rejection::*,
@@ -14,10 +14,6 @@ use crate::{
 use vstd::prelude::*;
 
 verus! {
-#[derive(Clone, Copy)]
-pub(super) enum Error { Malformed, Identification, UnsupportedVersion, CompressedNames, Io(ReadFailure),
-    CompressedSection, Reserve, Native(crate::native_artifact::Error) }
-
 pub(super) open spec fn diagnostic(fault:Rejection) -> Error {
     match fault {
         Identification => Error::Identification,
