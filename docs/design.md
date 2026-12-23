@@ -573,8 +573,10 @@ exit nor signal status yields 1.
 
 ## Outputs
 
-Both routes require finished writes and exclusive access. Admit a regular file
-of the expected length with append clear, then call the editor once. Preserve
+Both routes require finished writes and exclusive access. The [shared admission
+step](../src/artifact/checked.rs) checks for a regular file of the expected
+length with append clear. Pass that same file and its observed length to
+the editor once. Preserve
 its reply through artifact replacement or cleanup failure. Rejection by the
 artifact admission step destroys the unused editor while the wrapper's file is
 live. The staged route can reject an inspection earlier and close the file

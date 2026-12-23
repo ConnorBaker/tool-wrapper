@@ -29,6 +29,12 @@ use std::{
 };
 use vstd::prelude::*;
 
+#[verus_verify]
+#[path = "../src/artifact/checked.rs"]
+mod checked;
+
+pub(super) use checked::edit_checked as checked_edit;
+
 verus! {
 pub(super) type History = Seq<(Call,Reply)>;
 
@@ -275,56 +281,6 @@ pub(super) open spec fn edit_at<C:Editor>(
         Ok(reply) => admission::admitted(preparation(abi,before,at.history()),file,Some(size),Ok(size))
             && editor.performed(at,after,file,size,reply),
     }
-}
-
-impl<I:PathIo,C:Editor<Io=I>> admission::Editing<File,C,Result<(),Error>> for I {
-    type Witness = Ghost<(Abi,I)>;
-
-    closed spec fn ready(&self,file:&File,size:u64,checked:Self::Witness) -> bool {
-        admitted(&checked@.1,self,checked@.0,*file,size,Ok(size))
-    }
-
-    #[verifier::prophetic]
-    closed spec fn completed(&self,after:&Self,file:&File,editor:C,invocation:Option<(u64,Result<(),Error>)>) -> bool {
-        &&& crate::native_commit::retains(self,after)
-        &&& retains(self,after,file.descriptor)
-        &&& match invocation {
-            Some((size,reply)) => editor.performed(self,after,*file,size,reply),
-            None => editor.retired(self,after,Some(*file)),
-        }
-    }
-
-    fn invoke(&mut self,file:&File,size:u64,editor:C,checked:Self::Witness) -> Result<(),Error> {
-        editor.invoke(self,file,size,checked)
-    }
-
-    fn discard(&mut self,file:&File,editor:C) {
-        editor.discard(self,Some(file));
-    }
-}
-
-pub(super) fn checked_edit<I:PathIo,C:Editor<Io=I>>(
-    io:&mut I, abi:Abi, file:&StdFile, expected:u64, editor:C,
-) -> (r:EditResult)
-    requires abi == installed::abi(),
-    ensures crate::native_commit::retains(old(io),final(io)),
-        edit_observed(abi,old(io).history(),current_slots(old(io)),final(io),key(file),expected,editor,r),
-        retains(old(io),final(io),installed::slot(file)),
-{
-    let ghost baseline = *io;
-    let verified = Ghost((abi,baseline));
-    let observed = admission::admit(io,file,Some(expected));
-    let ghost prepared = *io;
-    let ghost outcome = observed;
-    let reply = admission::complete_edit(io,&descriptor(file),observed,editor,verified);
-    let result = match reply { Ok(value) => Ok(value), Err(cause) => Err(admission_error(cause)) };
-    proof {
-        retain_loan(&baseline,&prepared,io,installed::slot(file));
-        assert(admitted(&baseline,&prepared,abi,key(file),expected,outcome));
-        assert(outcome is Ok ==> outcome==Ok(expected));
-        assert(edit_at(abi,baseline.history(),io,key(file),expected,editor,&prepared,result));
-    }
-    result
 }
 
 pub(super) open spec fn os_result<T>(r:Result<T,i32>) -> Result<T,Error> {
@@ -653,6 +609,7 @@ proof fn advance_receipts<I:PathIo,P:PublicationPath,C:Editor<Io=I>>(old:&I,new:
             && r.end == new.history().len() && evidenced(new,abi,old.history().len() as int,r),
     ensures journal(new,abi,start,match added { Some(r) => prior.push(r), None => prior }),
 {
+    hide(evidenced);
     let next = match added { Some(r) => prior.push(r), None => prior };
     assert forall|i:int| 0 <= i < next.len() implies {
         let receipt = #[trigger] next[i];
@@ -781,6 +738,7 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
             publication::commit_coordinates(self.events(),*stage.path_value(),stage.destination(),mode),
         ensures self.native_commit(*stage.path_value(),stage.destination(),mode),
     {
+        hide(journal);
         let log = self.events();
         if log.len() >= 7 {
             self.observed_at(0);

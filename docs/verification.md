@@ -108,6 +108,20 @@ can authorize editing after a shrink of exactly 4 GiB.
 both the ordinary change and that equal-low-bits case. See the
 [two faulty adapters](producer-editor.md#distinguishing-failures).
 
+Both output routes now use [one dispatch](../src/artifact/checked.rs) after
+admission. The [native proof](../proof/native_publication_io.rs) uses
+the descriptor observations to justify the loan or retirement. The MIR
+check follows the file and expected length into admission, the returned
+length into the editor and the original callback through both branches.
+Omitting the expected length failed Verus, MIR and the [changed-length
+test](../src/tests.rs). Adding one to the length only at the Rust callback
+failed MIR and the same test.
+
+The [whole-file proof](../proof/native_artifact.rs) uses progress of the
+individual operations on their observed transfers. Removing the evidence
+for resize breaks the proof that a successful replacement has the requested
+bytes. A separate success assertion at resize was unnecessary.
+
 ### Entry and execution
 
 | Law | Production and proof | Distinguishing evidence |
@@ -627,14 +641,15 @@ The two measures overlap.
 | `289ccb8` | 6,190 | 6,752 | 29,785 | 33,546 | 6,811 |
 | `2d0298f` | 6,125 | 6,687 | 29,430 | 33,204 | 6,811 |
 | `b302067` | 6,106 | 6,668 | 29,285 | 33,059 | 6,811 |
-| GNU expansion | 6,106 | 6,668 | 29,075 | 33,132 | 6,811 |
+| `2e0fabc` | 6,106 | 6,668 | 29,075 | 33,132 | 6,811 |
+| Editor dispatch | 6,099 | 6,661 | 29,072 | 33,030 | 6,812 |
 
 Verus discharged 51 lemmas with their original contracts and empty bodies.
 The response traversal now composes one interval law and artifact ranges
 use the public storage directly. The [lease change](#lease-observations)
 removed two parallel protocols. [Child release](#child-release) and
 suspension now use the ordered observations directly. Combined, the three
-directories shrank by 1,732 lines and the filtered library by 127.
+directories shrank by 1,836 lines and the filtered library by 134.
 Whole-crate solver work with four threads on AArch64 Linux went from
 422,777,459 through 427,072,273 at `2d0298f` to 454,524,090 resource
 units at `b302067`. In particular, `run_blocked` rose from 15.0 to 47.9 million
@@ -647,6 +662,12 @@ Moving the GNU expansion argument out of the traversal saved 210 lines in
 obligations at each field and raised whole-crate work to 459,567,101
 units. Recovering the operand from the concrete classifier's receipt
 lowered that to 438,936,835. The executable expansion stayed the same.
+
+The editor change removed 102 lines of separate proof and three lines
+under `src/`. The compiled checks grew by one line. Using just the
+individual receipt laws when composing the publication journal brought
+whole-crate work to 422,922,155 units. Solver counts vary with proof
+context and include the cost of checking the receipt laws themselves.
 
 The [consumer fixtures](consumer-runtime.md#what-real-calls-require) used
 the same CUDA and tujob source including the baseline API adaptations.

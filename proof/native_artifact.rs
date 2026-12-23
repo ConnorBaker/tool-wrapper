@@ -432,38 +432,6 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
         self.allocator.permitted_reservations().contains(self.allocator.reservations())
     }
 
-    fn write_positioned(&mut self, offset: u64, bytes: &[u8]) -> (r: Result<(),Error>)
-        requires offset + bytes.len() <= old(self).kernel.bytes().len(), offset + bytes.len() <= u64::MAX,
-        ensures final(self).ready() == old(self).ready(),
-            final(self).allocator == old(self).allocator,
-            same_descriptor(&old(self).kernel,&final(self).kernel),
-            final(self).kernel.buffered() == old(self).kernel.buffered(),
-            positioned_write(old(self).kernel.bytes(),offset,bytes@,final(self).kernel.bytes(),
-                old(self).kernel.buffered(),r),
-            write_attempt(old(self).kernel,final(self).kernel,offset,bytes@,r),
-            retains(&old(self).kernel,&final(self).kernel),
-    {
-        let gate = positioned(&mut self.kernel);
-        let ghost checked = self.kernel;
-        if let Err(error) = gate {
-            proof {
-                assert(exists|n:int| 0 <= n <= bytes.len() && self.kernel.bytes() ==
-                    #[trigger] crate::file_bytes::overwrite(old(self).kernel.bytes(),offset as int,bytes@.take(n))) by {
-                    assert(bytes@.take(0) =~= Seq::<u8>::empty());
-                    assert(self.kernel.bytes() =~= crate::file_bytes::overwrite(old(self).kernel.bytes(),offset as int,bytes@.take(0)));
-                }
-            }
-            return Err(error);
-        }
-        let result = write::all(&mut self.kernel,bytes,offset);
-        let out = written_result(result);
-        proof {
-            checked.live();
-            self.kernel.live();
-            assert(write::completed(&checked,&self.kernel,offset,bytes@,result));
-        }
-        out
-    }
 }
 
 pub(crate) closed spec fn resize_attempt<K:Kernel>(before:K, after:K, size:u64, r:Result<(),Error>) -> bool {
@@ -527,8 +495,6 @@ impl<K: Kernel,A: read::Allocator> Positioned for Backing<K,A> {
         let projected = result.map_err(transfer);
         proof {
             assert(projected == read_result(result));
-            assert(projected != Err(Error::Outside));
-            assert(Self::outside_error() == Error::Outside);
             assert(projected != Err(Self::outside_error()));
             if count <= usize::MAX && readable(old(self).kernel,self.kernel) && reserved(old(self).allocator,self.allocator) {
                 snapshot_progress((old(self).kernel,old(self).allocator),
@@ -608,17 +574,33 @@ impl<K: Kernel,A: read::Allocator> Positioned for Backing<K,A> {
     }
 
     fn write_range(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Error> {
-        broadcast use write_progress;
-        let r = self.write_positioned(offset,bytes);
-        proof {
-            if writable(old(self).kernel,self.kernel) {
-                write_progress(old(self).kernel,self.kernel,offset,bytes@,r);
+        broadcast use {mode_progress, write_progress};
+        let gate = positioned(&mut self.kernel);
+        let ghost checked = self.kernel;
+        if let Err(error) = gate {
+            proof {
+                assert(exists|n:int| 0 <= n <= bytes.len() && self.kernel.bytes() ==
+                    #[trigger] crate::file_bytes::overwrite(old(self).kernel.bytes(),offset as int,bytes@.take(n))) by {
+                    assert(bytes@.take(0) =~= Seq::<u8>::empty());
+                    assert(self.kernel.bytes() =~= crate::file_bytes::overwrite(old(self).kernel.bytes(),offset as int,bytes@.take(0)));
+                }
             }
+            return Err(error);
         }
-        r
+        let result = write::all(&mut self.kernel,bytes,offset);
+        let out = written_result(result);
+        proof {
+            checked.live();
+            self.kernel.live();
+            assert(write::completed(&checked,&self.kernel,offset,bytes@,result));
+        }
+        assert(write_attempt(old(self).kernel,self.kernel,offset,bytes@,out));
+        out
     }
 }
 
+// Each primitive has already proved progress under conditions on its
+// own replies. A failure would be the terminal operation of this rewrite.
 pub(crate) proof fn rewrite_progress<K:Kernel,A:read::Allocator,C:FnOnce(&[u8])->rewrite::Decision<Error>>(
     before:&FileArtifact<K,A>, after:&FileArtifact<K,A>, edit:C,
     actual:rewrite::Actual<Error>, r:Result<(),Error>,
@@ -634,51 +616,9 @@ pub(crate) proof fn rewrite_progress<K:Kernel,A:read::Allocator,C:FnOnce(&[u8])-
             Err(e) => r == Err(e) && after.file.kernel.bytes() == input && after.size == before.size,
         },
 {
-    let (a,b,initial) = (&before.file,&after.file,before.size);
-    let (checked,gate) = choose|checked:Backing<K,A>,gate:Result<(),Error>|
-        #[trigger] a.mode_checked(&checked,gate) && match gate {
-            Err(e) => *b == checked,
-            Ok(()) => exists|snap:Backing<K,A>,read:Result<Vec<u8>,Error>|
-                #[trigger] checked.range_read(&snap,0,initial,read) && match read {
-                    Err(_) => *b == snap,
-                    Ok(_) => actual matches Some((_,reply)) && match reply {
-                        Err(_) | Ok(None) => *b == snap,
-                        Ok(Some(bytes)) => exists|sized:Backing<K,A>,resize:Result<(),Error>|
-                            #[trigger] rewrite::replacement(before,after,&snap,&sized,resize,bytes@,r),
-                    },
-                },
-        };
-    if gate is Err { mode_progress(a.kernel,b.kernel,gate); }
-    let (snap,read) = choose|snap:Backing<K,A>,read:Result<Vec<u8>,Error>|
-        #[trigger] checked.range_read(&snap,0,initial,read) && match read {
-            Err(_) => *b == snap,
-            Ok(_) => actual matches Some((_,reply)) && match reply {
-                Err(_) | Ok(None) => *b == snap,
-                Ok(Some(bytes)) => exists|sized:Backing<K,A>,resize:Result<(),Error>|
-                    #[trigger] rewrite::replacement(before,after,&snap,&sized,resize,bytes@,r),
-            },
-        };
-    if let Err(_) = read {
-        let raw = choose|raw:Result<Vec<u8>,read::Error>|
-            #[trigger] read::exact_effect((checked.kernel,checked.allocator),(b.kernel,b.allocator),(0,initial),raw)
-                && read == read_result(raw);
-        snapshot_progress((checked.kernel,checked.allocator),(b.kernel,b.allocator),(0,initial),raw);
-    }
+    broadcast use mode_progress;
     if let Some((_,Ok(Some(bytes)))) = actual {
-        let (sized,resize) = choose|sized:Backing<K,A>,resize:Result<(),Error>|
-            #[trigger] rewrite::replacement(before,after,&snap,&sized,resize,bytes@,r);
-        if resize is Err {
-            let size = bytes.len() as u64;
-            if flag_event(snap.kernel,b.kernel,resize) {
-                mode_progress(snap.kernel,b.kernel,resize);
-            } else {
-                let check = choose|k:K| flag_event(snap.kernel,k,Ok(())) &&
-                    #[trigger] truncate_effect(k,b.kernel,size,resize);
-                assert(b.kernel.control().last() == b.kernel.control()[b.kernel.control().len()-1]);
-            }
-        }
-        write_progress(sized.kernel,b.kernel,0,bytes@,r);
-        assert(b.kernel.bytes() =~= bytes@);
+        assert(after.file.kernel.bytes() =~= bytes@);
     }
 }
 

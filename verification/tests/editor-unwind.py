@@ -960,14 +960,10 @@ def check(path, abort):
         (r"^file\(_1: &mut FileStorage<F>,", r"\brewrite::call::<", ("_10",)),
         (r"^rewrite::borrowed\(", r"\brewrite::call::<", ()),
         (r"^rewrite::call\(_1: C, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
-        (r"::update\(_1: &mut DirectOutput,", r"^_0 = .*::edit_checked::<C>\(copy _2, copy _3, (?:copy|move) _4\)", ()),
-        (r"::edit\(_1: &mut Filesystem, _2: &File", r"::edit_checked::<", ()),
-        (r"::edit_checked\(_1: &File", r"= complete_edit::<File,", ()),
-        (r"^complete_edit\(_1: &mut I,", r"\bEditing<H, C, R>>::invoke\(", ()),
-        (r"::invoke\(_1: &mut FileInspection,", r"::edit_file::<R, C>\(copy _2, copy _3, (?:copy|move) _4\)", ()),
+        (r"::update\(_1: &mut DirectOutput,", r"^_0 = edit_checked::<C>\(copy _2, copy _3, (?:copy|move) _4\)", ()),
+        (r"::edit\(_1: &mut Filesystem, _2: &File", r"edit_checked::<Editor>\(copy _2, copy _3, (?:copy|move) _4\)", ()),
         (r"::edit_file\(_1: F,", r"= one::<&mut Storage<'_, F>, R, C>\(", ("_5",)),
         (r"^one\(_1: impl FnOnce\(A\) -> R,", r"\bFnOnce<.*>>::call_once\(", ()),
-        (r"::discard\(_1: &mut FileInspection,", r"\bstd::mem::drop::<C>\((?:copy|move) _3\)", ()),
         (r"::publish\(_1: PendingOutput,", r"\bReserved::<PathBuf, TempDir>::publish::<", ("pending",)),
         (r"^reservation::produce\(", r"\bReserved::<<A as Reservation>::Path, .*>::publish::<", ("reserved",)),
         (r"::publish\(_1: &Reserved<P, D>,", r"= publication::publish::<P, H, C,", ()),
@@ -986,17 +982,22 @@ def check(path, abort):
 
 
 def admission_dispatch(mir, abort):
-    body = Body(mir, r"^complete_edit\(_1: &mut I,")
-    invoke = body.call(r"Editing<H, C, R>>::invoke\(copy _1, copy _2, copy _\d+, (?:copy|move) _4,")
-    discard, statements, call = body.site(
-        r"Editing<H, C, R>>::discard\(",
-        r"Editing<H, C, R>>::discard\(copy _1, copy _2, (?:copy|move) _4\)",
+    body = Body(mir, r"^edit_checked\(_1: &File, _2: u64, _3: C\)")
+    admit, lines, call = body.site(
+        r"admission::admit::<", rf"(_\d+) = admission::admit::<.*>\(copy _\d+, copy _1, {PLACE}\)"
     )
-    error = unique((match[1] for line in statements if (match := re.match(r"(_\d+) = move \(\(_3 as Err\)", line))), call.string)
-    assert list(body.at(invoke, entry=("bb0", {"_3": 0}))), body.name
-    assert not list(body.at(invoke, entry=("bb0", {"_3": 1}))), body.name
-    assert not list(body.at(discard, entry=("bb0", {"_3": 0}))), body.name
-    body.check_unwind(discard, abort, (error, "_5"))
+    assert f"{call[2]} = Option::<u64>::Some(copy _2);" in lines, call.string
+    observed, branch = call[1], re.search(RETURN, call.string)[1]
+    invoke, lines, call = body.site(r"::edit_file::<", rf"::edit_file::<.*>\(copy _1, copy (_\d+), {PLACE}\)")
+    assert f"{call[1]} = copy (({observed} as Ok).0: u64);" in lines and forwarded(lines, call[2], "_3"), call.string
+    discard, lines, call = body.site(r"std::mem::drop::<C>\(", rf"std::mem::drop::<C>\({PLACE}\)")
+    assert forwarded(lines, call[1], "_3"), call.string
+    error = unique((m[1] for line in lines if (m := re.match(rf"(_\d+) = move \(\({observed} as Err\)", line))), call.string)
+    for tag, target, drops in ((0, invoke, ()), (1, discard, (error,))):
+        assert list(body.at(target, entry=(branch, {observed: tag}))), body.name
+        assert not list(body.at(target, entry=(branch, {observed: 1 - tag}))), body.name
+        body.check_unwind(target, abort, drops, before=("admission::admit::<",))
+    body.check_unwind(admit, abort, ("_3",))
 
 
 def byte_rewrite_dispatch(mir, abort):

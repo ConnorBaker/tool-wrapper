@@ -1,6 +1,10 @@
 //! Inspect and edit bounded regions of in-memory and on-disk artifacts.
 
 mod admission;
+#[cfg(feature = "wrapper")]
+mod checked;
+#[cfg(feature = "wrapper")]
+pub(crate) use checked::edit_checked;
 mod elf;
 mod metadata;
 mod object_elf;
@@ -47,17 +51,6 @@ impl<'a> Artifact<'a> {
     pub fn file(file: &'a File) -> io::Result<Self> {
         let size = admission::admit(&mut FileInspection, file, None).map_err(admission_error)?;
         Ok(Self::File(FileArtifact { file, size }))
-    }
-
-    #[cfg(feature = "wrapper")]
-    pub(crate) fn edit_checked(
-        file: &'a File,
-        size: u64,
-        editor: impl FnOnce(&mut Artifact<'_>) -> io::Result<()>,
-    ) -> io::Result<io::Result<()>> {
-        let mut io = FileInspection;
-        let observed = admission::admit(&mut io, file, Some(size));
-        admission::complete_edit(&mut io, file, observed, editor, ()).map_err(admission_error)
     }
 }
 
@@ -121,19 +114,6 @@ impl admission::Inspection<File, io::Error> for FileInspection {
 
     fn appends(&mut self, file: &File) -> io::Result<bool> {
         appends(file)
-    }
-}
-
-#[cfg(feature = "wrapper")]
-impl<C: FnOnce(&mut Artifact<'_>) -> R, R> admission::Editing<File, C, R> for FileInspection {
-    type Witness = ();
-
-    fn invoke(&mut self, file: &File, size: u64, editor: C, _: ()) -> R {
-        Artifact::edit_file(file, size, editor)
-    }
-
-    fn discard(&mut self, _: &File, editor: C) {
-        drop(editor);
     }
 }
 

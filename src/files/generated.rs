@@ -43,7 +43,7 @@ impl<C: FnOnce(&mut Artifact<'_>) -> io::Result<()>> direct::Output<PathBuf, Fil
     }
 
     fn update(&mut self, file: &File, size: u64, editor: C) -> io::Result<io::Result<()>> {
-        Artifact::edit_checked(file, size, editor)
+        crate::artifact::edit_checked(file, size, editor)
     }
 
     fn close(&mut self, file: File) -> io::Result<()> {
