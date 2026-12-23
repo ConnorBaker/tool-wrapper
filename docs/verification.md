@@ -1006,20 +1006,30 @@ The two measures overlap.
 | `acae098` | 5,369 | 5,872 | 26,953 | 28,338 | 6,787 |
 | `99e6687` | 5,368 | 5,871 | 26,956 | 28,245 | 6,812 |
 | `3146d58` | 5,339 | 5,842 | 26,827 | 28,002 | 6,821 |
+| `af9810b` | 5,296 | 5,799 | 26,750 | 27,748 | 6,821 |
 
-Since `a99117f` the filtered wrapper shrank by 1,794 lines. The three
-physical columns went from 76,033 to 61,650 lines, including 514 more
+Since `a99117f` the filtered wrapper shrank by 1,837 lines. The three
+physical columns went from 76,033 to 61,319 lines, including 514 more
 lines of checks under `verification/`.
 
-Since `ce9d036` the three directories shrank by 8,985 of 70,635 lines
-(12.7%). Source fell by 3,232 lines and separate proofs by 5,802. Checks
+Since `ce9d036` the three directories shrank by 9,316 of 70,635 lines
+(13.2%). Source fell by 3,309 lines and separate proofs by 6,056. Checks
 grew by 49. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 101,953 lines (8.1% smaller). The caller
+in both rows gives 110,938 and 101,622 lines (8.4% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 16,737 (5.1%).
+and the filtered wrapper, the total fell from 17,631 to 16,694 (5.3%).
 The savings in staged publication do not contribute to that last measure.
+
+[Caller restoration](#entry-and-execution) and the shared
+[descriptor table](#staged-command-lifetime) save 43 filtered lines and
+331 physical lines. Source shrinks by 77 lines, including about 45 fewer
+lines in verification attributes, ghost declarations and proof macros.
+Separate proofs shrink by 254 lines including five more in the C model.
+Four-thread AArch64 Verus work fell from 375,423,041 to 365,019,859
+solver units. Both caller exports passed the 37 selected tests, 37
+predictions and workflow checks without further source changes.
 
 [Immutable command captures](#staged-command-lifetime) and the separate
 producer test save 29 filtered lines and 363 physical lines. Source shrinks
