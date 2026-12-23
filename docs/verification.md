@@ -422,6 +422,16 @@ One AArch64 run took 56.5 seconds for 20 reachable cases versus 44.5
 for the previous 16. Both used the default solver on CPUs 0–19 at
 one-minute loads below one. Other checks ran concurrently.
 
+The [silent launch proof](../proof/native_parent.rs) establishes that
+an authorized report comes from a reaped zero status and two successful
+restoration calls. The [direct edit proof](../proof/public_producer_direct.rs)
+uses that implication without expanding the launch relation. Hiding the
+relation alone failed the proof. A report with no restoration attempts
+could have no recorded restoration error. With the implication proved
+at launch, the direct edit function fell from 8,163,478 to 1,789,558
+solver units on AArch64. The earlier version exceeded the default
+resource limit on x86-64.
+
 The [direct driver](../src/files/edit.rs) and [staged driver](../src/output/reservation.rs)
 hold no scratch lease. Both drop the admitted report before editing and
 return the complete report on refusal. The [direct proof](../proof/public_producer_direct.rs)
@@ -1006,16 +1016,16 @@ The two measures overlap.
 | `acae098` | 5,369 | 5,872 | 26,953 | 28,338 | 6,787 |
 | `99e6687` | 5,368 | 5,871 | 26,956 | 28,245 | 6,812 |
 | `3146d58` | 5,339 | 5,842 | 26,827 | 28,002 | 6,821 |
-| `af9810b` | 5,296 | 5,799 | 26,750 | 27,748 | 6,821 |
+| `da73c04` | 5,296 | 5,799 | 26,750 | 27,744 | 6,821 |
 
 Since `a99117f` the filtered wrapper shrank by 1,837 lines. The three
-physical columns went from 76,033 to 61,319 lines, including 514 more
+physical columns went from 76,033 to 61,315 lines, including 514 more
 lines of checks under `verification/`.
 
-Since `ce9d036` the three directories shrank by 9,316 of 70,635 lines
-(13.2%). Source fell by 3,309 lines and separate proofs by 6,056. Checks
+Since `ce9d036` the three directories shrank by 9,320 of 70,635 lines
+(13.2%). Source fell by 3,309 lines and separate proofs by 6,060. Checks
 grew by 49. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 101,622 lines (8.4% smaller). The caller
+in both rows gives 110,938 and 101,618 lines (8.4% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
@@ -1023,11 +1033,12 @@ and the filtered wrapper, the total fell from 17,631 to 16,694 (5.3%).
 The savings in staged publication do not contribute to that last measure.
 
 [Caller restoration](#entry-and-execution) and the shared
-[descriptor table](#staged-command-lifetime) save 43 filtered lines and
-331 physical lines. Source shrinks by 77 lines, including about 45 fewer
+[descriptor table](#staged-command-lifetime), together with the
+[producer proof](#producer-report-ownership), save 43 filtered lines and
+335 physical lines. Source shrinks by 77 lines, including about 45 fewer
 lines in verification attributes, ghost declarations and proof macros.
-Separate proofs shrink by 254 lines including five more in the C model.
-Four-thread AArch64 Verus work fell from 375,423,041 to 365,019,859
+Separate proofs shrink by 258 lines including five more in the C model.
+Four-thread AArch64 Verus work fell from 375,423,041 to 359,590,850
 solver units. Both caller exports passed the 37 selected tests, 37
 predictions and workflow checks without further source changes.
 
