@@ -32,7 +32,7 @@ pub(super) open spec fn positive_group(reply:Reply) -> Option<i32> {
 pub(super) open spec fn kept<K:Linux>(before:&K, after:&K) -> bool {
     &&& retains(before,after)
     &&& after.checks_ub() == before.checks_ub()
-    &&& after.pipe_history() == before.pipe_history()
+    &&& crate::native_stdio_guard::pipes(after) == crate::native_stdio_guard::pipes(before)
 }
 
 // A query records one native call, including the actual reply even if it

@@ -89,7 +89,7 @@ verus! {
             let (report,release,resources)=r.2@;
             let log=release.restored.chronology();
             let start=prior.chronology().len();
-            &&& release.session(before,&command,selected_lease(scratch) is Some,prior,report)
+            &&& release.session(before,&command,selected_lease(scratch),prior,report)
             &&& (resources.state is Completed) == (report.restoration.first() is Ok
                 && exists|i:int| #[trigger] primary_zero(start,log,i))
             &&& resources.state matches completion::CompletionState::Completed(c,reply)
@@ -113,14 +113,14 @@ verus! {
         let (report,release,resources)=r.2@;
         let log=release.restored.chronology();
         let start=prior.chronology().len();
-        let leased=selected_lease(scratch) is Some;
+        let lease=selected_lease(scratch);
         assert(completion::returning_code(WaitStatus(0))==0) by(compute);
         if report.outcome==launch::CommandResult::Exited(WaitStatus(0)) {
-            crate::primary::caller(before,&command,leased,prior,&release,report,0,WaitStatus(0));
+            crate::primary::caller(before,&command,lease,prior,&release,report,0,WaitStatus(0));
             assert(primary_zero(start,log,signals::restore_start(&release.restored)-1));
         } else {
             assert forall|i:int| !#[trigger] primary_zero(start,log,i) by {
-                crate::primary::caller(before,&command,leased,prior,&release,report,i,WaitStatus(0));
+                crate::primary::caller(before,&command,lease,prior,&release,report,i,WaitStatus(0));
             }
         }
     }
@@ -153,8 +153,6 @@ verus! {
             files::captured_bindings(command.hooks@,pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
             separate::<K>(&command,scratch), release_spelling(scratch), complete.callable(),
         ensures settled(&pipes,old(signals),command,scratch,name,complete,final(signals),final(exit)@,r),
-            r.2@.1.stage matches Stage::Spawned(admission,_) ==>
-                native_parent::launched(&pipes,&command,selected_lease(scratch),&r.2@.1,admission),
     {
         let original = Ghost((pipes,command,*signals));
         let lease = match &scratch { Some(value) => value.lease(), None => None };
@@ -203,17 +201,18 @@ verus! {
 
     // The launch receipt is shared by the public report and completion paths.
     // A borrowed lease appends one fresh owner after the original Tool hooks.
-    pub(crate) proof fn submit_tool<K:native_parent::ForkTimeline,S>(
+    pub(crate) proof fn submit_tool<K:native_parent::ForkTimeline,S:crate::raw_sigaction::Kernel,const MUSL:bool>(
         tool:&Tool,owners:Seq<Lease>,words:Seq<Seq<u8>>,capture:u8,identity:int,cmd:&NativeCommand,before:&K,lease:Option<Lease>,
-        release:&ParentRelease<S,K>,admission:Admission,
+        release:&ParentRelease<Signals<S,MUSL>,K>,admission:Admission,prior:&Signals<S,MUSL>,report:launch::Report<Error>,
     )
         requires tool_image(tool,owners,words,capture,identity,cmd),
-            native_parent::launched(before,cmd,lease,release,admission),
-        ensures crate::native_stdio_guard::last_origin(&release.retiring) matches Some(origin)
+            release.session(before,cmd,lease,prior,report),
+            release.stage matches Stage::Spawned(a,_) && a == admission,
+        ensures crate::native_stdio_guard::channel(before,&release.retiring).origin() matches Some(origin)
             && submitted(tool,owners,words,capture,identity,admission,origin,lease),
     {
         crate::supervised_command::accepted_input(cmd.saw_nul@,&cmd.env);
-        let origin = crate::native_stdio_guard::last_origin(&release.retiring)->Some_0;
+        let origin = crate::native_stdio_guard::channel(before,&release.retiring).origin()->Some_0;
         crate::supervised_command::inherited_only(&cmd.env,origin.4);
         assert(words.map_values(|w:Seq<u8>|native_word(w)) =~= words);
         let state = choose|s:caller::CallerState| #[trigger] caller::decodes(capture,s)
@@ -250,9 +249,10 @@ verus! {
                 exists|name:&[u8]| name@ == self.name_bytes()
                     && #[trigger] settled(&pipes,old(signals),r.1@,None,name,EmptyCompletion,final(signals),final(exit)@,r.0),
                 !(r.0.2@.1.stage is LeaseFailed),
-                r.0.2@.1.stage is Spawned ==> native_parent::original_image(&r.0.2@.1.retiring,r.1@.image()),
+                r.0.2@.1.stage is Spawned ==> native_parent::command_at_fork(&pipes,&r.0.2@.1.retiring,&r.0.2@.1.command)
+                    && r.0.2@.1.command.image() == r.1@.image(),
                 r.0.2@.1.stage matches Stage::Spawned(admission,_) ==>
-                    crate::native_stdio_guard::last_origin(&r.0.2@.1.retiring) matches Some(origin)
+                    crate::native_stdio_guard::channel(&pipes,&r.0.2@.1.retiring).origin() matches Some(origin)
                     && submitted(self,Seq::empty(),self.args@.map_values(|w:Vec<u8>|w@),old(permission)@.value(),identity@,admission,origin,None),
                 r.0.1@ == r.0.2@.2.scratch.before,
                 match r.0.2@.0.result() {
@@ -274,7 +274,7 @@ verus! {
                 let (report,release,cut) = result.0.2@;
                 if let Stage::Spawned(admission,_) = release.stage {
                     submit_tool(self,Seq::empty(),self.args@.map_values(|w:Vec<u8>| w@),
-                        old(permission)@.value(),identity@,&result.1@,&pipes,None,&release,admission);
+                        old(permission)@.value(),identity@,&result.1@,&pipes,None,&release,admission,old(signals),report);
                 }
                 no_scratch_cut(cut.scratch);
                 assert(physical::ordered(None,result.0.1@,cut));

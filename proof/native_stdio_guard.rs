@@ -4,7 +4,6 @@ use super::inheritance::{DescriptorTable, Table};
 use super::native_commit::{self, Abi, Call, Observations, Reply, current_slots, retains};
 use super::native_direct_output::close_call;
 use super::native_fcntl as fcntl;
-use super::native_pipes::Process;
 use super::stdio_guard::occupied;
 use crate::launch_channel::{self, Event};
 use crate::native_task::Current;
@@ -93,17 +92,22 @@ pub(super) open spec fn setup_error<K:Linux>(before:&K, after:&K, error:K::Error
 pub(super) struct Channel {
     pub(super) begin: Seq<Event>,
     pub(super) end: Seq<Event>,
-    pub(super) child: Option<launch_channel::ChildObservation>,
 }
 
 impl Channel {
-    pub(super) open spec fn mask(self) -> Option<crate::fork_mask::Receipt> {
-        launch_channel::channel_mask(self.begin,self.end)
+    pub(super) open spec fn origin(self) -> Option<launch_channel::ForkOrigin> {
+        if self.begin == self.end { None } else { launch_channel::fork_at(self.begin,self.end).0 }
     }
 
-    pub(super) open spec fn origin(self) -> Option<launch_channel::ForkOrigin> {
-        launch_channel::channel_origin(self.begin,self.end)
+    pub(super) open spec fn mask(self) -> Option<crate::fork_mask::Receipt> {
+        if self.begin == self.end { None } else { launch_channel::fork_at(self.begin,self.end).1 }
     }
+
+    pub(super) open spec fn child(self) -> Option<launch_channel::ChildObservation> {
+        launch_channel::fork_at(self.begin,self.end).2
+    }
+
+    pub(super) open spec fn key(self) -> launch_channel::Birth { self.origin()->Some_0.0 }
 
     pub(super) open spec fn admits(self,child:launch_channel::Birth) -> bool {
         &&& self.origin() matches Some(origin) && origin.0 == child
@@ -119,43 +123,38 @@ impl Channel {
     }
 }
 
-pub(super) struct PipeHistory<E> {
-    pub(super) allocated: Seq<int>,
-    // An error can precede fork (no mask operations), be the fork error,
-    // or arrive over the private channel after a successful fork.
-    pub(super) launches: Seq<Result<Process,(E,Channel)>>,
+// Only pipe object identity is independent of the native calls. There is
+// no second sequence of launch results. The interval can be empty.
+pub(super) trait Objects: crate::launch_channel::Chronicle {
+    spec fn allocations(&self) -> Seq<int>;
+}
+
+pub(super) open spec fn pipes<K:Objects>(io:&K) -> (Seq<int>,Seq<Event>) {
+    (io.allocations(),io.trace())
 }
 
 pub(super) open spec fn same_launches<K:Linux>(before:&K,after:&K) -> bool {
-    before.pipe_history().launches == after.pipe_history().launches
+    before.trace() == after.trace()
 }
 
-// A child may have sent a setup error before the parent obtained a handle.
-pub(super) open spec fn last_channel<K:Linux>(actor:&K) -> Channel {
-    match actor.pipe_history().launches.last() {
-        Ok(child) => child.channel(),
-        Err((_,channel)) => channel,
-    }
-}
-
-pub(super) open spec fn last_origin<K:Linux>(actor:&K) -> Option<launch_channel::ForkOrigin> {
-    if actor.pipe_history().launches.len() == 0 { None } else { last_channel(actor).origin() }
+pub(super) open spec fn channel<K:Linux>(before:&K,after:&K) -> Channel {
+    Channel { begin:before.trace(), end:after.trace() }
 }
 
 #[verifier::opaque]
 pub(super) open spec fn routed<K:Linux>(before:&K,after:&K,result:Option<Result<(int,i32),K::Error>>) -> bool {
-    let log = after.pipe_history().launches;
     if same_launches(before,after) { !(result matches Some(Ok(_))) } else {
-        &&& log == before.pipe_history().launches.push(log.last())
-        &&& match log.last() {
-            Ok(child) => result == Some(Ok(child.key())) && child.channel().admits(child.key()),
-            Err((e,channel)) => result == Some(Err(e)) && channel.reports(e),
+        let observed = channel(before,after);
+        match result {
+            Some(Ok(child)) => observed.admits(child),
+            Some(Err(error)) => observed.reports(error),
+            _ => false,
         }
     }
 }
 
 pub(super) open spec fn born<K:Linux>(before:&K,after:&K) -> bool {
-    !same_launches(before,after) && last_origin(after) is Some
+    channel(before,after).origin() is Some
 }
 
 // Before fork, no mask scope has run. After fork, even an error can
@@ -164,7 +163,7 @@ pub(super) open spec fn handoff<K:Linux>(before:&K,after:&K,result:Result<(int,i
     entry:ISet<i32>, returned:ISet<i32>) -> bool
 {
     &&& routed(before,after,Some(result))
-    &&& match if same_launches(before,after) { None } else { last_channel(after).mask() } {
+    &&& match channel(before,after).mask() {
         None => returned == entry,
         Some(m) => crate::fork_mask::captured(m) && crate::fork_mask::saved(m)
             && m.entry.members() == entry && m.returned.members() == returned,
@@ -182,7 +181,7 @@ pub(super) open spec fn reservation_call(abi: Abi) -> Call {
     }
 }
 
-pub(super) trait Linux: Sized + crate::launch_channel::Linux<History=PipeHistory<Self::Error>> {
+pub(super) trait Linux: Sized + Objects + crate::native_task::Participant {
     type Error: LaunchError;
     spec fn checks_ub(&self) -> bool;
 
@@ -191,7 +190,7 @@ pub(super) trait Linux: Sized + crate::launch_channel::Linux<History=PipeHistory
         requires slot < 3,
         ensures retains(old(self),final(self)),
             current_slots(final(self)) == current_slots(old(self)),
-            final(self).pipe_history() == old(self).pipe_history(),
+            pipes(final(self)) == pipes(old(self)),
             final(self).checks_ub() == old(self).checks_ub(),
             final(self).history() == old(self).history().push((
                 status_flags(old(self).target(),slot as i32),
@@ -206,7 +205,7 @@ pub(super) trait Linux: Sized + crate::launch_channel::Linux<History=PipeHistory
                 Err(n) => 0 < n <= 4095,
             },
         ensures retains(old(self),final(self)),
-            final(self).pipe_history() == old(self).pipe_history(),
+            pipes(final(self)) == pipes(old(self)),
             final(self).checks_ub() == old(self).checks_ub(),
             final(self).history() == old(self).history().push((
                 reservation_call(old(self).target().abi()),final(self).history().last().1)),
@@ -227,7 +226,7 @@ pub(super) trait Linux: Sized + crate::launch_channel::Linux<History=PipeHistory
         requires fd >= 0, old(self).table().contains_key(fd as u32),
         ensures retired_trace(old(self),final(self),old(self).target(),old(self).checks_ub(),fd),
             final(self).checks_ub() == old(self).checks_ub(),
-            final(self).pipe_history() == old(self).pipe_history();
+            pipes(final(self)) == pipes(old(self));
 
 }
 
@@ -253,7 +252,7 @@ pub(super) open spec fn retired_trace<K: Observations>(before:&K, after:&K, targ
 pub(super) open spec fn reserved_slot<K:Linux>(before:&K, after:&K, slot:u32, r:Result<Option<OwnedFd>,K::Error>) -> bool {
     &&& r is Ok ==> reserved(before.history().len(),after,slot)
     &&& retains(before,after)
-    &&& after.pipe_history() == before.pipe_history()
+    &&& pipes(after) == pipes(before)
     &&& match r {
         Ok(Some(owner)) => {
             let entry = after.table()[slot];
@@ -272,7 +271,7 @@ pub(super) fn close_owned<K:Linux>(io:&mut K, fd:i32)
     requires fd >= 0, old(io).table().contains_key(fd as u32),
     ensures retired(old(io),final(io),fd),
         final(io).table() == old(io).table().remove(fd as u32),
-        final(io).pipe_history() == old(io).pipe_history(),
+        pipes(final(io)) == pipes(old(io)),
 {
     io.observe_descriptor_drop(fd);
 }

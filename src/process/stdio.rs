@@ -17,7 +17,7 @@ use rustix::process::Pid;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::{
     io,
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout},
 };
 #[cfg(not(verus_keep_ghost))]
 use std::{
@@ -137,10 +137,14 @@ pub(super) fn protect<#[cfg(verus_keep_ghost)] K: LaunchKernel<Error = SpawnErro
     #[cfg(verus_keep_ghost)] cut: &mut Ghost<Cut<Guarded<K>>>,
 ) -> Result<Spawned, SpawnError> {
     if slot == 3 {
+        proof_decl! { let ghost supplied = *command; }
         #[cfg(verus_keep_ghost)]
-        let reply = io.launch(command);
+        let raw = &mut command.line.command;
         #[cfg(not(verus_keep_ghost))]
-        let reply = spawn_at_boundary(command);
+        let raw = command;
+        let reply = raw.spawn();
+        #[cfg(verus_keep_ghost)]
+        let reply = io.observe(command, verus_exec_expr!(Ghost(supplied)), reply);
         proof! { *cut = Ghost(Cut::Spawned(*old(io),*io)); }
         return reply;
     }
@@ -217,19 +221,8 @@ pub(super) fn protect<#[cfg(verus_keep_ghost)] K: LaunchKernel<Error = SpawnErro
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn spawn(command: &mut Command) -> io::Result<Child> {
+pub(super) fn spawn(command: &mut LaunchCommand) -> io::Result<Child> {
     protect(command, 0)
-}
-
-#[inline]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r matches Ok(child) ==> std_child::pid(&child) > 0 && std_child::spawned_from(&child,old(command)),
-        std_child::observed_spawn(old(command),final(command),r),
-        crate::std_command::callbacks(final(command)) == crate::std_command::callbacks(old(command)),
-        crate::std_command::process_group(final(command)) == crate::std_command::process_group(old(command)),
-))]
-fn spawn_at_boundary(command: &mut Command) -> io::Result<Child> {
-    command.spawn()
 }
 
 #[inline]

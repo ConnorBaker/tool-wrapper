@@ -12,22 +12,23 @@ use super::native_commit::{
     self, Abi, Call, Reply, current_slots, fd_reply, finished as open_finished,
 };
 use super::native_fcntl::Target as OpenTarget;
-use super::native_stdio_guard::{self as low, Channel, LaunchError, PipeHistory};
+use super::native_stdio_guard::{self as low, Channel, LaunchError};
 use super::signals::UnrestoredStop;
 use super::stdio_guard::{
     Cut, Supervised, admit, child_pid, extended, has_output, occupied, prepared as guarded,
     protect, same_stdio,
 };
+use crate::child::WaitError;
 use crate::launch::ChildSetup;
 use crate::native_delivery::Mask;
 use crate::native_signals::Action;
 use crate::native_task::Current;
 use crate::staged::OpenFile;
 use crate::std_child;
+use crate::supervised_command;
 use crate::supervised_command::ChildState;
-use crate::supervised_command::{self, Env};
 use crate::supervision::Peer;
-use std::process::Child;
+use std::{io, process::Child};
 use vstd::prelude::*;
 
 use vstd::iset::ISet;
@@ -201,42 +202,16 @@ impl Command {
     }
 
     pub(super) open spec fn unchanged_except_validation(&self, after: &Self) -> bool {
-        *after == (Self { saw_nul: after.saw_nul, ..*self })
-    }
-}
-
-pub(super) struct Process {
-    origin: Ghost<Channel>,
-}
-
-impl Process {
-    pub(super) closed spec fn channel(&self) -> Channel { self.origin@ }
-
-    pub(super) closed spec fn key(&self) -> launch_channel::Birth { self.fork_origin().0 }
-
-    pub(super) closed spec fn fork_origin(&self) -> launch_channel::ForkOrigin { self.channel().origin()->Some_0 }
-
-    pub(super) closed spec fn fork_fields(&self) -> ForkFields { self.fork_origin().1 }
-
-    pub(super) closed spec fn streams(&self) -> ChildPipes { self.fork_origin().5 }
-
-    pub(super) closed spec fn fork_table(&self) -> DescriptorTable { self.fork_origin().2 }
-
-    pub(super) closed spec fn environment(&self) -> Option<Env> { self.fork_origin().4 }
-
-    pub(super) closed spec fn fork_mask(&self) -> crate::fork_mask::Receipt { self.channel().mask()->Some_0 }
-
-    #[verifier::type_invariant]
-    pub(super) closed spec fn fork_observed(&self) -> bool {
-        self.channel().admits(self.key()) && self.channel().mask() is Some
-            && launch_channel::reports_fork(self.fork_mask(),Ok(self.key().1))
+        &&& *after == (Self { saw_nul: after.saw_nul, line: after.line, ..*self })
+        &&& after.stdio() == self.stdio() && after.invocation() == self.invocation() && after.image() == self.image()
+        &&& crate::std_command::callbacks(&after.line.command) == crate::std_command::callbacks(&self.line.command)
     }
 }
 
 // The actor connects the birth and descriptor receipt to the returned
 // Child's PID, parent pipe slots and requested group.
 pub(super) struct ChildReceipt {
-    process: Process,
+    channel: Channel,
     pipes: StdioPipes,
 }
 
@@ -254,7 +229,7 @@ impl ChildReceipt {
             Some(end) => low::retired(before,after,end.slot),
             None => native_commit::unchanged_history(before,after),
         }
-        &&& after.pipe_history()==before.pipe_history()
+        &&& low::pipes(after)==low::pipes(before)
     }
 
     pub(crate) closed spec fn peers(&self) -> (Peer,Peer) {
@@ -264,15 +239,15 @@ impl ChildReceipt {
     pub(crate) closed spec fn closed_input(&self) -> bool { self.pipes.stdin is None }
 
     pub(super) closed spec fn owns(&self, child: &Child) -> bool {
-        &&& launch_channel::channel_endpoints(self.process.channel().begin,self.process.channel().end)
-            matches Some(ends) && std_child::fork_point(child) == Some((self.process.key(),ends))
-        &&& self.process.key().1 == std_child::pid(child)
+        &&& launch_channel::channel_endpoints(self.channel.begin,self.channel.end)
+            matches Some(ends) && std_child::fork_point(child) == Some((self.channel.key(),ends))
+        &&& self.channel.key().1 == std_child::pid(child)
         &&& self.pipes.slots() == std_child::pipes(child)
-        &&& self.process.fork_fields().0.1 == std_child::launch_configuration(child).0
+        &&& self.channel.origin()->Some_0.1.0.1 == std_child::launch_configuration(child).0
     }
 
     pub(super) closed spec fn without_input(&self) -> Self {
-        Self { process: self.process, pipes: StdioPipes { stdin: None, ..self.pipes } }
+        Self { channel: self.channel, pipes: StdioPipes { stdin: None, ..self.pipes } }
     }
 
     pub(super) proof fn closed_input_of(&self, before: &Child, after: &Child)
@@ -285,13 +260,13 @@ impl ChildReceipt {
 }
 
 pub(crate) struct Spawned {
-    handle: Child,
-    receipt: Ghost<ChildReceipt>,
+    pub(crate) handle: Child,
+    pub(crate) receipt: Ghost<ChildReceipt>,
 }
 
-spec fn process(child: &Spawned) -> Process { child.receipt@.process }
+spec fn origin(child: &Spawned) -> launch_channel::ForkOrigin { child.receipt@.channel.origin()->Some_0 }
 spec fn parent_pipes(child: &Spawned) -> StdioPipes { child.receipt@.pipes }
-spec fn pid(child: &Spawned) -> i32 { process(child).key().1 }
+spec fn pid(child: &Spawned) -> i32 { origin(child).0.1 }
 
 pub(super) type LinuxChild<M> = Supervised<M, i32>;
 
@@ -376,7 +351,7 @@ pub(super) open spec fn device_opened<K: Linux>(
 ) -> bool {
     &&& device_cut(before,after,path,flags,fd_reply(result))
     &&& device_terminal(before.target(),path,flags,before.history(),after.history(),fd_reply(result))
-    &&& after.pipe_history() == before.pipe_history()
+    &&& low::pipes(after) == low::pipes(before)
     &&& after.null_device() == before.null_device()
     &&& after.checks_ub() == before.checks_ub()
 }
@@ -396,12 +371,12 @@ spec fn pipe_setfd(target:OpenTarget, fd:i32) -> Call {
 spec fn pipe_layout<K: low::Linux>(before:&K, after:&K, reply:Reply) -> bool {
     let old_slots = current_slots(before);
     let new_slots = current_slots(after);
-    &&& after.pipe_history().launches == before.pipe_history().launches
+    &&& low::same_launches(before,after)
     &&& match reply {
         Reply::PipeEnds(rd,wr) => {
             let read = new_slots[rd as u32];
             let write = new_slots[wr as u32];
-            let object = after.pipe_history().allocated.last();
+            let object = after.allocations().last();
             &&& rd >= 0 && wr >= 0 && rd != wr
             &&& !old_slots.contains_key(rd as u32) && !old_slots.contains_key(wr as u32)
             &&& read.directory is None && write.directory is None
@@ -410,10 +385,10 @@ spec fn pipe_layout<K: low::Linux>(before:&K, after:&K, reply:Reply) -> bool {
                 old_slots[i].description != read.description
                 && old_slots[i].description != write.description
             &&& new_slots == old_slots.insert(rd as u32,read).insert(wr as u32,write)
-            &&& !before.pipe_history().allocated.contains(object)
-            &&& after.pipe_history().allocated == before.pipe_history().allocated.push(object)
+            &&& !before.allocations().contains(object)
+            &&& after.allocations() == before.allocations().push(object)
         },
-        _ => new_slots == old_slots && after.pipe_history().allocated == before.pipe_history().allocated,
+        _ => new_slots == old_slots && after.allocations() == before.allocations(),
     }
 }
 
@@ -638,7 +613,7 @@ proof fn musl_duplicate_after_failed_mark()
 spec fn duplicate_effect<K:Linux>(before:&K, after:&K, source:FileDesc, r:Result<FileDesc,K::Error>) -> bool {
     let marked = r matches Ok(copy) && current_slots(after)[copy.slot as u32].close_on_exec;
     &&& native_commit::retains(before,after)
-    &&& after.pipe_history() == before.pipe_history()
+    &&& low::pipes(after) == low::pipes(before)
     &&& duplicate_history(before.target(),after.history().skip(before.history().len() as int),source.slot,open_reply::<K>(r),marked)
     &&& match r {
         Ok(copy) => {
@@ -652,8 +627,8 @@ spec fn duplicate_effect<K:Linux>(before:&K, after:&K, source:FileDesc, r:Result
 }
 
 spec fn null_state<K: Linux>(before: &K, after: &K, flags: i32, result: Result<FileDesc,K::Error>) -> bool {
-    &&& after.pipe_history().allocated == before.pipe_history().allocated
-    &&& after.pipe_history().launches == before.pipe_history().launches && after.null_device() == before.null_device()
+    &&& after.allocations() == before.allocations()
+    &&& low::same_launches(before,after) && after.null_device() == before.null_device()
     &&& match result {
         Ok(file) => fresh(before.table(),Some(file)) && first_vacancy(before.table(),0,file.slot as u32)
             && file.object@ == before.null_device()
@@ -736,7 +711,7 @@ pub(super) closed spec fn in_place_prepared<K:Linux>(command:&Command,before:&K,
     &&& match result {
         Ok((ours,theirs)) => prepared(command,Stdio::Inherit,true,ours,theirs)
             && acquired(before.table(),after.table(),theirs.owners()+ours.owners())
-            && after.pipe_history().allocated == before.pipe_history().allocated + allocated_pipes(ours),
+            && after.allocations() == before.allocations() + allocated_pipes(ours),
         Err(error) => after.table() == before.table() && low::descriptor_failure(before.history().len(),after,error),
     }
 }
@@ -838,47 +813,41 @@ proof fn close_input_frame(before: DescriptorTable, table: DescriptorTable,
 // its recorded origin carries those endpoints and the table at birth.
 spec fn spawn_order<K:Linux>(choices:Streams,invalid:bool,a:&K,b:&K,
     reply:Result<Spawned,K::Error>) -> bool {
-    let log = b.pipe_history().launches;
     if invalid {
         *a == *b && reply == Err(K::Error::embedded_nul())
     } else if low::same_launches(a,b) {
         reply matches Err(e) && ordered(choices,a,b,Err(e))
     } else {
-        let channel = low::last_channel(b);
-        &&& log == a.pipe_history().launches.push(log.last())
-        &&& match reply {
-            Ok(c) => log.last() == Ok(process(&c)),
-            Err(e) => log.last() matches Err((error,_)) && e == error,
-        }
+        let channel = low::channel(a,b);
+        &&& reply matches Ok(c) ==> c.receipt@.channel == channel
         &&& exists|ready:K,ours:StdioPipes,child:ChildPipes|
             #[trigger] ordered(choices,a,&ready,Ok((ours,child)))
             && acquired(a.table(),ready.table(),child.owners()+ours.owners())
             && native_commit::retains(&ready,b)
-            && ready.pipe_history().launches == a.pipe_history().launches
-            && ready.pipe_history().allocated == b.pipe_history().allocated
+            && ready.allocations() == b.allocations()
             && channel.begin == ready.trace() && channel.end == b.trace()
             && (channel.origin() matches Some(origin) ==> {
                 &&& retains(ready.table(),origin.2) && origin.5 == child
                 &&& launch_channel::observed_birth(&ready,b,origin,origin.0.1,channel.mask())
             })
-            && (reply matches Ok(c) ==> parent_pipes(&c) == ours && process(&c).streams() == child)
+            && (reply matches Ok(c) ==> parent_pipes(&c) == ours && origin(&c).5 == child)
     }
 }
 
-spec fn fork_report<K:Linux>(command:&Command, entry:Mask, before:PipeHistory<K::Error>,
-    after:PipeHistory<K::Error>, result:Result<Process,K::Error>, issued:Option<launch_channel::ParentFork>) -> bool {
+// One mask token belongs to the same fork that supplies the birth,
+// command fields and (on success) the child's actual handle.
+spec fn fork_report<K:Linux>(command:&Command, entry:Mask, before:&K, after:&K,
+    result:Result<Channel,K::Error>, issued:Option<launch_channel::ParentFork>) -> bool {
+    let channel = low::channel(before,after);
     &&& issued matches Some(token) ==> token.belongs::<K::Task>(entry)
+    &&& channel.mask() == match issued { Some(token) => Some(token.mask()), None => None }
+    &&& channel.origin() matches Some(o) ==> o.1 == command.fork_fields()
+        && supervised_command::environment(&command.env,o.4)
+        && (issued matches Some(token) && token.newborn() == Some(o.0))
     &&& match result {
-        Ok(process) => issued matches Some(token) && token.newborn() == Some(process.key()) && process.fork_observed()
-            && token.mask() == process.fork_mask(),
-        Err(error) => if after.launches == before.launches { issued is None } else {
-            let channel = after.launches.last()->Err_0.1;
-            &&& after.launches == before.launches.push(Err((error,channel)))
-            &&& channel.reports(error) && channel.mask() == match issued { Some(token) => Some(token.mask()), None => None }
-            &&& channel.origin() matches Some(origin) ==> origin.1 == command.fork_fields()
-                && supervised_command::environment(&command.env,origin.4)
-                && (issued matches Some(token) && token.newborn() == Some(origin.0))
-        },
+        Ok(c) => c == channel && !low::same_launches(before,after) && channel.admits(c.key())
+            && (channel.mask() matches Some(mask) && launch_channel::reports_fork(mask,Ok(c.key().1))),
+        Err(e) => if low::same_launches(before,after) { issued is None } else { channel.reports(e) },
     }
 }
 
@@ -895,8 +864,8 @@ pub(crate) closed spec fn command_returned<K:Linux>(command:&Command,before:&K,a
     issued:Option<launch_channel::ParentFork>,r:Result<Spawned,K::Error>) -> bool {
     &&& native_commit::retains(before,after)
     &&& spawn_order(command.stdio(),command.rejects_input(),before,after,r)
-    &&& fork_report::<K>(command,entry,before.pipe_history(),after.pipe_history(),
-        match r { Ok(c) => Ok(process(&c)), Err(e) => Err(e) },issued)
+    &&& fork_report::<K>(command,entry,before,after,
+        match r { Ok(c) => Ok(c.receipt@.channel), Err(e) => Err(e) },issued)
     &&& if command.rejects_input() {
         *after == *before && r == Err(K::Error::embedded_nul()) && K::Error::embedded_nul().os_errno() is None
     } else {
@@ -906,14 +875,13 @@ pub(crate) closed spec fn command_returned<K:Linux>(command:&Command,before:&K,a
     &&& match r {
         Ok(c) => {
             let ours = parent_pipes(&c);
-            let streams = process(&c).streams();
-            &&& c.receipt@.owns(&c.handle) && pid(&c) > 0 && process(&c).fork_fields() == command.fork_fields()
-            &&& supervised_command::environment(&command.env,process(&c).environment())
-            &&& retains(before.table(),process(&c).fork_table()) && retains(after.table(),process(&c).fork_table())
-            &&& exclusive(process(&c).fork_table(),streams.owners()+ours.owners())
-            &&& after.pipe_history().allocated == before.pipe_history().allocated + allocated_pipes(ours)
+            let streams = origin(&c).5;
+            &&& c.receipt@.owns(&c.handle) && pid(&c) > 0
+            &&& retains(before.table(),origin(&c).2) && retains(after.table(),origin(&c).2)
+            &&& exclusive(origin(&c).2,streams.owners()+ours.owners())
+            &&& after.allocations() == before.allocations() + allocated_pipes(ours)
             &&& prepared_fork(command,ours,streams)
-            &&& extended(before.table(),bindings(process(&c).fork_table(),ours.owners()),after.table())
+            &&& extended(before.table(),bindings(origin(&c).2,ours.owners()),after.table())
         },
         Err(_) => after.table() == before.table(),
     }
@@ -923,7 +891,7 @@ impl<K:LaunchKernel> Guarded<K> {
     pub(super) open spec fn quiet(before:&Self,after:&Self) -> bool {
         &&& native_commit::retains(&before.kernel,&after.kernel)
         &&& before.start == after.start && before.entry == after.entry && before.issued == after.issued
-        &&& before.kernel.pipe_history() == after.kernel.pipe_history()
+        &&& low::pipes(&before.kernel) == low::pipes(&after.kernel)
     }
 
     pub(super) open spec fn reserved(&self, count:u32) -> bool {
@@ -932,7 +900,7 @@ impl<K:LaunchKernel> Guarded<K> {
     }
     pub(super) closed spec fn returned(r:Result<Spawned,K::Error>) -> DescriptorTable {
         match r {
-            Ok(child) => bindings(process(&child).fork_table(),parent_pipes(&child).owners()),
+            Ok(child) => bindings(origin(&child).2,parent_pipes(&child).owners()),
             Err(_) => Map::empty(),
         }
     }
@@ -944,8 +912,7 @@ impl<K:LaunchKernel> Guarded<K> {
     }
 
     pub(super) closed spec fn same_command(before: &Command, after: &Command) -> bool {
-        before.unchanged_except_validation(after)
-            && after.saw_nul@ == supervised_command::rejects_environment(before.saw_nul@,&before.env)
+        before.unchanged_except_validation(after) && after.saw_nul@ == before.rejects_input()
     }
 
     pub(super) open spec fn scope(before:&Self,after:&Self,cut:Cut<Self>,r:Result<Spawned,K::Error>) -> bool {
@@ -962,18 +929,30 @@ impl<K:LaunchKernel> Guarded<K> {
         }
     }
 
-    pub(super) fn launch(&mut self, command: &mut Command) -> (r: Result<Spawned,K::Error>)
-        requires old(self).reserved(3), occupied(old(self).kernel.table(),3), old(command).setup is Some,
+    pub(super) fn observe(&mut self,command:&mut Command,Ghost(supplied):Ghost<Command>,reply:io::Result<Child>)
+        -> (r:Result<Spawned,K::Error>)
+        requires old(self).reserved(3), occupied(old(self).kernel.table(),3), supplied.setup is Some,
+            *old(command) == (Command { line:old(command).line, ..supplied }),
+            std_child::observed_spawn(&supplied.line.command,&old(command).line.command,reply),
         ensures extended(old(self).kernel.table(),Self::returned(r),final(self).kernel.table()),
             Self::scope(old(self),final(self),Cut::Spawned(*old(self),*final(self)),r),
-            command_returned(old(command),&old(self).kernel,&final(self).kernel,old(self).entry@,final(self).issued@,r),
-            Self::same_command(old(command), final(command)),
+            command_returned(&supplied,&old(self).kernel,&final(self).kernel,old(self).entry@,final(self).issued@,r),
+            Self::same_command(&supplied,final(command)),
     {
-        let ghost before = self.kernel.table();
-        let (reply,issued) = self.kernel.command_spawn(command,self.entry);
+        let (receipt,issued) = self.kernel.observe_spawn(Ghost(supplied),&command.line.command,&reply,self.entry);
         self.issued = issued;
-        proof { if reply is Err { Self::no_peers(before,reply->Err_0); } }
-        reply
+        proof { command.saw_nul = Ghost(supplied.rejects_input()); }
+        match reply {
+            Ok(handle) => Ok(Spawned { handle,receipt }),
+            Err(error) => {
+                let e = match error.raw_os_error() {
+                    Some(n) => K::Error::from_errno(n),
+                    None => K::Error::invalid_command(),
+                };
+                proof { Self::no_peers(old(self).kernel.table(),e); }
+                Err(e)
+            },
+        }
     }
 }
 
@@ -985,7 +964,7 @@ spec fn protected<K:Linux>(before:&K,after:&K,choices:Streams,invalid:bool,cut:C
         Cut::Spawned(a,b) =>
             native_commit::retains(before,&a.kernel) && native_commit::retains(&b.kernel,after)
             && low::reserved(before.history().len(),&a.kernel,2) && guarded(before.table(),a.kernel.table())
-            && a.kernel.pipe_history() == before.pipe_history() && b.kernel.pipe_history() == after.pipe_history()
+            && low::pipes(&a.kernel) == low::pipes(before) && low::pipes(&b.kernel) == low::pipes(after)
             && spawn_order(choices,invalid,&a.kernel,&b.kernel,r),
     }
 }
@@ -997,10 +976,10 @@ pub(super) type Admitted = ((int,i32),(Peer,Peer));
 pub(super) closed spec fn stream_setup<K:Linux>(before:&K,after:&K,choices:Streams,invalid:bool,
     result:Result<Admitted,K::Error>) -> bool {
     exists|at:K,cut,r| #[trigger] protected(before,&at,choices,invalid,cut,r)
-        && native_commit::retains(&at,after) && at.pipe_history() == after.pipe_history()
+        && native_commit::retains(&at,after) && low::pipes(&at) == low::pipes(after)
         && match r {
-            Ok(c) => result == Ok((process(&c).key(),(peer(parent_pipes(&c).stdout),peer(parent_pipes(&c).stderr))))
-                && (low::last_origin(after) matches Some(origin)
+            Ok(c) => result == Ok((origin(&c).0,(peer(parent_pipes(&c).stdout),peer(parent_pipes(&c).stderr))))
+                && (low::channel(before,after).origin() matches Some(origin)
                     && same_stdio(before.table(),origin.2) && peers_above_stdio(origin.5))
                 && match parent_pipes(&c).stdin {
                     Some(fd) => low::retired(&at,after,fd.slot),
@@ -1017,7 +996,7 @@ pub(super) proof fn admitted_streams<K:Linux,M>(
     before:&K,after:&K,command:&Command,stage:crate::launch::Stage<M,K::Error>,origin:launch_channel::ForkOrigin,
 )
     requires crate::launch::stream_report(before,after,command.stdio(),command.rejects_input(),stage),
-        stage is Spawned, low::last_origin(after) == Some(origin),
+        stage is Spawned, low::channel(before,after).origin() == Some(origin),
     ensures peers_above_stdio(origin.5), same_stdio(before.table(),origin.2),
 {
     reveal(crate::launch::stream_report);
@@ -1046,13 +1025,16 @@ verus! {
 // protocol. The contract relates its reply to the descriptor and fork receipts
 // consumed by the wrapper, including the failure before any launch.
 pub(crate) trait LaunchKernel: Linux {
-    fn command_spawn(&mut self, command: &mut Command, entry: Ghost<Mask>)
-        -> (returned: (Result<Spawned,Self::Error>,Tracked<Option<launch_channel::ParentFork>>))
-        requires occupied(old(self).table(),3), old(command).setup is Some,
-        ensures command_returned(old(command),old(self),final(self),entry@,returned.1@,returned.0),
-            old(command).unchanged_except_validation(final(command)),
-            final(command).saw_nul@ == supervised_command::rejects_environment(old(command).saw_nul@,&old(command).env);
-
+    fn observe_spawn(&mut self, Ghost(command):Ghost<Command>, returned:&std::process::Command,
+        reply:&io::Result<Child>, entry:Ghost<Mask>) -> (r:(Ghost<ChildReceipt>,Tracked<Option<launch_channel::ParentFork>>))
+        requires occupied(old(self).table(),3), command.setup is Some,
+            std_child::observed_spawn(&command.line.command,returned,*reply),
+        ensures command_returned(&command,old(self),final(self),entry@,r.1@,match *reply {
+            Ok(handle) => Ok(Spawned { handle, receipt:r.0 }),
+            Err(error) => Err(match crate::std_command::errno(&error) {
+                Some(n) => Self::Error::os(n), None => Self::Error::embedded_nul(),
+            }),
+        });
 
     // Frame the physical retirement performed by the shared stdio leaf.
     fn retired_input(&mut self, before: Ghost<ChildReceipt>, after: &Child, receipt: Ghost<ChildReceipt>)
@@ -1067,7 +1049,7 @@ pub(crate) trait LaunchKernel: Linux {
         ensures final(self).table() == crate::launch::parent_without_peers(old(self).table(),
                 receipt@.peers()),
             native_commit::retains(old(self),final(self)),
-            final(self).pipe_history() == old(self).pipe_history();
+            low::pipes(final(self)) == low::pipes(old(self));
 
 }
 
@@ -1077,7 +1059,7 @@ pub(crate) trait LaunchKernel: Linux {
     requires child.closed_input(), child.owns_handle(), has_output_peers(old(io).table(),child.peers()),
     ensures final(io).table() == crate::launch::parent_without_peers(old(io).table(),child.peers()),
         native_commit::retains(old(io),final(io)),
-        final(io).pipe_history() == old(io).pipe_history(), r == child.unrestored_stop,
+        low::pipes(final(io)) == low::pipes(old(io)), r == child.unrestored_stop,
 )]
 fn release_child<K: LaunchKernel, M>(
     io: &mut K,
@@ -1090,30 +1072,26 @@ fn release_child<K: LaunchKernel, M>(
 #[verus_spec(r =>
     requires old(command).setup is Some,
     ensures stream_setup(&old(io).kernel,&final(io).kernel,old(command).stdio(),old(command).rejects_input(),
-            match r { Ok(c) => Ok((c.process().key(),c.peers())), Err(e) => Err(e) }),
-        fork_report::<K>(old(command),entry@,old(io).kernel.pipe_history(),final(io).kernel.pipe_history(),
-            match r { Ok(child) => Ok(child.process()), Err(e) => Err(e) },final(io).issued@),
+            match r { Ok(c) => Ok((c.channel().key(),c.peers())), Err(e) => Err(e) }),
+        fork_report::<K>(old(command),entry@,&old(io).kernel,&final(io).kernel,
+            match r { Ok(child) => Ok(child.channel()), Err(e) => Err(e) },final(io).issued@),
         old(command).unchanged_except_validation(final(command)), r is Err ==> final(io).kernel.table() == old(io).kernel.table(),
         native_commit::retains(&old(io).kernel,&final(io).kernel),
         r matches Err(e) ==> low::setup_error(&old(io).kernel,&final(io).kernel,e,
             old(command).rejects_input() && final(command).saw_nul@),
         r is Ok ==> !old(command).rejects_input(),
         r matches Ok(child) ==> child.watched == *watched && child.unrestored_stop is None &&
-        child.owns_handle() && child.pid() > 0 && child.process().fork_observed() && child.process().fork_fields() == old(command).fork_fields() && child.closed_input() &&
-        supervised_command::environment(&old(command).env,child.process().environment()) &&
-        retains(old(io).kernel.table(),child.process().fork_table()) &&
+        child.owns_handle() && child.pid() > 0 && child.closed_input() &&
+        retains(old(io).kernel.table(),child.channel().origin()->Some_0.2) &&
         has_output_peers(final(io).kernel.table(),child.peers()) &&
         crate::launch::parent_without_peers(final(io).kernel.table(),child.peers()) == old(io).kernel.table() &&
         child.output_pipes() == (requested(old(command)).1 || requested(old(command)).2) &&
         {
-            let before = old(io).kernel.pipe_history();
-            let after = final(io).kernel.pipe_history();
-            let streams = child.process().streams();
-            &&& after.launches == before.launches.push(Ok(child.process()))
+            let streams = child.channel().origin()->Some_0.5;
             &&& exists|ours:StdioPipes| #[trigger] prepared_fork(old(command),ours,streams)
                 && ours.stdout == child.receipt@.pipes.stdout && ours.stderr == child.receipt@.pipes.stderr
-                && exclusive(child.process().fork_table(),streams.owners()+ours.owners())
-                && after.allocated == before.allocated + allocated_pipes(ours)
+                && exclusive(child.channel().origin()->Some_0.2,streams.owners()+ours.owners())
+                && final(io).kernel.allocations() == old(io).kernel.allocations() + allocated_pipes(ours)
         },
 )]
 #[verifier::spinoff_prover]
@@ -1145,14 +1123,14 @@ fn launch_adapter<K: LaunchKernel<Error = crate::native_wait::Error>, M: Copy>(
     proof! {
         let at = cut@->Spawned_0.kernel.table();
         let owners = parent_pipes(&handle).owners();
-        each_suffix_owner(process(&handle).fork_table(),process(&handle).streams().owners(),owners);
-        transitive_retention(initial,at,process(&handle).fork_table());
-        let fork = process(&handle).fork_table();
+        each_suffix_owner(origin(&handle).2,origin(&handle).5.owners(),owners);
+        transitive_retention(initial,at,origin(&handle).2);
+        let fork = origin(&handle).2;
         assert forall|fd:u32| fd < 3 implies #[trigger] after_exec(fd,fork) == after_exec(fd,initial) by {
             assert(at.contains_key(fd));
             assert(after_exec(fd,at) == after_exec(fd,initial));
         }
-        close_input_frame(initial,io.kernel.table(),process(&handle).fork_table(),parent_pipes(&handle));
+        close_input_frame(initial,io.kernel.table(),origin(&handle).2,parent_pipes(&handle));
     }
     let before_close = handle.receipt;
     let child = admit(handle.handle, watched, before_close);
@@ -1209,21 +1187,21 @@ impl<M> LinuxChild<M> {
         (self.peers().0 is Some,self.peers().1 is Some)
     }
 
-    pub(super) closed spec fn process(&self) -> Process { self.receipt@.process }
+    pub(super) closed spec fn channel(&self) -> Channel { self.receipt@.channel }
 
     pub(super) proof fn waiting_on(&self)
         requires self.owns_handle(), self.pid() > 0,
         ensures crate::waiting::bound(&self.handle,(self.identity(),self.pid())),
     { reveal(ChildReceipt::owns); }
 
-    pub(super) closed spec fn identity(&self) -> int { self.process().key().0 }
+    pub(super) closed spec fn identity(&self) -> int { self.channel().key().0 }
 
-    pub(super) closed spec fn pid(&self) -> i32 { self.process().key().1 }
+    pub(super) closed spec fn pid(&self) -> i32 { self.channel().key().1 }
 
     pub(super) proof fn same_handle(&self, prior: &Self)
         requires self.handle == prior.handle, self.receipt == prior.receipt,
         ensures self.pid() == prior.pid(), self.identity() == prior.identity(),
-            self.process() == prior.process(), self.peers() == prior.peers(), self.closed_input() == prior.closed_input(),
+            self.channel() == prior.channel(), self.peers() == prior.peers(), self.closed_input() == prior.closed_input(),
             self.owns_handle() == prior.owns_handle(),
     {}
 

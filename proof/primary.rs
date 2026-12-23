@@ -433,10 +433,10 @@ proof fn only_waits(a:Admission,r:reap::Completed<wait::Error>,log:Log,end:wake:
 // At the public boundary there is a unique position for each reported
 // terminal word. It precedes restoration, including on cleanup.
 pub(super) proof fn caller<S:SignalKernel,K:crate::native_pipes::native_parent::ForkTimeline,const MUSL:bool>(
-    before:&K, command:&crate::native_pipes::Command, leased:bool, prior:&LinuxSignalIo<S,MUSL>,
+    before:&K, command:&crate::native_pipes::Command, lease:Option<crate::native_pipes::Lease>, prior:&LinuxSignalIo<S,MUSL>,
     release:&crate::native_pipes::native_parent::ParentRelease<LinuxSignalIo<S,MUSL>,K>,
     report:Report<wait::Error>, j:int,word:WaitStatus)
-    requires release.session(before,command,leased,prior,report),
+    requires release.session(before,command,lease,prior,report),
     ensures ({
         let log=release.restored.chronology();
         let start=prior.chronology().len();

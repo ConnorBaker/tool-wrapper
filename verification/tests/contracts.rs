@@ -573,9 +573,11 @@ fn sibling_notifications(python: &std::ffi::OsStr, script: &std::ffi::OsStr) -> 
 
     block_only(libc::SIGCHLD);
     set_sigchld(observe as *const () as libc::sighandler_t, 0);
-    let mut sibling = Command::new(python)
-        .args(["-IS", "-c", "import sys; sys.exit(37)"])
-        .spawn()?;
+    let args = ["-IS", "-c", "import sys; sys.exit(37)"];
+    let mut command = Command::new(python);
+    let mut sibling = command.args(args).spawn()?;
+    assert_eq!(command.get_program(), python);
+    assert!(command.get_args().eq(args));
     waitid(
         WaitId::Pid(Pid::from_child(&sibling)),
         WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
@@ -586,7 +588,8 @@ fn sibling_notifications(python: &std::ffi::OsStr, script: &std::ffi::OsStr) -> 
     let bad = Command::new(std::ffi::OsStr::from_bytes(b"bad\0name"));
     assert!(matches!(
         run_command(bad, None).outcome,
-        RunOutcome::LaunchFailed(_)
+        RunOutcome::LaunchFailed(error)
+            if error.kind() == io::ErrorKind::InvalidInput && error.raw_os_error().is_none()
     ));
     assert_eq!(pending(), 0);
     assert_eq!(sibling.wait()?.code(), Some(37));

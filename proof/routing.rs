@@ -259,9 +259,9 @@ pub(super) proof fn supervised<S:crate::raw_sigaction::Kernel,const MUSL:bool>(p
 // report, caller signal history and original admission for this attempt.
 #[verifier::spinoff_prover]
 pub(super) proof fn caller<S:SignalKernel,K:crate::native_pipes::native_parent::ForkTimeline,const MUSL:bool>(
-    before:&K, command:&crate::native_pipes::Command, leased:bool, prior:&LinuxSignalIo<S,MUSL>,
+    before:&K, command:&crate::native_pipes::Command, lease:Option<crate::native_pipes::Lease>, prior:&LinuxSignalIo<S,MUSL>,
     release:&crate::native_pipes::native_parent::ParentRelease<LinuxSignalIo<S,MUSL>,K>, report:Report<wait::Error>, j:int)
-    requires release.session(before,command,leased,prior,report),
+    requires release.session(before,command,lease,prior,report),
         prior.chronology().len()<=j<release.restored.chronology().len(), release.restored.chronology()[j] is Kill,
     ensures ({
         let log=release.restored.chronology();

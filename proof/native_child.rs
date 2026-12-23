@@ -42,8 +42,6 @@ impl<K: Kernel> LinuxChild<K> {
         &&& self.child.watched.members() == delivery::watched()
     }
 
-    pub(super) closed spec fn handle(&self) -> native_pipes::Process { self.child.process() }
-
     pub(super) closed spec fn watched(&self) -> Mask { self.child.watched }
 
     pub(super) fn into_handle(self) -> (r: (native_pipes::LinuxChild<Mask>,K))
@@ -168,7 +166,7 @@ pub(super) fn admit<K: Kernel>(child: native_pipes::LinuxChild<Mask>, native: K,
     -> (r: LinuxChild<K>)
     requires child.closed_input(), child.owns_handle(), child.pid() > 0, (child.identity(),child.pid()) == native.owner(), wake::guarded(&native),
         child.watched.members() == delivery::watched(), child.unrestored_stop is None,
-    ensures r.consistent(), supervision::ready(r.state(),r.chronology()), r.handle() == child.process(),
+    ensures r.consistent(), supervision::ready(r.state(),r.chronology()),
         r.state().admission == (Admission { handle: child.identity(), first: native.chronology().len(), start: native.schedule(),
             pid: child.pid(), group, target: native.target(), peers: child.peers(), sigchld: native.disposition(17) }),
         r.watched() == child.watched, r.schedule() == native.schedule(), r.calling_mask() == native.blocked().members(),

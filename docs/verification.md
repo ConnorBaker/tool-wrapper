@@ -374,6 +374,22 @@ rejected forwarding the events mode in place of the requested mode.
 
 #### Channel observations
 
+The [guard](../src/process/stdio.rs) calls std directly in both builds.
+Its [observer](../proof/native_pipes.rs) uses the handle or translates
+the error from that call. Replacing only errors without an OS error
+number by `EACCES` once passed the proof because a fork need never
+occur. Requiring the exact [invocation reply](../proof/std_child.rs)
+now rejects that change. Substituting a constant errno in the observer
+fails `command_returned`. The [native fixture](../verification/tests/contracts.rs)
+checks the embedded NUL error, program and arguments.
+
+The [session law](../src/process/launch.rs) covers lease placement and
+the parent report together. Its [channel](../proof/native_stdio_guard.rs)
+is the interval of private events projected from the descriptor history.
+The fork supplies the birth, mask and optional paired child observation.
+Pairing by PID alone fails `reported_child`. Pipe object identity still
+needs a separate allocation observation.
+
 [`installed_command`](../proof/launch_channel.rs) starts from the
 returned parent report and a child observation on its last channel.
 For successful replacement it needs the same birth and endpoints, the
@@ -841,7 +857,7 @@ that handoff. Check that changing the handoff can fail the composed proof.
 | Static shim | The [static proof](../proof/exec_runtime.rs) projects the public overlay under the [startup contract](io-model.md#startup). The reset, registered callback, libc and retirement observations must describe one task. The [image check](../verification/tests/linked-startup.rs) and [fault trace](../verification/tests/startup_hooks.py) connect selected linked instructions and the first failed descriptor mark. Attach the live callback and terminal observations to that same task. |
 | Direct exec | [Dispatch and lookup](../proof/supervised_command.rs) use one modeled task. Connect the observed std setup, callback entry and resulting descriptor state to the live command, including child and parent stream cleanup on return. The [public proof](../proof/public_exec.rs) still assumes the caller and destruction views describe that process. |
 | CLI diagnostics | Packaged startup uses the [same typed write receipt](../proof/native_diagnostic.rs) as library entry. Join the [installed stderr lock](../src/diagnostic.rs) to that receipt for stable formatting. The [pinned Verus formatting contracts](https://github.com/verus-lang/verus/blob/f823b28/source/vstd/std_specs/fmt.rs#L91-L161) hide the template bytes and typed argument order. [External effects](io-model.md#reporting-and-completion) · [Native write faults](../verification/tests/startup_hooks.py) |
-| Parent spawn | Supply the [conditional proofs](../proof/launch_channel.rs) with observations from one live std call. Join the [fork](../proof/std_child.rs) to the [descriptor history](../src/process/stdio.rs), reader close, native setup logs and observed child path. Account for stream-owner cleanup after a failure. Bind callback dispatch, the registered closure’s signals and image replacement to that child. [Native traces](../verification/tests/credential_setup.py) cover selected failures. |
+| Parent spawn | The [guard](../src/process/stdio.rs) uses the [std reply](../proof/std_child.rs). Establish the [observer contract](../proof/native_pipes.rs) for the private operations of that call, including the failed fork or birth, reader close, native setup logs and observed [child path](../proof/launch_channel.rs). Account for stream-owner cleanup after a failure. Bind callback dispatch, the registered closure’s signals and image replacement to that child. [Native traces](../verification/tests/credential_setup.py) cover selected failures. |
 | Calling thread signals | Tie each installed libc reply and saved or restored signal state to the calling task used by spawn, supervision and cleanup. An errno observation belongs to the failed call on that task. The [returning signal model](../proof/native_signals.rs) and [installed adapter](../src/process/linux.rs) still use separate actors. [Linux and libc contracts](io-model.md#process-effects) |
 | Scratch acquisition | Prove the [listing contract](../proof/scratch_acquire.rs) for the installed open, initial marker sample, enumeration and retirement on the [directory actor](../proof/native_dirstream.rs). The [installed sample](../src/scratch/cursor.rs) and the [acquisition driver](../src/scratch/acquire.rs) check the same descriptor-status fields. The compiled adapter still needs to connect all the replies and descriptor lifetimes to a single execution. |
 | Staged command lifetime | Relate the installed std callback identity and live dispatch table directly to the [verified enable](../src/files/inheritance.rs) and [retirement](../proof/command_drop.rs) on the same command. [MIR](../verification/tests/editor-unwind.py), [Kani](../proof/command_hook.rs) and [native traces](../verification/tests/descriptor_effects.py) check the compiled capture and its use under the [drop contract](io-model.md#retiring-a-batch). |

@@ -632,17 +632,16 @@ RUN = "run_command("
 
 
 def spawn_boundary(mir, abort):
-    # The guard observes a modeled command under Verus. Check what the
-    # installed launcher passes to std and how it retires a placeholder.
+    # Inspect the installed guard and the retirement of a placeholder.
     Body(mir, r"^process::linux::spawn\(_1: &mut Command,").site(r"stdio::spawn\(", r"stdio::spawn\(copy _1\)")
     Body(mir, r"^stdio::spawn\(_1: &mut Command\)").returning(
         r"_0 = protect\(copy _1, const 0_u32\)", abort=abort)
     guard = Body(mir, r"^protect\(_1: &mut Command, _2: u32\)")
-    _, _, spawn = guard.site(r"spawn_at_boundary\(", r"(_\d+) = spawn_at_boundary\(copy _1\)")
-    returned = guard.blocks[re.search(RETURN, spawn.string)[1]][1]
-    assert returned[0] == f"_0 = move {spawn[1]};", returned
-    Body(mir, r"^spawn_at_boundary\(_1: &mut Command\)").returning(
-        r"_0 = Command::spawn\(copy _1\)", abort=abort)
+    _, _, spawn = guard.site(r"Command::spawn\(", r"(_\d+) = Command::spawn\(copy _1\)")
+    guard.check_unwind_edge(spawn.string, {}, abort, ())
+    cleanup, (value, jump) = guard.blocks[re.search(RETURN, spawn.string)[1]]
+    assert not cleanup and value == f"_0 = move {spawn[1]};", value
+    assert guard.blocks[re.fullmatch(r"goto -> (bb\d+);", jump)[1]] == (False, ["return;"]), jump
     Body(mir, r"^retire_placeholder\(_1: OwnedFd\)").returning(
         r"_\d+ = std::mem::drop::<OwnedFd>\(copy _1\)", abort=abort)
 

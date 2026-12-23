@@ -7,7 +7,7 @@ use std::{
 };
 use vstd::prelude::*;
 
-use crate::std_command::{callbacks, errno, process_group};
+use crate::std_command::{self, callbacks, errno, process_group};
 
 verus! {
 #[verus::trusted]
@@ -63,41 +63,44 @@ pub open spec fn spawned_from(child: &Child, command: &Command) -> bool {
 // The ordinary pinned Linux path applies to a registered command without
 // the optional pidfd transport. A pre-channel rejection is observed as None.
 #[verus::trusted]
-pub(super) uninterp spec fn creates_pidfd(command: &Command) -> bool;
+pub uninterp spec fn creates_pidfd(command: &Command) -> bool;
 
 #[verus::trusted]
-pub(super) open spec fn ordinary_fork(command: &Command) -> bool {
+pub open spec fn ordinary_fork(command: &Command) -> bool {
     callbacks(command).len() > 0 && !creates_pidfd(command)
 }
 
-#[verus::trusted]
-pub(super) uninterp spec fn spawn_count(command: &Command) -> nat;
 // One raw birth identity and the ordered private socketpair endpoints.
 #[verus::trusted]
-pub(super) type ForkPoint = ((int,i32),(i32,i32));
+pub type ForkPoint = ((int,i32),(i32,i32));
+// Ghost observation of this invocation, including pre-fork errors. The
+// command does not retain a second copy of the response at runtime.
 #[verus::trusted]
-pub(super) uninterp spec fn last_fork(command: &Command) -> Option<(ForkPoint,Option<i32>)>;
+pub uninterp spec fn last_spawn(command: &Command) -> (nat,io::Result<Child>,Option<(ForkPoint,Option<i32>)>);
 #[verus::trusted]
-pub(super) uninterp spec fn fork_point(child: &Child) -> Option<ForkPoint>;
+pub uninterp spec fn fork_point(child: &Child) -> Option<ForkPoint>;
 
 #[verus::trusted]
-pub closed spec fn observed_spawn(before: &Command, after: &Command, reply: io::Result<Child>) -> bool {
-    &&& spawn_count(after) == spawn_count(before) + 1
+pub open spec fn observed_spawn(before: &Command, after: &Command, reply: io::Result<Child>) -> bool {
+    let (ordinal,returned,fork) = last_spawn(after);
+    &&& ordinal == last_spawn(before).0 + 1 && returned == reply
+    &&& reply matches Ok(child) ==> pid(&child) > 0 && spawned_from(&child,before)
+    &&& std_command::program(after) == std_command::program(before)
+    &&& std_command::first(after) == std_command::first(before)
+    &&& std_command::tail(after) == std_command::tail(before)
+    &&& callbacks(after) == callbacks(before) && process_group(after) == process_group(before)
     &&& ordinary_fork(before) ==> match reply {
         Ok(child) => fork_point(&child) matches Some(point) && point.0.1 == pid(&child)
-            && last_fork(after) == Some((point,None)),
+            && fork == Some((point,None)),
         // A returned error after birth follows an errno packet and a
         // successful wait operation. A failure before birth has no such pair.
-        Err(error) => last_fork(after) matches Some((_,packet)) ==> packet is Some && packet == errno(&error),
+        Err(error) => fork matches Some((_,packet)) ==> packet is Some && packet == errno(&error),
     }
 }
 
 #[verus::trusted]
 pub assume_specification[Command::spawn](command: &mut Command) -> (r: io::Result<Child>)
-    ensures r matches Ok(child) ==> pid(&child) > 0 && spawned_from(&child,old(command)),
-        observed_spawn(old(command),final(command),r),
-        callbacks(final(command)) == callbacks(old(command)),
-        process_group(final(command)) == process_group(old(command));
+    ensures observed_spawn(old(command),final(command),r);
 
 #[verus::trusted]
 pub assume_specification[Pid::from_child](child: &Child) -> (r: Pid)

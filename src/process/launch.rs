@@ -13,7 +13,7 @@ use super::supervision;
 #[cfg(verus_keep_ghost)]
 use crate::inheritance::{self, OpenFile, Table};
 #[cfg(verus_keep_ghost)]
-use crate::native_stdio_guard::{last_channel, last_origin};
+use crate::native_stdio_guard::channel;
 #[cfg(verus_keep_ghost)]
 use crate::{
     native_child::pipe_error,
@@ -332,35 +332,6 @@ verus! {
         }
     }
 
-    pub(super) open spec fn lease_report<K:ForkTimeline>(
-        before: &LinuxLaunch<K>, after: &LinuxLaunch<K>, original: &Program, command: &Program,
-        lease: Option<&Lease>, report: Report<Error>,
-    ) -> bool {
-        let stage = after.stage@;
-        &&& placement(before.pipes.kernel.table(),after.pipes.kernel.table(),original,command,
-            match lease { Some(file) => Some(*file), None => None },stage)
-        &&& stage is Initial ==> *command == *original
-        &&& stage matches Stage::LeaseFailed(group,error) ==> {
-            &&& command.image() == original.image()
-            &&& lease matches Some(file) && exists|cut:K|
-                #[trigger] crate::native_group::selected(&before.pipes.kernel,&cut,group)
-                && parent::lease_denied(&cut,&after.pipes.kernel,file.slot(),error)
-            &&& report.result() == Ok(Outcome::LaunchFailed(error))
-        }
-        &&& stage matches Stage::Spawned(admission,_) ==> {
-            let table = last_origin(&after.pipes.kernel)->Some_0.2;
-            &&& last_origin(&after.pipes.kernel) matches Some(origin) && origin.0 == (admission.handle,admission.pid)
-            &&& inheritance::captured_bindings(command.hooks@,table)
-            &&& match lease {
-                Some(file) => {
-                    let copy = command.hooks@.last().owners()[0];
-                    table[copy.slot()].description == file.description() && table[copy.slot()].close_on_exec
-                },
-                None => true,
-            }
-        }
-    }
-
     // The finished child's wait log includes the actual signal setup.
     // Rejection leaves no supervision gap between setup and restoration.
     #[verifier::opaque]
@@ -433,19 +404,39 @@ verus! {
     // pinned entry adapters supply these same operands at each boundary.
     pub(super) open spec fn session<K:ForkTimeline,S:SignalKernel,const MUSL:bool>(
         before:&K, after:&K, stage:Stage<Mask,Error>, original:&Program, command:&Program,
-        leased:bool, prior:&LinuxSignalIo<S,MUSL>, signals:&LinuxSignalIo<S,MUSL>, parent:i32, watched:Mask, report:Report<Error>,
+        lease:Option<Lease>, prior:&LinuxSignalIo<S,MUSL>, signals:&LinuxSignalIo<S,MUSL>, parent:i32, watched:Mask, report:Report<Error>,
     ) -> bool {
+        let observed = channel(before,after);
         &&& reported(stage,watched,Error::ImplicitPipes,report,signals)
+        &&& inheritance::captured_bindings(original.hooks@,before.table())
+        &&& placement(before.table(),after.table(),original,command,lease,stage)
+        &&& stage is Initial ==> *command == *original
+        &&& stage matches Stage::LeaseFailed(group,error) ==> {
+            &&& command.image() == original.image()
+            &&& lease matches Some(file) && exists|cut:K|
+                #[trigger] crate::native_group::selected(before,&cut,group)
+                && parent::lease_denied(&cut,after,file.slot(),error)
+            &&& report.result() == Ok(Outcome::LaunchFailed(error))
+        }
         &&& channel_result(before,after,stage)
         &&& stream_report(before,after,original.stdio(),original.rejects_input(),stage)
         &&& original.stdio() == command.stdio()
         &&& command.invocation().0 == original.invocation().0
         &&& stage is Failed || stage is Spawned ==> {
             &&& command.setup matches Some(setup) && captured(setup,parent,signals)
-            &&& command.image() == inheritance::supplied_image(original,command,leased)
+            &&& command.image() == inheritance::supplied_image(original,command,lease is Some)
         }
-        &&& stage is Spawned ==> !original.rejects_input()
-        &&& stage matches Stage::Spawned(admission,_) ==> admission.target == crate::native_task::Current::target(after)
+        &&& stage matches Stage::Spawned(a,_) ==> {
+            &&& !original.rejects_input()
+            &&& a.target == crate::native_task::Current::target(after)
+            &&& observed.mask() matches Some(mask) && signals.ready().blocked().members() == mask.entry.members()
+            &&& observed.origin() matches Some(o) && o.0 == (a.handle,a.pid)
+                && inheritance::captured_bindings(command.hooks@,o.2)
+                && (lease matches Some(file) ==> {
+                    let copy = command.hooks@.last().owners()[0];
+                    inheritance::marked(copy,o.2,true) && copy.description() == file.description()
+                })
+        }
         &&& crate::native_commit::retains(before,after)
         &&& signals.native is Some
         &&& signal_history(prior,signals,stage) && notifications(signals,stage)
@@ -453,13 +444,8 @@ verus! {
         &&& stage matches Stage::Failed(error) ==>
             crate::native_stdio_guard::setup_error(before,after,error,original.rejects_input() && command.saw_nul@)
         &&& rejection_mask(before,after,stage,signals)
-        &&& stage is Spawned ==> crate::native_stdio_guard::born(before,after)
-        &&& crate::native_stdio_guard::born(before,after)
-            ==> (parent::forked_image(after) matches Some((image,setup)) && command.setup == Some(setup)
-                && last_origin(after)->Some_0.1.0 == command.invocation()
-                && image == inheritance::supplied_image(original,command,leased) && captured(setup,parent,signals))
-        &&& stage is Spawned ==> (last_channel(after).mask() matches Some(mask)
-            && signals.ready().blocked().members() == mask.entry.members())
+        &&& observed.origin() is Some ==> parent::command_at_fork(before,after,command)
+            && (command.setup matches Some(setup) && captured(setup,parent,signals))
         &&& group_report(before,after,stage,command.invocation().1)
     }
 }
@@ -469,9 +455,8 @@ verus! {
         old(signals).native is Some, watched.members() == crate::native_delivery::watched(),
         LinuxSignalIo::<K::Child,MUSL>::members(*watched).contains(17),
         inheritance::captured_bindings(old(command).hooks@,old(io).pipes.kernel.table()),
-    ensures lease_report(old(io),final(io),old(command),final(command),lease,r),
-        session(&old(io).pipes.kernel,&final(io).pipes.kernel,final(io).stage@,old(command),final(command),
-            lease is Some,old(signals),final(signals),parent,*watched,r),
+    ensures session(&old(io).pipes.kernel,&final(io).pipes.kernel,final(io).stage@,old(command),final(command),
+            parent::borrowed(lease),old(signals),final(signals),parent,*watched,r),
 ))]
 pub(super) fn run<
     #[cfg(verus_keep_ghost)] K: ForkTimeline,
@@ -535,9 +520,8 @@ impl Drop for RestoreOnUnwind<'_> {
         LinuxSignalIo::<K::Child,MUSL>::members(*watched).contains(17),
         inheritance::captured_bindings(old(command).hooks@,old(io).pipes.kernel.table()),
         signals::prepared(&prior@,old(signals),*watched,setup.saved().1,setup.saved().2),
-    ensures lease_report(old(io),final(io),old(command),final(command),lease,r),
-        session(&old(io).pipes.kernel,&final(io).pipes.kernel,final(io).stage@,old(command),final(command),
-            lease is Some,&prior@,final(signals),setup.saved().0,*watched,r),
+    ensures session(&old(io).pipes.kernel,&final(io).pipes.kernel,final(io).stage@,old(command),final(command),
+            parent::borrowed(lease),&prior@,final(signals),setup.saved().0,*watched,r),
 ))]
 #[inline]
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
@@ -606,7 +590,7 @@ fn run_blocked<
         crate::native_commit::retain(&selected,&attached_actor,&io.pipes.kernel);
         crate::native_commit::retain(&old(io).pipes.kernel,&selected,&attached_actor);
         if started is Ok {
-            inheritance::preserve_captures(command.hooks@,attached_actor.table(),last_origin(&io.pipes.kernel)->Some_0.2);
+            inheritance::preserve_captures(command.hooks@,attached_actor.table(),channel(&old(io).pipes.kernel,&io.pipes.kernel).origin()->Some_0.2);
         }
     }
     proof_decl! {

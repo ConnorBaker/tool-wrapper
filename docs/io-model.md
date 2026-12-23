@@ -795,8 +795,13 @@ rollback. [Setup driver](../src/process/signals.rs)
   Verification records those observations on the descriptor timeline and
   retains the failing slot or the states immediately before and after
   spawn. The [compiler check](../verification/tests/editor-unwind.py)
-  checks the command operand and the release of an owned placeholder.
-  Matching the modeled command to this std call remains an assumption.
+  checks the command operand, unchanged reply and release of an owned
+  placeholder. The shared guard invokes `Command::spawn` on the stored
+  std command. The [std contract](../proof/std_child.rs) associates
+  that invocation with its exact reply, also on errors before fork, and
+  preserves command words, registrations and group. This is a ghost
+  observation. The [descriptor actor](../proof/native_pipes.rs) supplies
+  the private operations of that call under an external contract.
   [Shared guard](../src/process/stdio.rs) [Guard contract](../proof/native_stdio_guard.rs)
 - **Child setup.** The installed `pre_exec` call appends the supplied callable
   and preserves the earlier registrations, command words and requested group.
@@ -813,7 +818,9 @@ rollback. [Setup driver](../src/process/signals.rs)
   flag-setting call fails.
   [Duplicate receipt](../proof/native_pipes.rs)
   Rust's private channel projects the
-  descriptor history from prepared streams to return. The fork event
+  descriptor history from prepared streams to return. The parent fork
+  event includes any paired child observation as retrospective evidence.
+  The child branch carries no copy of that evidence. The fork event
   identifies the newborn’s descriptor table even when libc performed
   intervening mask or socket fallback calls. On success the parent retires the
   returned stdin writer if present and retains the returned stdout and
