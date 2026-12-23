@@ -602,8 +602,11 @@ editor and then the staged path. Both return the original report in
 errors, launch failure to a diagnostic and 127, and a zero word with failed
 restoration to the first restoration error. Other terminal words retain priority
 over restoration. A normal exit supplies its code. A terminating signal
-requests reproduction in the wrapper after resource release. If it
-terminates the wrapper, there is no returning status. If propagation
+requests reproduction in the wrapper after resource release. Reset the
+disposition first. Only admission to the singleton set permits unblocking
+and raising that same signal. A returning unblock error still permits the
+raise. Termination during any of these operations ends the history there,
+with no returning status. If propagation
 returns, the fallback is `128 + signal`. A caller-supplied word with neither
 exit nor signal status yields 1.
 

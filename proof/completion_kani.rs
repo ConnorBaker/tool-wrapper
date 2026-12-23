@@ -2,7 +2,7 @@
 
 use super::{
     child::{self, Child, WaitStatus},
-    completion, entry,
+    entry,
     launch::{CommandResult, Report as RunReport},
     producer,
     reap::ChildCleanup,
@@ -20,9 +20,6 @@ enum Event {
     Called,
     Discarded,
     CallbackDropped,
-    Reset(i32),
-    Unblock(i32),
-    Raise(i32),
     Report(u8),
 }
 
@@ -36,21 +33,33 @@ impl Drop for OnDrop<'_> {
     }
 }
 
-impl completion::ExitIo for &Trace<'_> {
-    type Terminated = completion::Returned;
+unsafe extern "C" {
+    fn exit_script(signal: i32, outcomes: u8, raise_error: i32, witness: usize) -> usize;
+    fn exit_calls() -> u32;
+}
 
-    fn reset(&mut self, signal: i32) -> Result<(), Self::Terminated> {
-        self(Event::Reset(signal));
-        Ok(())
-    }
-    fn unblock(&mut self, signal: i32) -> Result<bool, Self::Terminated> {
-        self(Event::Unblock(signal));
-        Ok(true)
-    }
-    fn raise(&mut self, signal: i32) -> Result<(), Self::Terminated> {
-        self(Event::Raise(signal));
-        Ok(())
-    }
+/// Observe the production signal path through the linked libc model.
+pub fn with_signals<T>(signal: Option<i32>, run: impl FnOnce() -> T) -> (T, u8) {
+    // Low bits select five independent failures. High bits select the previous disposition.
+    let outcomes: u8 = kani::any();
+    let witness: usize = kani::any();
+    kani::assume(witness < size_of::<libc::sigset_t>());
+    let raise_error: i32 = kani::any();
+    kani::assume(raise_error != 0);
+    // SAFETY: The selected byte lies inside the ABI-sized signal set.
+    let set_size = unsafe { exit_script(signal.unwrap_or(0), outcomes, raise_error, witness) };
+    assert_eq!(set_size, size_of::<libc::sigset_t>());
+    let reply = run();
+    // SAFETY: The linked model returns its call count without any arguments.
+    assert_eq!(
+        unsafe { exit_calls() },
+        match signal {
+            None => 0,
+            Some(_) if outcomes & 4 != 0 => 3,
+            Some(_) => 5,
+        }
+    );
+    (reply, outcomes)
 }
 
 impl entry::Report<u8> for &Trace<'_> {
@@ -97,12 +106,15 @@ fn observe(
     let count = Cell::new(0u8);
     let seen = Cell::new(None);
     let trace: &Trace<'_> = &|event| {
+        // SAFETY: The counter only observes the linked model. Every resource
+        // and diagnostic event must precede the first libc signal call.
+        assert_eq!(unsafe { exit_calls() }, 0);
         if count.get() == at {
             seen.set(Some(event));
         }
         count.set(count.get() + 1);
     };
-    let [mut startup, mut exit] = [trace; 2];
+    let mut startup = trace;
     let report = RunReport {
         outcome,
         restoration: SignalRestoration::Attempted {
@@ -136,7 +148,7 @@ fn observe(
                 ((), call.1)
             },
         );
-        Ok(completion::returning(&mut exit, directive?))
+        Ok(super::apply_exit(directive?))
     });
     (byte, count.get(), seen.get())
 }
@@ -159,8 +171,8 @@ fn failure(error: u8) -> [Event; 6] {
     ]
 }
 
-#[kani::proof]
-fn supervised_result_at_wrapper_entry() {
+/// Exercise the wait, callback and signal path with the Linux exit model.
+pub fn supervised_result_at_wrapper_entry() {
     use Event::*;
     let (raw, pid) = kani::any::<(i32, i32)>();
     // Spawn may fail. A successful nonblocking wait can return a PID or no change.
@@ -200,7 +212,19 @@ fn supervised_result_at_wrapper_entry() {
         },
     };
     let at = kani::any();
-    let observed = observe(outcome, Ok(()), callback, at);
+    let signal = match observation {
+        Ok(Ok(Some(returned))) if returned == pid => status.signal(),
+        _ => None,
+    };
+    let (observed, outcomes) = with_signals(signal, || observe(outcome, Ok(()), callback, at));
+    kani::cover!(
+        signal.is_some() && outcomes & 4 != 0,
+        "released before failed admission"
+    );
+    kani::cover!(
+        signal.is_some() && outcomes == 0,
+        "released before signal propagation"
+    );
     macro_rules! expect {
         ($code:expr; $($event:expr),+ $(; $case:literal)?) => {{
             $(kani::cover!(true, $case);)?
@@ -227,8 +251,7 @@ fn supervised_result_at_wrapper_entry() {
                 Called, CallbackDropped, Report(e); "callback error"),
         },
         _ if let Some(s) = status.signal() => expect!((128 + s) as u8;
-            CommandDropped, ReleaseScratch, ScratchDropped, Discarded, CallbackDropped,
-            Reset(s), Unblock(s), Raise(s); "signal fallback"),
+            CommandDropped, ReleaseScratch, ScratchDropped, Discarded, CallbackDropped; "signal fallback"),
         _ if let Some(code) = status.code() => {
             kani::cover!(code == 0, "nonzero wait word with zero exit code");
             kani::cover!(code != 0, "child failure");
@@ -243,11 +266,13 @@ fn supervised_result_at_wrapper_entry() {
     }
 }
 
-#[kani::proof]
-fn restoration_failure_withholds_completion() {
+/// A failed restoration precludes both callback and propagation after zero.
+pub fn restoration_failure_withholds_completion() {
     let at = kani::any();
     let error = kani::any();
-    let observed = observe(CommandResult::Exited(WaitStatus(0)), Err(error), Ok(()), at);
+    let (observed, _) = with_signals(None, || {
+        observe(CommandResult::Exited(WaitStatus(0)), Err(error), Ok(()), at)
+    });
     kani::cover!(true, "restoration failure after exact success");
     assert_return(observed, at, 1, &failure(error));
 }

@@ -305,31 +305,25 @@ pub(super) fn restore_stop_action(signal: i32, action: &libc::sigaction) -> Resu
     check_errno(install_action(signal, action))
 }
 
-pub(super) struct LinuxExit;
+pub(super) fn reset(signal: i32) -> Result<(), completion::Terminated> {
+    // SAFETY: The wait decoder supplies the terminating signal number.
+    unsafe { libc::signal(signal, libc::SIG_DFL) };
+    Ok(())
+}
 
-impl completion::ExitIo for LinuxExit {
-    type Terminated = completion::Returned;
-
-    fn reset(&mut self, signal: i32) -> Result<(), Self::Terminated> {
-        // SAFETY: The wait decoder supplies the terminating signal number.
-        unsafe { libc::signal(signal, libc::SIG_DFL) };
-        Ok(())
+pub(super) fn unblock(signal: i32) -> Result<bool, completion::Terminated> {
+    let mut only = zeroed_mask();
+    let included = fill_singleton(&mut only, signal);
+    if included {
+        change_mask(libc::SIG_UNBLOCK, &only);
     }
+    Ok(included)
+}
 
-    fn unblock(&mut self, signal: i32) -> Result<bool, Self::Terminated> {
-        let mut only = zeroed_mask();
-        let included = fill_singleton(&mut only, signal);
-        if included {
-            change_mask(libc::SIG_UNBLOCK, &only);
-        }
-        Ok(included)
-    }
-
-    fn raise(&mut self, signal: i32) -> Result<(), Self::Terminated> {
-        // SAFETY: The singleton mask admitted this signal number.
-        unsafe { libc::raise(signal) };
-        Ok(())
-    }
+pub(super) fn raise(signal: i32) -> Result<(), completion::Terminated> {
+    // SAFETY: The singleton mask admitted this signal number.
+    unsafe { libc::raise(signal) };
+    Ok(())
 }
 
 #[cfg(test)]

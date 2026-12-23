@@ -1,7 +1,7 @@
 //! Effects of the public wait-status signal path on the participating thread.
 
 use crate::child::{Termination, WaitStatus};
-use crate::completion::{self, ExitIo};
+use crate::completion;
 use crate::native_commit::Abi;
 use crate::native_delivery::{self as abi, Libc, Mask};
 use crate::native_task::Current;
@@ -493,28 +493,38 @@ pub(super) open spec fn projection<K:Boundary>(a:&K,z:&K,status:WaitStatus,r:Opt
     }
 }
 
-impl<K:Boundary> ExitIo for K {
-    type Native = K;
-    type Terminated = ();
-    open spec fn native(&self) -> K { *self }
+// Preserve the exact native replies in the boundary history. Only the
+// occurrence of termination affects control after reset and raise.
+pub(super) fn reset<K:Boundary>(io:&mut K,signal:i32)->(r:Result<(),()>)
+    requires 1 <= signal < 127,
+    ensures if r is Ok {
+        reset_effect(old(io),final(io),signal,true,true) || reset_effect(old(io),final(io),signal,false,true)
+    } else { reset_reply(old(io),final(io),signal,None) && abi::admitted(old(io).libc(),signal) },
+{
+    if io.reset_default(signal).is_some() { Ok(()) } else { Err(()) }
+}
 
-    fn reset(&mut self,signal:i32)->Result<(),()> {
-        if self.reset_default(signal).is_some() { Ok(()) } else { Err(()) }
-    }
+pub(super) fn unblock<K:Boundary>(io:&mut K,signal:i32)->(r:Result<bool,()>)
+    requires 1 <= signal < 127,
+    ensures if abi::admitted(old(io).libc(),signal) {
+        &&& r != Ok(false) && fixed(old(io),final(io))
+        &&& unblock_effect(old(io),final(io),signal,r is Ok)
+    } else { r == Ok(false) && *old(io) == *final(io) },
+{
+    let mut mask = Mask { word:0 };
+    let libc = match io.linux_target() {
+        crate::native_fcntl::Target::Gnu(_) => Libc::Gnu,
+        crate::native_fcntl::Target::Musl(_) => Libc::Musl,
+    };
+    if !abi::add_if_admitted(libc,&mut mask,signal) { return Ok(false); }
+    if io.unblock_exit(signal).is_some() { Ok(true) } else { Err(()) }
+}
 
-    fn unblock(&mut self,signal:i32)->Result<bool,()> {
-        let mut mask = Mask { word:0 };
-        let libc = match self.linux_target() {
-            crate::native_fcntl::Target::Gnu(_) => Libc::Gnu,
-            crate::native_fcntl::Target::Musl(_) => Libc::Musl,
-        };
-        if !abi::add_if_admitted(libc,&mut mask,signal) { return Ok(false); }
-        if self.unblock_exit(signal).is_some() { Ok(true) } else { Err(()) }
-    }
-
-    fn raise(&mut self,signal:i32)->Result<(),()> {
-        if self.raise_exit(signal).is_some() { Ok(()) } else { Err(()) }
-    }
+pub(super) fn raise<K:Boundary>(io:&mut K,signal:i32)->(r:Result<(),()>)
+    requires abi::admitted(old(io).libc(),signal),
+    ensures raise_effect(old(io),final(io),signal,true,r is Ok) || raise_effect(old(io),final(io),signal,false,r is Ok),
+{
+    if io.raise_exit(signal).is_some() { Ok(()) } else { Err(()) }
 }
 
 // The driver supplies the actual cuts. If delivery terminates the thread,

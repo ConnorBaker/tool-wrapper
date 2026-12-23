@@ -31,7 +31,6 @@ pub use invocation::{Invocation, caller_state, save_invocation, wrapper_main};
 use crate::diagnostic;
 use crate::scratch::ScratchDirectory;
 use exec::launch_failed;
-use linux::LinuxExit;
 #[cfg(kani)]
 #[doc(hidden)]
 pub use linux::check_signal_setup_and_restoration;
@@ -72,7 +71,8 @@ impl RunReport {
 }
 
 fn apply_exit(directive: completion::ExitDirective) -> i32 {
-    completion::returning(&mut LinuxExit, directive)
+    let Ok(code) = completion::apply(directive);
+    code
 }
 
 impl<E: std::fmt::Display> std::fmt::Display for ChildCleanup<E> {
@@ -281,4 +281,5 @@ pub mod sigwaitinfo_proof;
 
 #[cfg(kani)]
 #[path = "../proof/completion_kani.rs"]
-mod completion_kani;
+#[doc(hidden)]
+pub mod completion_kani;

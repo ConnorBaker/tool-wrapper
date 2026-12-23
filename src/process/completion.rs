@@ -2,16 +2,15 @@
 
 #[cfg(verus_keep_ghost)]
 use super::child::Outcome;
+#[cfg(not(verus_keep_ghost))]
+use super::linux as exit;
 use super::{
     child::{Termination, WaitStatus},
     entry::LAUNCH_FAILED,
     launch::{CommandResult, Report},
 };
 #[cfg(verus_keep_ghost)]
-use crate::{
-    native_delivery::admitted,
-    native_exit_signal::{self as exit, Selected},
-};
+use crate::native_exit_signal as exit;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -22,69 +21,11 @@ verus! {
     }
 }
 
-// A returning libc call cannot carry a receipt of termination.
-pub(super) use std::convert::Infallible as Returned;
-
-// The verifier treats Infallible as opaque. Keep the returning and
-// terminating cases distinct even when their status codes would agree.
-proof_trait! {
-    pub(crate) trait TerminalReceipt {
-        spec { spec fn possible() -> bool; }
-    }
-}
-
+// Only the verifier can observe a thread that never returned from libc.
 #[cfg(not(verus_keep_ghost))]
-impl TerminalReceipt for Returned {}
-
-verus! {
-    impl TerminalReceipt for Returned {
-        open spec fn possible() -> bool { false }
-    }
-
-    impl TerminalReceipt for () {
-        open spec fn possible() -> bool { true }
-    }
-
-}
-
-// Each call either returns or cuts off this thread's history at delivery.
-// The return path must establish the native history, including any libc
-// mask changes, directly from these observations.
-proof_trait! {
-    pub(crate) trait ExitIo {
-        spec {
-            type Native: exit::Boundary;
-            spec fn native(&self) -> Self::Native;
-        }
-        type Terminated: TerminalReceipt;
-
-        fn reset(&mut self, signal: i32) -> (r: Result<(),Self::Terminated>) {
-            requires 1 <= signal < 127,
-            ensures r is Err ==> Self::Terminated::possible(),
-                r is Err ==> admitted(old(self).native().libc(),signal),
-                if r is Ok {
-                    exit::reset_effect(&old(self).native(),&final(self).native(),signal,true,true)
-                    || exit::reset_effect(&old(self).native(),&final(self).native(),signal,false,true)
-                } else { exit::reset_reply(&old(self).native(),&final(self).native(),signal,None) },
-        }
-
-        fn unblock(&mut self, signal: i32) -> (r: Result<bool,Self::Terminated>) {
-            requires 1 <= signal < 127,
-            ensures r is Err ==> Self::Terminated::possible(),
-                if admitted(old(self).native().libc(),signal) {
-                    &&& r != Ok(false) && exit::fixed(&old(self).native(),&final(self).native())
-                    &&& exit::unblock_effect(&old(self).native(),&final(self).native(),signal,r is Ok)
-                } else { r == Ok(false) && old(self).native() == final(self).native() },
-        }
-
-        fn raise(&mut self, signal: i32) -> (r: Result<(),Self::Terminated>) {
-            requires admitted(old(self).native().libc(),signal),
-            ensures r is Err ==> Self::Terminated::possible(),
-                exit::raise_effect(&old(self).native(),&final(self).native(),signal,true,r is Ok)
-                    || exit::raise_effect(&old(self).native(),&final(self).native(),signal,false,r is Ok),
-        }
-    }
-}
+pub(super) type Terminated = std::convert::Infallible;
+#[cfg(verus_keep_ghost)]
+pub(super) type Terminated = ();
 
 verus! {
     pub(super) open spec fn returning_code(status: WaitStatus) -> i32 {
@@ -106,60 +47,47 @@ pub(super) enum ExitDirective {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r is Err ==> I::Terminated::possible(),
-        match directive {
+    ensures match directive {
             ExitDirective::Code(code) => r == Ok(code) && *final(io) == *old(io),
-            ExitDirective::Wait(status) => exit::projection(&old(io).native(),&final(io).native(),status,r.ok()),
+            ExitDirective::Wait(status) => exit::projection(old(io),final(io),status,r.ok()),
         },
 ))]
-pub(super) fn apply<I: ExitIo>(io: &mut I, directive: ExitDirective) -> Result<i32, I::Terminated> {
+pub(super) fn apply<#[cfg(verus_keep_ghost)] I: exit::Boundary>(
+    #[cfg(verus_keep_ghost)] io: &mut I,
+    directive: ExitDirective,
+) -> Result<i32, Terminated> {
     let status = match directive {
         ExitDirective::Code(code) => return Ok(code),
         ExitDirective::Wait(status) => status,
     };
     match status.termination() {
         Termination::Signal(signal) => {
-            proof_decl! { let ghost beginning = io.native(); }
-            let reset = io.reset(signal);
+            proof_decl! { let ghost beginning = *io; }
+            let reset = with_actor!(io, exit::reset(signal));
             proof! {
-                if reset is Err { exit::conclude(&beginning,&io.native(),&io.native(),&io.native(),status,signal,false); }
+                if reset is Err { exit::conclude(&beginning,io,io,io,status,signal,false); }
             }
             reset?;
-            proof_decl! { let ghost reset_done = io.native(); }
-            let admitted = io.unblock(signal);
+            proof_decl! { let ghost reset_done = *io; }
+            let admitted = with_actor!(io, exit::unblock(signal));
             proof! {
-                if admitted is Err { exit::conclude(&beginning,&reset_done,&io.native(),&io.native(),status,signal,false); }
+                if admitted is Err { exit::conclude(&beginning,&reset_done,io,io,status,signal,false); }
             }
             let admitted = admitted?;
-            proof_decl! { let ghost mask = io.native(); }
+            proof_decl! { let ghost mask = *io; }
             if admitted {
-                let raised = io.raise(signal);
+                let raised = with_actor!(io, exit::raise(signal));
                 proof! {
-                    if raised is Err { exit::conclude(&beginning,&reset_done,&mask,&io.native(),status,signal,false); }
+                    if raised is Err { exit::conclude(&beginning,&reset_done,&mask,io,status,signal,false); }
                 }
                 raised?;
             }
-            proof! { exit::conclude(&beginning,&reset_done,&mask,&io.native(),status,signal,true); }
+            proof! { exit::conclude(&beginning,&reset_done,&mask,io,status,signal,true); }
             Ok(128 + signal)
         }
         Termination::Code(code) => Ok(i32::from(code)),
         Termination::Other => Ok(1),
     }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures match directive {
-        ExitDirective::Code(code) => r == code && *final(io) == *old(io),
-        ExitDirective::Wait(status) => r == returning_code(status)
-            && exit::projection(&old(io).native(),&final(io).native(),status,Some(r)),
-    },
-))]
-pub(super) fn returning<I: ExitIo<Terminated = Returned>>(
-    io: &mut I,
-    directive: ExitDirective,
-) -> i32 {
-    let Ok(code) = apply(io, directive);
-    code
 }
 
 verus! {
