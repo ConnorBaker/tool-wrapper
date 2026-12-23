@@ -18,11 +18,11 @@ use crate::files::file_identity;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::retry_on_intr;
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 /// Acquisition failure with the attempted path and the original cause.
@@ -118,39 +118,6 @@ impl Drop for ScratchDirectory {
     }
 }
 
-struct DirectoryEntries {
-    entries: fs::ReadDir,
-    directory: PathBuf,
-}
-
-impl prepare::Entries for DirectoryEntries {
-    type Key = fs::DirEntry;
-    type Error = io::Error;
-
-    fn inspect(&mut self, marker: &[u8]) -> io::Result<Option<prepare::MarkerFile>> {
-        cursor::inspect_marker(&self.directory, marker)
-    }
-
-    fn next(&mut self) -> prepare::NextEntry<fs::DirEntry, io::Error> {
-        cursor::next(&mut self.entries)
-    }
-
-    fn clear(&mut self, entry: fs::DirEntry) -> io::Result<()> {
-        cursor::clear(entry)
-    }
-
-    fn create(&mut self, marker: &[u8]) -> io::Result<prepare::MarkerFile> {
-        let file = OpenOptions::new()
-            .write(true)
-            .mode(0o600)
-            .create_new(true)
-            .open(self.directory.join(OsStr::from_bytes(marker)))?;
-        let metadata = file.metadata();
-        drop(file);
-        Ok(cursor::marker_file(metadata?))
-    }
-}
-
 fn path_identity(path: &Path) -> io::Result<Option<FileIdentity>> {
     match fs::symlink_metadata(path) {
         Ok(info) => Ok(Some(file_identity(&info))),
@@ -190,8 +157,9 @@ fn lock_slot(file: &File) -> io::Result<()> {
 }
 
 fn prepare_locked(lease: &File, owner: u32, marker: &[u8]) -> Result<(), ScratchFailure> {
-    let (entries, directory) = cursor::open(lease)?;
-    prepare::prepare(&mut DirectoryEntries { entries, directory }, marker, owner)
+    let (mut entries, directory) = cursor::open(lease)?;
+    let sample = cursor::inspect_marker(&directory, marker);
+    prepare::prepare(&mut entries, &directory, sample, marker, owner)
 }
 
 #[cfg(test)]
@@ -244,12 +212,9 @@ mod tests {
     #[test]
     fn newly_created_marker_must_have_the_requested_owner() -> TestResult {
         let temp = tempfile::tempdir()?;
-        let mut listing = DirectoryEntries {
-            entries: fs::read_dir(temp.path())?,
-            directory: temp.path().to_owned(),
-        };
         let requested_owner = temp.path().metadata()?.uid() ^ 1;
-        let result = prepare::prepare(&mut listing, b"marker", requested_owner);
+        let lease = File::open(temp.path())?;
+        let result = prepare_locked(&lease, requested_owner, b"marker");
         assert!(matches!(result, Err(ScratchFailure::InvalidMarker)));
         let created = temp.path().join("marker").metadata()?;
         assert_ne!(created.uid(), requested_owner);

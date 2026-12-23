@@ -2,12 +2,15 @@
 
 use super::*;
 use crate::native_commit::{self, Observations};
+use crate::std_wait::io_errno;
 use crate::{
     native_commit::Abi,
     native_fcntl::{self, Target},
     native_mkdir, native_path_status, prepare,
 };
-use native_mkdir::{Error, create as mkdir};
+use crate::{scratch_cursor as cursor, std_path::path_bytes};
+use native_mkdir::{Error as Code, create as mkdir, report};
+use std::{fs::ReadDir, io::Error};
 
 #[verus_verify]
 #[path = "../src/scratch/acquire.rs"]
@@ -21,27 +24,22 @@ verus! {
     spec fn attempted<K:Linux+native_mkdir::History>(
         before:&K,after:&K,target:Target,path:Seq<u8>,r:Result<Option<Owner>,Error>,
     )->bool {
-        if path.contains(0u8) {before==after && r==Err(Error::InvalidPath)} else {
+        let r=report(r);
+        if path.contains(0u8) {before==after && r==Err(Code::InvalidPath)} else {
             exists|made:K| #[trigger] native_mkdir::returned(before,&made,native_mkdir::arguments(target.abi(),0o700),
                 path,made.mkdirs().last().raw) && match native_mkdir::result(made.mkdirs().last().raw) {
-                Err(e) if e!=Error::Os(EEXIST) => r==Err(e) && *after==made,
+                Err(e) if e!=Code::Os(EEXIST) => r==Err(e) && *after==made,
                 _ => descriptor_frame(&made,after) && match r {
                     Ok(Some(h))=>directory_opened(&made,after,target,None,path,Ok(h)),
                     Ok(None)=>directory_opened(&made,after,target,None,path,Err(ENOENT)),
-                    Err(Error::Os(e))=>e!=ENOENT && directory_opened(&made,after,target,None,path,Err(e)),
+                    Err(Code::Os(e))=>e!=ENOENT && directory_opened(&made,after,target,None,path,Err(e)),
                     _=>false,
                 },
             }
         }
     }
 
-    impl Error {
-        fn raw_os_error(&self)->(r:Option<i32>)
-            ensures r == match *self { Error::Os(e)=>Some(e), Error::InvalidPath=>None },
-        { match *self { Error::Os(e)=>Some(e), Error::InvalidPath=>None } }
-    }
-
-    fn os(e:i32)->(r:Error) ensures r==Error::Os(e), {Error::Os(e)}
+    fn os(e:i32)->(r:Error) ensures io_errno(&r)==Some(e), { Error::from_raw_os_error(e) }
 
     trait CandidateStatus:Linux + PathKernel + Blocking {}
 
@@ -50,8 +48,8 @@ verus! {
     )->bool {
         &&& native_path_status::unchanged(before,after)
         &&& exists|reply:Result<Stat,i32>| sampled(before,after,target,path,reply)
-            && r==match reply {
-                Ok(s)=>Ok(Some((s.dev,s.ino))),Err(e) if e==ENOENT=>Ok(None),Err(e)=>Err(Error::Os(e)),
+            && report(r)==match reply {
+                Ok(s)=>Ok(Some((s.dev,s.ino))),Err(e) if e==ENOENT=>Ok(None),Err(e)=>Err(Code::Os(e)),
             }
     }
 
@@ -82,7 +80,7 @@ verus! {
         let mut witness = Ghost(Err(0));
         match release_binding(io,target,&mut witness,path) {
             Ok(id) => Ok(id),
-            Err(e) => Err(Error::Os(e)),
+            Err(e) => Err(os(e)),
         }
     }
 }
@@ -91,7 +89,7 @@ verus! {
     // The listed names are projected from the actor's namespace at the live
     // descriptor's directory object, independent of the reusable slot number.
     spec fn directory_listing<K: Linux + Branch>(
-        actor: &K, owner: Owner, listing: prepare::Listing<Error>,
+        actor: &K, owner: Owner, listing: prepare::Listing,
     ) -> bool {
         let entries = actor.frame().entries;
         &&& actor.slots().contains_key(owner.slot())
@@ -101,37 +99,41 @@ verus! {
         &&& listing.frame == entries
     }
 
+    // Open and inspect the marker on the same procfs directory. The actor
+    // supplies the environment for the actual ReadDir and its eventual close.
+    type Opened = (ReadDir,std::path::PathBuf,Result<Option<prepare::MarkerFile>,Error>,Ghost<prepare::Listing>);
     trait ReadDirectory: Linux + Branch {
-        type Listing: prepare::Entries<Error = Error, Cursor = Self>;
-
-        fn read_directory(self, target:Target, dir:&Owner, owner:u32, marker:&[u8])
-            -> (r:Result<Self::Listing,(Self,Error)>)
-            requires
-                live(descriptor_view(&self), *dir),
-                self.returning_context(),
-                prepare::component(marker@),
+        fn read_directory(&mut self, target:Target, dir:&Owner, owner:u32, marker:&[u8])
+            -> (r:Result<Opened,Error>)
+            requires live(descriptor_view(old(self)),*dir), old(self).returning_context(), prepare::component(marker@),
             ensures match r {
-                Ok(list) => list.connected() && list.failed() is None &&
-                    list@.context.directory == crate::file_identity::inode(dir.description()) &&
-                    list@.context.owner == owner && list@.context.marker_name == marker@ &&
-                    list@.selected is None && list@.marker is None && list@.removals.len() == 0 &&
-                    list.cursor() == self && directory_listing(&self, *dir, list@),
-                Err((after,_)) =>
-                    native_commit::retains(&self, &after) &&
-                    after.slots() == self.slots() && after.allocations() == self.allocations() &&
-                    after.returning_context() == self.returning_context(),
+                Ok((stream,path,sample,list)) => {
+                    &&& *final(self)==*old(self)
+                    &&& prepare::opened(&stream,path_bytes(&path),list@,sample,owner,marker@)
+                    &&& crate::staged::names_slot(path_bytes(&path),dir.slot())
+                    &&& list@.context.directory == crate::file_identity::inode(dir.description())
+                    &&& directory_listing(old(self),*dir,list@)
+                    &&& exists|reply| #[trigger] cursor::nofollow(crate::unix_path::prefix(path_bytes(&path))+marker@,reply)
+                        && cursor::project_marker(reply)==sample
+                },
+                Err(_) => native_commit::retains(old(self),final(self)) &&
+                    final(self).slots()==old(self).slots() && final(self).allocations()==old(self).allocations() &&
+                    final(self).returning_context(),
             };
 
-        fn close_read_directory(list:Self::Listing, directory:Ghost<Owner>) -> (after:Self)
-            requires list.connected(), live(descriptor_view(&list.cursor()), directory@),
-            ensures native_commit::retains(&list.cursor(), &after),
-                after.slots() == list.cursor().slots(), after.allocations() == list.cursor().allocations(),
-                after.returning_context(), directory_listing(&after, directory@, list@);
+        fn close_read_directory(&mut self, stream:ReadDir, directory:Ghost<Owner>, list:Ghost<prepare::Listing>,
+            result:Ghost<Result<(),Reason<Error>>>)
+            requires live(descriptor_view(old(self)),directory@), crate::staged::names_slot(cursor::origin(&stream),directory@.slot()),
+                list@.root==cursor::origin(&stream), old(self).returning_context(),
+                directory_listing(old(self),directory@,prepare::Listing {frame:old(self).frame().entries,..list@}),
+                prepare::prepared(list@,old(self).frame().entries,result@),
+            ensures native_commit::retains(old(self),final(self)),
+                final(self).slots()==old(self).slots(), final(self).allocations()==old(self).allocations(),
+                final(self).returning_context(), directory_listing(final(self),directory@,list@);
     }
 
     use super::public::{self,Reason};
     use crate::native_unlink::Namespace;
-    use prepare::Entries;
     use crate::public_files::{Cwd,CwdKernel,cwd_effect};
     use public::ScratchDirectory;
     use crate::path_coordinates::{self as coordinates,absolute_entry as absolute};
@@ -204,7 +206,7 @@ verus! {
         &&& request.0==flock_number(target) && request.1==dir.slot() && request.2==LOCK_EX
         &&& -4095<=request.3<=0
         &&& r is Ok ==> !(after.blocker() matches Some(other) && other!=dir.description())
-        &&& r==if request.3<0 {Err(Error::Os((-(request.3 as int)) as i32))} else {Ok(())}
+        &&& report(r)==if request.3<0 {Err(Code::Os((-(request.3 as int)) as i32))} else {Ok(())}
     }
 
     fn lock_slot<K:CandidateStatus>(kernel:&mut K,target:Target,dir:&Owner)->(r:Result<(),Error>)
@@ -213,7 +215,7 @@ verus! {
     {
         match libc_flock(kernel,target,dir.as_raw_fd(),LOCK_EX) {
             Ok(_) => Ok(()),
-            Err(error) => Err(Error::Os(error)),
+            Err(error) => Err(os(error)),
         }
     }
 
@@ -221,9 +223,9 @@ verus! {
         before:&K,after:&K,h:Owner,result:Result<acquire::Directory,Error>,
     )->bool {
         exists|raw:Result<Stat,i32>| #[trigger] descriptor_sample(before,after,h,raw) &&
-            result==match raw {
+            report(result)==match raw {
                 Ok(info)=>Ok(acquire::directory_fields(info.dev,info.ino,info.uid,info.mode)),
-                Err(e)=>Err(Error::Os(e)),
+                Err(e)=>Err(Code::Os(e)),
             }
     }
 
@@ -234,12 +236,12 @@ verus! {
     {
         match descriptor_status(io,dir) {
             Ok(info)=>Ok(acquire::directory(info.dev,info.ino,info.uid,info.mode)),
-            Err(e)=>Err(Error::Os(e)),
+            Err(e)=>Err(os(e)),
         }
     }
 
     spec fn prepared<K:ReadDirectory>(before:&K,after:&K,h:Owner,owner:u32,marker:Seq<u8>,
-        listing:Option<prepare::Listing<Error>>,r:Result<(),Reason<Error>>)->bool {
+        listing:Option<prepare::Listing>,r:Result<(),Reason<Error>>)->bool {
         &&& native_commit::retains(before,after)
         &&& after.slots()==before.slots() && after.returning_context()
         &&& match listing {
@@ -251,28 +253,26 @@ verus! {
                     parent:before.slots()[h.slot()].directory.unwrap(),
                     coordinates:before.frame().scope, owner, marker_name:marker,
                 }
-                &&& prepare::prepared(list.context,before.frame().entries,list.frame,list.marker,list.removals,r)
+                &&& prepare::prepared(list,before.frame().entries,r)
             },
         }
     }
 
-    fn prepare_locked<K:ReadDirectory>(io:&mut Option<K>,target:Target,receipt:&mut Ghost<Option<prepare::Listing<Error>>>,
+    fn prepare_locked<K:ReadDirectory>(io:&mut K,target:Target,receipt:&mut Ghost<Option<prepare::Listing>>,
         dir:&Owner,owner:u32,marker:&[u8])->(r:Result<(),Reason<Error>>)
-        requires *old(io) matches Some(actor) && actor.returning_context() && live(descriptor_view(&actor),*dir),
+        requires old(io).returning_context() && live(descriptor_view(old(io)),*dir),
             prepare::component(marker@),
-        ensures *final(io) matches Some(after) && prepared(&old(io).unwrap(),&after,*dir,owner,marker@,final(receipt)@,r),
+        ensures prepared(old(io),final(io),*dir,owner,marker@,final(receipt)@,r),
     {
-        let actor=io.take().unwrap();
-        match actor.read_directory(target,dir,owner,marker) {
-            Err((after,error))=>{
-                *io=Some(after);
+        match io.read_directory(target,dir,owner,marker) {
+            Err(error)=>{
                 proof { *receipt=Ghost(None); }
                 Err(Reason::Io(error))
             }
-            Ok(mut list)=>{
-                let result=prepare::prepare(&mut list,marker,owner);
+            Ok((mut entries,path,sample,mut list))=>{
+                let result=prepare::prepare(&mut list,&mut entries,path.as_path(),sample,marker,owner);
                 proof { *receipt=Ghost(Some(list@)); }
-                *io=Some(K::close_read_directory(list,Ghost(*dir)));
+                io.close_read_directory(entries,Ghost(*dir),list,Ghost(result));
                 result
             }
         }

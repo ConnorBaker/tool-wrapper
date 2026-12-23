@@ -362,9 +362,10 @@ The [acquisition law](../src/scratch/acquire.rs) records the actor at each
 retry. Consecutive observations delimit an entire attempt, including an
 open miss and any close after a changed binding. Progress assumes finitely
 many such losses on this path and returning blocking calls.
-The [listing contract](../proof/scratch_acquire.rs) connects a successful
-check to the marker and the ordered removals. Relating that contract to
-all the installed cursor operations remains open.
+The [listing contract](../proof/scratch_acquire.rs) supplies a live
+`ReadDir` at the lease's procfs path, a no-follow marker sample and
+retirement of the stream. Relating those observations to the installed
+open, inspection and last drop remains open.
 
 The [Kani harness](../proof/native_scratch_open.rs) supplies symbolic
 replies at libc `mkdir`, Rustix `openat` and libc `flock`. It checks
@@ -424,10 +425,13 @@ error. The observation covers internal `statx` probes, caches and fallbacks.
 
 ### Directory streams during recursive removal
 
-Preparation enumerates the held directory via procfs. Each returned name
-advances a finite stream, including a repeated marker. EOF establishes
-that only the marker can remain under the named filesystem completeness
-assumption. Linux cursors can omit or repeat names during mutation.
+[Readable](../src/scratch/prepare.rs) states the completeness assumption
+on the observed iterator replies. Every entry advances a finite stream
+and names a current child. A marker advances the stream without a change.
+For any other entry, its reported type agrees with the binding, and the
+remaining stream must be readable after successful confined removal.
+EOF allows only the marker to remain. Linux cursors can omit or repeat
+names during mutation, so this condition depends on the filesystem.
 [GNU libc directory iteration](https://sourceware.org/glibc/manual/2.42/html_node/Reading_002fClosing-Directory.html)
 · [Linux NTFS3 cursor repair](https://github.com/torvalds/linux/commit/dffc7f2f177b7f1ca52067dc23d0304d7a25d45c)
 
@@ -441,8 +445,9 @@ Musl uses the stored procfd spelling and name. A directory selects recursive
 removal and every other type selects unlink of the same name. The result
 keeps the returned error and any partial subtree removal. These contracts
 assume stable bindings and disjoint subtrees. A failed unlink can leave
-the selected name present or absent. Create-new creates the marker in that
-directory, releases its handle and reports its metadata.
+the selected name present or absent. The external create-new operation can
+change only the marker binding. It releases the file and returns metadata
+or the first error. The driver checks the metadata before accepting.
 [Preparation driver](../src/scratch/prepare.rs) · [Installed clear](../src/scratch/cursor.rs)
 · [Pinned entry implementation](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/fs/unix.rs#L1009-L1101)
 [Rust ReadDir](https://doc.rust-lang.org/std/fs/struct.ReadDir.html)

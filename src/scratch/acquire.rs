@@ -125,7 +125,7 @@ verus! {
             exists|s:int,e:int| #[trigger] cuts(input,s,e) && prepare::component(input.subrange(s,e)) &&
                 match r {
                     Ok(())=>coordinates::resolution(input.take(e),reads,Ok(path)) && coordinates::final_name(path@,input.subrange(s,e)),
-                    Err(ScratchFailure::Io(Error::Os(errno)))=>path@==input &&
+                    Err(ScratchFailure::Io(error))=>io_errno(&error) matches Some(errno) && path@==input &&
                         coordinates::resolution(input.take(e),reads,Err(coordinates::ResolveError::CurrentDirectory(errno))),
                     _=>false,
                 }
@@ -305,9 +305,9 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires *old(io) matches Some(k) && k.returning_context(), prepare::component(marker@),
-    ensures *final(io) matches Some(end) && {
-        let start=old(io).unwrap();
+    requires old(io).returning_context(), prepare::component(marker@),
+    ensures {
+        let (start,end)=(*old(io),*final(io));
         &&& retained(&start,&end,r)
         &&& attempt(&start,&end,Request{target,path:path@,owner,marker:marker@},r)
         &&& r==Ok(None) ==> end.left(target,path@)<start.left(target,path@)
@@ -316,22 +316,22 @@ verus! {
     },
 ))]
 fn try_once<#[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory>(
-    #[cfg(verus_keep_ghost)] io: &mut Option<K>,
+    #[cfg(verus_keep_ghost)] io: &mut K,
     #[cfg(verus_keep_ghost)] target: Target,
     path: &[u8],
     owner: u32,
     marker: &[u8],
 ) -> Result<Option<Owner>, ScratchFailure<Error>> {
-    proof_decl! { let ghost start=old(io).unwrap(); let ghost q=Request{target,path:path@,owner,marker:marker@}; }
-    let reply = with_actor!((io.as_mut().unwrap(), target), open_candidate(path));
-    proof_decl! { let ghost opened=io.unwrap(); }
+    proof_decl! { let ghost start=*old(io); let ghost q=Request{target,path:path@,owner,marker:marker@}; }
+    let reply = with_actor!((io, target), open_candidate(path));
+    proof_decl! { let ghost opened=*io; }
     proof! { assert(attempted(&start,&opened,q.target,q.path,reply)); }
     let Some(dir) = reply? else {
-        proof! { io.unwrap().missed(&start,target,path@); }
+        proof! { io.missed(&start,target,path@); }
         return Ok(None);
     };
-    let decision = with_actor!((io.as_mut().unwrap(), target), check(path, &dir, owner));
-    proof_decl! { let ghost seen=io.unwrap(); }
+    let decision = with_actor!((io, target), check(path, &dir, owner));
+    proof_decl! { let ghost seen=*io; }
     #[cfg(verus_keep_ghost)]
     let mut receipt = verus_exec_expr!(Ghost(None));
     let result = match decision {
@@ -340,7 +340,7 @@ fn try_once<#[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory>(
                 (io, target, &mut receipt),
                 prepare_locked(&dir, owner, marker)
             );
-            proof! { assert(prepared(&seen,&io.unwrap(),dir,q.owner,q.marker,receipt@,p)); }
+            proof! { assert(prepared(&seen,&*io,dir,q.owner,q.marker,receipt@,p)); }
             match p {
                 Ok(()) => Ok(true),
                 Err(e) => Err(e),
@@ -348,7 +348,7 @@ fn try_once<#[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory>(
         }
         other => other,
     };
-    proof_decl! { let ghost done=io.unwrap(); }
+    proof_decl! { let ghost done=*io; }
     proof! {
         native_commit::retain(&opened,&seen,&done);
         native_commit::retain(&start,&opened,&done);
@@ -358,9 +358,9 @@ fn try_once<#[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory>(
     match result {
         Ok(true) => Ok(Some(dir)),
         _ => {
-            with_actor!((io.as_mut().unwrap(), target), close_owned(dir));
+            with_actor!((io, target), close_owned(dir));
             proof! {
-                let end=io.unwrap();
+                let end=*io;
                 native_commit::retain(&start,&done,&end);
                 assert(descriptor_view(&end) =~= descriptor_view(&start));
                 if result==Ok(false) {
@@ -402,31 +402,31 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires *old(io) matches Some(k) && k.returning_context(), prepare::component(marker@),
-    ensures *final(io) matches Some(end) && leased(&old(io).unwrap(),&end,Request{target,path:path@,owner,marker:marker@},r),
+    requires old(io).returning_context(), prepare::component(marker@),
+    ensures leased(old(io),final(io),Request{target,path:path@,owner,marker:marker@},r),
 ))]
 fn lease<#[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory>(
-    #[cfg(verus_keep_ghost)] io: &mut Option<K>,
+    #[cfg(verus_keep_ghost)] io: &mut K,
     #[cfg(verus_keep_ghost)] target: Target,
     path: &[u8],
     owner: u32,
     marker: &[u8],
 ) -> Result<Owner, ScratchFailure<Error>> {
     proof_decl! {
-        let ghost start=old(io).unwrap();
+        let ghost start=*old(io);
         let ghost q=Request{target,path:path@,owner,marker:marker@};
         let ghost mut prior:Seq<K>=Seq::empty();
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant start==old(io).unwrap(), q==(Request{target,path:path@,owner,marker:marker@}),
-            io.is_some(), retries(&start,&io.unwrap(),q,prior),
-            retained(&start,&io.unwrap(),Ok(None)), prepare::component(marker@),
-        decreases io.unwrap().left(target,path@),
+        invariant start==*old(io), q==(Request{target,path:path@,owner,marker:marker@}),
+            retries(&start,&*io,q,prior),
+            retained(&start,&*io,Ok(None)), prepare::component(marker@),
+        decreases io.left(target,path@),
     ))]
     loop {
-        proof_decl! { let ghost last=io.unwrap(); }
+        proof_decl! { let ghost last=*io; }
         let attempt = with_actor!((io, target), try_once(path, owner, marker));
-        proof! { native_commit::retain(&start,&last,&io.unwrap()); }
+        proof! { native_commit::retain(&start,&last,&*io); }
         if let Some(dir) = attempt? {
             return Ok(dir);
         }
@@ -459,18 +459,18 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires *old(io) matches Some(k) && k.returning_context(),
+    requires old(io).returning_context(),
         old(cwd).observations().len()==0, old(cwd).unused(), C::libc()==target,
-    ensures *final(io) matches Some(end) && acquisition(&old(io).unwrap(),&end,old(cwd),final(cwd),path@,uid.effective(),
+    ensures acquisition(old(io),final(io),old(cwd),final(cwd),path@,uid.effective(),
         match supplied {Some(name)=>name@,None=>b".tool-wrapper"@},r),
-        r matches Ok(dir) ==> public::holds_owner(&final(io).unwrap(),Some(dir)) && public::release_spelling(Some(dir)),
+        r matches Ok(dir) ==> public::holds_owner(final(io),Some(dir)) && public::release_spelling(Some(dir)),
 ))]
 pub(super) fn acquire_bytes<
     #[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory,
     #[cfg(verus_keep_ghost)] C: CwdKernel,
     #[cfg(verus_keep_ghost)] U: Credentials,
 >(
-    #[cfg(verus_keep_ghost)] io: &mut Option<K>,
+    #[cfg(verus_keep_ghost)] io: &mut K,
     #[cfg(verus_keep_ghost)] target: Target,
     #[cfg(verus_keep_ghost)] cwd: &mut Cwd<C>,
     #[cfg(verus_keep_ghost)] uid: &U,
@@ -500,7 +500,7 @@ pub(super) fn acquire_bytes<
                 path,
                 lease: Some(lease),
             };
-            proof! { public::handoff(&io.unwrap(),dir); }
+            proof! { public::handoff(&*io,dir); }
             Ok(dir)
         }
         Err(reason) => Err(ScratchAcquireError { path, reason }),

@@ -1,4 +1,5 @@
 //! Returning nonrecursive Linux directory creation.
+use crate::std_wait::io_errno;
 use crate::{
     native_commit::{self, Abi},
     native_directory::Physical,
@@ -6,6 +7,7 @@ use crate::{
     native_fcntl::Target,
     native_unlink::{Entries, Name, NamespaceFrame},
 };
+use std::io;
 use vstd::prelude::*;
 
 verus! {
@@ -88,28 +90,37 @@ pub(super) open spec fn returned<K:History+?Sized>(
     &&& at_latest(after)
 }
 
+pub(super) open spec fn report<T>(r:io::Result<T>) -> Result<T,Error> {
+    match r {
+        Ok(value) => Ok(value),
+        Err(error) => Err(match io_errno(&error) { Some(n) => Error::Os(n), None => Error::InvalidPath }),
+    }
+}
+
 pub(super) trait Kernel: History {
+    // std rejects an embedded NUL before calling mkdir.
+    fn invalid_path() -> (e:io::Error) ensures io_errno(&e) is None;
     fn create_directory(&mut self, request:Request, path:&[u8]) -> (raw:i64)
         requires !path@.contains(0),
         ensures returned(old(self),final(self),request,path@,raw);
 }
 
-pub(super) fn create<K:Kernel>(kernel:&mut K,target:Target,path:&[u8],mode:u32) -> (r:Result<(),Error>)
+pub(super) fn create<K:Kernel>(kernel:&mut K,target:Target,path:&[u8],mode:u32) -> (r:io::Result<()>)
     ensures if path@.contains(0) {
-        r == Err(Error::InvalidPath) && *final(kernel) == *old(kernel)
+        report(r) == Err(Error::InvalidPath) && *final(kernel) == *old(kernel)
     } else {
         let raw = final(kernel).mkdirs().last().raw;
         returned(old(kernel),final(kernel),arguments(target.abi(),mode),path@,raw)
-            && r == result(raw)
+            && report(r) == result(raw)
     },
 {
-    if path.contains(&0) { return Err(Error::InvalidPath); }
+    if path.contains(&0) { return Err(K::invalid_path()); }
     let request = match target.architecture() {
         Abi::Arm => Request { opcode:34, base:Some(-100), mode },
         Abi::X86 => Request { opcode:83, base:None, mode },
     };
     let raw = kernel.create_directory(request,path);
-    if raw == 0 { Ok(()) } else { Err(Error::Os((-raw) as i32)) }
+    if raw == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error((-raw) as i32)) }
 }
 
 }

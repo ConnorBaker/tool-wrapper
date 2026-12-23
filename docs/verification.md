@@ -544,7 +544,7 @@ Neither run identifies a failed assertion.
 | Preserve the borrowed descriptor across the metadata and flag checks. Reject a changed length before invoking the editor. | [Artifact admission](../src/artifact/admission.rs) composes actual metadata and [`F_GETFL`](../src/artifact/positioned_file.rs) on the same [descriptor history](../proof/native_publication_io.rs). | Verus rejects dropping the length check or testing a different status bit. [Rust tests](../src/tests.rs) distinguish a size change or a change to append mode through an alias. |
 | Publish after producer and editor admission. Use the coordinates captured at reservation. Preserve the meaning of sync and rename replies, including uncertainty. | [Reservation](../src/output/reservation.rs) captures the coordinates. The [publication driver](../src/output/publication.rs) checks the [native history](../proof/publication_commit.rs), from file admission through reverse-order retirement. | [Verus and MIR controls](#staged-publication) distinguish incorrect reports, operands and lifetimes. [Native faults](../verification/tests/producer_effects.py) and [Kani](../proof/native_publication.rs) distinguish pre-rename failure, unknown rename and unknown durability. |
 | Retire the reserved directory after the preceding publication or caller effects. Keep the original cleanup result and any partially removed subtree. | [Installed TempDir close](../src/output/directory.rs) consumes the real owner. [Reservation cleanup](../proof/native_reservation.rs) projects its returning observation onto the same native history, preserving prior slots. Implicit rollback uses the [pinned Drop contract](io-model.md#staged-output). | Verus rejects replacing a cleanup error with success. [Producer effects](../verification/tests/producer_effects.py) distinguish descriptor retirement before recursive removal. |
-| A scratch lease binds the resolved path, lock and marker. Release rechecks the binding and reports the first removal failure. | [Acquisition](../src/scratch/acquire.rs), [native observation contracts](../proof/scratch_acquire.rs), [preparation](../src/scratch/prepare.rs), [release](../src/scratch/cleanup.rs), [lease proof](../proof/scratch_lease.rs) and [ID framing](../src/scratch/stable_id.rs). [Installed entry clearing](../src/scratch/cursor.rs) reads the returned entry's type and uses its same path for the selected removal. The ordered live-stream and retirement connection remains in the [ReadDirectory contract](../proof/scratch_acquire.rs). | Verus rejects a substituted removal path and a wrong removal branch. [Native preparation faults](../verification/tests/process_lifecycle.py) distinguish a successful unlink prefix before the returned recursive error. Verus and the [native permission handoff](../src/scratch.rs) reject reuse of the pre-lock sample. The native rebinding test distinguishes a symlink from the held description. Other lease cases distinguish unmarked contents and a competing holder. Stable IDs can collide. |
+| A scratch lease binds the resolved path, lock and marker. Release rechecks the binding and reports the first removal failure. | [Acquisition](../src/scratch/acquire.rs), [native observation contracts](../proof/scratch_acquire.rs), [preparation](../src/scratch/prepare.rs), [release](../src/scratch/cleanup.rs), [lease proof](../proof/scratch_lease.rs) and [ID framing](../src/scratch/stable_id.rs). [Installed entry clearing](../src/scratch/cursor.rs) reads the returned entry's type and uses its same path for the selected removal. The [stream contract](../proof/scratch_acquire.rs) supplies opening, completeness and retirement. | Verus rejects a substituted removal path and a wrong removal branch. [Native preparation faults](../verification/tests/process_lifecycle.py) distinguish a successful unlink prefix before the returned recursive error. Verus and the [native permission handoff](../src/scratch.rs) reject reuse of the pre-lock sample. The native rebinding test distinguishes a symlink from the held description. Other lease cases distinguish unmarked contents and a competing holder. Stable IDs can collide. |
 
 #### Lease observations
 
@@ -579,9 +579,14 @@ across unlink to distinguish unlink from undoing writes.
 
 ### Recursive directory stream ownership
 
-The [preparation proof](../src/scratch/prepare.rs) folds returned removal
-results over the raw namespace. Skipping a yielded non-marker entry
-violates the pending-entry invariant. The [tree proof](../proof/scratch_tree.rs)
+The [preparation loop](../src/scratch/prepare.rs) calls the [installed
+cursor and removal functions](../src/scratch/cursor.rs) directly. The
+next observation must be valid for the namespace left by this visit.
+An error ends the traversal with the same I/O error and the ordered
+prefix of attempted removals. At `037a83d` changing the adapter to
+return success without removal passed the scratch proofs. The [stale
+lease and subtree tests](../src/scratch.rs) failed. Verus now rejects
+this change, ignoring a removal error and swapping the removal branches. The [tree proof](../proof/scratch_tree.rs)
 preserves unmapped siblings and bindings with a missing ancestor. It
 uses the standard library's [whole returning removal contract](io-model.md#directory-streams-during-recursive-removal).
 [GNU and musl probes](../verification/tests/process_lifecycle.py)
@@ -670,7 +675,7 @@ that handoff. Check that changing the handoff can fail the composed proof.
 | CLI diagnostics | Packaged startup uses the [same typed write receipt](../proof/native_diagnostic.rs) as library entry. Join the [installed stderr lock](../src/diagnostic.rs) to that receipt for stable formatting. The [pinned Verus formatting contracts](https://github.com/verus-lang/verus/blob/f823b28/source/vstd/std_specs/fmt.rs#L91-L161) hide the template bytes and typed argument order. [External effects](io-model.md#reporting-and-completion) · [Native write faults](../verification/tests/startup_hooks.py) |
 | Parent spawn | Supply the [conditional proofs](../proof/launch_channel.rs) with observations from one live std call. Join the [fork](../proof/std_child.rs) to the [descriptor history](../src/process/stdio.rs), reader close, native setup logs and observed child path. Account for stream-owner cleanup after a failure. Bind callback dispatch, the registered closure’s signals and image replacement to that child. [Native traces](../verification/tests/credential_setup.py) cover selected failures. |
 | Calling thread signals | Tie each installed libc reply and saved or restored signal state to the calling task used by spawn, supervision and cleanup. An errno observation belongs to the failed call on that task. The [returning signal model](../proof/native_signals.rs) and [installed adapter](../src/process/linux.rs) still use separate actors. [Linux and libc contracts](io-model.md#process-effects) |
-| Scratch acquisition | Prove the [listing contract](../proof/scratch_acquire.rs) for the installed open, cursor and retirement on the [directory actor](../proof/native_dirstream.rs). The [installed sample](../src/scratch/cursor.rs) and the [acquisition driver](../src/scratch/acquire.rs) check the same descriptor-status fields. The compiled adapter still needs to connect all the replies and descriptor lifetimes to a single execution. |
+| Scratch acquisition | Prove the [listing contract](../proof/scratch_acquire.rs) for the installed open, initial marker sample, enumeration and retirement on the [directory actor](../proof/native_dirstream.rs). The [installed sample](../src/scratch/cursor.rs) and the [acquisition driver](../src/scratch/acquire.rs) check the same descriptor-status fields. The compiled adapter still needs to connect all the replies and descriptor lifetimes to a single execution. |
 | Staged command lifetime | Join the mutable capture of the actual std callback with the ordered restoration and File close observations on that command. Pinned Verus rejects a mutable closure capture, including a move capture. [Pinned Verus regression](https://github.com/verus-lang/verus/blob/f823b28ad5034dfc7cd88674241558cf543682e0/source/rust_verify_test/tests/mut_refs_closures.rs#L7-L20) · [Retirement proof](../proof/command_drop.rs) · [Rust drop contract](io-model.md#retiring-a-batch) · [Native descriptor trace](../verification/tests/descriptor_effects.py) |
 | ELF adapter | [The public functions](../src/artifact/sections.rs) prove the [admission and edit law](../proof/elf_wire_admission.rs). The [shared reader](../src/artifact/table_driver.rs) borrows a memory interval or reads the actual descriptor under the stable image contract. Removing the link between the borrowed file's final state and the caller's handle loses the descriptor postcondition. [Rust errors](../src/artifact/object_elf.rs), [native transfer contracts](io-model.md#artifact-source-offsets) and fixed-width row addresses still require dependency assumptions and [bounded native evidence](../proof/object_elf.rs). |
 | Adjacent installer | Compose the [installation law](design.md#adjacent-installation) with Bash and utility effects for all admitted histories. Native faults cover selected histories. |
@@ -836,21 +841,22 @@ The two measures overlap.
 | `5f21a99` | 5,674 | 6,200 | 27,855 | 29,707 | 6,836 |
 | `c1cc223` | 5,657 | 6,183 | 27,743 | 29,685 | 6,835 |
 | `7f35c04` | 5,657 | 6,160 | 27,724 | 29,175 | 6,805 |
-| Response walk | 5,624 | 6,127 | 27,536 | 29,087 | 6,805 |
+| `037a83d` | 5,624 | 6,127 | 27,536 | 29,087 | 6,805 |
+| Scratch cursor | 5,604 | 6,107 | 27,499 | 29,098 | 6,805 |
 
-Since `a99117f` the filtered wrapper shrank by 1,509 lines. The three
-physical columns went from 76,033 to 63,428 lines, including 498 more
+Since `a99117f` the filtered wrapper shrank by 1,529 lines. The three
+physical columns went from 76,033 to 63,402 lines, including 498 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
 
-Since `ce9d036` the three directories shrank by 7,207 of 70,635 lines
-(10.2%). Source fell by 2,523 lines and separate proofs by 4,717. Checks
+Since `ce9d036` the three directories shrank by 7,233 of 70,635 lines
+(10.2%). Source fell by 2,560 lines and separate proofs by 4,706. Checks
 grew by 33. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 103,731 lines (6.50% smaller). The caller
+in both rows gives 110,938 and 103,705 lines (6.52% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 17,022 (3.5%).
+and the filtered wrapper, the total fell from 17,631 to 17,002 (3.6%).
 The savings in staged publication do not contribute to that last measure.
 
 In the signal pass the first concrete adapter retained a second sequence

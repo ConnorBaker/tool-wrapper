@@ -1,17 +1,17 @@
 //! Native directory listing operations used by scratch preparation.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirEntry, File, Metadata, ReadDir};
+use std::fs::{self, DirEntry, File, Metadata, OpenOptions, ReadDir};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use super::{acquire::Directory, prepare::MarkerFile};
 use crate::staged::{OpenFile, slot_path};
 
 #[cfg(verus_keep_ghost)]
-use super::prepare::{DirectoryContext, Listing, Removal, allowed, component, confined, removed};
+use super::prepare::{DirectoryContext, Listing, Marker, Removal, component, confined, directory};
 #[cfg(verus_keep_ghost)]
 use crate::{
     file_identity::inode,
@@ -104,6 +104,7 @@ verus! {
         pub assume_specification[Metadata::len](info: &Metadata) -> (r: u64)
             ensures r == metadata_fields(info).size;
 
+        pub uninterp spec fn left(cursor: &ReadDir) -> nat;
         pub uninterp spec fn origin(cursor: &ReadDir) -> Seq<u8>;
         pub uninterp spec fn entry_origin(entry: &DirEntry) -> Seq<u8>;
         pub uninterp spec fn entry_name(entry: &DirEntry) -> Seq<u8>;
@@ -190,98 +191,98 @@ verus! {
     }
 }
 
-// Stable local bindings confine std's effect to this child.
-#[inline]
-#[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires addressed(&path, child@), child@.2,
-    ensures confined(place@.coordinates,(place@.parent,child@.1),true,before@,final(after)@,r),
-))]
-fn remove_tree(
-    path: PathBuf,
-    #[cfg(verus_keep_ghost)] child: Ghost<Child>,
-    #[cfg(verus_keep_ghost)] place: Ghost<DirectoryContext>,
-    #[cfg(verus_keep_ghost)] before: Ghost<Bindings>,
-    #[cfg(verus_keep_ghost)] after: &mut Ghost<Bindings>,
-) -> io::Result<()> {
-    fs::remove_dir_all(path)
+// Stable local bindings confine std's effect to the selected child.
+// The two primitives have distinct preconditions at the call site.
+#[rustfmt::skip] // rustfmt reindents the nested Verus attribute on every pass.
+macro_rules! removal {
+    ($call:ident, $recursive:literal) => {
+        #[inline]
+        #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+        #[cfg_attr(verus_keep_ghost, verus::trusted)]
+        #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+            requires addressed(&path, child@), child@.2 == $recursive,
+            ensures confined(place@.coordinates,(place@.parent,child@.1),
+                $recursive,old(frame)@,final(frame)@,r),
+        ))]
+        fn $call(
+            #[cfg(verus_keep_ghost)] child: Ghost<Child>,
+            #[cfg(verus_keep_ghost)] place: Ghost<DirectoryContext>,
+            #[cfg(verus_keep_ghost)] frame: &mut Ghost<Bindings>,
+            path: PathBuf,
+        ) -> io::Result<()> {
+            fs::$call(path)
+        }
+    };
 }
-
-#[inline]
-#[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus::trusted)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires addressed(&path, child@), !child@.2,
-    ensures confined(place@.coordinates,(place@.parent,child@.1),false,before@,final(after)@,r),
-))]
-fn unlink(
-    path: PathBuf,
-    #[cfg(verus_keep_ghost)] child: Ghost<Child>,
-    #[cfg(verus_keep_ghost)] place: Ghost<DirectoryContext>,
-    #[cfg(verus_keep_ghost)] before: Ghost<Bindings>,
-    #[cfg(verus_keep_ghost)] after: &mut Ghost<Bindings>,
-) -> io::Result<()> {
-    fs::remove_file(path)
-}
+removal!(remove_dir_all, true);
+removal!(remove_file, false);
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires entry_origin(&entry) == root@,
-        component(entry_name(&entry)),
-        allowed(old(state)@, old(state)@.context.directory, entry_name(&entry), directory_entry(&entry)),
-    ensures type_observed(&entry, final(kind)@), match final(kind)@ {
-        Err(error) => r == Err(error) && final(state)@ == old(state)@,
-        Ok(_) => removed(old(state)@,final(state)@,old(state)@.context.directory,entry_name(&entry),directory_entry(&entry),r),
-    },
+    requires ({
+        let name = entry_name(&entry);
+        let list = old(state)@;
+        &&& entry_origin(&entry)==list.root && component(name)
+        &&& list.marker==Some(Marker::Valid) && name!=list.context.marker_name
+        &&& list.frame.contains_key((list.context.parent,name))
+        &&& directory(list.context,list.frame,name)==directory_entry(&entry)
+    }),
+    ensures ({
+        let name=entry_name(&entry);
+        let list=old(state)@;
+        exists|kind| #[trigger] type_observed(&entry,kind) && match kind {
+            Err(error) => r == Err(error) && final(state)@ == list,
+            Ok(_) => {
+                &&& confined(list.context.coordinates,(list.context.parent,name),directory_entry(&entry),list.frame,final(state)@.frame,r)
+                &&& final(state)@ == (Listing {frame:final(state)@.frame, removals:list.removals.push(Removal{name,result:r}), ..list})
+            },
+        }
+    }),
 ))]
 pub(super) fn clear(
+    #[cfg(verus_keep_ghost)] state: &mut Ghost<Listing>,
     entry: DirEntry,
-    #[cfg(verus_keep_ghost)] root: Ghost<Seq<u8>>,
-    #[cfg(verus_keep_ghost)] state: &mut Ghost<Listing<io::Error>>,
-    #[cfg(verus_keep_ghost)] kind: &mut Ghost<io::Result<fs::FileType>>,
 ) -> io::Result<()> {
-    let observed = entry.file_type();
-    proof! { *kind = Ghost(observed); }
-    let recursive = observed?.is_dir();
+    let recursive = entry.file_type()?.is_dir();
     let path = entry.path();
     #[cfg(verus_keep_ghost)]
-    let child = verus_exec_expr!(Ghost((root@,entry_name(&entry),directory_entry(&entry))));
+    let child = verus_exec_expr!(Ghost((state@.root,entry_name(&entry),directory_entry(&entry))));
     #[cfg(verus_keep_ghost)]
-    let before = verus_exec_expr!(Ghost(state@.frame));
+    let mut after = verus_exec_expr!(Ghost(state@.frame));
     #[cfg(verus_keep_ghost)]
-    let mut after = before;
+    let place = verus_exec_expr!(Ghost(state@.context));
     let reply = if recursive {
-        remove_tree(
-            path,
-            #[cfg(verus_keep_ghost)]
-            child,
-            #[cfg(verus_keep_ghost)]
-            verus_exec_expr!(Ghost(state@.context)),
-            #[cfg(verus_keep_ghost)]
-            before,
-            #[cfg(verus_keep_ghost)]
-            &mut after,
-        )
+        with_actor!((child, place, &mut after), remove_dir_all(path))
     } else {
-        unlink(
-            path,
-            #[cfg(verus_keep_ghost)]
-            child,
-            #[cfg(verus_keep_ghost)]
-            verus_exec_expr!(Ghost(state@.context)),
-            #[cfg(verus_keep_ghost)]
-            before,
-            #[cfg(verus_keep_ghost)]
-            &mut after,
-        )
+        with_actor!((child, place, &mut after), remove_file(path))
     };
     proof! {
-        let view = state@;
-        let name = child@.1;
-        let event = Removal { name, result: reply };
-        *state = Ghost(Listing { frame: after@, selected: None, removals: view.removals.push(event), ..view });
+        let event = Removal { name:child@.1, result:reply };
+        *state = Ghost(Listing { frame:after@, removals:state@.removals.push(event), ..state@ });
     }
     reply
+}
+
+// Creating the marker can change only that name, even if stat fails.
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus::trusted)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires spelling(directory)==root@, component(marker@), !old(frame)@.contains_key((parent@,marker@)),
+    ensures final(frame)@.remove((parent@,marker@)) == old(frame)@.remove((parent@,marker@)),
+        r is Ok ==> final(frame)@.contains_key((parent@,marker@)),
+))]
+pub(super) fn create(
+    #[cfg(verus_keep_ghost)] root: Ghost<Seq<u8>>,
+    #[cfg(verus_keep_ghost)] parent: Ghost<nat>,
+    #[cfg(verus_keep_ghost)] frame: &mut Ghost<Bindings>,
+    directory: &Path,
+    marker: &[u8],
+) -> io::Result<Metadata> {
+    let file = OpenOptions::new()
+        .write(true)
+        .mode(0o600)
+        .create_new(true)
+        .open(directory.join(OsStr::from_bytes(marker)))?;
+    file.metadata()
 }
 
 verus! {

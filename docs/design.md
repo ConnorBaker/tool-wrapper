@@ -280,8 +280,12 @@ returning the original cause. A refused mode or owner ends the checks
 at that observation. Accept an unmarked directory only if empty. Inspect the
 marker entry itself. It must be a regular empty file with the same owner and
 one link. A valid marker allows clearing old entries in enumeration order.
-Read each selected entry's type before removing it. A type error leaves that
-entry untouched. A removal error returns the original cause and can leave a
+Each successful non-marker visit removes that child before requesting
+another entry. A repeated marker is harmless. Under the [listing
+assumptions](io-model.md#directory-streams-during-recursive-removal),
+end of stream leaves only the marker. Read each selected entry's type
+before removing it. A type error leaves that entry untouched.
+A removal error returns the original cause and can leave a
 pruned subtree. Progress requires eventual lock acquisition and stable
 bindings. A metadata failure after creation can leave the new marker.
 
