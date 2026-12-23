@@ -20,6 +20,7 @@ verus! {
 
 /// The Linux wait word for a direct child, including signal and core-dump bits.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(kani, derive(PartialEq, Eq, kani::Arbitrary))]
 pub struct WaitStatus(pub i32);
 
 pub(super) enum Termination {

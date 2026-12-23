@@ -145,6 +145,7 @@ pub(super) fn before_exec<
 
 /// The result of attempting a supervised command, including evidence from cleanup.
 #[derive(Debug)]
+#[cfg_attr(kani, derive(PartialEq, Eq, kani::Arbitrary))]
 pub enum CommandResult<E> {
     /// The original signal state could not be prepared for supervision.
     SetupFailed(E),
@@ -183,6 +184,7 @@ pub(super) fn after_supervision<E>(
 
 /// A command's primary result and the independent effects on its caller.
 #[derive(Debug)]
+#[cfg_attr(kani, derive(PartialEq, Eq, kani::Arbitrary))]
 pub struct Report<E> {
     /// The primary command result, including cleanup when supervision failed.
     pub outcome: CommandResult<E>,

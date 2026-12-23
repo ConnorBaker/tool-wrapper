@@ -16,6 +16,7 @@ use vstd::prelude::*;
 
 /// What the wrapper established about its direct child after supervision failed.
 #[derive(Debug)]
+#[cfg_attr(kani, derive(PartialEq, Eq, kani::Arbitrary))]
 pub enum ChildCleanup<E> {
     /// A consuming wait returned the complete terminal status.
     Reaped(WaitStatus),

@@ -55,6 +55,7 @@ pub(crate) open spec fn can_wait(observed: (Mask, KernelAction)) -> bool {
 
 /// Failed restoration of a job-control signal disposition during supervision.
 #[derive(Debug)]
+#[cfg_attr(kani, derive(PartialEq, Eq, kani::Arbitrary))]
 pub struct UnrestoredStop<E> {
     /// Signal whose temporary disposition may remain installed.
     pub signal: i32,
@@ -64,6 +65,7 @@ pub struct UnrestoredStop<E> {
 
 /// Operations attempted to put the supervisor's signal state back as it was.
 #[derive(Debug)]
+#[cfg_attr(kani, derive(PartialEq, Eq, kani::Arbitrary))]
 pub enum SignalRestoration<E> {
     /// Blocking the watched set failed before the caller state changed.
     Unchanged,
