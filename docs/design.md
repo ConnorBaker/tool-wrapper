@@ -90,7 +90,7 @@ because `e` is outside the alphabet.
 
 ### Public positioned reads
 
-An [Artifact](../src/artifact.rs) denotes a fixed slice or a regular file
+An [Artifact](../src/artifact.rs) denotes an open regular file
 with its recorded length. File admission rejects append mode. Keep the open
 description, flags, length and bytes stable outside the requested edits,
 including through aliases held by callbacks.
@@ -120,8 +120,8 @@ leave the attempted interval inconsistent. A later operation sees the
 surviving bytes.
 
 A whole rewrite offers one complete snapshot to the editor. A read failure
-skips it. An editor error or `Ok(None)` causes no write. A replacement must
-fit the original slice exactly. A successful file resize updates the
+skips it. An editor error or `Ok(None)` causes no write. A replacement may change
+the file length. A successful resize updates the
 recorded length immediately, even if the later write fails.
 
 ### ELF sections
@@ -162,7 +162,7 @@ for an extended section count, then the complete table, then its strings.
 These are separate requests, even if their ranges overlap. An out-of-bounds
 request rejects the format without allocation or I/O. A valid empty range
 needs no I/O. File reads keep the first allocation or transfer error and
-issue no later request. Memory inputs lend the corresponding ranges.
+issue no later request. Each nonempty request supplies a distinct owned block.
 
 Each nonempty metadata borrow starts at its declared offset. Names run from
 the row's index to the first NUL. An empty table permits only index zero

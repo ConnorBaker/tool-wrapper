@@ -10,27 +10,20 @@ use super::{
 use crate::{
     elf::{TableValues, malformed_elf, values},
     elf_exact_read::Allocator,
-    elf_wire_admission::{Image, Trace, read_owned},
+    elf_wire_admission::{Trace, loaded, state as io_state},
     elf_wire_tables as wire,
-    native_artifact::{Error, Kernel},
+    native_artifact::{self as artifact, Artifact, Error, Kernel},
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(not(verus_keep_ghost))]
 use {
     super::{
-        Artifact as Image,
+        Artifact,
         object_elf::{compressed_names, identification, malformed_elf, unsupported_version},
-        read_owned,
     },
     std::io::Error,
 };
-
-// Attach the native transfer history to a borrowed metadata window under Verus.
-#[cfg(verus_keep_ghost)]
-macro_rules! image { () => { Image<'_,'_,K,A> }; }
-#[cfg(not(verus_keep_ghost))]
-macro_rules! image { () => { Image<'_> }; }
 
 /// ELF header fields that identify an alternate object-file version.
 #[derive(Clone, Copy)]
@@ -87,7 +80,7 @@ pub(super) type Observation<T> = (Result<T, Error>, Seq<Request>);
 // The wire law supplies the full ordered plan. A failed physical read
 // shortens it at the failed request and keeps that exact error.
 pub(super) open spec fn refines<K:Kernel,A:Allocator,T>(
-    expected: Observation<T>, actual: Result<T, Error>, state:&Trace<'_,K,A>,
+    expected: Observation<T>, actual: Result<T, Error>, state:&Trace<K,A>,
 ) -> bool {
     let (value,calls) = expected;
     match state.terminal@ {
@@ -96,21 +89,6 @@ pub(super) open spec fn refines<K:Kernel,A:Allocator,T>(
             && state.calls@.len() > 0 && state.calls@.last() == key && state.calls@.is_prefix_of(calls),
     }
 }
-}
-
-// The window check already established that both endpoints fit this image.
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires at + count <= old(*bytes).len(),
-    ensures r@ == old(*bytes)@.subrange(at as int,at + count),
-))]
-pub(super) fn memory<'a>(bytes: &'a &mut [u8], at: u64, count: u64) -> &'a [u8] {
-    let part =
-        crate::bytes::borrowed::Slice::from_mut_range(bytes, at as usize..(at + count) as usize);
-    proof! {
-        use crate::bytes::borrowed::{destination, displaced};
-        assert(displaced(part.pointer(), destination(old(*bytes)), at as int));
-    }
-    part.bytes()
 }
 
 // Rust's exact partition into fixed-width records preserves their order,
@@ -127,9 +105,10 @@ pub(super) fn records(bytes: &[u8]) -> &[[u8; 64]] {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires source.active(old(state)), old(state).terminal@ is None,
-    ensures source.active(final(state)),
-        refines(wire::region(source.snapshot(),at,count,old(state).calls@),
+    requires old(source).active(old(state)), old(state).terminal@ is None,
+    ensures final(source).active(final(state)), final(state).origin == old(state).origin,
+        final(source).image() == old(source).image(), final(source).extent() == old(source).extent(),
+        refines(wire::region(old(source).image(),at,count,old(state).calls@),
             match r { Ok(slice) => Ok(slice@), Err(e) => Err(e) },final(state)),
         final(state).terminal@ is Some ==> final(state).calls@.len() == old(state).calls@.len()+1,
 ))]
@@ -138,68 +117,56 @@ pub(super) fn window<
     #[cfg(verus_keep_ghost)] K: Kernel,
     #[cfg(verus_keep_ghost)] A: Allocator,
 >(
-    source: &'a image!(),
+    source: &mut artifact!(),
     at: u64,
     count: u64,
     storage: &'a mut Vec<u8>,
-    #[cfg(verus_keep_ghost)] state: &mut Trace<'_, K, A>,
+    #[cfg(verus_keep_ghost)] state: &mut Trace<K, A>,
 ) -> Result<&'a [u8], Error> {
-    proof! {
-        reveal(crate::artifact_storage::Storage::active);
-        reveal(crate::artifact_storage::Storage::snapshot);
-    }
+    proof! { reveal(crate::artifact_storage::Storage::active); }
     if crate::file_bytes::range_end(at, count, source.size()).is_none() {
         return Err(malformed_elf());
     }
-    let slice: &[u8] = match source {
-        Image::Bytes(bytes) => {
-            proof! { state.calls = Ghost(state.calls@.push((at,count))); }
-            memory(bytes, at, count)
+    proof! {
+        state.calls = Ghost(state.calls@.push((at,count)));
+        assert(state.calls@.drop_last() =~= old(state).calls@ && state.calls@.last() == (at,count));
+    }
+    if count == 0 {
+        let empty: &[u8] = &[];
+        proof! { assert(old(source).image().subrange(at as int,at as int) =~= empty@); }
+        return Ok(empty);
+    }
+    let reply = source.read(at, count);
+    proof! {
+        state.terminal = Ghost(match reply { Ok(_) => None, Err(e) => Some(((at,count),e)) });
+        let start = state.origin@;
+        let prior = io_state(old(source));
+        let now = io_state(source);
+        assert(crate::elf_exact_read::exact_effect(prior,now,state.calls@.last(),reply));
+        assert(loaded(start,now,state.calls@,state.terminal@));
+        if artifact::readable(start.0,now.0) && artifact::reserved(start.1,now.1) {
+            artifact::snapshot_progress(prior,now,(at,count),reply);
         }
-        Image::File(_) if count == 0 => {
-            proof! {
-                state.calls = Ghost(state.calls@.push((at,count)));
-                assert(state.calls@.drop_last() =~= old(state).calls@);
-                assert(source.snapshot().subrange(at as int,at as int) =~= Seq::<u8>::empty());
-            }
-            &[]
-        }
-        Image::File(open) => {
-            let bytes = read_owned(
-                #[cfg(verus_keep_ghost)]
-                state,
-                #[cfg(verus_keep_ghost)]
-                source,
-                #[cfg(not(verus_keep_ghost))]
-                open.file,
-                at,
-                count,
-            )?;
-            *storage = bytes;
-            let part = crate::bytes::borrowed::Slice::from_vec_range(storage, 0..storage.len());
-            proof! {
-                use crate::bytes::borrowed::{displaced,allocation};
-                assert(part@ =~= bytes@);
-                assert(displaced(part.pointer(),allocation(&bytes),0));
-            }
-            part.bytes()
-        }
-    };
-    proof! { assert(slice@ == source.snapshot().subrange(at as int,at+count)); }
-    Ok(slice)
+        use crate::staged::OpenFile;
+        prior.0.live();
+        now.0.live();
+    }
+    *storage = reply?;
+    Ok(storage.as_slice())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires source.active(old(state)), old(state).terminal@ is None,
-    ensures source.active(final(state)),
-        refines(wire::region(source.snapshot(),at,64,old(state).calls@),
+    requires old(source).active(old(state)), old(state).terminal@ is None,
+    ensures final(source).active(final(state)), final(state).origin == old(state).origin,
+        final(source).image() == old(source).image(), final(source).extent() == old(source).extent(),
+        refines(wire::region(old(source).image(),at,64,old(state).calls@),
             match r { Ok(row) => Ok(row@), Err(e) => Err(e) },final(state)),
         final(state).terminal@ is Some ==> final(state).calls@.len() == old(state).calls@.len()+1,
 ))]
 fn record<#[cfg(verus_keep_ghost)] K: Kernel, #[cfg(verus_keep_ghost)] A: Allocator>(
-    source: &image!(),
+    source: &mut artifact!(),
     at: u64,
-    #[cfg(verus_keep_ghost)] state: &mut Trace<'_, K, A>,
+    #[cfg(verus_keep_ghost)] state: &mut Trace<K, A>,
 ) -> Result<[u8; 64], Error> {
     let mut storage = Vec::new();
     let bytes = window(
@@ -216,12 +183,13 @@ fn record<#[cfg(verus_keep_ghost)] K: Kernel, #[cfg(verus_keep_ghost)] A: Alloca
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires source.active(old(state)), old(state).terminal@ is None, old(state).calls@ == Seq::empty(),
+    requires old(source).active(old(state)), old(state).terminal@ is None, old(state).calls@ == Seq::empty(),
         old(visit)@ is None, wire::callable(policy),
-    ensures source.active(final(state)),
-        r matches Ok(t) ==> t.headers.valid() && t.headers.size == source.snapshot().len(),
-        refines(wire::admission(source.snapshot(),wire::accepted(final(visit)@)).0, values(r),final(state)),
-        final(visit)@ == wire::visit(source.snapshot(),wire::accepted(final(visit)@),final(state).calls@,final(state).terminal@),
+    ensures final(source).active(final(state)), final(state).origin == old(state).origin,
+        final(source).image() == old(source).image(), final(source).extent() == old(source).extent(),
+        r matches Ok(t) ==> t.headers.valid() && t.headers.size == old(source).image().len(),
+        refines(wire::admission(old(source).image(),wire::accepted(final(visit)@)).0, values(r),final(state)),
+        final(visit)@ == wire::visit(old(source).image(),wire::accepted(final(visit)@),final(state).calls@,final(state).terminal@),
         wire::answered(policy,final(visit)@),
 ))]
 pub(super) fn admit<
@@ -229,14 +197,14 @@ pub(super) fn admit<
     #[cfg(verus_keep_ghost)] K: Kernel,
     #[cfg(verus_keep_ghost)] A: Allocator,
 >(
-    source: &'a image!(),
+    source: &mut artifact!(),
     policy: impl FnOnce(ElfHeaderVersion) -> bool,
     rows: &'a mut Vec<u8>,
     names: &'a mut Vec<u8>,
-    #[cfg(verus_keep_ghost)] state: &mut Trace<'_, K, A>,
+    #[cfg(verus_keep_ghost)] state: &mut Trace<K, A>,
     #[cfg(verus_keep_ghost)] visit: &mut Ghost<Option<PolicyVisit>>,
 ) -> Result<Tables<'a>, Error> {
-    proof! { assert(source.extent() == source.snapshot().len()) by { reveal(crate::artifact_storage::Storage::active); } }
+    proof! { assert(source.extent() == old(source).image().len()) by { reveal(crate::artifact_storage::Storage::active); } }
     let raw = record(
         source,
         0,
@@ -267,18 +235,19 @@ pub(super) fn admit<
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires source.active(old(state)), old(state).terminal@ is None, header.file_size == source.snapshot().len(),
-    ensures source.active(final(state)),
+    requires old(source).active(old(state)), old(state).terminal@ is None, header.file_size == old(source).image().len(),
+    ensures final(source).active(final(state)), final(state).origin == old(state).origin,
+        final(source).image() == old(source).image(), final(source).extent() == old(source).extent(),
         r matches Ok(t) ==> t.headers.valid() && t.headers.size == header.file_size,
-        refines(wire::inspection(source.snapshot(),header,old(state).calls@), values(r),final(state)),
+        refines(wire::inspection(old(source).image(),header,old(state).calls@), values(r),final(state)),
         final(state).terminal@ is Some ==> final(state).calls@.len() > old(state).calls@.len(),
 ))]
 fn tables<'a, #[cfg(verus_keep_ghost)] K: Kernel, #[cfg(verus_keep_ghost)] A: Allocator>(
-    source: &'a image!(),
+    source: &mut artifact!(),
     header: Declared,
     row_storage: &'a mut Vec<u8>,
     name_storage: &'a mut Vec<u8>,
-    #[cfg(verus_keep_ghost)] state: &mut Trace<'_, K, A>,
+    #[cfg(verus_keep_ghost)] state: &mut Trace<K, A>,
 ) -> Result<Tables<'a>, Error> {
     let at = header.section_offset;
     if header.header_size < 64
@@ -312,7 +281,7 @@ fn tables<'a, #[cfg(verus_keep_ghost)] K: Kernel, #[cfg(verus_keep_ghost)] A: Al
     )?;
     let rows = records(bytes);
     proof! {
-        let rs = wire::rows(source.snapshot(),at,count);
+        let rs = wire::rows(source.image(),at,count);
         assert forall|i:int| 0 <= i < rows.len() implies (#[trigger] rows@[i])@ == rs[i] by {
             assert(rows@[i]@ == bytes@.subrange(64*i,64*i+64));
             assert(bytes@.subrange(64*i,64*i+64) =~= rs[i]);

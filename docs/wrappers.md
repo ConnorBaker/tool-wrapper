@@ -43,7 +43,7 @@ runtime initialization.
 | Rewrite a regular input or generated output | `InputFiles::stage_rewrite` or `GeneratedFile::rewrite_text`. [Output error cleanup](../src/files/generated.rs) |
 | Edit a producer's file in place | `files::edit_output` with the command, output path, and editor. [Archive example](../examples/normalize-ar.rs) |
 | Publish a fresh file atomically | Enable `publish` and call `output::publish`. [Atomic copy example](../examples/publish-output.rs) |
-| Edit bytes returned by another API | Wrap the buffer in `Artifact::Bytes`. [Artifact API](../src/artifact.rs) |
+| Inspect or edit an existing file | Pass a borrowed regular file to [`Artifact::file`](../src/artifact/admission.rs). Open it for writing as well as reading when editing. |
 
 `stage_rewrite` and `rewrite_text` editors return `Ok(None)` to keep bytes,
 `Ok(Some(bytes))` to replace them, or an error. This adapter supervises
@@ -95,6 +95,7 @@ Its tests use `object`. Other workspace members may still need either crate.
 | `ReadError`, `StoreError`, `RewriteError`, `LoadError`, `StageError` and `GrammarError` | Remove the error type argument. These errors retain the original `io::Error`. `FileError` still takes the type of its cause. |
 | `Syntax::next` and `next_in` | Implement `next(words, source)`. The source is `None` for argv and the including file's path for its contents. File-relative grammars may be asked to encode a reference even when no edit is ultimately staged. |
 | `Archive::visit_thin_paths` | Use [`visit_thin_members`](../src/archive.rs) with a callback taking `(offset, path)` and returning `Ok(ControlFlow::Continue(()))`. Each physical member now produces a call, including repeats. Earlier calls survive an invalid tail. Collect paths locally before acting if the entire archive must be valid. |
+| `Artifact::Bytes`, `Artifact::File`, `FileArtifact` | The artifact API now operates on regular files. Call `Artifact::file(&file)?` and use `size()` for the recorded length. Slice-only callers can still use the byte transforms directly. For ELF or archive edits, use a seekable file and handle I/O errors. A replacement may resize the file. |
 | `Artifact::read` and `is_elf` | Borrow the artifact mutably. Reads preserve its bytes and seek position. [ELF admission](design.md#elf-sections) makes separate requests for overlapping ranges. A later request can fail independently. |
 | `edit_elf_sections_with_versions` | Existing version functions still work. The predicate can now capture and consume local state. The editor calls it only for an identified header whose file version exceeds one. |
 

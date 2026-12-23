@@ -91,10 +91,10 @@ pub(crate) trait EditIo:PathIo {
 
 type Buffer<K> = native_artifact::Backing<<K as EditIo>::Kernel,<K as EditIo>::Allocator>;
 
-pub(crate) closed spec fn binding<K:PathIo>(io:&K,file:File,descriptor:Option<(u32,int,int,bool)>) -> bool {
+pub(crate) closed spec fn binding<K:PathIo>(io:&K,file:File,descriptor:(u32,int,int,bool)) -> bool {
     let slots = current_slots(io);
-    has_slot(slots,file.descriptor) ==> (descriptor matches Some((fd,description,_,close))
-        && fd == file.descriptor && description == slots[fd].descriptor.description
+    let (fd,description,_,close) = descriptor;
+    has_slot(slots,file.descriptor) ==> (fd == file.descriptor && description == slots[fd].descriptor.description
         && close == slots[fd].descriptor.close_on_exec)
 }
 
@@ -102,7 +102,7 @@ pub(crate) closed spec fn stable_view<I:PathIo,K:native_artifact::Kernel,A:crate
     io:&I,file:File,size:u64,image:Seq<u8>,b:&native_artifact::Backing<K,A>,
 ) -> bool {
     &&& b.ready() && b.image().len() == size && b.image() == image
-    &&& b.descriptor() matches Some((slot,_,_,_)) && slot == file.descriptor as u32
+    &&& b.descriptor().0 == file.descriptor
     &&& binding(io,file,b.descriptor())
     &&& io.history().last().1 matches Reply::Flags(bits) ==> b.kernel.flags()==bits
 }
@@ -113,7 +113,7 @@ spec fn view<K:EditIo>(io:&K,file:File,size:u64,b:&Buffer<K>) -> bool {
     &&& io.history()[io.history().len()-2].1 matches Reply::Metadata(s)
         && s.size==size && crate::native_metadata::regular(&s)
         && (has_slot(current_slots(io),file.descriptor) ==>
-            (s.dev,s.ino)==crate::file_identity::inode(b.descriptor()->Some_0.1))
+            (s.dev,s.ino)==crate::file_identity::inode(b.descriptor().1))
     &&& io.history().last().1 == Reply::Flags(b.kernel.flags())
     &&& b.kernel.flags() & native_artifact::APPEND == 0
 }
@@ -126,41 +126,35 @@ fn lend<K:EditIo>(io:&K,file:&File,size:u64,checked:Ghost<(Abi,K)>) -> (b:Buffer
     io.borrow(file,size,checked)
 }
 
-type Input<'a,K> = native_artifact::Artifact<'a,<K as EditIo>::Kernel,<K as EditIo>::Allocator>;
+type Input<K> = native_artifact::Artifact<<K as EditIo>::Kernel,<K as EditIo>::Allocator>;
 
 // The public constructor returns a borrow of the actual input File. On
 // success the same stable view used by producers supplies its byte image.
 fn file_artifact<'a,I:EditIo>(io:&mut I,source:&'a Owner,allocator:&mut Option<I::Allocator>)
-    -> (r:Result<Input<'a,I>,FileError>)
+    -> (r:Result<Input<I>,FileError>)
     requires *old(allocator) matches Some(a) && a.permitted_reservations().contains(a.reservations()),
     ensures retains(old(io),final(io)), unchanged_slots(old(io),final(io)),
         *final(allocator) == if r is Err { *old(allocator) } else { None },
         match r {
             Err(e) => admission::admitted(installed::abi(),old(io).history().len(),
                 final(io).history(),slot(source),None,Err(e)),
-            Ok(Artifact::File(open)) => admitted(old(io),final(io),installed::abi(),key(source),open.size,Ok(open.size))
+            Ok(open) => admitted(old(io),final(io),installed::abi(),key(source),open.size,Ok(open.size))
                 && view(final(io),key(source),open.size,&open.file)
                 && open.file.allocator == old(allocator).unwrap() && open.file.ready(),
-            _ => false,
         },
 {
     let start = Ghost((installed::abi(),*io));
-    let storage = crate::artifact_storage::Storage::file(source,io)?;
-    let crate::artifact_storage::Storage::File(open) = storage else { unreachable!() };
+    let open = crate::artifact_storage::Storage::file(source,io)?;
     let fd = native_publication_io::descriptor(open.file);
     let mut file = lend(io,&fd,open.size,start);
     file.allocator = allocator.take().unwrap();
-    Ok(Artifact::File(native_artifact::FileArtifact {file,size:open.size}))
+    Ok(Artifact {file,size:open.size})
 }
 
-type Claim<K> = spec_fn(Buffer<K>,Option<Buffer<K>>,Result<(),FileError>)->bool;
-
-spec fn backing<K:EditIo>(arg:Input<'_,K>)->Option<Buffer<K>> {
-    match arg { Artifact::File(open) => Some(open.file), Artifact::Bytes(_) => None }
-}
+type Claim<K> = spec_fn(Buffer<K>,Buffer<K>,Result<(),FileError>)->bool;
 
 spec fn delivered<K:EditIo>(actor:&K,q:Claim<K>,file:File,size:u64,r:Result<(),FileError>) -> bool {
-    exists|b:Buffer<K>,last:Option<Buffer<K>>|
+    exists|b:Buffer<K>,last:Buffer<K>|
         #[trigger] view(actor,file,size,&b) &&
         #[trigger] q(b,last,r)
 }
@@ -168,16 +162,16 @@ spec fn delivered<K:EditIo>(actor:&K,q:Claim<K>,file:File,size:u64,r:Result<(),F
 // Any observable consequence of the user's FnOnce postcondition can be
 // transported through the existing editor receipt.
 #[verifier::prophetic]
-spec fn accepts<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(f:F,q:Claim<K>) -> bool {
-    &&& forall|arg:&mut Input<'_,K>| arg.ready() && (*arg) is File ==> #[trigger] f.requires((arg,))
-    &&& forall|arg:&mut Input<'_,K>,r:Result<(),FileError>|
-        arg.ready() && (*arg) is File
-        && #[trigger] f.ensures((arg,),r) ==> q((*arg).file_case().file,backing::<K>(*final(arg)),r)
+spec fn accepts<K:EditIo,F:FnOnce(&mut Input<K>)->Result<(),FileError>>(f:F,q:Claim<K>) -> bool {
+    &&& forall|arg:&mut Input<K>| arg.ready() ==> #[trigger] f.requires((arg,))
+    &&& forall|arg:&mut Input<K>,r:Result<(),FileError>|
+        arg.ready()
+        && #[trigger] f.ensures((arg,),r) ==> q(arg.file,final(arg).file,r)
 }
 
-struct User<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(F,Ghost<Claim<K>>);
+struct User<K:EditIo,F:FnOnce(&mut Input<K>)->Result<(),FileError>>(F,Ghost<Claim<K>>);
 
-impl<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>> User<K,F> {
+impl<K:EditIo,F:FnOnce(&mut Input<K>)->Result<(),FileError>> User<K,F> {
     #[verifier::prophetic]
     #[verifier::type_invariant]
     spec fn ready(self) -> bool { accepts::<K,F>(self.0,self.1@) }
@@ -188,7 +182,7 @@ impl<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>> User<K,F> {
     { User(f,claim) }
 }
 
-impl<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>> Editor for User<K,F> {
+impl<K:EditIo,F:FnOnce(&mut Input<K>)->Result<(),FileError>> Editor for User<K,F> {
     type Io = K;
     #[verifier::prophetic]
     closed spec fn performed(self,before:&K,after:&K,
@@ -205,7 +199,7 @@ impl<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>> Editor for User<
         let buffer = lend(io,file,size,checked);
         let ghost input = buffer;
         let reply = Artifact::edit_file(buffer,size,self.0);
-        assert(exists|out:Option<Buffer<K>>| #[trigger] (self.1@)(input,out,reply));
+        assert(exists|out:Buffer<K>| #[trigger] (self.1@)(input,out,reply));
         assert(delivered::<K>(io,self.1@,*file,size,reply));
         io.after_edit(file,&reply);
         reply
@@ -241,7 +235,7 @@ impl<K:EditIo,C:FnOnce(&[u8])->Decision> Text<K,C> {
 impl<K:EditIo,C> rewrite::RetireEditor<K::Kernel,K::Allocator,C> for K {
     type Loan = File;
 
-    closed spec fn ready(&self, loan:&File, descriptor:Option<(u32,int,int,bool)>) -> bool {
+    closed spec fn ready(&self, loan:&File, descriptor:(u32,int,int,bool)) -> bool {
         binding(self,*loan,descriptor)
     }
 
@@ -279,8 +273,8 @@ impl<K:EditIo,C> rewrite::RetireEditor<K::Kernel,K::Allocator,C> for K {
 spec fn rewritten<K:EditIo,C:FnOnce(&[u8])->Decision>(
     start:&K,end:&K,file:File,initial:u64,edit:C,r:Result<(),FileError>,
 ) -> bool {
-    exists|before:native_artifact::FileArtifact<K::Kernel,K::Allocator>,
-            after:native_artifact::FileArtifact<K::Kernel,K::Allocator>,actual:rewrite::Actual<FileError>|
+    exists|before:native_artifact::Artifact<K::Kernel,K::Allocator>,
+            after:native_artifact::Artifact<K::Kernel,K::Allocator>,actual:rewrite::Actual<FileError>|
         before.size == initial && #[trigger] view(start,file,initial,&before.file)
         && before.file.descriptor() == after.file.descriptor() && after.file.ready()
         && #[trigger] rewrite::file_finished(&before,&after,edit,actual,r)
@@ -303,10 +297,10 @@ impl<K:EditIo,C:FnOnce(&[u8])->Decision> Editor for Text<K,C> {
     fn invoke(self,io:&mut K,file:&File,size:u64,checked:Ghost<(Abi,K)>) -> Result<(),FileError> {
         proof { use_type_invariant(&self); }
         let ghost start = *io;
-        let mut open = native_artifact::FileArtifact {file:lend(io,file,size,checked),size};
+        let mut open = native_artifact::Artifact {file:lend(io,file,size,checked),size};
         let ghost before = open;
         let mut actual = Ghost(None);
-        let reply = rewrite::file(&mut open,self.0,io,file,&mut actual);
+        let reply = open.rewrite(self.0,io,file,&mut actual);
         proof {
             assert(<K as rewrite::RetireEditor<K::Kernel,K::Allocator,C>>::completed(&start,io,file,&open.file,
                 if actual@ is None { Some(self.0) } else { None }));
@@ -496,7 +490,7 @@ impl GeneratedFile {
             finished(target,old(actor),final(actor),self.path@,self.before,Text(rewrite,Ghost(core::marker::PhantomData)),inner(r)),
     { edit_fresh(actor,target,self,Text::new(rewrite)) }
 
-    fn edit_artifact<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
+    fn edit_artifact<K:EditIo,F:FnOnce(&mut Input<K>)->Result<(),FileError>>(
         self,actor:&mut K,target:Target,f:F,claim:Ghost<Claim<K>>,
     ) -> (r:Edit)
         requires target.abi()==installed::abi(), accepts::<K,F>(f,claim@),
@@ -510,7 +504,7 @@ impl GeneratedFile {
     }
 }
 
-proof fn report_input<K:EditIo,F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>>(
+proof fn report_input<K:EditIo,F:FnOnce(&mut Input<K>)->Result<(),FileError>>(
     actor:&K,f:F,claim:Ghost<Claim<K>>,answer:Option<Result<(),FileError>>,
 )
     requires crate::public_publication::edited(actor,User(f,claim),answer),
@@ -577,7 +571,7 @@ fn edit_output_native<K,S,P,F,const MUSL:bool>(
     output:Vec<u8>,f:F,claim:Ghost<Claim<K>>,
 ) -> (r:Receipt<K,Signals<S,MUSL>>)
     where K:EditIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId<Task=K::Task>,
-        F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>,
+        F:FnOnce(&mut Input<K>)->Result<(),FileError>,
     requires old(signals).native is Some,
         crate::native_task::matches_target::<K>(target,MUSL),captured_bindings(command.captures(),actor.table()),
         accepts::<K,F>(f,claim@),

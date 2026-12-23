@@ -30,12 +30,12 @@ fn positioned_elf_metadata_checks_bounds_before_reading() {
     let fits = u128::from(at) + u128::from(count) <= u128::from(size);
     kani::assume(count == 0 || !fits);
     let handle = model_file();
-    let file = Artifact::File(super::super::FileArtifact {
+    let mut file = Artifact {
         file: &handle,
         size,
-    });
+    };
     let mut storage = Vec::new();
-    let result = table_driver::window(&file, at, count, &mut storage);
+    let result = table_driver::window(&mut file, at, count, &mut storage);
     if fits {
         assert!(result.is_ok_and(|bytes| bytes.is_empty()));
     } else {
@@ -51,38 +51,46 @@ fn positioned_elf_metadata_checks_bounds_before_reading() {
     );
 }
 
-// Identical bytes make an incorrect borrow invisible to a content comparison.
+// Each adapter result must borrow from the actual allocation, even
+// when two tables at different file offsets contain identical bytes.
+thread_local! {
+    static LAST: Cell<Option<(u64,u64,*const u8)>> = const { Cell::new(None) };
+}
+
+fn successful_read(file: &File, at: u64, len: u64) -> io::Result<Vec<u8>> {
+    assert_eq!(file.as_raw_fd(), DESCRIPTOR);
+    let input = kani::arbitrary::any_slice_mut_unbounded::<u8>();
+    assert!(len > 0);
+    kani::assume(input.len() as u64 == len);
+    let bytes = input.to_vec();
+    assert!(LAST.replace(Some((at, len, bytes.as_ptr()))).is_none());
+    Ok(bytes)
+}
+
 #[kani::proof]
-#[kani::stub(crate::artifact::read_owned, unexpected_metadata_read)]
-#[kani::unwind(7)]
-fn memory_requests_borrow_the_requested_interval() {
-    let mut image = [0; 9];
-    let size: usize = kani::any();
-    kani::assume(size <= image.len());
+#[kani::stub(crate::artifact::read_owned, successful_read)]
+#[kani::unwind(6)]
+fn window_preserves_the_positioned_allocation() {
+    let handle = model_file();
+    let size: u64 = kani::any();
+    let mut source = Artifact {
+        file: &handle,
+        size,
+    };
     let at: u64 = kani::any();
     let count: u64 = kani::any();
-    let fits = u128::from(at) + u128::from(count) <= size as u128;
-    let base = image.as_ptr();
-    let input = Artifact::Bytes(&mut image[..size]);
-    let mut storage = Vec::new();
-    match table_driver::window(&input, at, count, &mut storage) {
-        Ok(bytes) => {
-            assert!(fits && bytes.len() as u64 == count);
-            assert!(bytes.as_ptr() == base.wrapping_add(at as usize));
-        }
-        Err(_) => {
-            assert!(!fits);
-        }
-    }
-    assert!(storage.capacity() == 0);
-    kani::cover!(
-        size > 0 && at == size as u64 && count == 0,
-        "empty borrow at EOF"
+    kani::assume(
+        count > 0
+            && count <= isize::MAX as u64
+            && u128::from(at) + u128::from(count) <= u128::from(size),
     );
-    kani::cover!(fits && at > 0 && count > 0, "nonempty interior borrow");
+    let mut storage = Vec::new();
+    let slice = table_driver::window(&mut source, at, count, &mut storage).unwrap();
+    assert_eq!(slice.len() as u64, count);
+    assert_eq!(LAST.take(), Some((at, count, slice.as_ptr())));
     kani::cover!(
-        at.checked_add(count).is_none(),
-        "overflow is outside the image"
+        count > u64::from(u32::MAX) && at > u64::from(u32::MAX),
+        "large file interval"
     );
 }
 
@@ -166,12 +174,6 @@ fn native_elf_read_retries_and_finishes_the_requested_bytes() {
     );
 }
 
-fn arbitrary_image() -> Artifact<'static> {
-    let bytes = kani::arbitrary::any_slice_mut_unbounded::<u8>();
-    kani::assume(bytes.len() < (1usize << 47));
-    Artifact::Bytes(bytes)
-}
-
 fn word<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
     bytes[at..at + N].try_into().unwrap()
 }
@@ -245,62 +247,6 @@ fn object_elf64_section_fields_match_wire_bytes() {
 }
 
 #[kani::proof]
-#[kani::stub(crate::artifact::read_owned, unexpected_metadata_read)]
-#[kani::unwind(7)]
-fn native_tables_and_rows_preserve_name_origin() {
-    const ROWS: usize = 64;
-    const ROW: usize = ROWS + 2 * 64;
-    const STRINGS: usize = ROW + 64;
-    const DECOY: usize = STRINGS + 4;
-    let mut image = [0u8; DECOY + 4];
-    image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-    image[20] = 1;
-    image[40] = ROWS as u8;
-    image[52] = 64;
-    image[58] = 64;
-    image[60] = 3;
-    image[62] = 1;
-
-    let strings_row = ROWS + 64;
-    let names_at = if kani::any() { STRINGS } else { DECOY };
-    image[strings_row + 4] = 3;
-    image[strings_row + 24..strings_row + 32].copy_from_slice(&(names_at as u64).to_le_bytes());
-    image[strings_row + 32] = 4;
-    let terminated = kani::any();
-    let names = [
-        0,
-        0x80 | kani::any::<u8>(),
-        0,
-        if terminated { 0 } else { b'x' },
-    ];
-    image[STRINGS..DECOY].copy_from_slice(&names);
-    image[DECOY..].copy_from_slice(&names);
-    image[ROW] = 1;
-    image[ROW + 4] = 1;
-
-    let origin = image.as_ptr();
-    let file = Artifact::Bytes(&mut image);
-    let (mut rows, mut strings) = (Vec::new(), Vec::new());
-    let native = table_driver::admit(&file, |_| false, &mut rows, &mut strings);
-    assert_eq!(native.is_ok(), terminated);
-    if let Ok(table) = native {
-        assert_eq!(table.rows.len(), 3);
-        assert_eq!(table.rows.as_ptr().cast::<u8>(), origin.wrapping_add(ROWS));
-        assert_eq!(table.names.len(), 4);
-        assert_eq!(table.names.as_ptr(), origin.wrapping_add(names_at));
-        let found = object_row::observe(&table.rows[2], table.names)
-            .unwrap()
-            .unwrap();
-        assert_eq!(found.name, &names[1..2]);
-        assert_eq!(found.name.as_ptr(), origin.wrapping_add(names_at + 1));
-    }
-    kani::cover!(
-        terminated && names_at == DECOY,
-        "native adapter borrows the second of two equal string tables"
-    );
-}
-
-#[kani::proof]
 #[kani::unwind(7)]
 fn object_elf64_header_identification_and_fields() {
     let original: [u8; 64] = kani::any();
@@ -356,9 +302,27 @@ fn object_elf64_header_identification_and_fields() {
     assert_eq!(declared.name_index, u16::from_le_bytes(word(&original, 62)));
 }
 
+// For symbolic counts, supply a stable image at the successful window
+// boundary. Verify the file operation independently over every coordinate.
+thread_local! {
+    static IMAGE: Cell<&'static [u8]> = const { Cell::new(&[]) };
+}
+
+fn symbolic_window<'a>(
+    file: &mut Artifact<'_>,
+    at: u64,
+    n: u64,
+    _: &'a mut Vec<u8>,
+) -> io::Result<&'a [u8]> {
+    let image = IMAGE.get();
+    assert_eq!(file.file.as_raw_fd(), DESCRIPTOR);
+    assert_eq!(file.size(), image.len() as u64);
+    Ok(&image[at as usize..(at + n) as usize])
+}
+
 #[kani::proof]
 #[kani::solver(kissat)]
-#[kani::stub(crate::artifact::read_owned, unexpected_metadata_read)]
+#[kani::stub(table_driver::window, symbolic_window)]
 #[kani::unwind(7)]
 fn native_tables_from_symbolic_sized_image() {
     let n: u32 = kani::any();
@@ -371,10 +335,7 @@ fn native_tables_from_symbolic_sized_image() {
     let string_base = program_base + 56 * (programs as usize);
     // Specify the bytes which admit this family. Other bytes, including the
     // unselected section rows, can have arbitrary contents.
-    let file = arbitrary_image();
-    let Artifact::Bytes(image) = &file else {
-        unreachable!()
-    };
+    let image = kani::arbitrary::any_slice_mut_unbounded::<u8>();
     kani::assume(image.len() == string_base + strings_len as usize);
     kani::assume(image[..7] == *b"\x7fELF\x02\x01\x01");
     kani::assume(u32::from_le_bytes(word(image, 20)) == 2);
@@ -404,11 +365,23 @@ fn native_tables_from_symbolic_sized_image() {
         kani::assume(image[string_base] == 0);
         kani::assume(image[image.len() - 1] == 0);
     }
-    let origin = image.as_ptr();
     let size = image.len() as u64;
+    let handle = model_file();
+    let mut file = Artifact {
+        file: &handle,
+        size,
+    };
+    let rows_at = image.as_ptr().wrapping_add(row_base);
+    let names_ptr = image.as_ptr().wrapping_add(string_base);
+    IMAGE.set(image);
     let (mut rows, mut strings) = (Vec::new(), Vec::new());
-    let table =
-        table_driver::admit(&file, |header| header.version == 2, &mut rows, &mut strings).unwrap();
+    let table = table_driver::admit(
+        &mut file,
+        |header| header.version == 2,
+        &mut rows,
+        &mut strings,
+    )
+    .unwrap();
     assert_eq!(table.headers.size, size);
     assert_eq!(table.headers.header_size, 64);
     assert_eq!(table.headers.section_headers, 64..(64 + 64 * u64::from(n)));
@@ -422,12 +395,9 @@ fn native_tables_from_symbolic_sized_image() {
         start..start + 56 * u64::from(programs)
     );
     assert_eq!(table.rows.len(), n as usize);
-    assert_eq!(
-        table.rows.as_ptr().cast::<u8>(),
-        origin.wrapping_add(row_base)
-    );
     assert_eq!(table.names.len(), strings_len as usize);
-    assert_eq!(table.names.as_ptr(), origin.wrapping_add(string_base));
+    assert_eq!(table.rows.as_ptr().cast::<u8>(), rows_at);
+    assert_eq!(table.names.as_ptr(), names_ptr);
     kani::cover!(
         n == u32::MAX && programs == u32::MAX && string_index == n - 1,
         "maximum counts and final string-table index"
@@ -439,28 +409,49 @@ fn native_tables_from_symbolic_sized_image() {
 fn impossible_tables(_: &[u8], _: elf::Tables<'_>) -> io::Result<elf::Plan> {
     panic!("impossible section tables reached projection")
 }
+
+// Overapproximate every image below 131 bytes. Even inconsistent reads
+// must fail if the two overlapping requests agree on the byte that
+// supplies the low byte of sh_type. No other byte equality is assumed.
+fn short_read(file: &File, at: u64, count: u64) -> io::Result<Vec<u8>> {
+    assert_eq!(file.as_raw_fd(), DESCRIPTOR);
+    assert!(u128::from(at) + u128::from(count) < 131);
+    let header = HEADER.get().unwrap();
+    match count {
+        64 if at == 0 => Ok(header.to_vec()),
+        64 => Ok(kani::any::<[u8; 64]>().to_vec()),
+        128 => {
+            let mut rows = kani::any::<[u8; 128]>();
+            rows[4] = header[at as usize + 4];
+            Ok(rows.to_vec())
+        }
+        _ => panic!("unexpected metadata request on a short file"),
+    }
+}
+
 #[kani::proof]
-#[kani::stub(crate::artifact::read_owned, unexpected_metadata_read)]
+#[kani::stub(crate::artifact::read_owned, short_read)]
+#[kani::stub(crate::artifact::positioned_file::appends, ordinary_file)]
 #[kani::stub(elf::project, impossible_tables)]
 #[kani::unwind(7)]
 fn public_rejects_every_image_below_131_bytes() {
     use crate::artifact::{Artifact, edit_elf_sections_with_versions};
-    // Two section rows need 128 bytes. At table offsets 1 and 2 the ELF
-    // identification bytes make section zero non-null. Offset 3 first fits at 131.
-    let mut image: [u8; 130] = kani::any();
-    let len = usize::from(kani::any::<u8>());
-    kani::assume(len <= image.len());
-    let probe = usize::from(kani::any::<u8>());
-    kani::assume(probe < image.len());
-    let original = image[probe];
+    // Two rows need 128 bytes. At offsets 1 and 2 the identification
+    // bytes make section zero non-null. Offset 3 first fits at 131.
+    let len = kani::any::<u64>();
+    kani::assume(len < 131);
+    HEADER.set(Some(kani::any()));
+    let file = model_file();
     let result = edit_elf_sections_with_versions(
-        &mut Artifact::Bytes(&mut image[..len]),
+        &mut Artifact {
+            file: &file,
+            size: len,
+        },
         b"entry",
         |_| true,
         |_| panic!("called the editor on a structurally impossible ELF"),
     );
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Other);
-    assert_eq!(image[probe], original);
 }
 
 thread_local! {
@@ -513,10 +504,10 @@ fn public_elf_admission_precedes_table_reads() {
     let accept = kani::any();
     let mut observed = None;
     let error = edit_elf_sections_with_versions(
-        &mut Artifact::File(super::super::FileArtifact {
+        &mut Artifact {
             file: &handle,
             size,
-        }),
+        },
         b"x",
         |header| {
             assert!(HEADER.get().is_none() && !REQUESTED_SECTIONS.get());
@@ -556,6 +547,8 @@ fn public_elf_admission_precedes_table_reads() {
 #[derive(Clone, Copy)]
 struct SectionRead {
     extended: bool,
+    names_at: u64,
+    names: [u8; 4],
     fail: u8,
     attempted: u8,
     rows: *const u8,
@@ -575,7 +568,7 @@ fn read_installed_sections(file: &File, at: u64, len: u64) -> io::Result<Vec<u8>
         (0, _) => (0, 64),
         (1, true) => (65, 64),
         (1, false) | (2, true) => (65, 128),
-        (2, false) | (3, true) => (77, 3),
+        (2, false) | (3, true) => (state.names_at, 4),
         _ => panic!("read beyond the metadata plan"),
     };
     assert_eq!((at, len), request);
@@ -599,20 +592,25 @@ fn read_installed_sections(file: &File, at: u64, len: u64) -> io::Result<Vec<u8>
         }
         (65, 64) => {
             let mut zero = vec![0; 64];
+            zero[12..16].copy_from_slice(&state.names);
+            zero[16..20].copy_from_slice(&state.names);
             zero[32] = 2;
             zero
         }
         (65, 128) => {
             let mut rows = vec![0; 128];
+            rows[12..16].copy_from_slice(&state.names);
+            rows[16..20].copy_from_slice(&state.names);
             rows[32] = 2;
+            rows[64] = 1;
             rows[64 + 4] = 3;
-            rows[64 + 24] = 77;
-            rows[64 + 32] = 3;
+            rows[64 + 24] = state.names_at as u8;
+            rows[64 + 32] = 4;
             state.rows = rows.as_ptr();
             rows
         }
-        (77, 3) => {
-            let names = vec![0; 3];
+        (_, 4) => {
+            let names = state.names.to_vec();
             state.strings = names.as_ptr();
             names
         }
@@ -631,33 +629,55 @@ fn positioned_requests_stop_at_the_first_error() {
     let loads = if extended { 4 } else { 3 };
     let fail: u8 = kani::any();
     kani::assume((1..=loads + 1).contains(&fail));
+    let terminated = kani::any();
+    let names_at = if kani::any() { 77 } else { 81 };
     SECTION_READ.set(Some(SectionRead {
         extended,
+        names_at,
+        names: [
+            0,
+            0x80 | kani::any::<u8>(),
+            0,
+            if terminated { 0 } else { b'x' },
+        ],
         fail,
         attempted: 0,
         rows: std::ptr::null(),
         strings: std::ptr::null(),
     }));
     let handle = model_file();
-    let file = Artifact::File(super::super::FileArtifact {
+    let mut file = Artifact {
         file: &handle,
         size: 193,
-    });
+    };
     let (mut rows, mut names) = (Vec::new(), Vec::new());
-    let observed = table_driver::admit(&file, |_| false, &mut rows, &mut names);
+    let observed = table_driver::admit(&mut file, |_| false, &mut rows, &mut names);
     let state = SECTION_READ.take().unwrap();
     assert_eq!(state.attempted, fail.min(loads));
     match observed {
         Ok(table) => {
-            assert!(fail > loads && table.rows.len() == 2 && table.names.len() == 3);
+            assert!(terminated && fail > loads && table.rows.len() == 2 && table.names.len() == 4);
             assert_eq!(table.rows.as_ptr().cast::<u8>(), state.rows);
             assert_eq!(table.names.as_ptr(), state.strings);
+            let entry = object_row::observe(&table.rows[1], table.names)
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.name, &state.names[1..2]);
+            assert_eq!(entry.name.as_ptr(), state.strings.wrapping_add(1));
+        }
+        Err(_) if fail > loads => {
+            assert!(!terminated);
         }
         Err(error) => {
             assert!(fail <= loads);
             assert_eq!(error.raw_os_error(), Some(Errno::ACCESS.raw_os_error()));
         }
     }
+    kani::cover!(
+        terminated && names_at == 81 && fail > loads,
+        "second of two equal name tables"
+    );
+    kani::cover!(!terminated && fail > loads, "missing final name terminator");
     kani::cover!(!extended && fail > loads, "direct count skips section zero");
     kani::cover!(
         extended && fail > loads,
@@ -704,7 +724,7 @@ fn refuse_write(file: &File, bytes: &[u8], offset: u64) -> io::Result<usize> {
 #[kani::stub(<File as std::os::unix::fs::FileExt>::write_at, refuse_write)]
 #[kani::unwind(4)]
 fn writes_keep_the_admitted_file() {
-    use crate::artifact::{FileArtifact, metadata::ArchiveEdit};
+    use crate::artifact::metadata::ArchiveEdit;
     let (fd, at, size, data): (i32, u64, u64, [u8; 24]) = kani::any();
     let elf: bool = kani::any();
     let len: usize = if elf { kani::any() } else { data.len() };
@@ -722,7 +742,7 @@ fn writes_keep_the_admitted_file() {
     }));
     // SAFETY: The model supplies this open slot and no close is issued.
     let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let mut output = Artifact::File(FileArtifact { file: &file, size });
+    let mut output = Artifact { file: &file, size };
     let result = if elf {
         output.write(at, &data[..len])
     } else {

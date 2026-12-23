@@ -158,10 +158,7 @@ mod tests {
         let mut descriptor = None;
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tracked.edit(|artifact| {
-                let Artifact::File(file) = artifact else {
-                    unreachable!();
-                };
-                descriptor = Some(file.file.as_raw_fd());
+                descriptor = Some(artifact.file.as_raw_fd());
                 artifact.write(1, b"XX")?;
                 std::panic::panic_any("direct editor")
             })

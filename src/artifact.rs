@@ -1,4 +1,4 @@
-//! Inspect and edit bounded regions of in-memory and on-disk artifacts.
+//! Inspect and edit bounded regions of regular files.
 
 mod admission;
 #[cfg(feature = "wrapper")]
@@ -26,14 +26,12 @@ pub mod elf_allocation_proof;
 use positioned_file::appends;
 use std::fs::File;
 use std::io;
+#[cfg(test)]
 use std::os::unix::fs::FileExt;
 pub use table_driver::ElfHeaderVersion;
 
-/// Bytes in a fixed-size memory buffer or an open, seekable file.
-pub type Artifact<'a> = storage::Storage<'a, &'a File>;
-
-/// A borrowed file and the length observed on its descriptor.
-pub type FileArtifact<'a> = storage::FileStorage<&'a File>;
+/// A borrowed regular file and the length observed on its descriptor.
+pub type Artifact<'a> = storage::Storage<&'a File>;
 
 fn outside() -> io::Error {
     io::Error::other("byte range exceeds the artifact")
@@ -53,19 +51,6 @@ fn read_owned(file: &File, offset: u64, count: u64) -> io::Result<Vec<u8>> {
             positioned_file::read_at(file, offset, &mut bytes)
         }
     )
-}
-
-fn write_range(file: &File, offset: u64, bytes: &[u8]) -> io::Result<()> {
-    positioned(file)?.write_all_at(bytes, offset)
-}
-
-fn resize(file: &File, size: u64) -> io::Result<()> {
-    positioned(file)?.set_len(size)
-}
-
-fn positioned(file: &File) -> io::Result<&File> {
-    check_mode(file)?;
-    Ok(file)
 }
 
 fn reserve_bytes(count: usize) -> io::Result<Vec<u8>> {
@@ -143,47 +128,43 @@ mod tests {
             let mut file = tempfile::tempfile()?;
             file.write_all_at(data, 0)?;
             file.seek(SeekFrom::Start(41))?;
-            let mut memory = data.to_vec();
-            for mut artifact in [Artifact::Bytes(&mut memory), Artifact::file(&file)?] {
-                assert_eq!(is_elf(&mut artifact)?, data.starts_with(b"\x7fELF"));
-                let limits = (0..=data.len() as u64 + 1).chain([u64::MAX]);
-                for offset in limits.clone() {
-                    for count in limits.clone() {
-                        let end = u128::from(offset) + u128::from(count);
-                        let read = artifact.read(offset, count);
-                        if end <= data.len() as u128 {
-                            assert_eq!(
-                                read?,
-                                data[usize::try_from(offset).unwrap()
-                                    ..usize::try_from(end).unwrap()]
-                            );
-                        } else {
-                            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::Other);
-                        }
+            let mut artifact = Artifact::file(&file)?;
+            assert_eq!(is_elf(&mut artifact)?, data.starts_with(b"\x7fELF"));
+            let limits = (0..=data.len() as u64 + 1).chain([u64::MAX]);
+            for offset in limits.clone() {
+                for count in limits.clone() {
+                    let end = u128::from(offset) + u128::from(count);
+                    let read = artifact.read(offset, count);
+                    if end <= data.len() as u128 {
+                        assert_eq!(
+                            read?,
+                            data[usize::try_from(offset).unwrap()..usize::try_from(end).unwrap()]
+                        );
+                    } else {
+                        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::Other);
                     }
                 }
-                for offset in limits {
-                    for replacement in [&b""[..], b"!", b"xy", b"abcdef"] {
-                        let end = u128::from(offset) + replacement.len() as u128;
-                        let result = artifact.write(offset, replacement);
-                        let mut expected = data.to_vec();
-                        if end <= data.len() as u128 {
-                            result?;
-                            expected
-                                [usize::try_from(offset).unwrap()..usize::try_from(end).unwrap()]
-                                .copy_from_slice(replacement);
-                        } else {
-                            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
-                        }
-                        assert_eq!(artifact.read(0, artifact.size())?, expected);
-                        artifact.write(0, data)?;
-                    }
-                }
-                assert_eq!(artifact.size(), data.len() as u64);
             }
-            assert_eq!(memory, data);
+            for offset in limits {
+                for replacement in [&b""[..], b"!", b"xy", b"abcdef"] {
+                    let end = u128::from(offset) + replacement.len() as u128;
+                    let result = artifact.write(offset, replacement);
+                    let mut expected = data.to_vec();
+                    if end <= data.len() as u128 {
+                        result?;
+                        expected[usize::try_from(offset).unwrap()..usize::try_from(end).unwrap()]
+                            .copy_from_slice(replacement);
+                    } else {
+                        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+                    }
+                    assert_eq!(artifact.read(0, artifact.size())?, expected);
+                    artifact.write(0, data)?;
+                }
+            }
+            assert_eq!(artifact.size(), data.len() as u64);
             assert_eq!(file.stream_position()?, 41);
             assert_eq!(file.metadata()?.len(), data.len() as u64);
+            let mut memory = vec![0; data.len()];
             file.read_exact_at(&mut memory, 0)?;
             assert_eq!(memory, data);
         }

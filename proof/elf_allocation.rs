@@ -1,6 +1,6 @@
 //! Check the allocation-failure refinement of a production artifact read.
 
-use super::{Artifact, FileArtifact};
+use super::Artifact;
 use std::{fs::File, io, mem::ManuallyDrop, os::fd::FromRawFd};
 
 unsafe extern "C" {
@@ -17,10 +17,10 @@ pub fn check() {
     kani::assume(fd >= 0 && offset < limit && count > 0 && count <= limit - offset);
     // SAFETY: The ABI model supplies the borrowed slot and models no close.
     let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let mut artifact = Artifact::File(FileArtifact {
+    let mut artifact = Artifact {
         file: &file,
         size: offset + count,
-    });
+    };
     // SAFETY: The model checks the allocation size for this one read.
     assert_eq!(unsafe { fail_artifact_reservation(count as usize) }, 0);
     let result = artifact.read(offset, count);

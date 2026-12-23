@@ -22,7 +22,7 @@ fn blanks_complete_nix_hash_candidates_in_place() {
         short,
     ]
     .concat();
-    assert!(contains_store_hash_candidate(&Artifact::Bytes(&mut bytes)).unwrap());
+    assert!(on_file(&mut bytes, |file| contains_store_hash_candidate(file)).unwrap());
     assert!(blank_store_hashes(&mut bytes));
     assert_eq!(
         bytes,
@@ -38,7 +38,7 @@ fn blanks_complete_nix_hash_candidates_in_place() {
         ]
         .concat()
     );
-    assert!(!contains_store_hash_candidate(&Artifact::Bytes(&mut bytes)).unwrap());
+    assert!(!on_file(&mut bytes, |file| contains_store_hash_candidate(file)).unwrap());
     assert!(!blank_store_hashes(&mut bytes));
 }
 
@@ -77,20 +77,32 @@ fn byte_edits_preserve_untouched_bytes() {
 }
 
 #[test]
-fn borrowed_artifact_rewrite_preserves_its_length() -> io::Result<()> {
-    let mut bytes = *b"old";
-    let mut artifact = Artifact::Bytes(&mut bytes);
+fn artifact_rewrite_tracks_the_new_length() -> io::Result<()> {
+    let file = tempfile::tempfile()?;
+    file.write_all_at(b"old", 0)?;
+    let mut artifact = Artifact::file(&file)?;
     artifact.rewrite(|_| Ok(None))?;
-    let error = artifact
-        .rewrite(|_| Ok(Some(b"longer".to_vec())))
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    artifact.rewrite(|bytes| {
-        assert_eq!(bytes, b"old");
-        Ok(Some(b"new".to_vec()))
-    })?;
-    assert_eq!(&bytes, b"new");
+    for (before, after) in [(&b"old"[..], &b"longer"[..]), (b"longer", b"new")] {
+        artifact.rewrite(|bytes| {
+            assert_eq!(bytes, before);
+            Ok(Some(after.to_vec()))
+        })?;
+        assert_eq!(artifact.size(), after.len() as u64);
+        assert_eq!(artifact.read(0, artifact.size())?, after);
+    }
     Ok(())
+}
+
+// Compare every byte after success or failure, including edits outside
+// the selected ranges, on the same descriptor used by the editor.
+#[track_caller]
+fn on_file<T>(image: &mut [u8], run: impl FnOnce(&mut Artifact<'_>) -> T) -> T {
+    let file = tempfile::tempfile().unwrap();
+    file.write_all_at(image, 0).unwrap();
+    let result = run(&mut Artifact::file(&file).unwrap());
+    assert_eq!(file.metadata().unwrap().len(), image.len() as u64);
+    file.read_exact_at(image, 0).unwrap();
+    result
 }
 
 #[test]
@@ -108,8 +120,8 @@ fn elf_parser_rejects_truncated_buffers() {
 
 #[track_caller]
 fn reject_elf(bytes: &mut [u8], name: &[u8], early_edit: &str) -> io::Error {
-    edit_elf_sections(&mut Artifact::Bytes(bytes), name, |_| {
-        panic!("{early_edit}")
+    on_file(bytes, |file| {
+        edit_elf_sections(file, name, |_| panic!("{early_edit}"))
     })
     .unwrap_err()
 }
@@ -168,10 +180,7 @@ fn assert_elf_edit(
 ) -> io::Result<()> {
     let file = tempfile::tempfile()?;
     file.write_all_at(&image, 0)?;
-    for mut artifact in [Artifact::Bytes(&mut image), Artifact::file(&file)?] {
-        assert!(edit_elf_sections(&mut artifact, name, edit)?);
-    }
-    assert_eq!(image, expected, "in-memory ELF");
+    assert!(edit_elf_sections(&mut Artifact::file(&file)?, name, edit)?);
     file.read_exact_at(&mut image, 0)?;
     assert_eq!(image, expected, "on-disk ELF");
     Ok(())
@@ -187,11 +196,11 @@ fn elf_accepts_the_131_byte_lower_bound() {
     let before = image;
     let mut visits = 0;
     assert!(
-        edit_elf_sections(&mut Artifact::Bytes(&mut image), b"", |bytes| {
+        on_file(&mut image, |file| edit_elf_sections(file, b"", |bytes| {
             assert!(bytes.is_empty());
             visits += 1;
             true
-        })
+        }))
         .unwrap()
     );
     assert_eq!(visits, 1);
@@ -213,26 +222,23 @@ fn elf_extension_admission_preserves_section_selection_and_overlap_checks() -> i
         reject_elf(&mut image, b"x", "the default policy accepted an extension").kind(),
         ErrorKind::Unsupported
     );
-    assert!(edit_elf_sections_with_versions(
-        &mut Artifact::Bytes(&mut image),
-        b"x",
-        accepts_extension,
-        |bytes| {
+    assert!(on_file(
+        &mut image,
+        |file| edit_elf_sections_with_versions(file, b"x", accepts_extension, |bytes| {
             bytes.copy_from_slice(b"z");
             true
-        }
+        })
     )?);
     expected[64 + 3 * 64] = b'z';
     assert_eq!(image, expected);
 
     // The matching section now claims the first byte of the ELF header.
     image[128 + 24..128 + 32].fill(0);
-    let error = edit_elf_sections_with_versions(
-        &mut Artifact::Bytes(&mut image),
-        b"x",
-        accepts_extension,
-        |_| panic!("called the editor on overlapping storage"),
-    )
+    let error = on_file(&mut image, |file| {
+        edit_elf_sections_with_versions(file, b"x", accepts_extension, |_| {
+            panic!("called the editor on overlapping storage")
+        })
+    })
     .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Other);
     Ok(())
@@ -243,12 +249,15 @@ fn elf_one_byte_edit_matches_every_callback_transition() -> io::Result<()> {
     const PAYLOAD: usize = 64 + 3 * 64;
     let mut image = elf_layout_fixture(3, 2, false, b"\0x\0");
     let mut expected = image.clone();
+    let file = tempfile::tempfile()?;
+    file.write_all_at(&image, 0)?;
+    let mut artifact = Artifact::file(&file)?;
     for original in u8::MIN..=u8::MAX {
         for replacement in u8::MIN..=u8::MAX {
             for commit in [false, true] {
-                image[PAYLOAD] = original;
+                artifact.write(PAYLOAD as u64, &[original])?;
                 let mut visits = 0;
-                let changed = edit_elf_sections(&mut Artifact::Bytes(&mut image), b"x", |bytes| {
+                let changed = edit_elf_sections(&mut artifact, b"x", |bytes| {
                     visits += 1;
                     assert_eq!(bytes, &[original]);
                     bytes[0] = replacement;
@@ -257,6 +266,7 @@ fn elf_one_byte_edit_matches_every_callback_transition() -> io::Result<()> {
                 assert_eq!(visits, 1);
                 assert_eq!(changed, commit);
                 expected[PAYLOAD] = if commit { replacement } else { original };
+                file.read_exact_at(&mut image, 0)?;
                 assert_eq!(image, expected);
             }
         }
@@ -302,10 +312,14 @@ fn elf_rejects_inconsistent_tables_before_calling_the_editor() {
 fn elf_resolves_large_real_indices_and_rejects_reserved_direct_counts() {
     let mut image = elf_layout_fixture(0xff01, 0xff00, true, b"\0.edit\0\0");
     assert!(
-        edit_elf_sections(&mut Artifact::Bytes(&mut image), b".edit", |bytes| {
-            assert_eq!(bytes, &[0]);
-            true
-        })
+        on_file(&mut image, |file| edit_elf_sections(
+            file,
+            b".edit",
+            |bytes| {
+                assert_eq!(bytes, &[0]);
+                true
+            }
+        ))
         .unwrap()
     );
     image[60..62].copy_from_slice(&0xff01u16.to_le_bytes());
@@ -318,20 +332,27 @@ fn elf_empty_name_table_allows_only_zero_name_indices() {
     image[192 + 32..192 + 40].copy_from_slice(&0u64.to_le_bytes());
     reject_elf(&mut image, b"x", "called editor with an empty name table");
     image[128..132].copy_from_slice(&0u32.to_le_bytes());
-    assert!(!edit_elf_sections(&mut Artifact::Bytes(&mut image), b"x", |_| panic!()).unwrap());
+    assert!(
+        !on_file(&mut image, |file| edit_elf_sections(
+            file,
+            b"x",
+            |_| panic!()
+        ))
+        .unwrap()
+    );
     let mut sizes = Vec::new();
     assert!(
-        !edit_elf_sections(&mut Artifact::Bytes(&mut image), b"", |bytes| {
+        !on_file(&mut image, |file| edit_elf_sections(file, b"", |bytes| {
             sizes.push(bytes.len());
             false
-        })
+        }))
         .unwrap()
     );
     assert_eq!(sizes, [1, 0]);
 }
 
 #[test]
-fn elf_long_byte_name_edits_the_same_payload_in_memory_and_on_disk() -> io::Result<()> {
+fn elf_long_byte_name_edits_the_expected_payload_on_disk() -> io::Result<()> {
     const TERMINATOR: usize = 8193;
     let mut strings = vec![0xff; TERMINATOR + 1];
     strings[0] = 0;
@@ -438,9 +459,11 @@ fn elf_checks_name_table_and_selected_section_storage_before_editing() {
     payload(&mut elf, 2, 1, 0, first);
 
     payload(&mut elf, 3, 7, compressed, first + 1);
-    let changed = edit_elf_sections(&mut Artifact::Bytes(&mut elf), b".edit", |bytes| {
-        bytes[0] = b'z';
-        true
+    let changed = on_file(&mut elf, |file| {
+        edit_elf_sections(file, b".edit", |bytes| {
+            bytes[0] = b'z';
+            true
+        })
     });
     assert!(changed.unwrap());
     assert_eq!(&elf[first..], b"zb");
@@ -478,7 +501,12 @@ fn elf_checks_name_table_and_selected_section_storage_before_editing() {
     payload(&mut elf, 2, 1, 0, first);
     let extended_index = header_size + 40; // section zero's sh_link
     elf[extended_index..extended_index + 4].copy_from_slice(&1u32.to_le_bytes());
-    assert!(!edit_elf_sections(&mut Artifact::Bytes(&mut elf), b".edit", |_| false).unwrap());
+    assert!(
+        !on_file(&mut elf, |file| edit_elf_sections(file, b".edit", |_| {
+            false
+        }))
+        .unwrap()
+    );
     elf[extended_index..extended_index + 4].fill(0);
     reject_elf(
         &mut elf,
@@ -536,7 +564,7 @@ fn assert_normalized(mut archive: Vec<u8>, headers: &[usize]) {
     for &offset in headers {
         expected[offset + 16..offset + 40].copy_from_slice(b"0           0     0     ");
     }
-    normalize_archive_metadata(&mut Artifact::Bytes(&mut archive)).unwrap();
+    on_file(&mut archive, normalize_archive_metadata).unwrap();
     assert_eq!(archive, expected);
 }
 
@@ -553,7 +581,7 @@ fn archive_layout_is_validated_before_editing() {
         [valid.as_slice(), b"truncated"].concat(),
     ] {
         let mut malformed = original.clone();
-        assert!(normalize_archive_metadata(&mut Artifact::Bytes(&mut malformed)).is_err());
+        assert!(on_file(&mut malformed, normalize_archive_metadata).is_err());
         assert_eq!(malformed, original);
     }
 

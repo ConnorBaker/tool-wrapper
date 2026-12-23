@@ -1,10 +1,9 @@
 //! Compose the ELF wire law with actual positioned transfers and editor effects.
 
 use crate::{
-    artifact_storage::Storage,
     elf::{self as editor, Reservations, TableValues},
     elf_exact_read as exact, elf_wire_tables as wire,
-    native_artifact::{self as artifact, Artifact, Backing, Error, Kernel},
+    native_artifact::{self as artifact, Artifact, Error, Kernel},
     sections,
     staged::{OpenFile, same_descriptor},
     table_driver::{ElfHeaderVersion, PolicyVisit, Request, Terminal},
@@ -14,26 +13,18 @@ use vstd::prelude::*;
 
 verus! {
 
-// The memory window borrows its backing. A file window needs a mutable
-// loan only in the verifier, where each observation extends the kernel log.
-pub(crate) type Image<'a,'b,K,A> = Storage<'a,FileImage<'b,K,A>>;
+// The same artifact is borrowed from the mode check through the last
+// payload write. Metadata requests refer to its state on entry.
+pub(crate) type State<K,A> = (K,A);
 
-pub(crate) struct FileImage<'a,K:Kernel,A:exact::Allocator> {
-    pub(crate) borrow: Ghost<&'a mut Backing<K,A>>,
-    pub(crate) origin: Ghost<(K,A)>,
+pub(crate) open spec fn state<K:Kernel,A:exact::Allocator>(io:&Artifact<K,A>) -> State<K,A> {
+    (io.file.kernel,io.file.allocator)
 }
 
-pub(crate) struct Trace<'a,K:Kernel,A:exact::Allocator> {
-    pub(crate) file: Option<&'a mut Backing<K,A>>,
+pub(crate) struct Trace<K:Kernel,A:exact::Allocator> {
+    pub(crate) origin: Ghost<State<K,A>>,
     pub(crate) calls: Ghost<Seq<Request>>,
     pub(crate) terminal: Ghost<Terminal>,
-}
-
-impl<K:Kernel,A:exact::Allocator> Trace<'_,K,A> {
-    pub(crate) open spec fn io(&self) -> (K,A) {
-        let f = self.file.unwrap();
-        (f.kernel,f.allocator)
-    }
 }
 
 // Exactly the nonempty requests cause allocations and native reads. A failed
@@ -61,67 +52,19 @@ pub(crate) open spec fn preserves<K:Kernel,A:exact::Allocator>(before:(K,A), aft
         ==> (terminal matches Some((key,e)) ==> key.1 > usize::MAX && e == Error::AddressRange)
 }
 
-impl<K:Kernel,A:exact::Allocator> Image<'_,'_,K,A> {
+impl<K:Kernel,A:exact::Allocator> Artifact<K,A> {
     #[verifier::opaque]
-    pub(crate) open spec fn snapshot(&self) -> Seq<u8> {
-        match self {
-            Self::Bytes(b) => b@,
-            Self::File(open) => open.file.origin@.0.bytes(),
-        }
+    pub(crate) open spec fn active(&self,t:&Trace<K,A>) -> bool {
+        let start = t.origin@;
+        let now = state(self);
+        &&& self.ready()
+        &&& self.image() == start.0.bytes()
+        &&& same_descriptor(&now.0,&start.0)
+        &&& now.0.read_frame() == start.0.read_frame() && now.0.fd() == start.0.fd()
+        &&& now.1.permitted_reservations() == start.1.permitted_reservations()
+        &&& loaded(start,now,t.calls@,t.terminal@)
+        &&& preserves(start,now,t.terminal@)
     }
-
-    #[verifier::opaque]
-    #[verifier::prophetic]
-    pub(crate) open spec fn active(&self,t:&Trace<'_,K,A>) -> bool {
-        &&& self.extent() == self.snapshot().len()
-        &&& match *self {
-            Self::Bytes(_) => t.file is None && t.terminal@ is None,
-            Self::File(open) => {
-                let start = open.file.origin@;
-                let now = t.io();
-                &&& t.file matches Some(f) && *final(f) == *final(open.file.borrow@)
-                &&& self.snapshot() == now.0.bytes()
-                &&& same_descriptor(&now.0,&start.0)
-                &&& now.0.read_frame() == start.0.read_frame() && now.0.fd() == start.0.fd()
-                &&& now.1.permitted_reservations().contains(now.1.reservations())
-                &&& now.1.permitted_reservations() == start.1.permitted_reservations()
-                &&& loaded(start,now,t.calls@,t.terminal@)
-                &&& preserves(start,now,t.terminal@)
-            },
-        }
-    }
-}
-
-pub(crate) fn read_owned<K:Kernel,A:exact::Allocator>(
-    t:&mut Trace<'_,K,A>, image:&Image<'_,'_,K,A>, at:u64, count:u64,
-) -> (r:Result<Vec<u8>,Error>)
-    requires image is File, image.active(old(t)), old(t).terminal@ is None,
-        count > 0, at + count <= image.snapshot().len(),
-    ensures image.active(final(t)), final(t).calls@ == old(t).calls@.push((at,count)),
-        match r {
-            Ok(bytes) => final(t).terminal@ is None && bytes@ == image.snapshot().subrange(at as int,at+count),
-            Err(e) => final(t).terminal@ == Some(((at,count),e)),
-        },
-{
-    reveal(Storage::active);
-    reveal(Storage::snapshot);
-    let ghost start = image.file_case().file.origin@;
-    let file = t.file.as_mut().unwrap();
-    let reply = exact::read_file(&mut file.kernel,&mut file.allocator,at,count);
-    t.calls = Ghost(t.calls@.push((at,count)));
-    t.terminal = Ghost(match reply { Ok(_) => None, Err(e) => Some(((at,count),e)) });
-    proof {
-        let prior = old(t).io();
-        assert(t.calls@.drop_last() =~= old(t).calls@ && t.calls@.last() == (at,count));
-        assert(exact::exact_effect(prior,t.io(),t.calls@.last(),reply));
-        assert(loaded(start,t.io(),t.calls@,t.terminal@));
-        if artifact::readable(start.0,t.io().0) && artifact::reserved(start.1,t.io().1) {
-            artifact::snapshot_progress(prior,t.io(),(at,count),reply);
-        }
-        prior.0.live();
-        t.io().0.live();
-    }
-    reply
 }
 
 spec fn metadata(image:Seq<u8>,accept:bool) -> Result<TableValues,Error> {
@@ -138,35 +81,16 @@ pub(crate) struct MetadataRun<K:Kernel,A> {
     pub(crate) planned: Result<Seq<(u64,u64)>,Error>,
 }
 
-// A file's metadata endpoint is the initial payload state. A borrowed
-// slice uses only the allocator. Each payload read consumes a reservation.
-pub(crate) type State<K,A> = (Option<K>,A);
-
-pub(crate) open spec fn state<K:Kernel,A:exact::Allocator>(io:&Artifact<'_,K,A>,alloc:&Option<A>) -> State<K,A> {
-    match *io {
-        Artifact::File(open) => (Some(open.file.kernel),open.file.allocator),
-        Artifact::Bytes(_) => (None,alloc.unwrap()),
-    }
-}
-
 pub(crate) open spec fn retained<K:Kernel,A:exact::Allocator>(start:State<K,A>,end:State<K,A>) -> bool {
     &&& start.1.reservations().is_prefix_of(end.1.reservations())
-    &&& match (start.0,end.0) {
-        (Some(a),Some(b)) => artifact::retains(&a,&b),
-        (None,None) => true,
-        _ => false,
-    }
+    &&& artifact::retains(&start.0,&end.0)
 }
 
 // Conditions on the actual calls from metadata completion to the last
 // payload effect. The count of reads, writes and callbacks remains open.
 pub(crate) open spec fn advancing<K:Kernel,A:exact::Allocator>(start:State<K,A>,end:State<K,A>) -> bool {
     &&& artifact::reserved(start.1,end.1)
-    &&& match (start.0,end.0) {
-        (Some(a),Some(b)) => artifact::readable(a,b) && artifact::writable(a,b),
-        (None,None) => true,
-        _ => false,
-    }
+    &&& artifact::readable(start.0,end.0) && artifact::writable(start.0,end.0)
 }
 
 pub(crate) open spec fn delivered(r:Result<Vec<u8>,Error>) -> Result<Seq<u8>,Error> {
@@ -176,32 +100,15 @@ pub(crate) open spec fn delivered(r:Result<Vec<u8>,Error>) -> Result<Seq<u8>,Err
 pub(crate) open spec fn loaded_payload<K:Kernel,A:exact::Allocator>(
     before:State<K,A>, after:State<K,A>, at:u64, size:u64, r:Result<Seq<u8>,Error>,
 ) -> bool {
-    match (before.0,after.0) {
-        (Some(open),Some(end)) => exists|raw:Result<Vec<u8>,exact::Error>|
-            #[trigger] exact::exact_effect((open,before.1),(end,after.1),(at,size),raw)
-            && r == delivered(raw),
-        (None,None) => {
-            let event = after.1.reservations().last();
-            &&& after.1.reservations() == before.1.reservations().push(event)
-            &&& event.0 == size
-            &&& after.1.permitted_reservations() == before.1.permitted_reservations()
-            &&& after.1.permitted_reservations().contains(after.1.reservations())
-            &&& match r { Ok(bytes) => event.1 is Some && bytes.len() == size,
-                Err(e) => event.1 is None && e == Error::Allocation }
-        },
-        _ => false,
-    }
+    exists|raw:Result<Vec<u8>,exact::Error>|
+        #[trigger] exact::exact_effect(before,after,(at,size),raw) && r == delivered(raw)
 }
 
 pub(crate) open spec fn applied<K:Kernel,A:exact::Allocator>(
     read:State<K,A>, end:State<K,A>, v:Visit, r:Result<(),Error>,
 ) -> bool {
     if !v.selected { end == read && r is Ok } else {
-        read.1 == end.1 && match (read.0,end.0) {
-            (Some(a),Some(b)) => artifact::write_attempt(a,b,v.offset,v.after,r),
-            (None,None) => r is Ok,
-            _ => false,
-        }
+        read.1 == end.1 && artifact::write_attempt(read.0,end.0,v.offset,v.after,r)
     }
 }
 
@@ -250,7 +157,6 @@ pub(crate) proof fn visited<K:Kernel,A:exact::Allocator>(
 // The checked handle is the start of inspection. The metadata endpoint is
 // precisely the start of the first payload operation.
 pub(crate) struct Session<K:Kernel,A,B> {
-    pub(crate) buffer: Option<A>,
     pub(crate) allocation: B,
     pub(crate) run: Ghost<Option<MetadataRun<K,A>>>,
     pub(crate) stop: Ghost<Payload>,
@@ -270,16 +176,10 @@ pub(crate) open spec fn inspected<K:Kernel,A:exact::Allocator>(
     &&& editor::prepared(cap,name,run.observed,run.planned)
     &&& run.requests.len() <= 4
     &&& run.version == if run.terminal is Some && run.requests.len() == 1 { None } else { visit }
-    &&& match (run.before.0,run.after.0) {
-        (Some(a),Some(b)) => {
-            &&& a.bytes() == image && b.bytes() == image
-            &&& b.read_frame() == a.read_frame() && b.fd() == a.fd()
-            &&& loaded((a,run.before.1),(b,run.after.1),run.requests,run.terminal)
-            &&& preserves((a,run.before.1),(b,run.after.1),run.terminal)
-        },
-        (None,None) => run.before == run.after && run.terminal is None,
-        _ => false,
-    }
+    &&& run.before.0.bytes() == image && run.after.0.bytes() == image
+    &&& run.after.0.read_frame() == run.before.0.read_frame() && run.after.0.fd() == run.before.0.fd()
+    &&& loaded(run.before,run.after,run.requests,run.terminal)
+    &&& preserves(run.before,run.after,run.terminal)
     &&& match run.terminal {
         Some((key,e)) => {
             &&& run.requests.is_prefix_of(expected.1) && run.requests.len() > 0 && run.requests.last() == key
@@ -291,23 +191,19 @@ pub(crate) open spec fn inspected<K:Kernel,A:exact::Allocator>(
 
 pub(crate) open spec fn mode<K:Kernel,A>(before:State<K,A>,checked:State<K,A>,r:Result<(),Error>) -> bool {
     &&& before.1 == checked.1
-    &&& match (before.0,checked.0) {
-        (Some(a),Some(b)) => artifact::flag_event(a,b,r) && artifact::retains(&a,&b),
-        (None,None) => r == Ok(()),
-        _ => false,
-    }
+    &&& artifact::flag_event(before.0,checked.0,r) && artifact::retains(&before.0,&checked.0)
 }
 
 #[verifier::prophetic]
 pub(crate) open spec fn finished<K:Kernel,A:exact::Allocator,B:Reservations,P:FnOnce(ElfHeaderVersion)->bool>(
-    before:&Artifact<'_,K,A>, after:&Artifact<'_,K,A>, start:&Session<K,A,B>, end:&Session<K,A,B>,
+    before:&Artifact<K,A>, after:&Artifact<K,A>, start:&Session<K,A,B>, end:&Session<K,A,B>,
     name:Seq<u8>, policy:P, r:Result<bool,Error>,
 ) -> bool {
-    let origin = state(before,&start.buffer);
-    let last = state(after,&end.buffer);
+    let origin = state(before);
+    let last = state(after);
     let visits = end.visits@;
     &&& wire::answered(policy,end.version())
-    &&& after.ready() && after.readable(&end.buffer)
+    &&& after.ready()
     &&& after.descriptor() == before.descriptor() && after.buffered() == before.buffered()
     &&& retained(origin,last)
     &&& match end.run@ {
@@ -329,13 +225,13 @@ pub(crate) open spec fn finished<K:Kernel,A:exact::Allocator,B:Reservations,P:Fn
 // On a progressing descriptor the original image and the policy alone
 // determine the visits, including their order and the exact edited bytes.
 proof fn progress<K:Kernel,A:exact::Allocator,B:Reservations,P:FnOnce(ElfHeaderVersion)->bool>(
-    before:&Artifact<'_,K,A>, after:&Artifact<'_,K,A>, start:&Session<K,A,B>, end:&Session<K,A,B>,
+    before:&Artifact<K,A>, after:&Artifact<K,A>, start:&Session<K,A,B>, end:&Session<K,A,B>,
     name:Seq<u8>, policy:P, r:Result<bool,Error>,
 )
-    requires before.ready(), before.readable(&start.buffer), finished(before,after,start,end,name,policy,r),
-        usize::MAX == u64::MAX, advancing(state(before,&start.buffer),state(after,&end.buffer)),
+    requires before.ready(), finished(before,after,start,end,name,policy,r),
+        usize::MAX == u64::MAX, advancing(state(before),state(after)),
     ensures end.run@ is Some, end.run@.unwrap().terminal is None,
-        advancing(end.run@.unwrap().after,state(after,&end.buffer)),
+        advancing(end.run@.unwrap().after,state(after)),
         ({
             let cap = editor::capacity(&start.allocation);
             let result = metadata(before.image(),wire::accepted(end.version()));
@@ -349,13 +245,14 @@ proof fn progress<K:Kernel,A:exact::Allocator,B:Reservations,P:FnOnce(ElfHeaderV
             }
         }),
 {
-    let origin = state(before,&start.buffer);
-    let last = state(after,&end.buffer);
+    let origin = state(before);
+    let last = state(after);
     if end.run@ is None {
-        artifact::mode_progress(origin.0.unwrap(),last.0.unwrap(),Err(r.err().unwrap()));
-    } else if let Some(checked) = end.run@.unwrap().before.0 {
+        artifact::mode_progress(origin.0,last.0,Err(r.err().unwrap()));
+    } else {
+        let checked = end.run@.unwrap().before.0;
         let run = end.run@.unwrap();
-        assert(artifact::readable(checked,run.after.0.unwrap()));
+        assert(artifact::readable(checked,run.after.0));
         assert(artifact::reserved(run.before.1,run.after.1));
     }
 }

@@ -40,22 +40,19 @@ spec fn translate<A:OffsetAllocator>(r:Result<(),NativeError>) -> ArchiveResult<
     match r { Ok(()) => Ok(()), Err(e) => Err(Error::Native(e)) }
 }
 
-struct Archive<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator> {
-    output: Artifact<'a,K,R>,
+struct Archive<K:Kernel,R:ReadAllocator,A:OffsetAllocator> {
+    output: Artifact<K,R>,
     allocation: A,
     fault: Ghost<Option<ArchiveError<A>>>,
     writes: Ghost<Seq<metadata::Write<ArchiveError<A>>>>,
 }
 
-impl<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator> Archive<'a,K,R,A> {
+impl<K:Kernel,R:ReadAllocator,A:OffsetAllocator> Archive<K,R,A> {
     spec fn available(&self,end:&Self) -> bool {
         &&& forall|i:int| self.allocation.calls().len() <= i < end.allocation.calls().len()
             ==> (#[trigger] end.allocation.calls()[i]).2 is Ok
-        &&& match (&self.output,&end.output) {
-            (Artifact::File(a),Artifact::File(b)) => artifact::readable(a.file.kernel,b.file.kernel) &&
-                artifact::writable(a.file.kernel,b.file.kernel),
-            _ => true,
-        }
+        &&& artifact::readable(self.output.file.kernel,end.output.file.kernel) &&
+                artifact::writable(self.output.file.kernel,end.output.file.kernel)
     }
 
     proof fn extend(&self, end:&Self)
@@ -66,32 +63,24 @@ impl<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator> Archive<'a,K,R,A> {
     }
 }
 
-impl<K:Kernel,R:ReadAllocator,A:OffsetAllocator> ArchiveEdit for Archive<'_,K,R,A> {
+impl<K:Kernel,R:ReadAllocator,A:OffsetAllocator> ArchiveEdit for Archive<K,R,A> {
     type Error = ArchiveError<A>;
     // Stack reads need no owned buffer. The next reader keeps the admitted
     // file, its allocation state and the history of any previous rewrite.
     closed spec fn frame(&self,end:&Self) -> bool {
         &&& self.image().descriptor == end.image().descriptor && self.image().buffered == end.image().buffered
-        &&& match (&self.output,&end.output) {
-            (Artifact::Bytes(_),Artifact::Bytes(_)) => true,
-            (Artifact::File(a),Artifact::File(b)) => a.size == b.size && a.file.allocator == b.file.allocator &&
-                artifact::retains(&a.file.kernel,&b.file.kernel),
-            _ => false,
-        }
+        &&& self.output.size == end.output.size && self.output.file.allocator == end.output.file.allocator &&
+                artifact::retains(&self.output.file.kernel,&end.output.file.kernel)
     }
 
     closed spec fn read_step(&self,end:&Self,at:u64,len:nat,r:Result<(),Self::Error>) -> bool {
         &&& self.frame(end) && self.allocation == end.allocation
         &&& self.writes == end.writes && self.output.image() == end.output.image()
         &&& self.fault@ is None && end.fault@ == match r { Err(e) => Some(e), _ => None }
-        &&& match (&self.output,&end.output) {
-            (Artifact::Bytes(_),Artifact::Bytes(_)) => r is Ok,
-            (Artifact::File(a),Artifact::File(b)) => exists|raw:Result<(),NativeError>, bytes:Seq<u8>|
-                #[trigger] artifact::read_attempt(a.file.kernel,b.file.kernel,at,bytes,raw)
+        &&& exists|raw:Result<(),NativeError>, bytes:Seq<u8>|
+                #[trigger] artifact::read_attempt(self.output.file.kernel,end.output.file.kernel,at,bytes,raw)
                 && bytes.len() == len && r == translate::<A>(raw)
-                && (r is Ok ==> bytes == self.image().bytes.subrange(at as int,at+len)),
-            _ => false,
-        }
+                && (r is Ok ==> bytes == self.image().bytes.subrange(at as int,at+len))
     }
 
     closed spec fn reserve_step(&self,end:&Self,r:Result<(),Self::Error>) -> bool {
@@ -103,13 +92,9 @@ impl<K:Kernel,R:ReadAllocator,A:OffsetAllocator> ArchiveEdit for Archive<'_,K,R,
 
     closed spec fn write_step(&self,end:&Self,at:u64,bytes:Seq<u8>,r:Result<(),Self::Error>) -> bool {
         &&& self.frame(end) && self.allocation == end.allocation && self.fault() == end.fault()
-        &&& match (&self.output,&end.output) {
-            (Artifact::Bytes(_),Artifact::Bytes(_)) => r is Ok,
-            (Artifact::File(a),Artifact::File(b)) => exists|raw:Result<(),NativeError>|
-                #[trigger] artifact::write_attempt(a.file.kernel,b.file.kernel,at,bytes,raw)
-                && r == translate::<A>(raw),
-            _ => false,
-        }
+        &&& exists|raw:Result<(),NativeError>|
+                #[trigger] artifact::write_attempt(self.output.file.kernel,end.output.file.kernel,at,bytes,raw)
+                && r == translate::<A>(raw)
     }
 
     closed spec fn image(&self) -> metadata::Image<Self::Error> {
@@ -168,12 +153,8 @@ impl<K:Kernel,R:ReadAllocator,A:OffsetAllocator> ArchiveEdit for Archive<'_,K,R,
     closed spec fn gate(&self, end:&Self, r:ArchiveResult<A,()>) -> bool {
         &&& self.frame(end) && self.allocation == end.allocation
         &&& self.image().bytes == end.image().bytes && self.image().writes == end.image().writes && self.fault() == end.fault()
-        &&& match (&self.output,&end.output) {
-            (Artifact::Bytes(_),Artifact::Bytes(_)) => r is Ok,
-            (Artifact::File(a),Artifact::File(b)) => exists|raw:Result<(),NativeError>|
-                #[trigger] artifact::flag_event(a.file.kernel,b.file.kernel,raw) && r == translate::<A>(raw),
-            _ => false,
-        }
+        &&& exists|raw:Result<(),NativeError>|
+                #[trigger] artifact::flag_event(self.output.file.kernel,end.output.file.kernel,raw) && r == translate::<A>(raw)
     }
 
     fn check_mode(&mut self) -> (r:ArchiveResult<A,()>) {
@@ -185,8 +166,8 @@ impl<K:Kernel,R:ReadAllocator,A:OffsetAllocator> ArchiveEdit for Archive<'_,K,R,
 
 // A native failure ends the scan at a read or the edit phase at a write.
 // Earlier observations, including failures before this call, are irrelevant.
-broadcast proof fn progress<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator>(
-    begin:&Archive<'a,K,R,A>,checked:&Archive<'a,K,R,A>,end:&Archive<'a,K,R,A>,
+broadcast proof fn progress<K:Kernel,R:ReadAllocator,A:OffsetAllocator>(
+    begin:&Archive<K,R,A>,checked:&Archive<K,R,A>,end:&Archive<K,R,A>,
 )
     requires begin.fault() is None, begin.reserves().len() == 0, begin.available(end), #[trigger] begin.gate(checked,Ok(())),
         #[trigger] metadata::effects(checked,end),
@@ -194,12 +175,12 @@ broadcast proof fn progress<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator>(
         else { end.image().writes.last().2 is Ok },
 {
     broadcast use artifact::read_progress, artifact::write_progress;
-    let scan = choose|scan:&Archive<'a,K,R,A>| #[trigger] metadata::scanned(checked,scan) &&
+    let scan = choose|scan:&Archive<K,R,A>| #[trigger] metadata::scanned(checked,scan) &&
         metadata::edits(scan,end);
     assert(begin.frame(scan));
     if end.image().writes.len() > 0 {
         let op = end.image().writes.last();
-        let prev = choose|prev:&Archive<'a,K,R,A>| #[trigger] prev.write_step(end,op.0,op.1,op.2) &&
+        let prev = choose|prev:&Archive<K,R,A>| #[trigger] prev.write_step(end,op.0,op.1,op.2) &&
             metadata::edits(scan,prev);
         assert(begin.frame(prev));
         assert(prev.available(end));
@@ -212,7 +193,7 @@ broadcast proof fn progress<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator>(
         if checked.read_step(end,0,8,r) {
             assert(checked.available(end));
         } else {
-            let (prev,at,thin) = choose|prev:&Archive<'a,K,R,A>,at:u64,thin:bool|
+            let (prev,at,thin) = choose|prev:&Archive<K,R,A>,at:u64,thin:bool|
                 #[trigger] metadata::through(checked,prev,at,thin,metadata::ZERO_FIELDS@) &&
                 metadata::member(prev,end,at,None,thin,metadata::ZERO_FIELDS@);
             assert(begin.frame(prev));
@@ -222,11 +203,10 @@ broadcast proof fn progress<'a,K:Kernel,R:ReadAllocator,A:OffsetAllocator>(
     }
 }
 
-fn normalize<K:Kernel,R:ReadAllocator,A:OffsetAllocator>(output:&mut Archive<'_,K,R,A>) -> (r:ArchiveResult<A,()>)
+fn normalize<K:Kernel,R:ReadAllocator,A:OffsetAllocator>(output:&mut Archive<K,R,A>) -> (r:ArchiveResult<A,()>)
     requires old(output).image().ready, old(output).fault() is None, old(output).image().writes.len() == 0,
         old(output).reserves().len() == 0,
     ensures metadata::normalization(old(output),final(output),r),
-        r matches Err(Error::Native(_)) ==> old(output).image().descriptor is Some,
         old(output).available(final(output)) ==> r ==
             if metadata::plan(old(output).image().bytes) is Some {
                 Ok(())
@@ -235,7 +215,6 @@ fn normalize<K:Kernel,R:ReadAllocator,A:OffsetAllocator>(output:&mut Archive<'_,
             metadata::plan(old(output).image().bytes) is None,
         r matches Err(Error::Reserve(e)) ==> final(output).reserves().len() > 0 &&
             final(output).reserves().last().1 == Err(Error::Reserve(e)),
-        old(output).image().descriptor is None && metadata::plan(old(output).image().bytes) == Some(Seq::empty()) ==> r is Ok,
 {
     broadcast use artifact::mode_progress, progress;
     let result = metadata::normalize_checked(output);

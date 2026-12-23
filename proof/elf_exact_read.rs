@@ -1,9 +1,14 @@
 //! Positioned read and reservation laws for owned artifact ranges.
 use crate::bytes::borrowed::allocation;
 pub(crate) use crate::native_artifact::Error;
-use crate::owned_read;
 use crate::staged::{OpenFile, same_descriptor};
 use crate::transfers;
+use crate::{
+    artifact_positioned_file::{Reads, read_at, stable_image},
+    installed_open::slot,
+    owned_read,
+};
+use std::fs::File;
 use vstd::iset::ISet;
 use vstd::prelude::*;
 
@@ -40,15 +45,32 @@ pub(crate) trait Reader: OpenFile + Sized {
     spec fn calls(&self) -> Seq<Call>;
     spec fn errno_reads(&self) -> nat;
 
-    fn read_exact_at(&mut self, out:&mut [u8], start:u64) -> (r:Result<(),Error>)
-        requires start + old(out).len() <= u64::MAX, start + old(out).len() <= old(self).bytes().len(),
-        ensures final(out).len()==old(out).len(), final(self).fd()==old(self).fd(),
-            transfers::recorded((old(self).calls(),old(self).errno_reads()),(final(self).calls(),final(self).errno_reads()),
-                old(self).fd() as int,|count:usize| count as nat),
-            same_descriptor(old(self),final(self)),
-            final(self).read_frame()==old(self).read_frame(),
-            final(self).bytes()==old(self).bytes(),
-            read_receipt(start as int,old(self).calls().len(),final(self).calls(),old(self).bytes(),final(out)@,r);
+    // Lend the exact descriptor and the log into which FileExt records
+    // its observations. The loan does not prescribe any result or bytes.
+    fn lend_read(&mut self) -> (parts:(&File,&mut Ghost<Reads>))
+        ensures slot(parts.0) == old(self).fd(), stable_image(parts.0,old(self).bytes()),
+            parts.1@ == (old(self).calls(),old(self).errno_reads()),
+            final(parts.1)@ == (final(self).calls(),final(self).errno_reads()),
+            final(self).fd() == old(self).fd(), same_descriptor(old(self),final(self)),
+            final(self).read_frame() == old(self).read_frame(), final(self).bytes() == old(self).bytes();
+}
+
+pub(crate) fn read_exact_at<R:Reader>(reader:&mut R, out:&mut [u8], start:u64) -> (r:Result<(),Error>)
+    requires start + old(out).len() <= u64::MAX, start + old(out).len() <= old(reader).bytes().len(),
+    ensures final(out).len() == old(out).len(), observed(old(reader),final(reader)),
+        same_descriptor(old(reader),final(reader)),
+        final(reader).read_frame() == old(reader).read_frame(), final(reader).bytes() == old(reader).bytes(),
+        read_receipt(start as int,old(reader).calls().len(),final(reader).calls(),old(reader).bytes(),final(out)@,r),
+{
+    let image = Ghost(reader.bytes());
+    let (file,log) = reader.lend_read();
+    match read_at(file,start,out,image,log) {
+        Ok(()) => Ok(()),
+        Err(error) => match error.raw_os_error() {
+            Some(raw) => Err(Error::Os(raw)),
+            None => Err(Error::UnexpectedEof),
+        }
+    }
 }
 
 pub(crate) open spec fn observed<R:Reader>(before:&R, after:&R) -> bool {
@@ -175,7 +197,7 @@ pub(super) fn read_file<R: Reader, A: Allocator>(file: &mut R, allocator: &mut A
         |len| reserve_bytes(allocator,len),
         |bytes| {
             A::resize(&mut bytes,len);
-            file.read_exact_at(A::destination(&mut bytes),offset)
+            read_exact_at(file,A::destination(&mut bytes),offset)
         }
     )
 }

@@ -9,8 +9,8 @@ connects public behavior to production paths, evidence and open obligations.
 | --- | --- |
 | `Archive::open`, `visit_headers`, `MemberHeader::date` | [Magic read, physical header offsets and first error](../src/archive/read.rs) and [bounded date-field borrow](../proof/kani_object.rs) |
 | `Archive::visit_thin_members` | [Reader buffer](../proof/archive_thin_api.rs), [ordered name borrows](../src/archive/thin.rs), and [callback prefixes and repeated names](../src/archive.rs) |
-| `Artifact::file`, `FileArtifact`, `size` | [Descriptor admission and sampled length](../src/artifact/admission.rs) |
-| `Artifact::{read,write,rewrite}` | [Positioned ranges](../proof/artifact_read.rs), [snapshot and editor](../src/artifact/rewrite.rs), [surviving bytes](../proof/native_artifact.rs) |
+| `Artifact::file`, `size` | [Descriptor admission and sampled length](../src/artifact/admission.rs) |
+| `Artifact::{read,write,rewrite}` | [Positioned ranges](../src/artifact/storage.rs), [snapshot and editor](../src/artifact/rewrite.rs), [surviving bytes](../proof/native_artifact.rs) |
 | `is_elf` | [Four-byte prefix and short inputs](../proof/artifact_read.rs) |
 | `edit_elf_sections`, `edit_elf_sections_with_versions`, `ElfHeaderVersion` | [Wire ranges and policy](../proof/elf_wire_tables.rs), [admission and read failures](../proof/elf_wire_admission.rs) and [selected writes](../src/artifact/sections.rs) |
 | `normalize_archive_metadata` | [Scan before writes](../proof/archive_metadata.rs) and [idempotence](../proof/archive_normal_form.rs) |

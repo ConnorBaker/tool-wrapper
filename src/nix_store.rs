@@ -32,7 +32,7 @@ use crate::{
     transfers::advancing,
 };
 #[cfg(verus_keep_ghost)]
-type Artifact<'a> = ArtifactStorage<'a, &'a std::fs::File>;
+type Artifact<'a> = ArtifactStorage<&'a std::fs::File>;
 use scan::HASH_LEN;
 use std::ffi::OsStr;
 use std::io;
@@ -156,42 +156,28 @@ pub fn contains_store_hash_candidate(
     #[cfg(verus_keep_ghost)] image: Ghost<Seq<u8>>,
     #[cfg(verus_keep_ghost)] log: &mut Ghost<Reads>,
 ) -> io::Result<bool> {
-    match output {
-        Artifact::Bytes(bytes) => {
-            let mut run = 0;
-            Ok(scan::scan_candidates(bytes, &mut run))
-        }
-        Artifact::File(open) => positioned::scan_file(
-            open.file,
-            open.size,
-            #[cfg(verus_keep_ghost)]
-            image,
-            #[cfg(verus_keep_ghost)]
-            log,
-        ),
-    }
+    positioned::scan_file(
+        output.file,
+        output.size,
+        #[cfg(verus_keep_ghost)]
+        image,
+        #[cfg(verus_keep_ghost)]
+        log,
+    )
 }
 
 verus! {
     pub closed spec fn scan_ready(output:&Artifact, image:Seq<u8>) -> bool {
-        match output {
-            Artifact::Bytes(_) => true,
-            Artifact::File(open) => stable_image(open.file,image) && open.size <= image.len(),
-        }
+        stable_image(output.file,image) && output.size <= image.len()
     }
 
     pub closed spec fn scan_report(
         output:&Artifact,image:Seq<u8>,before:Reads,after:Reads,r:io::Result<bool>,
     ) -> bool {
-        match output {
-            Artifact::Bytes(bytes) => after == before && r == Ok(scan::has_candidate(bytes@)),
-            Artifact::File(open) => {
-                &&& positioned::scanned(slot(open.file),image,open.size,before,after,r)
-                &&& r is Ok ==> r == Ok(scan::has_candidate(image.take(open.size as int)))
-                &&& open.size < HASH_LEN ==> after == before
-                &&& advancing(before.0.len(),after.0) ==> r is Ok
-            },
-        }
+        &&& positioned::scanned(slot(output.file),image,output.size,before,after,r)
+        &&& r is Ok ==> r == Ok(scan::has_candidate(image.take(output.size as int)))
+        &&& output.size < HASH_LEN ==> after == before
+        &&& advancing(before.0.len(),after.0) ==> r is Ok
     }
 }
 

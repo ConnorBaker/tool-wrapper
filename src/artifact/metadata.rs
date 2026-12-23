@@ -42,7 +42,7 @@ verus! {
     // Reads, mode checks and reservations leave this state unchanged.
     pub(super) struct Image<E> {
         pub bytes: Seq<u8>,
-        pub descriptor: Option<(u32,int,int,bool)>,
+        pub descriptor: (u32,int,int,bool),
         pub buffered: bool,
         pub ready: bool,
         pub writes: Seq<Write<E>>,
@@ -140,7 +140,7 @@ proof_trait! {
                 final(self).image().writes == old(self).image().writes.push((offset,value@,r)),
                 final(self).image().buffered == old(self).image().buffered,
                 final(self).reserves() == old(self).reserves(),
-                final(self).fault() == old(self).fault(), old(self).image().descriptor is None ==> r is Ok,
+                final(self).fault() == old(self).fault(),
                 positioned_write(old(self).image().bytes,offset,value@,final(self).image().bytes,old(self).image().buffered,r),
         }
         fn malformed(&self) -> (error:Self::Error) { ensures error == Self::invalid(), }
@@ -362,7 +362,6 @@ verus! {
             (None,Some(offsets)) => {
                 &&& reserved(end.reserves(),offsets.len()) && valid(offsets,limit) && separated(offsets)
                 &&& finished(a.bytes,offsets,ZERO_FIELDS@,limit,b.writes,b.bytes,a.buffered,r)
-                &&& a.descriptor is None ==> r is Ok
             }
         }
     }

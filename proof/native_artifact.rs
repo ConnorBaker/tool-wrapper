@@ -23,7 +23,6 @@ pub(crate) enum Error {
     Append,
     Outside,
     ChangedLength,
-    WrongLength,
     AddressRange,
     Allocation,
     UnexpectedEof,
@@ -128,28 +127,6 @@ fn appends<K: Kernel>(kernel: &mut K) -> (r: Result<bool,Error>)
     }), r matches Err(e) ==> e is Os,
 {
     let fd = kernel.raw_slot();
-    appends_at(kernel, fd)
-}
-
-fn positioned<K: Kernel>(file: &mut K) -> (r: Result<(),Error>)
-    ensures flag_event(*old(file), *final(file), r),
-        r is Ok ==> final(file).flags() & APPEND == 0,
-{ admission::require_positioned(appends(file)) }
-
-pub(crate) fn appends_at<K: Kernel>(kernel: &mut K, fd: u32) -> (r: Result<bool,Error>)
-    ensures match final(kernel).control().last() {
-        Control::Flags(observed,command,reply) => observed == fd && command == F_GETFL &&
-            final(kernel).control() == old(kernel).control().push(Control::Flags(fd,F_GETFL,reply)) &&
-            r == (match reply { Ok(flags) => Ok(flags & APPEND != 0), Err(e) => Err(e) }) &&
-            (reply matches Ok(flags) ==> (fd == old(kernel).slot() ==> flags == old(kernel).flags()))
-            && (reply matches Err(e) ==> e is Os),
-        _ => false,
-    },
-    transfers_unchanged(old(kernel),final(kernel)), same_descriptor(old(kernel),final(kernel)), final(kernel).bytes() == old(kernel).bytes(),
-    final(kernel).flags() == old(kernel).flags(), final(kernel).buffered() == old(kernel).buffered(),
-    r matches Err(e) ==> e is Os,
-    no_unwind
-{
     let result = kernel.fcntl_getfl(fd,F_GETFL);
     match result {
         Ok(flags) => Ok(flags & APPEND != 0),
@@ -162,8 +139,7 @@ pub(crate) struct Backing<K: Kernel,A: read::Allocator> {
     pub(crate) allocator: A,
 }
 
-pub(crate) type FileArtifact<K, A> = crate::artifact_storage::FileStorage<Backing<K, A>>;
-pub(crate) type Artifact<'a, K, A> = crate::artifact_storage::Storage<'a, Backing<K, A>>;
+pub(crate) type Artifact<K, A> = crate::artifact_storage::Storage<Backing<K, A>>;
 
 // A read into caller storage preserves every acknowledged byte even if
 // a later read fails. The terminal errno or zero count selects the error.
@@ -179,7 +155,8 @@ pub(crate) closed spec fn read_attempt<K:Kernel>(before:K, after:K, offset:u64, 
     &&& result is Err ==> read::error_prefix(offset as int,offset+bytes.len(),prior.len(),calls,before.bytes(),bytes)
 }
 
-pub(crate) closed spec fn write_attempt<K:Kernel>(before:K, after:K, offset:u64, bytes:Seq<u8>,
+#[verifier::opaque]
+pub(crate) open spec fn write_attempt<K:Kernel>(before:K, after:K, offset:u64, bytes:Seq<u8>,
     result:Result<(),Error>) -> bool {
     ||| result is Err && flag_event(before,after,result)
     ||| exists|checked:K|
@@ -226,6 +203,7 @@ pub(crate) broadcast proof fn write_progress<K:Kernel>(a:K,b:K,at:u64,bytes:Seq<
     requires #[trigger] write_attempt(a,b,at,bytes,r), writable(a,b),
     ensures r is Ok,
 {
+    reveal(write_attempt);
     if r is Err && flag_event(a,b,r) {
         mode_progress(a,b,r);
     } else {
@@ -261,8 +239,11 @@ pub(crate) closed spec fn truncate_receipt(fd:u32, before:Seq<Control>, after:Se
     }
 }
 
-pub(crate) closed spec fn truncate_effect<K:Kernel>(before:K, after:K, size:u64, r:Result<(),Error>) -> bool {
-    before.flags() == after.flags() && transfers_unchanged(&before,&after)
+#[verifier::opaque]
+pub(crate) open spec fn truncate_effect<K:Kernel>(before:K, after:K, size:u64, r:Result<(),Error>) -> bool {
+    same_descriptor(&before,&after) && before.buffered() == after.buffered()
+        && after.bytes() == if r is Ok { rewrite::resized(before.bytes(),size) } else { before.bytes() }
+        && retains(&before,&after) && transfers_unchanged(&before,&after)
         && (size > i64::MAX ==> before == after)
         && truncate_receipt(before.slot(),before.control(),after.control(),size,r)
 }
@@ -273,15 +254,16 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     }
 }
 
-pub(crate) closed spec fn resize_attempt<K:Kernel>(before:K, after:K, size:u64, r:Result<(),Error>) -> bool {
+#[verifier::opaque]
+pub(crate) open spec fn resize_attempt<K:Kernel>(before:K, after:K, size:u64, r:Result<(),Error>) -> bool {
     ||| r is Err && flag_event(before,after,r)
     ||| exists|checked:K| flag_event(before,checked,Ok(())) &&
         #[trigger] truncate_effect(checked,after,size,r)
 }
 
 impl<K: Kernel,A: read::Allocator> Backing<K,A> {
-    pub(crate) open spec fn descriptor(&self) -> Option<(u32,int,int,bool)> {
-        Some((self.kernel.slot(),self.kernel.description(),self.kernel.offset(),self.kernel.close_on_exec()))
+    pub(crate) open spec fn descriptor(&self) -> (u32,int,int,bool) {
+        (self.kernel.slot(),self.kernel.description(),self.kernel.offset(),self.kernel.close_on_exec())
     }
     pub(crate) open spec fn image(&self) -> Seq<u8> { self.kernel.bytes() }
     pub(crate) open spec fn buffered(&self) -> bool { self.kernel.buffered() }
@@ -331,16 +313,18 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     }
 }
 
-pub(crate) fn resize<K:Kernel,A:read::Allocator>(file:&mut Backing<K,A>, size: u64) -> (r:Result<(),Error>)
-    requires old(file).ready(),
-    ensures final(file).ready(),old(file).resize_observed(final(file),size,r),
-{
-    positioned(&mut file.kernel)?;
-    let ghost checked = file.kernel;
-    let r = file.kernel.set_len(size);
-    assert(flag_event(old(file).kernel,checked,Ok(())));
-    assert(truncate_effect(checked,file.kernel,size,r));
-    r
+impl<K:Kernel,A:read::Allocator> Backing<K,A> {
+    pub(crate) fn set_len(&mut self, size:u64) -> (r:Result<(),Error>)
+        ensures old(self).allocator == final(self).allocator,
+            truncate_effect(old(self).kernel,final(self).kernel,size,r),
+    { reveal(truncate_effect); self.kernel.set_len(size) }
+
+    pub(crate) fn write_all_at(&mut self, bytes:&[u8], offset:u64) -> (r:Result<(),Error>)
+        requires offset+bytes.len() <= old(self).image().len(), offset+bytes.len() <= u64::MAX,
+        ensures old(self).allocator == final(self).allocator,
+            write::completed(&old(self).kernel,&final(self).kernel,offset,bytes@,r),
+            positioned_write(old(self).image(),offset,bytes@,final(self).image(),old(self).buffered(),r),
+    { write::all(&mut self.kernel,bytes,offset) }
 }
 
 pub(crate) fn read_owned<K:Kernel,A:read::Allocator>(file:&mut Backing<K,A>, offset:u64, count:u64) -> (r:Result<Vec<u8>,Error>)
@@ -366,7 +350,7 @@ pub(crate) fn read_at<K:Kernel,A:read::Allocator>(file:&mut Backing<K,A>,offset:
         old(file).exact_read(final(file),offset,final(into)@,r),
 {
     proof { file.kernel.live(); }
-    let r = file.kernel.read_exact_at(into, offset);
+    let r = read::read_exact_at(&mut file.kernel,into, offset);
     proof { old(file).kernel.live(); file.kernel.live(); }
     proof {
         if readable(old(file).kernel,file.kernel) {
@@ -376,74 +360,18 @@ pub(crate) fn read_at<K:Kernel,A:read::Allocator>(file:&mut Backing<K,A>,offset:
     r
 }
 
-pub(crate) open spec fn memory_allocator_ready<A:read::Allocator>(allocator: &Option<A>) -> bool {
-    *allocator matches Some(a) && a.permitted_reservations().contains(a.reservations())
-}
-
-pub(crate) open spec fn memory_allocated<A:read::Allocator>(before: &Option<A>, after: &Option<A>, count: u64,
-    error: Option<Error>) -> bool {
-    let a = before.unwrap();
-    let b = after.unwrap();
-    let log = b.reservations();
-    let event = log.last();
-    &&& *after is Some
-    &&& b.permitted_reservations() == a.permitted_reservations()
-    &&& b.permitted_reservations().contains(log)
-    &&& log == a.reservations().push(event)
-    &&& event.0 == count
-    &&& if error is None { event.1 is Some } else { error == Some(Error::Allocation) && event.1 is None }
-}
-
-pub(crate) fn reserve_bytes<A:read::Allocator>(allocator: &mut Option<A>, count: usize) -> (r:Result<Vec<u8>,Error>)
-    requires memory_allocator_ready(old(allocator)),
-    ensures memory_allocated(old(allocator),final(allocator),count as u64,r.err()),
-        r matches Ok(bytes) ==> bytes.len() == 0 &&
-            final(allocator)->Some_0.reservations().last().1 == Some(crate::bytes::borrowed::allocation(&bytes)),
-{
-    read::reserve_bytes(allocator.as_mut().unwrap(),count)
-}
-
 pub(crate) fn check_mode<K:Kernel,A:read::Allocator>(file:&mut Backing<K,A>) -> (r:Result<(),Error>)
     ensures old(file).mode_checked(final(file),r), final(file).image() == old(file).image(),
         final(file).ready() == old(file).ready(), final(file).descriptor() == old(file).descriptor(),
         final(file).buffered() == old(file).buffered(),
 {
-    positioned(&mut file.kernel)
-}
-
-pub(crate) fn write_range<K:Kernel,A:read::Allocator>(file:&mut Backing<K,A>, offset: u64, bytes: &[u8]) -> (r:Result<(),Error>)
-    requires offset+bytes.len() <= old(file).image().len(),offset+bytes.len() <= u64::MAX,
-    ensures old(file).range_written(final(file),offset,bytes@,r), final(file).ready() == old(file).ready(),
-        final(file).descriptor() == old(file).descriptor(), final(file).buffered() == old(file).buffered(),
-        positioned_write(old(file).image(),offset,bytes@,final(file).image(),old(file).buffered(),r),
-{
-    broadcast use {mode_progress, write_progress};
-    let gate = positioned(&mut file.kernel);
-    let ghost checked = file.kernel;
-    if let Err(error) = gate {
-        proof {
-            assert(exists|n:int| 0 <= n <= bytes.len() && file.kernel.bytes() ==
-                #[trigger] crate::file_bytes::overwrite(old(file).kernel.bytes(),offset as int,bytes@.take(n))) by {
-                assert(bytes@.take(0) =~= Seq::<u8>::empty());
-                assert(file.kernel.bytes() =~= crate::file_bytes::overwrite(old(file).kernel.bytes(),offset as int,bytes@.take(0)));
-            }
-        }
-        return Err(error);
-    }
-    let result = write::all(&mut file.kernel,bytes,offset);
-    proof {
-        checked.live();
-        file.kernel.live();
-        assert(write::completed(&checked,&file.kernel,offset,bytes@,result));
-    }
-    assert(write_attempt(old(file).kernel,file.kernel,offset,bytes@,result));
-    result
+    admission::require_positioned(appends(&mut file.kernel))
 }
 
 // Each primitive has already proved progress under conditions on its
 // own replies. A failure would be the terminal operation of this rewrite.
 pub(crate) proof fn rewrite_progress<K:Kernel,A:read::Allocator,C:FnOnce(&[u8])->rewrite::Decision<Error>>(
-    before:&FileArtifact<K,A>, after:&FileArtifact<K,A>, edit:C,
+    before:&Artifact<K,A>, after:&Artifact<K,A>, edit:C,
     actual:rewrite::Actual<Error>, r:Result<(),Error>,
 )
     requires rewrite::file_finished(before,after,edit,actual,r), before.size == before.file.kernel.bytes().len(), before.size <= usize::MAX,
@@ -458,6 +386,9 @@ pub(crate) proof fn rewrite_progress<K:Kernel,A:read::Allocator,C:FnOnce(&[u8])-
         },
 {
     broadcast use mode_progress;
+    reveal(write_attempt);
+    reveal(resize_attempt);
+    reveal(truncate_effect);
     if let Some((_,Ok(Some(bytes)))) = actual {
         assert(after.file.kernel.bytes() =~= bytes@);
     }

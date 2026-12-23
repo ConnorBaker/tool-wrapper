@@ -406,9 +406,6 @@ def boundary(mir, abort, signature, call, drops=()):
     body = Body(mir, signature)
     target = body.call(call)
     _, (*statements, exit) = body.blocks[target]
-    if signature.startswith((r"^borrowed\(", r"::rewrite\(_1: &mut Storage")):
-        # Every direct byte callback must pass through the checked receipt.
-        assert ">::call_once(" not in body.body, (body.name, "unrecorded rewrite callback")
     if drops == ("reserved",):
         drops = reservation_drops("_1")
         actual = re.fullmatch(rf"_\d+ = publication::publish::<C>\({PLACE}, {PLACE}, {PLACE}\) -> .*", exit)
@@ -986,11 +983,8 @@ def check(path, abort):
     for signature, call, drops in (
         (r"::rewrite_text\(_1: GeneratedFile,", r"\bgenerated::<impl GeneratedFile>::edit::<", ()),
         (r"::rewrite_text::\{closure#0\}\(", r"::rewrite::<", ()),
-        (r"::rewrite\(_1: &mut Storage", r"= file::<C>\(copy _\d+, (?:copy|move) _2\)", ()),
-        (r"::rewrite\(_1: &mut Storage", r"= borrowed::<C>\(copy _\d+, (?:copy|move) _2\)", ()),
-        (r"^borrowed\(", r"\brewrite::call::<", ()),
         (r"^rewrite::call\(_1: C, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
-        (r"::edit_file\(_1: F,", r"= one::<&mut Storage<'_, F>, R, C>\(", ("_5",)),
+        (r"::edit_file\(_1: F,", r"= one::<&mut Storage<F>, R, C>\(", ("_5",)),
         (r"^one\(_1: impl FnOnce\(A\) -> R,", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::publish\(_1: PendingOutput,", r"\bReserved::publish::<", ()),
         (r"::publish\(_1: Reserved,", r"\bpublication::publish::<", ("reserved",)),
@@ -1025,33 +1019,47 @@ def admission_dispatch(mir, abort):
 
 
 def byte_rewrite_dispatch(mir, abort):
-    body = Body(mir, r"^file\(_1: &mut FileStorage<&File>,")
+    body = Body(mir, r"::rewrite\(_1: &mut Storage<&File>,")
+    # The full snapshot and replacement use the same range operations
+    # as section edits. Require the original artifact at all four calls.
+    for call in ("check_edit_mode", "resize", "write"):
+        body.call(rf"::{call}\(copy _1[,)]")
     sample, statements, snapshot = body.site(
-        r"read_owned\(",
-        r"(?P<result>_\d+) = read_owned\((?:move|copy) (_\d+), const 0_u64, (?:move|copy) (_\d+)\)",
+        r"::read\(", rf"(?P<result>_\d+) = .+::read\(copy _1, const 0_u64, {PLACE}\)",
     )
-    assert f"{snapshot[2]} = no_retag copy ((*_1).0: &std::fs::File);" in statements, (body.name, "wrong snapshot file")
-    assert f"{snapshot[3]} = copy ((*_1).1: u64);" in statements, (body.name, "wrong snapshot length")
-    for call in ("check_mode", "resize", "write_range"):
-        _, _, target = body.site(rf"= {call}\(", rf"= {call}\({PLACE}")
-        source = unique(re.findall(rf"^ +{target[1]} = (.*);$", body.body, re.M), call)
-        assert source == "no_retag copy ((*_1).0: &std::fs::File)", (body.name, call, "wrong descriptor")
-    assert list(body.at(sample, before=("check_mode(",))), (body.name, "snapshot before mode")
+    assert f"{snapshot[2]} = copy ((*_1).1: u64);" in statements, (body.name, "wrong snapshot length")
+    assert list(body.at(sample, before=("::check_edit_mode(",))), (body.name, "snapshot before mode")
+    for method, native, arguments in (
+        ("check_edit_mode", "check_mode", ""),
+        ("read", "read_owned", ", copy _2, copy _3"),
+        ("resize", "File::set_len", ", copy _2"),
+        ("write", "<File as FileExt>::write_all_at", ", copy _3, copy _2"),
+    ):
+        driver = Body(mir, rf"^(?:storage|rewrite)::<impl .*>::{method}\(_1: &mut Storage<&File>")
+        pattern = re.escape(native)
+        use, lines, call = driver.site(pattern + r"\(", rf"{pattern}\({PLACE}{arguments}\)")
+        assert f"{call[1]} = no_retag copy ((*_1).0: &std::fs::File);" in lines, (method, "wrong descriptor")
+        if method in ("resize", "write"):
+            gate = "::check_edit_mode(copy _1)"
+            _, _, result = driver.site(re.escape(gate), r"^(_\d+) = ")
+            returned = re.search(RETURN, result.string)[1]
+            assert list(driver.at(use, before=(gate,))), (method, "mutation before flag check")
+            assert not list(driver.at(use, entry=(returned, {result[1]: 1}))), (method, "mutation after rejection")
     invoke, _, callback = body.site(r"\brewrite::call::<", rf"rewrite::call::<.*>\({PLACE}, {PLACE}\)")
     buffer = unique(re.findall(rf"(_\d+) = move \(\({snapshot['result']} as Ok\)\.0: std::vec::Vec<u8>\);", body.body), body.name)
     owner = unique(re.findall(rf"(_\d+) = move {buffer};", body.body), body.name)
     address = unique(re.findall(rf"(_\d+) = &{owner};", body.body), body.name)
     assert f"{callback[2]} = <Vec<u8> as Deref>::deref(copy {address})" in body.body
     assert ">::call_once(" not in body.body
-    body.check_unwind(invoke, abort, (owner,), before=("= read_owned(",), forbidden=("= resize(", "= write_range("))
+    body.check_unwind(invoke, abort, (owner,), before=("::read(",), forbidden=("::resize(", "::write("))
     retire, statements, call = body.site(r"std::mem::drop::<C>\(", rf"std::mem::drop::<C>\({PLACE}\)")
     assert call[1] == "_2" or f"{call[1]} = move _2;" in statements, (body.name, "wrong unused editor")
     error = unique((m[1] for line in statements if
                     (m := re.match(r"(_\d+) = move \(\(_\d+ as Err\)\.0:", line))), body.name)
     body.check_unwind(retire, abort, (error,))
-    body.check_unwind(body.call(r"check_mode\("), abort, ("_2",))
+    body.check_unwind(body.call(r"::check_edit_mode\("), abort, ("_2",))
     body.check_unwind(sample, abort, ("_2",))
-    for operation in (r"check_mode\(", r"read_owned\("):
+    for operation in (r"::check_edit_mode\(", r"::read\("):
         _, _, result = body.site(operation, r"^(_\d+) = ")
         returned = re.search(RETURN, result.string)[1]
         rejected = (returned, {result[1]: 1})
@@ -1074,8 +1082,8 @@ def elf_plan_admission(mir):
     # Carry the output borrow through inspection, then pass the caller's
     # name and the admitted table to the image-independent selector.
     start = "table_driver::admit::<"
-    _, lines, call = edit.site(re.escape(start), r"^(_\d+) = .+>\(move (_\d+), move (_\d+),")
-    assert f"{call[2]} = &(*_1);" in lines and forwarded(lines, call[3], "_3")
+    _, lines, call = edit.site(re.escape(start), r"^(_\d+) = .+>\(copy _1, move (_\d+),")
+    assert forwarded(lines, call[2], "_3")
     _, _, plan = edit.site(r"elf::prepare\(", rf"^(_\d+) = elf::prepare\(copy _2, copy {call[1]}\)")
     _, _, branch = edit.site(rf"as Try>::branch\((?:move|copy) {plan[1]}\)", r"^(_\d+) = ")
     _, lines, apply = edit.site(r" = edit::<", rf"^(_\d+) = .+>\(copy _1, copy (_\d+), {PLACE}\)")

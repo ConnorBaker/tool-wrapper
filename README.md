@@ -38,8 +38,8 @@ publication of fresh output files. [Adapter APIs, setup hook, and examples](docs
 
 Use default features for byte-preserving path prefix maps, edits to named
 uncompressed sections in little-endian ELF64, and date and ownership
-normalization for regular and thin `ar` archives. The Unix artifact APIs
-accept mutable byte slices or open files.
+normalization for regular and thin `ar` archives. Use `Artifact::file` to borrow
+an open regular file. Positioned edits preserve the seek position.
 
 ## Source layout
 

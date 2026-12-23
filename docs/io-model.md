@@ -7,7 +7,7 @@ for proof coverage.
 
 ## Artifact descriptors
 
-[`Artifact::file`](../src/artifact.rs) takes type and length from `fstat` on
+[`Artifact::file`](../src/artifact/admission.rs) takes type and length from `fstat` on
 the borrowed descriptor.
 `F_GETFL` can fail separately. Use a byte-addressable regular file with a
 meaningful size. Keep its description, flags, length and contents stable
@@ -17,8 +17,7 @@ a check and make a positioned Linux write append.
 
 The direct editor receives the file after fresh length and flag checks. Its contract
 accepts any admitted file, respects the descriptor borrow and relates its
-reply and any final file backing. It may substitute a byte slice, and its
-effects can survive an error. The wrapper preserves the open description,
+reply to the final file state. Edits can survive an error. The wrapper preserves the open description,
 seek position and close-on-exec bit.
 [Callback contract](../proof/public_producer_direct.rs)
 
@@ -240,8 +239,7 @@ control of close and reassignment for wrapper-owned slots.
 
 ## Artifact source offsets
 
-Given the same byte image, a checked range selects the same bytes on a
-stable file and a borrowed slice. The [storage driver](../src/artifact/storage.rs)
+The [storage driver](../src/artifact/storage.rs)
 uses one positioned read for a whole-file snapshot and for any other owned
 file interval. A mutable borrow covers this operation. It preserves the
 recorded length, open description, bytes and seek position. Checking the
@@ -278,8 +276,7 @@ one row at `e_shoff` before requesting the complete section array.
 The selected row gives the location of the name table. The request list
 contains at most four ranges. They are independent even where the bytes
 overlap. Each range must fit before allocation or transfer. An empty range
-still needs a valid coordinate and takes no file I/O. Memory returns the
-borrow at that offset. The file case returns an empty slice.
+still needs a valid coordinate. It returns an empty slice without I/O.
 
 A file supplies a fresh owned block for each nonempty request. If allocation
 or a positioned transfer fails, retain the exact error and stop at that
@@ -296,7 +293,7 @@ the [ELF error constructors](../src/artifact/object_elf.rs).
 | Boundary | Contract |
 | --- | --- |
 | `Vec::try_reserve_exact`, `Vec::resize` and mutable slice | Reservation supplies capacity, in-capacity resize keeps the allocation, and the initialized slice exposes that allocation. [Owned read](../src/artifact/owned_read.rs) · [Failure before I/O](../proof/elf_allocation.rs) |
-| `Vec::as_ptr` and shared windows | A valid range borrows the same allocation at its requested offset for the source lifetime. [Coordinates](../src/file_bytes.rs) · [Borrowing](../src/bytes/borrowed.rs) |
+| `Vec::as_slice` | A successful nonempty [window](../src/artifact/table_driver.rs) borrows the same allocation delivered by the positioned read. [Address and offset checks](../proof/object_elf.rs) |
 | `slice::as_chunks::<64>` | A whole number of rows partitions the bytes in order at the same address, including an unaligned start. [Row partition](../src/artifact/table_driver.rs) · [Native address checks](../proof/object_elf.rs) |
 
 The [row observer](../src/artifact/object_row.rs) borrows the suffix at the

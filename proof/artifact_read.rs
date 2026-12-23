@@ -8,7 +8,7 @@ verus! {
 
 spec fn magic() -> Seq<u8> { seq![0x7fu8, b'E', b'L', b'F'] }
 
-fn is_elf<K:Kernel,A:Allocator>(output:&mut Artifact<'_,K,A>) -> (r:Result<bool,Error>)
+fn is_elf<K:Kernel,A:Allocator>(output:&mut Artifact<K,A>) -> (r:Result<bool,Error>)
     requires old(output).ready(),
     ensures
         final(output).ready(), final(output).image() == old(output).image(),
@@ -17,9 +17,10 @@ fn is_elf<K:Kernel,A:Allocator>(output:&mut Artifact<'_,K,A>) -> (r:Result<bool,
             r == Ok(false) && *final(output) == *old(output)
         } else {
             &&& r matches Ok(answer) ==> answer == (old(output).image().take(4) == magic())
-            &&& r matches Err(e) ==> *old(output) is File && (e == Error::UnexpectedEof || e is Os)
-            &&& match (*old(output),*final(output)) {
-                (Artifact::File(before),Artifact::File(after)) => {
+            &&& r matches Err(e) ==> (e == Error::UnexpectedEof || e is Os)
+            &&& {
+                    let before = old(output);
+                    let after = &*final(output);
                     &&& before.file.allocator == after.file.allocator
                     &&& artifact::retains(&before.file.kernel,&after.file.kernel)
                     &&& artifact::readable(before.file.kernel,after.file.kernel) ==> r is Ok
@@ -29,8 +30,6 @@ fn is_elf<K:Kernel,A:Allocator>(output:&mut Artifact<'_,K,A>) -> (r:Result<bool,
                             Ok(()) => r == Ok(prefix == magic()) && prefix == old(output).image().take(4),
                             Err(e) => r == Err(e),
                         }
-                },
-                _ => true,
             }
         },
 {

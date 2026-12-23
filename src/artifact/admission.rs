@@ -7,7 +7,7 @@ use crate::file_identity::{StatusSource, status};
 #[cfg(verus_keep_ghost)]
 use crate::{
     artifact_positioned_file::{appends, flag_call},
-    artifact_storage::{FileStorage, Storage},
+    artifact_storage::Storage,
     installed_open::{abi, slot},
     native_artifact::{APPEND, Error},
     native_commit::{Abi, Reply, current_slots, retains, unchanged_slots},
@@ -18,10 +18,7 @@ use crate::{
 use std::fs::File;
 #[cfg(not(verus_keep_ghost))]
 use {
-    super::{
-        positioned_file::appends,
-        storage::{FileStorage, Storage},
-    },
+    super::{positioned_file::appends, storage::Storage},
     std::{
         convert::identity as project,
         io::{Error, ErrorKind},
@@ -122,21 +119,20 @@ pub(super) fn admit<#[cfg(verus_keep_ghost)] I: PathIo>(
 
 verus! {
     pub open(crate) spec fn opened<I:PathIo>(
-        before:&I, after:&I, source:&File, r:Result<Storage<'_,&File>,Error>,
+        before:&I, after:&I, source:&File, r:Result<Storage<&File>,Error>,
     ) -> bool {
         &&& retains(before,after) && unchanged_slots(before,after)
         &&& sampled(current_slots(after),after.history()[before.history().len() as int])
         &&& match r {
-            Ok(Storage::File(open)) => open.file == source && admitted(abi(),before.history().len(),
+            Ok(open) => open.file == source && admitted(abi(),before.history().len(),
                 after.history(),slot(source),None,Ok(open.size)),
             Err(e) => admitted(abi(),before.history().len(),after.history(),slot(source),None,Err(e)),
-            _ => false,
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<'a> Storage<'a, &'a File> {
+impl<'a> Storage<&'a File> {
     /// Borrow an ordinary, byte-addressable regular file whose reported length
     /// describes its contents. Read-only handles support inspection.
     ///
@@ -155,6 +151,6 @@ impl<'a> Storage<'a, &'a File> {
         #[cfg(verus_keep_ghost)] io: &mut I,
     ) -> Result<Self, Error> {
         let size = with_actor!(io, admit(source, None))?;
-        Ok(Self::File(FileStorage { file: source, size }))
+        Ok(Self { file: source, size })
     }
 }

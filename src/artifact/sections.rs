@@ -6,12 +6,11 @@ use super::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::{
-    artifact_storage::FileStorage,
     elf::Reservations,
     elf_exact_read::Allocator,
     elf_wire_admission::{
-        FileImage, Image, MetadataRun, Session, Trace, advancing, delivered, effects, finished,
-        loaded, loaded_payload, retained, state, visit, visited,
+        MetadataRun, Session, Trace, advancing, delivered, effects, finished, loaded,
+        loaded_payload, retained, state, visit, visited,
     },
     elf_wire_tables as wire,
     native_artifact::{Artifact, Error, Kernel},
@@ -99,17 +98,16 @@ verus! {
 }
 
 verus! {
-    pub(super) open spec fn edited<K:Kernel,A:Allocator>(before:Seq<u8>, after:&Artifact<'_,K,A>,
+    pub(super) open spec fn edited<K:Kernel,A:Allocator>(before:Seq<u8>, after:&Artifact<K,A>,
         visits:Seq<Visit>, stop:Payload, ranges:Seq<(u64,u64)>, progressed:bool, r:Result<bool,Error>,
     ) -> bool {
         let n = visits.len();
         &&& follows(visits,ranges)
         &&& edit_image(before, after.image(), visits, n - (if stop is WriteFailed { 1int } else { 0int }))
         &&& match stop {
-            Payload::WriteFailed(e) => after.descriptor() is Some && r == Err(e) && n > 0 && visits.last().selected &&
+            Payload::WriteFailed(e) => r == Err(e) && n > 0 && visits.last().selected &&
                 (after.buffered() ==> exists|k:int| #[trigger] prefix_at(after.image(),visits.last(),k)),
-            Payload::ReadFailed(at,len,e) => r == Err(e) && n < ranges.len() && ranges[n as int] == (at,len)
-                && (after.descriptor() is None ==> e == Error::Allocation),
+            Payload::ReadFailed(at,len,e) => r == Err(e) && n < ranges.len() && ranges[n as int] == (at,len),
             Payload::Ready => n == ranges.len() && r == Ok(any_approved(visits)),
         }
         &&& progressed && (forall|i:int| 0 <= i < ranges.len() ==> (#[trigger] ranges[i]).1 <= usize::MAX)
@@ -118,15 +116,15 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires accepts_visits(*old(update)), old(io).ready(), old(io).readable(old(alloc)),
+    requires accepts_visits(*old(update)), old(io).ready(),
         old(visits)@.len() == 0, old(stop)@ is Ready,
         elf::fits(plan@,old(io).image().len()), elf::disjoint(plan@),
-    ensures final(io).ready(), final(io).readable(final(alloc)),
+    ensures final(io).ready(),
         final(io).descriptor() == old(io).descriptor(), final(io).buffered() == old(io).buffered(),
         callbacks(*old(update),*final(update),final(visits)@),
         ({
-            let start = state(old(io),old(alloc));
-            let end = state(final(io),final(alloc));
+            let start = state(old(io));
+            let end = state(final(io));
             &&& retained(start,end) && effects(start,end,final(visits)@,final(stop)@)
             &&& edited(old(io).image(),final(io),final(visits)@,final(stop)@,plan@,advancing(start,end),r)
         }),
@@ -139,11 +137,10 @@ pub(super) fn edit<
     io: &mut artifact!(),
     update: &mut F,
     plan: elf::Plan,
-    #[cfg(verus_keep_ghost)] alloc: &mut Option<A>,
     #[cfg(verus_keep_ghost)] visits: &mut Ghost<Seq<Visit>>,
     #[cfg(verus_keep_ghost)] stop: &mut Ghost<Payload>,
 ) -> Result<bool, Error> {
-    proof_decl! { let ghost start = state(io,alloc); }
+    proof_decl! { let ghost start = state(io); }
     proof! { assert(callbacks(*update,*update,visits@)); }
     let ranges = plan.ranges();
     let mut i = 0;
@@ -151,9 +148,9 @@ pub(super) fn edit<
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant ranges@ == plan@,
             elf::fits(ranges@,old(io).image().len()), elf::disjoint(ranges@),
-            start == state(old(io),old(alloc)), retained(start,state(io,alloc)),
-            effects(start,state(io,alloc),visits@,stop@), stop@ is Ready,
-            io.ready(), io.readable(alloc), io.descriptor() == old(io).descriptor(), io.buffered() == old(io).buffered(),
+            start == state(old(io)), retained(start,state(io)),
+            effects(start,state(io),visits@,stop@), stop@ is Ready,
+            io.ready(), io.descriptor() == old(io).descriptor(), io.buffered() == old(io).buffered(),
             callbacks(*old(update),*update,visits@), accepts_visits(*old(update)),
             edit_image(old(io).image(), io.image(), visits@, i as int),
             i == visits@.len(), follows(visits@, ranges@), changed == any_approved(visits@),
@@ -161,19 +158,10 @@ pub(super) fn edit<
     ))]
     while i < ranges.len() {
         let (offset, size) = ranges[i];
-        proof_decl! { let ghost prior = state(io,alloc); }
-        let data = io.read(
-            #[cfg(verus_keep_ghost)]
-            alloc,
-            offset,
-            size,
-        );
-        proof_decl! { let ghost read = state(io,alloc); }
+        proof_decl! { let ghost prior = state(io); }
+        let data = io.read(offset, size);
+        proof_decl! { let ghost read = state(io); }
         proof! {
-            if io.memory() {
-                let log = read.1.reservations();
-                assert(log.last() == log[prior.1.reservations().len() as int]);
-            }
             assert(loaded_payload(prior,read,offset,size,delivered(data)));
             assert(advancing(start,read) ==> advancing(prior,read));
             assert(retained(start,read));
@@ -200,7 +188,7 @@ pub(super) fn edit<
             Ok(())
         };
         proof! {
-            let end = state(io,alloc);
+            let end = state(io);
             if let Err(e) = written { *stop = Ghost(Payload::WriteFailed(e)); }
             visited(start,prior,read,end,prev,visits@.last(),written);
             assert(advancing(start,end) ==> advancing(read,end));
@@ -216,17 +204,17 @@ pub(super) fn edit<
 verus! {
     #[verifier::prophetic]
     pub closed spec fn start<K:Kernel,A:Allocator,B:Reservations,F:FnMut(&mut [u8])->bool>(
-        output:&Artifact<'_,K,A>, session:&Session<K,A,B>, update:F, last:F,
+        output:&Artifact<K,A>, session:&Session<K,A,B>, update:F, last:F,
         policy:impl FnOnce(ElfHeaderVersion)->bool,
     ) -> bool {
         &&& wire::callable(policy) && accepts_visits(update) && last == update
-        &&& output.ready() && output.readable(&session.buffer)
+        &&& output.ready()
         &&& session.run@ is None && session.visits@.len() == 0 && session.stop@ is Ready
     }
 
     #[verifier::prophetic]
     pub closed spec fn outcome<K:Kernel,A:Allocator,B:Reservations,F:FnMut(&mut [u8])->bool>(
-        before:&Artifact<'_,K,A>, after:&Artifact<'_,K,A>, initial:&Session<K,A,B>, end:&Session<K,A,B>,
+        before:&Artifact<K,A>, after:&Artifact<K,A>, initial:&Session<K,A,B>, end:&Session<K,A,B>,
         name:Seq<u8>, update:F, last:F, policy:impl FnOnce(ElfHeaderVersion)->bool, r:Result<bool,Error>,
     ) -> bool {
         &&& callbacks(update,last,end.visits@)
@@ -328,32 +316,19 @@ pub fn edit_elf_sections_with_versions<
 ) -> Result<bool, Error> {
     proof! {
         reveal(crate::artifact_storage::Storage::active);
-        reveal(crate::artifact_storage::Storage::snapshot);
     }
     output.check_edit_mode()?;
     let selection = {
-        proof_decl! { let ghost before = state(output,&session.buffer); }
+        proof_decl! { let ghost before = state(output); }
         #[cfg(verus_keep_ghost)]
-        let (image, mut trace, mut version, size) = verus_exec_expr!({
-            let size = Ghost(output.image().len());
-            let (image,file) = match output {
-                Artifact::Bytes(bytes) => (Image::Bytes(bytes),None),
-                Artifact::File(FileStorage{file,size}) => {
-                    let origin = Ghost((file.kernel,file.allocator));
-                    proof { file.kernel.live(); assert(loaded(origin@,origin@,Seq::empty(),None)); }
-                    let sample = FileImage { origin, borrow:Ghost(file) };
-                    (Image::File(FileStorage { file:sample, size:*size }),Some(file))
-                },
-            };
-            let trace = Trace { file, calls:Ghost(Seq::empty()), terminal:Ghost(None) };
-            (image, trace, Ghost(None), size)
+        let (mut trace, mut version, size) = verus_exec_expr!({
+            proof { before.0.live(); assert(loaded(before,before,Seq::empty(),None)); }
+            let trace = Trace { origin: Ghost(before), calls:Ghost(Seq::empty()), terminal:Ghost(None) };
+            (trace, Ghost(None), Ghost(output.image().len()))
         });
         let mut rows = Vec::new();
         let mut names = Vec::new();
         let tables = table_driver::admit(
-            #[cfg(verus_keep_ghost)]
-            &image,
-            #[cfg(not(verus_keep_ghost))]
             output,
             accept_additional_version,
             &mut rows,
@@ -364,8 +339,8 @@ pub fn edit_elf_sections_with_versions<
             &mut version,
         );
         proof! {
-            if trace.file is Some { trace.io().0.live(); }
-            wire::bounds(image.snapshot(),wire::accepted(version@));
+            output.file.kernel.live();
+            wire::bounds(output.image(),wire::accepted(version@));
         }
         proof_decl! {
             let ghost requests = trace.calls@;
@@ -375,7 +350,7 @@ pub fn edit_elf_sections_with_versions<
         let result = with_actor!((&session.allocation, size), elf::prepare(name, tables));
         proof! {
             session.run = Ghost(Some(MetadataRun {
-                before, after:state(output,&session.buffer), requests, terminal,
+                before, after:state(output), requests, terminal,
                 version:version@, observed, planned:elf::meaning(result),
             }));
         }
@@ -386,8 +361,6 @@ pub fn edit_elf_sections_with_versions<
         output,
         &mut update,
         plan,
-        #[cfg(verus_keep_ghost)]
-        &mut session.buffer,
         #[cfg(verus_keep_ghost)]
         &mut session.visits,
         #[cfg(verus_keep_ghost)]

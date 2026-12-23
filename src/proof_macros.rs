@@ -82,13 +82,11 @@ macro_rules! proof_trait {
 #[cfg(not(verus_keep_ghost))]
 macro_rules! artifact {
     () => { Artifact<'_> };
-    (file) => { FileArtifact<'_> };
     (borrow $handle:expr) => { $handle };
 }
 #[cfg(verus_keep_ghost)]
 macro_rules! artifact {
-    () => { Artifact<'_, K, A> };
-    (file) => { FileArtifact<K, A> };
+    () => { Artifact<K, A> };
     (borrow $handle:expr) => { &mut $handle };
 }
 

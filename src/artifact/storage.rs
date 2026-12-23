@@ -1,175 +1,88 @@
-//! Share byte-range selection and effect sequencing across artifact backings.
+//! A recorded length and positioned operations on its descriptor.
 
-use super::rewrite;
-#[cfg(verus_keep_ghost)]
-use crate::file_bytes::positioned_write;
 use crate::file_bytes::range_end;
 #[cfg(verus_keep_ghost)]
 use crate::{
     elf_exact_read::Allocator,
-    native_artifact::{
-        Artifact, Error, Kernel, check_mode, memory_allocated, memory_allocator_ready, outside,
-        read_at, read_owned, reserve_bytes, write_range,
-    },
+    file_bytes::positioned_write,
+    native_artifact::{Artifact, Error, Kernel, check_mode, outside, read_at, read_owned},
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(not(verus_keep_ghost))]
 use {
-    super::{
-        Artifact, check_mode, outside, positioned_file::read_at, read_owned, reserve_bytes,
-        write_range,
-    },
-    std::io::Error,
+    super::{Artifact, check_mode, outside, positioned_file::read_at, read_owned},
+    std::{io::Error, os::unix::fs::FileExt},
 };
 
-/// Bytes in a fixed-size memory buffer or an open, seekable file.
-pub enum Storage<'a, F> {
-    /// A borrowed buffer whose length is fixed for the duration of an edit.
-    Bytes(&'a mut [u8]),
-    /// A file and the length observed on its descriptor.
-    File(FileStorage<F>),
-}
-
 /// A file and the length observed on its descriptor.
-pub struct FileStorage<F> {
+pub struct Storage<F> {
     pub(crate) file: F,
     pub(crate) size: u64,
 }
 
 #[cfg(any(verus_keep_ghost, feature = "wrapper"))]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<F> Storage<'_, F> {
+impl<F> Storage<F> {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires forall|arg:&mut Self| *arg == Self::File(FileStorage {file,size})
+        requires forall|arg:&mut Self| *arg == (Self {file,size})
             ==> #[trigger] edit.requires((arg,)),
-        ensures exists|arg:&mut Self| *arg == Self::File(FileStorage {file,size})
+        ensures exists|arg:&mut Self| *arg == (Self {file,size})
             && #[trigger] edit.ensures((arg,),r),
     ))]
     pub(super) fn edit_file<R, C: FnOnce(&mut Self) -> R>(file: F, size: u64, edit: C) -> R {
-        crate::invoke::one(edit, &mut Self::File(FileStorage { file, size }))
+        crate::invoke::one(edit, &mut Self { file, size })
     }
 }
 
-impl<F> Storage<'_, F> {
-    /// Return the buffer length or the recorded file length in bytes. File
-    /// construction records the descriptor's size and a successful resize updates it.
+impl<F> Storage<F> {
+    /// Return the length recorded at admission or the most recent successful resize.
     #[must_use]
-    #[cfg_attr(verus_keep_ghost, verus_spec(len =>
-        ensures len == self.extent(),
-    ))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(len => ensures len == self.extent(),))]
     pub const fn size(&self) -> u64 {
-        match self {
-            Self::Bytes(bytes) => bytes.len() as u64,
-            Self::File(open) => open.size,
-        }
+        self.size
     }
 }
 
 verus! {
-    impl<F> FileStorage<F> {
-        pub open(crate) spec fn stored_size(&self) -> nat { self.size as nat }
+    impl<F> Storage<F> {
+        pub open(crate) spec fn extent(&self) -> nat { self.size as nat }
     }
 
-    impl<F> Storage<'_, F> {
-        pub open spec fn extent(&self) -> nat {
-            match self { Self::Bytes(b) => b.len() as nat, Self::File(open) => open.stored_size() }
-        }
-
-        pub(crate) open spec fn file_case(self) -> FileStorage<F>
-            recommends self is File,
-        {
-            match self {
-                Self::File(open) => open,
-                _ => arbitrary(),
-            }
-        }
-    }
-}
-
-verus! {
-    impl<K:Kernel,A:Allocator> Artifact<'_,K,A> {
-        pub(crate) open spec fn image(&self) -> Seq<u8> {
-            match self { Self::Bytes(bytes) => bytes@, Self::File(open) => open.file.image() }
-        }
-
-        pub(crate) open spec fn descriptor(&self) -> Option<(u32,int,int,bool)> {
-            match self { Self::Bytes(_) => None, Self::File(open) => open.file.descriptor() }
-        }
-
-        pub(crate) open spec fn memory(&self) -> bool { self is Bytes }
-
-        pub(crate) open spec fn buffered(&self) -> bool {
-            match self { Self::Bytes(_) => true, Self::File(open) => open.file.buffered() }
-        }
+    impl<K:Kernel,A:Allocator> Artifact<K,A> {
+        pub(crate) open spec fn image(&self) -> Seq<u8> { self.file.image() }
+        pub(crate) open spec fn descriptor(&self) -> (u32,int,int,bool) { self.file.descriptor() }
+        pub(crate) open spec fn buffered(&self) -> bool { self.file.buffered() }
 
         pub open(crate) spec fn ready(&self) -> bool {
-            match self {
-                Self::Bytes(_) => true,
-                Self::File(open) => open.file.ready() && open.size == open.file.image().len(),
-            }
+            self.file.ready() && self.size == self.image().len()
         }
 
-        pub open(crate) spec fn written(&self, end: &Self, offset: u64, bytes: Seq<u8>,
-            r: Result<(), Error>) -> bool {
+        pub open(crate) spec fn written(&self, end:&Self, offset:u64, bytes:Seq<u8>, r:Result<(),Error>) -> bool {
             &&& end.ready() && end.image().len() == self.image().len()
             &&& end.descriptor() == self.descriptor() && end.buffered() == self.buffered()
-            &&& end.memory() == self.memory()
             &&& if offset + bytes.len() > self.image().len() {
                 r == Err(Error::Outside) && *end == *self
             } else {
-                &&& self.memory() ==> r is Ok
                 &&& positioned_write(self.image(),offset,bytes,end.image(),self.buffered(),r)
-                &&& match (self,end) {
-                    (Self::File(a),Self::File(b)) => a.file.range_written(&b.file,offset,bytes,r),
-                    _ => true,
-                }
+                &&& self.file.range_written(&end.file,offset,bytes,r)
             }
         }
 
-        pub open(crate) spec fn readable(&self, allocator: &Option<A>) -> bool {
-            match self {
-                Self::Bytes(_) => memory_allocator_ready(allocator),
-                Self::File(open) => open.size <= open.file.image().len() && open.file.ready(),
-            }
+        pub open(crate) spec fn readable(&self) -> bool {
+            self.size <= self.image().len() && self.file.ready()
         }
 
-        pub open(crate) spec fn read_result(&self, end: &Self, offset: u64, count: u64,
-            allocator: &Option<A>, after: &Option<A>, r: Result<Vec<u8>, Error>) -> bool {
+        pub open(crate) spec fn read_result(&self, end:&Self, offset:u64, count:u64, r:Result<Vec<u8>,Error>) -> bool {
             &&& self.ready() ==> end.ready()
             &&& end.image() == self.image() && end.descriptor() == self.descriptor()
             &&& end.buffered() == self.buffered()
             &&& if offset + count > self.extent() {
-                r == Err(Error::Outside) && *end == *self && *after == *allocator
+                r == Err(Error::Outside) && *end == *self
             } else {
                 &&& r != Err(Error::Outside)
-                &&& match r { Ok(bytes) => bytes@ == self.image().subrange(offset as int,offset+count), _ => true }
-                &&& match (*self, *end) {
-                    (Self::Bytes(a), Self::Bytes(b)) => a == b &&
-                        memory_allocated(allocator,after,count,r.err()),
-                    (Self::File(a), Self::File(b)) => *after == *allocator && a.size == b.size &&
-                        a.file.range_read(&b.file,offset,count,r),
-                    _ => false,
-                }
-            }
-        }
-
-        #[verifier::prophetic]
-        pub open(crate) spec fn editable<C:FnOnce(&[u8])->rewrite::Decision<Error>, R:rewrite::RetireEditor<K,A,C>>(
-            &self, edit:C, on:&R, loan:&R::Loan) -> bool {
-            &&& rewrite::callable(edit,self.image())
-            &&& self is File ==> on.ready(loan,self.descriptor())
-        }
-
-        #[verifier::prophetic]
-        pub open(crate) spec fn rewritten<C:FnOnce(&[u8])->rewrite::Decision<Error>, R:rewrite::RetireEditor<K,A,C>>(
-            &self, end:&Self, edit:C, on:&R, retired:&R, loan:&R::Loan, actual:rewrite::Actual<Error>,
-            r:Result<(),Error>) -> bool {
-            match (self,end) {
-                (Self::Bytes(a), Self::Bytes(b)) => rewrite::fixed(edit,actual,a@,b@,r),
-                (Self::File(a), Self::File(b)) => rewrite::file_finished(a,b,edit,actual,r) &&
-                    on.completed(retired,loan,&b.file,if actual is None { Some(edit) } else { None }),
-                _ => false,
+                &&& r matches Ok(bytes) ==> bytes@ == self.image().subrange(offset as int,offset+count)
+                &&& self.size == end.size && self.file.range_read(&end.file,offset,count,r)
             }
         }
     }
@@ -177,20 +90,13 @@ verus! {
 
 impl<#[cfg(verus_keep_ghost)] K: Kernel, #[cfg(verus_keep_ghost)] A: Allocator> artifact!() {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        ensures match (&*old(self), &*final(self)) {
-            (Self::Bytes(a), Self::Bytes(b)) => *final(self) == *old(self) && a@ == b@ && r == Ok(()),
-            (Self::File(a), Self::File(b)) => a.size == b.size &&
-                a.file.mode_checked(&b.file, r) && a.file.image() == b.file.image() &&
-                a.file.ready() == b.file.ready() && a.file.descriptor() == b.file.descriptor() &&
-                a.file.buffered() == b.file.buffered() && a.file.retained(&b.file),
-            _ => false,
-        },
+        ensures old(self).size == final(self).size,
+            old(self).file.mode_checked(&final(self).file, r), old(self).image() == final(self).image(),
+            old(self).ready() == final(self).ready(), old(self).descriptor() == final(self).descriptor(),
+            old(self).buffered() == final(self).buffered(), old(self).file.retained(&final(self).file),
     ))]
     pub(crate) fn check_edit_mode(&mut self) -> Result<(), Error> {
-        match self {
-            Self::Bytes(_) => Ok(()),
-            Self::File(open) => check_mode(artifact!(borrow open.file)),
-        }
+        check_mode(artifact!(borrow self.file))
     }
 
     /// Write a byte range without moving an open file's seek position.
@@ -204,142 +110,64 @@ impl<#[cfg(verus_keep_ghost)] K: Kernel, #[cfg(verus_keep_ghost)] A: Allocator> 
         ensures old(self).written(final(self),offset,bytes@,r),
     ))]
     pub fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Error> {
-        let end = range_end(offset, bytes.len() as u64, self.size()).ok_or_else(outside)?;
-        match self {
-            Self::Bytes(output) => {
-                proof_decl! { let ghost before = output@; }
-                output[offset as usize..end as usize].copy_from_slice(bytes);
-                proof! {
-                    assert(output@ =~= crate::file_bytes::overwrite(before, offset as int, bytes@));
-                }
-                Ok(())
+        range_end(offset, bytes.len() as u64, self.size()).ok_or_else(outside)?;
+        let gate = self.check_edit_mode();
+        proof_decl! { let ghost checked = self.file.kernel; }
+        proof! {
+            if gate is Err {
+                use crate::file_bytes::overwrite;
+                use crate::native_artifact::{mode_progress,write_attempt};
+                reveal(write_attempt);
+                broadcast use mode_progress;
+                assert(bytes@.take(0) =~= Seq::<u8>::empty());
+                assert(self.image() =~= overwrite(old(self).image(),offset as int,bytes@.take(0)));
+                assert(old(self).written(self,offset,bytes@,gate));
             }
-            Self::File(open) => write_range(artifact!(borrow open.file), offset, bytes),
         }
-    }
-
-    /// Rewrite the complete artifact. A callback error or `Ok(None)` leaves
-    /// the bytes unchanged. Files can change length, while borrowed buffers
-    /// must retain their original length. Keep the backing file stable against
-    /// other writers, including writes through another handle in the callback.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the artifact cannot be read, the callback fails,
-    /// a borrowed buffer would change length, or a file operation fails.
-    /// A successful resize updates the stored length even when the subsequent
-    /// positioned write fails. A write error can leave the file partially updated.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires old(self).ready(), old(actual)@ is None, old(self).editable(edit,old(on),loan),
-        ensures final(self).ready(), old(self).rewritten(final(self),edit,old(on),final(on),loan,final(actual)@,r),
-    ))]
-    pub fn rewrite<
-        C: FnOnce(&[u8]) -> rewrite::Decision<Error>,
-        #[cfg(verus_keep_ghost)] R: rewrite::RetireEditor<K, A, C>,
-    >(
-        &mut self,
-        edit: C,
-        #[cfg(verus_keep_ghost)] on: &mut R,
-        #[cfg(verus_keep_ghost)] loan: &R::Loan,
-        #[cfg(verus_keep_ghost)] actual: &mut Ghost<rewrite::Actual<Error>>,
-    ) -> Result<(), Error> {
-        match self {
-            Self::Bytes(output) => rewrite::borrowed(
-                output,
-                edit,
-                #[cfg(verus_keep_ghost)]
-                actual,
-            ),
-            Self::File(open) => rewrite::file(
-                open,
-                edit,
-                #[cfg(verus_keep_ghost)]
-                on,
-                #[cfg(verus_keep_ghost)]
-                loan,
-                #[cfg(verus_keep_ghost)]
-                actual,
-            ),
+        gate?;
+        let result = self.file.write_all_at(bytes, offset);
+        proof! {
+            use crate::native_artifact::{write_progress,write_attempt};
+            reveal(write_attempt);
+            broadcast use write_progress;
+            checked.live();
+            self.file.kernel.live();
+            assert(write_attempt(old(self).file.kernel,self.file.kernel,offset,bytes@,result));
+            assert(old(self).written(self,offset,bytes@,result));
         }
+        result
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires match &*old(self) {
-            Self::Bytes(bytes) => offset + old(into).len() <= bytes.len(),
-            Self::File(open) => offset + old(into).len() <= open.size <= open.file.image().len(),
-        },
-        ensures final(into).len() == old(into).len(),
-            match (&*old(self), &*final(self)) {
-                (Self::Bytes(a), Self::Bytes(b)) => a == b && r == Ok(()) &&
-                    final(into)@ == a@.subrange(offset as int, offset + old(into).len()),
-                (Self::File(a), Self::File(b)) => a.size == b.size &&
-                    a.file.exact_read(&b.file, offset, final(into)@, r),
-                _ => false,
-            },
+        requires offset + old(into).len() <= old(self).size <= old(self).image().len(),
+        ensures final(into).len() == old(into).len(), old(self).size == final(self).size,
+            old(self).file.exact_read(&final(self).file, offset, final(into)@, r),
     ))]
     pub(super) fn read_exact(&mut self, offset: u64, into: &mut [u8]) -> Result<(), Error> {
-        match self {
-            Self::Bytes(bytes) => {
-                let first = offset as usize;
-                into.copy_from_slice(&bytes[first..first + into.len()]);
-                Ok(())
-            }
-            Self::File(open) => read_at(artifact!(borrow open.file), offset, into),
-        }
+        read_at(artifact!(borrow self.file), offset, into)
     }
 
-    /// Read a byte range without moving an open file's seek position.
+    /// Read a byte range without moving the file's seek position.
     ///
     /// # Errors
-    ///
-    /// Returns an error for an out-of-bounds range, an unrepresentable read
-    /// length, an allocation failure, or an I/O failure.
+    /// Rejects an invalid range before allocation and propagates reservation and read errors.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires old(self).readable(old(allocator)),
-        ensures old(self).read_result(final(self),offset,count,old(allocator),final(allocator),r),
+        requires old(self).readable(),
+        ensures old(self).read_result(final(self),offset,count,r),
     ))]
-    pub fn read(
-        &mut self,
-        #[cfg(verus_keep_ghost)] allocator: &mut Option<A>,
-        offset: u64,
-        count: u64,
-    ) -> Result<Vec<u8>, Error> {
-        let end = range_end(offset, count, self.size()).ok_or_else(outside)?;
-        match self {
-            Self::Bytes(bytes) => {
-                proof! { assert(end <= bytes.len()); }
-                let selected = &bytes[offset as usize..end as usize];
-                let mut owned = reserve_bytes(
-                    #[cfg(verus_keep_ghost)]
-                    allocator,
-                    selected.len(),
-                )?;
-                owned.extend_from_slice(selected);
-                proof! { assert(owned@ =~= selected@); }
-                Ok(owned)
-            }
-            Self::File(open) => read_owned(artifact!(borrow open.file), offset, count),
-        }
+    pub fn read(&mut self, offset: u64, count: u64) -> Result<Vec<u8>, Error> {
+        range_end(offset, count, self.size()).ok_or_else(outside)?;
+        read_owned(artifact!(borrow self.file), offset, count)
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires match &*old(self) {
-            Self::Bytes(_) => true,
-            Self::File(open) => open.size <= open.file.image().len(),
-        },
-        ensures match (&*old(self), &*final(self)) {
-            (Self::Bytes(a), Self::Bytes(b)) => a == b &&
-                r == Ok(N <= a.len() && a@.take(N as int) == magic@),
-            (Self::File(a), Self::File(b)) => a.size == b.size &&
-                if N <= a.size {
-                    exists|prefix: Seq<u8>, status: Result<(), Error>|
-                        prefix.len() == N && #[trigger] a.file.exact_read(&b.file, 0, prefix, status) &&
-                        match status { Ok(()) => r == Ok(prefix == magic@), Err(e) => r == Err(e) }
-                } else {
-                    a.file == b.file && r == Ok(false)
-                },
-            _ => false,
-        },
+        requires old(self).size <= old(self).image().len(),
+        ensures old(self).size == final(self).size,
+            if N <= old(self).size {
+                exists|prefix: Seq<u8>, status: Result<(), Error>|
+                    prefix.len() == N && #[trigger] old(self).file.exact_read(&final(self).file, 0, prefix, status) &&
+                    match status { Ok(()) => r == Ok(prefix == magic@), Err(e) => r == Err(e) }
+            } else { *old(self) == *final(self) && r == Ok(false) },
     ))]
     pub(super) fn starts_with<const N: usize>(&mut self, magic: &[u8; N]) -> Result<bool, Error> {
         if self.size() < N as u64 {
