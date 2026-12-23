@@ -5,7 +5,7 @@
 //! Filesystem state, actual permissions and close are outside this check.
 //! The model permits one EINTR before a terminal openat reply.
 
-use super::{ScratchPath, acquire::Acquire};
+use super::{acquire::open_candidate, bytes, lock_slot};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use std::ffi::{CStr, OsStr};
@@ -114,8 +114,8 @@ fn native_scratch_attempt_preserves_path_order_and_outcome() {
 
     // A byte path with a valid final component and a parent that can contain NUL.
     let path = [b'/', parent_name, b'/', name];
-    let mut location = ScratchPath(PathBuf::from(OsStr::from_bytes(&path)));
-    let result = Acquire::open(&mut location);
+    let location = PathBuf::from(OsStr::from_bytes(&path));
+    let result = open_candidate(bytes(&location));
     kani::cover!(parent_name == 0 && CALL_COUNT.load(Relaxed) == 0);
     if parent_name == 0 {
         let error = result.unwrap_err();
@@ -129,7 +129,7 @@ fn native_scratch_attempt_preserves_path_order_and_outcome() {
     match result {
         Ok(Some(file)) => {
             assert!(admitted && open_errno == 0);
-            match location.lock(&file) {
+            match lock_slot(&file) {
                 Ok(()) => assert_eq!(lock_errno, 0),
                 Err(error) => {
                     assert_ne!(lock_errno, 0);

@@ -1,6 +1,8 @@
 //! Linux open-file descriptions at the scratch release boundary.
 
-use crate::cleanup::{LeasePhase, Observation, Release};
+#[verus_verify]
+#[path = "../src/scratch/cleanup.rs"]
+pub(crate) mod cleanup;
 use crate::file_identity::FileIdentity;
 use crate::inheritance::{Descriptor, DescriptorTable};
 use crate::native_commit::{self, Abi, Call, Reply};
@@ -45,8 +47,11 @@ verus! {
         &&& !table.contains_key(f.slot())
         &&& forall|slot:u32| #[trigger] table.contains_key(slot) ==> table[slot].description!=f.description()
     }
+    pub(crate) open spec fn owns_lease(table:DescriptorTable,slot:u32,description:int) -> bool {
+        table.contains_key(slot) && table[slot].description == description
+    }
     pub(crate) closed spec fn live(table:DescriptorTable, owner:Owner) -> bool {
-        table.contains_key(owner.slot()) && table[owner.slot()].description == owner.description()
+        owns_lease(table,owner.slot(),owner.description())
     }
     pub(crate) closed spec fn descriptor_view<K:Physical+?Sized>(io:&K) -> DescriptorTable {native_directory::descriptors(io.slots())}
     spec fn sampled<K:PathKernel>(before:&K,after:&K,target:Target,path:Seq<u8>,answer:Result<Stat,i32>)->bool {
@@ -167,6 +172,11 @@ verus! {
         Ok(Owner{file})
     }
 
+    spec fn returned_close<K:Linux>(before:&K,after:&K,target:Target,h:Owner)->bool {
+        &&& descriptor_frame(before,after)
+        &&& exists|raw:i64| -4095<=raw<=0 && #[trigger] observed_close(before,after,close_call(target.abi(),h.slot() as i32),raw)
+    }
+
     fn close_owned<K:FileClose>(io:&mut K,target:Target,owner:Owner)->(raw:i64)
         requires live(descriptor_view(old(io)),owner), old(io).returning_context(),
         ensures descriptor_frame(old(io),final(io)), kernel_slots(old(io)) ==> kernel_slots(final(io)),
@@ -193,22 +203,24 @@ verus! {
 
     enum TryLockError { WouldBlock, Error(i32) }
 
-    fn std_try_lock<K:ReleaseKernel>(io:&mut K,target:Target,file:&Owner)->(r:Result<(),TryLockError>)
-        requires file.slot()<=i32::MAX, live(descriptor_view(old(io)),*file),
-        ensures status::preserved(old(io),final(io)),
-            final(io).flock_request().0==acquisition::flock_number(target),
-            final(io).flock_request().1==file.slot(), final(io).flock_request().2==LOCK_EX|LOCK_NB,
-            r==match final(io).flock_request().3 {
-                0=>Ok(()), n if n==-(EWOULDBLOCK as i64)=>Err(TryLockError::WouldBlock),
-                n=>Err(TryLockError::Error((-(n as int)) as i32)),
-            },
-            r==Err(TryLockError::WouldBlock) ==> (final(io).blocker() matches Some(other) && other!=file.description()),
-            r is Ok ==> !(final(io).blocker() matches Some(other) && other!=file.description()),
-    {
-        match acquisition::libc_flock(io,target,file.raw(),LOCK_EX|LOCK_NB) {
-            Ok(_) => Ok(()),
-            Err(EWOULDBLOCK) => Err(TryLockError::WouldBlock),
-            Err(error) => Err(TryLockError::Error(error)),
+    impl Owner {
+        fn try_lock<K:ReleaseKernel>(&self,io:&mut K,target:Target)->(r:Result<(),TryLockError>)
+            requires self.slot()<=i32::MAX, live(descriptor_view(old(io)),*self),
+            ensures status::preserved(old(io),final(io)),
+                final(io).flock_request().0==acquisition::flock_number(target),
+                final(io).flock_request().1==self.slot(), final(io).flock_request().2==LOCK_EX|LOCK_NB,
+                r==match final(io).flock_request().3 {
+                    0=>Ok(()), n if n==-(EWOULDBLOCK as i64)=>Err(TryLockError::WouldBlock),
+                    n=>Err(TryLockError::Error((-(n as int)) as i32)),
+                },
+                r==Err(TryLockError::WouldBlock) ==> (final(io).blocker() matches Some(other) && other!=self.description()),
+                r is Ok ==> !(final(io).blocker() matches Some(other) && other!=self.description()),
+        {
+            match acquisition::libc_flock(io,target,self.raw(),LOCK_EX|LOCK_NB) {
+                Ok(_) => Ok(()),
+                Err(EWOULDBLOCK) => Err(TryLockError::WouldBlock),
+                Err(error) => Err(TryLockError::Error(error)),
+            }
         }
     }
 
@@ -232,9 +244,6 @@ verus! {
         kernel.descriptor_status(file.raw())
     }
 
-    type Sample<K>=crate::cleanup::Sample<K,Target>;
-    type Phase<K>=LeasePhase<Owner,i32,Sample<K>>;
-
     spec fn inspected<K:PathKernel>(before:&K,after:&K,file:Owner,r:Result<FileIdentity,i32>)->bool {
         exists|raw:Result<Stat,i32>| #[trigger] descriptor_sample(before,after,file,raw) &&
             r==match raw { Ok(info)=>Ok((info.dev,info.ino)),Err(e)=>Err(e) }
@@ -250,8 +259,8 @@ verus! {
         Ok(file_identity(&stat))
     }
 
-    fn release_binding<K:ReleaseKernel>(
-        kernel:&mut K, target:Target, path:&[u8], witness:&mut Ghost<Result<Stat,i32>>,
+    fn release_binding<K:PathKernel>(
+        kernel:&mut K, target:Target, witness:&mut Ghost<Result<Stat,i32>>, path:&[u8],
     )->(r:Result<Option<FileIdentity>,i32>)
         requires !path@.contains(0u8),
         ensures status::unchanged(old(kernel),final(kernel)),
@@ -279,110 +288,10 @@ verus! {
 
     use crate::acquire::ENOENT;
 
-    struct ScratchLease<'a,K> {
-        kernel:K,
-        path:&'a [u8],
-        target:Target,
-        stage:Ghost<Phase<K>>,
-    }
-
-    impl<K:ReleaseKernel> Release for ScratchLease<'_,K> {
-        type Error=i32;
-        type Handle=Owner;
-        type Native=K;
-        type Target=Target;
-        closed spec fn target(&self)->Target {self.target}
-        closed spec fn inspected(s:Sample<K>,file:Owner,r:Result<FileIdentity,i32>)->bool {
-            inspected(&s.before,&s.after,file,r)
-        }
-        closed spec fn native(&self)->K {self.kernel}
-
-        closed spec fn identity(file:Owner)->FileIdentity {crate::file_identity::inode(file.description())}
-        closed spec fn slot(file:Owner)->u32 {file.slot()}
-        closed spec fn description(file:Owner)->int {file.description() as int}
-        closed spec fn slots(&self)->DescriptorTable {descriptor_view(&self.kernel)}
-        closed spec fn coordinate(&self)->Seq<u8> {self.path@}
-        closed spec fn ready(&self)->bool {
-            native_ready(&self.kernel,self.path@) &&
-                match self.stage@ {
-                    LeasePhase::Reopened(_,Ok(file)) | LeasePhase::Cleaning(_,file,_) => file.slot()<=i32::MAX,
-                    _=>true,
-                }
-        }
-        closed spec fn phase(&self)->Phase<K> {self.stage@}
-        closed spec fn locked(&self,file:Owner)->bool {
-            self.stage@ matches LeasePhase::Cleaning(_,f,observation) && f==file &&
-                !(observation is Ready || observation is Lock && observation!=Observation::Lock(Ok(true)))
-        }
-
-        fn independent(&mut self,lease:&Owner)->(r:Result<Owner,i32>) {
-            proof { assert(old(self).owns(*lease)); }
-            let r=open_directory(&mut self.kernel,self.target,Some(lease),b".");
-            proof {self.stage=Ghost(LeasePhase::Reopened(*lease,r));}
-            r
-        }
-        fn relinquish(&mut self,lease:Owner) {
-            proof { assert(old(self).owns(lease)); }
-            close_owned(&mut self.kernel,self.target,lease);
-            proof {
-                self.stage=Ghost(match old(self).stage@->Reopened_1 {
-                    Ok(file)=>LeasePhase::Cleaning(lease,file,Observation::Ready),
-                    Err(e)=>LeasePhase::Finished(lease,Err(e)),
-                });
-                if let Ok(file)=old(self).stage@->Reopened_1 { assert(self.cleaning(file)); }
-            }
-        }
-        fn try_lock(&mut self,file:&Owner)->(r:Result<bool,i32>) {
-            proof { assert(old(self).cleaning(*file)); }
-            let r=match std_try_lock(&mut self.kernel,self.target,file) {
-                Ok(()) => Ok(true),
-                Err(TryLockError::WouldBlock) => Ok(false),
-                Err(TryLockError::Error(error)) => Err(error),
-            };
-            proof {self.stage=Ghost(LeasePhase::Cleaning(old(self).stage@->Cleaning_0,*file,Observation::Lock(r)));}
-            r
-        }
-        fn opened_identity(&mut self,file:&Owner)->(r:Result<FileIdentity,i32>) {
-            proof { assert(old(self).cleaning(*file)); }
-            let r=descriptor_identity(&mut self.kernel,file);
-            proof {
-                let sample=Sample{before:old(self).kernel,after:self.kernel,target:self.target};
-                self.stage=Ghost(LeasePhase::Cleaning(old(self).stage@->Cleaning_0,*file,Observation::Open(r,sample)));
-            }
-            r
-        }
-        fn path_identity(&mut self,file:&Owner)->(r:Result<Option<FileIdentity>,i32>) {
-            proof { assert(old(self).cleaning(*file)); }
-            let checkpoint=Ghost(self.kernel);
-            let mut witness=Ghost(Err(0));
-            let r=release_binding(&mut self.kernel,self.target,self.path,&mut witness);
-            proof {
-                if r==Ok(Some(crate::file_identity::inode(file.description()))) {
-                    let info=witness@->Ok_0;
-                    self.kernel.matched_root(&checkpoint@,self.target,self.path@,*file,info);
-                }
-                self.stage=Ghost(LeasePhase::Cleaning(old(self).stage@->Cleaning_0,*file,
-                    Observation::Path(r,old(self).stage@->Cleaning_2->Open_1)));
-            }
-            r
-        }
-        fn remove(self,file:&Owner)->(r:(Self,Result<(),i32>)) {
-            proof { assert(self.cleaning(*file)); }
-            let ScratchLease{mut kernel,path,target,stage}=self;
-            let reply=kernel.remove_dir_all(path,Ghost(file.slot()));
-            let stage=Ghost(LeasePhase::Cleaning(stage@->Cleaning_0,*file,Observation::Remove(reply,stage@->Cleaning_2->Path_1)));
-            (ScratchLease{kernel,path,target,stage},reply)
-        }
-        fn retire(&mut self,file:Owner) {
-            proof { assert(old(self).cleaning(file)); }
-            close_owned(&mut self.kernel,self.target,file);
-            proof {self.stage=Ghost(LeasePhase::Finished(old(self).stage@->Cleaning_0,Ok((file,old(self).stage@->Cleaning_2))));}
-        }
-    }
 }
 
 #[path = "scratch_acquire.rs"]
-mod acquisition;
+pub(crate) mod acquisition;
 
 #[path = "native_completion.rs"]
 pub(crate) mod completion;

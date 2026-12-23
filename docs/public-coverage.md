@@ -33,7 +33,7 @@ connects public behavior to production paths, evidence and open obligations.
 | `response::{walk,Edit}`, `Syntax`, `Gnu`, [`IncludeField::plain`](../src/response/bounds.rs), `Limits` | [Default limits](../src/response/replay.rs), [public frame and limits in MIR](../verification/tests/editor-unwind.py), [traversal prefix](../proof/response_walker.rs) and [GNU expansion](../proof/gnu_expansion.rs) |
 | `option_group`, `Group`, `Kind`, `OptionArg`, `OptionKind`, `OptionError` | [Operand consumption, classification and errors](../src/response/option.rs) |
 | `response::Error::{io_error,into_io_error,path,kind}`, `FileError`, `LoadError`, `GrammarError`, `StageError` | [Public path and cause](../src/response/issue.rs), [payload and diagnostic prefix](../proof/response_diagnostic.rs) and [compiled constructor](../verification/tests/editor-unwind.py) |
-| `ScratchDirectory::{acquire,acquire_with_marker,path,lease,release}`, drop, `ScratchAcquireError`, `ScratchFailure`, `ScratchRelease` | [Acquisition and error reporting](../proof/scratch_public.rs), [lease and removal](../proof/scratch_lease.rs) and [drop diagnostic](../proof/scratch_diagnostic.rs) |
+| `ScratchDirectory::{acquire,acquire_with_marker,path,lease,release}`, drop, `ScratchAcquireError`, `ScratchFailure`, `ScratchRelease` | [Acquisition](../src/scratch/acquire.rs), [release](../src/scratch/cleanup.rs), [ownership and error reporting](../proof/scratch_public.rs), [native observations](../proof/scratch_lease.rs) and [drop diagnostic](../proof/scratch_diagnostic.rs) |
 | `StableId::{new,push,finish}` | [Byte framing and identifier](../src/scratch/stable_id.rs) |
 
 ### Commands and the static executable

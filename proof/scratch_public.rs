@@ -1,60 +1,22 @@
 //! Observable ownership, error and presentation contracts of the public scratch API.
 use super::*;
-use crate::{acquire, cleanup, prepare, stable_id};
-use crate::{cleanup::ScratchRelease, prepare::ScratchFailure};
+use crate::cleanup::ScratchRelease;
+use crate::{cleanup, prepare, stable_id};
 use crate::{diagnostic_exit::WriteResult, native_diagnostic::Actor, scratch_diagnostic};
 
 verus! {
     pub(super) type Reason<E>=prepare::ScratchFailure<E>;
     pub(crate) type Report<E>=cleanup::ScratchRelease<E>;
-    pub(super) type Record<H,E>=Result<H,Reason<E>>;
-    pub(crate) struct ScratchDirectory<H> {pub(super) path:Vec<u8>,pub(super) lease:Option<H>}
+    pub(crate) struct ScratchDirectory {pub(super) path:Vec<u8>,pub(super) lease:Option<Owner>}
     pub(super) struct ScratchAcquireError<E> {pub(super) path:Vec<u8>,pub(super) reason:Reason<E>}
-    pub(super) trait Location:acquire::Acquire {
-        fn export(&self)->(path:Vec<u8>) ensures path@==self.place().spelling;
-    }
-    pub(super) trait Credentials {
-        spec fn effective(&self)->u32;
-        fn geteuid(&self)->(uid:u32)
-            ensures uid == self.effective();
-    }
-
-    pub(super) open spec fn acquisition<A:Location>(initial:A,after:A,uid:u32,marker:Seq<u8>,raw:Record<A::Handle,A::Error>,
-        prep:acquire::Receipt<A>,public:Result<ScratchDirectory<A::Handle>,ScratchAcquireError<A::Error>>)->bool {
-        &&& acquire::acquired(initial,after,uid,marker,raw,prep)
-        &&& match (public,raw) {
-            (Ok(dir),Ok(h))=>dir.path@==after.place().spelling && dir.lease==Some(h),
-            (Err(e),Err(reason))=>e.reason==reason && e.path@==after.place().spelling,
-            _=>false,
-        }
-    }
-    impl<H> ScratchDirectory<H> {
-        pub(super) fn acquire_with_marker<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<acquire::Receipt<A>>,
-            observed:&mut Ghost<Option<Record<H,A::Error>>>,marker:&[u8])->(r:Result<Self,ScratchAcquireError<A::Error>>)
-            requires old(receipt)@ == acquire::empty::<A>(), old(location).candidate() is None, !old(location).place().anchored, old(location).consistent(), old(location).fresh(),
-            ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),marker@,raw,final(receipt)@,r),
-        {
-            let result = acquire::acquire(location, uid.geteuid(), marker, receipt);
-            proof { *observed = Ghost(Some(result)); }
-            match acquire::located(location.export(), result) {
-                Ok((path, lease)) => Ok(Self { path, lease: Some(lease) }),
-                Err((path, reason)) => Err(ScratchAcquireError { path, reason }),
-            }
-        }
-        pub(super) fn acquire<A:Location<Handle=H>,C:Credentials>(location:&mut A,uid:&C,receipt:&mut Ghost<acquire::Receipt<A>>,
-            observed:&mut Ghost<Option<Record<H,A::Error>>>)->(r:Result<Self,ScratchAcquireError<A::Error>>)
-            requires old(receipt)@ == acquire::empty::<A>(), old(location).candidate() is None, !old(location).place().anchored, old(location).consistent(), old(location).fresh(),
-            ensures final(observed)@ matches Some(raw) && acquisition(*old(location),*final(location),uid.effective(),b".tool-wrapper"@,raw,final(receipt)@,r),
-        { Self::acquire_with_marker(location,uid,receipt,observed,acquire::default_marker()) }
+    impl ScratchDirectory {
         fn path(&self)->(r:&Vec<u8>) ensures *r==self.path,
         { &self.path }
         pub(crate) closed spec fn path_bytes(&self) -> Seq<u8> { self.path@ }
-        pub(crate) closed spec fn held_lease(&self) -> Option<H> { self.lease }
-        pub(crate) fn lease(&self)->(r:Option<&H>) ensures match (self.held_lease(),r) {(Some(h),Some(b))=>h==*b,(None,None)=>true,_=>false},
+        pub(crate) closed spec fn held_lease(&self) -> Option<Owner> { self.lease }
+        pub(crate) fn lease(&self)->(r:Option<&Owner>) ensures match (self.held_lease(),r) {(Some(h),Some(b))=>h==*b,(None,None)=>true,_=>false},
         { self.lease.as_ref() }
-    }
 
-    impl ScratchDirectory<Owner> {
         pub(crate) closed spec fn held_file(&self) -> Option<Lease> {
             match self.held_lease() { Some(owner) => Some(owner.file), None => None }
         }
@@ -71,36 +33,25 @@ verus! {
     }
 
     fn missing()->i32 {0} // Unreachable for a value returned by acquisition.
-    fn explicit<H,R:Release<Handle=H,Error=i32>>(lease:&mut Option<H>,io:R)->(r:(R,Report<i32>))
-        requires *old(lease) matches Some(h) && io.ready() && io.owns(h) && io.phase() is Held,
-        ensures *final(lease) is None, native_commit::retains(&io.native(),&r.0.native()),
-            r.0.coordinate()==io.coordinate(), cleanup::consumed(io,r.0,old(lease).unwrap(),r.1),
-            r.0.slots()==io.slots().remove(R::slot(old(lease).unwrap())),
-    {
-        let (next, report) = cleanup::release_owned(io, lease);
-        (next, report.unwrap_or_else(|| ScratchRelease::Unexamined(missing())))
-    }
-}
-
-verus! {
     // The explicit result belongs to the completed cleanup. Dropping the
     // consumed directory afterwards has no lease and emits no diagnostic.
-    fn release_owner<K:ReleaseKernel+Actor>(directory:ScratchDirectory<Owner>,kernel:K,target:Target)
-        ->(r:(K,Report<i32>,Ghost<Phase<K>>))
+    fn release_owner<K:ReleaseKernel+Actor>(directory:ScratchDirectory,kernel:K,target:Target)
+        ->(r:(K,Report<i32>))
         requires directory.lease matches Some(h) && live(descriptor_view(&kernel),h), native_ready(&kernel,directory.path@),
-        ensures before_warning(&kernel,&r.0,target,directory.lease,r.2@,Some(r.1)),
+        ensures before_warning(&kernel,&r.0,target,directory.path@,directory.lease,Some(r.1)),
             !live(descriptor_view(&r.0),directory.lease.unwrap()),
     {
         let ScratchDirectory{path,mut lease}=directory;
-        let io=ScratchLease{kernel,path:path.as_slice(),target,stage:Ghost(LeasePhase::Held)};
-        let (ScratchLease{kernel,stage,..},report)=explicit(&mut lease,io);
+        let mut kernel=kernel;
+        let report=cleanup::release_owned(&mut kernel,target,path.as_slice(),&mut lease)
+            .unwrap_or_else(|| ScratchRelease::Unexamined(missing()));
         let ghost released=kernel;
         let (after,cut)=drop_owner(Some(ScratchDirectory{path,lease}),kernel,target);
         assert(cut@.before==released && cut@.after==released);
         assert(cut@.report is None && cut@.warning is None);
-        (after,report,stage)
+        (after,report)
     }
-    pub(crate) type ProducerScratch = Option<ScratchDirectory<Owner>>;
+    pub(crate) type ProducerScratch = Option<ScratchDirectory>;
 
     pub(crate) closed spec fn holds_owner<K:Physical>(kernel:&K,scratch:ProducerScratch) -> bool {
         match scratch {
@@ -109,7 +60,7 @@ verus! {
         }
     }
 
-    pub(super) proof fn handoff<K:Physical>(kernel:&K,dir:ScratchDirectory<Owner>)
+    pub(super) proof fn handoff<K:Physical>(kernel:&K,dir:ScratchDirectory)
         requires !dir.path@.contains(0u8), dir.lease matches Some(owner) && live(descriptor_view(kernel),owner),
         ensures holds_owner(kernel,Some(dir)), release_spelling(Some(dir)),
     {}
@@ -120,7 +71,7 @@ verus! {
 
     pub(crate) open spec fn owner_slot_live<K:ReleaseKernel>(kernel:&K,scratch:ProducerScratch) -> bool {
         match scratch {
-            Some(dir) => dir.held_file() matches Some(file) ==> cleanup::owns_lease(
+            Some(dir) => dir.held_file() matches Some(file) ==> owns_lease(
                 native_directory::descriptors(native_commit::current_slots(kernel)),file.slot(),file.description()),
             None => true,
         }
@@ -148,20 +99,15 @@ verus! {
         pub(crate) namespace:K,
         pub(crate) after:K,
         pub(crate) target:Target,
-        pub(crate) phase:Phase<K>,
         pub(crate) report:Option<Report<i32>>,
         pub(crate) warning:Option<(K,WriteResult)>,
     }
-    spec fn before_warning<K:ReleaseKernel>(before:&K,cleaned:&K,target:Target,lease:Option<Owner>,
-        phase:Phase<K>,report:Option<Report<i32>>) -> bool
+    spec fn before_warning<K:ReleaseKernel>(before:&K,cleaned:&K,target:Target,path:Seq<u8>,
+        lease:Option<Owner>,report:Option<Report<i32>>) -> bool
     {
-        &&& native_commit::retains(before,cleaned)
-        &&& match (lease,report) {
-            (Some(owner),Some(report)) => {
-                &&& descriptor_view(cleaned)==descriptor_view(before).remove(owner.slot())
-                &&& cleanup::finished::<ScratchLease<K>>(*before,*cleaned,target,descriptor_view(cleaned),phase,owner,report)
-            },
-            (None,None) => *before==*cleaned && phase is Held,
+        match (lease,report) {
+            (Some(owner),Some(report)) => cleanup::released(before,cleaned,target,path,owner,report),
+            (None,None) => *before==*cleaned,
             _ => false,
         }
     }
@@ -176,11 +122,11 @@ verus! {
                 &&& if directory.held_lease() is Some {
                     native_ready(&cut.namespace,directory.path@) && holds_owner(&cut.namespace,scratch)
                 } else { cut.namespace == cut.before }
-                &&& before_warning(&cut.namespace,&cleaned,cut.target,directory.held_lease(),cut.phase,cut.report)
+                &&& before_warning(&cut.namespace,&cleaned,cut.target,directory.path@,directory.held_lease(),cut.report)
                 &&& scratch_diagnostic::warned(&cleaned,&cut.after,directory.path@,cut.report,warning)
                 &&& descriptor_view(&cut.after)==descriptor_view(&cleaned)
             },
-            None=>cut.namespace==cut.before && cut.before==cut.after && cut.report is None && cut.phase is Held && cut.warning is None,
+            None=>cut.namespace==cut.before && cut.before==cut.after && cut.report is None && cut.warning is None,
         }
     }
     pub(crate) proof fn no_scratch_cut<K:ReleaseKernel+Actor>(cut:ReleaseCut<K>)
@@ -209,68 +155,30 @@ verus! {
                     }
                 }
                 let ghost namespace=kernel;
-                let io=ScratchLease{kernel,path:path.as_slice(),target,stage:Ghost(LeasePhase::Held)};
                 let ghost owner=lease;
-                let (mut io,report)=cleanup::release_owned(io,&mut lease);
-                let ghost cleaned=io.kernel;
-                assert(before_warning(&namespace,&cleaned,target,owner,io.stage@,report));
+                let report=cleanup::release_owned(&mut kernel,target,path.as_slice(),&mut lease);
+                let ghost cleaned=kernel;
+                assert(before_warning(&namespace,&cleaned,target,path@,owner,report));
                 proof { native_commit::retain(&before,&namespace,&cleaned); }
-                let reply=scratch_diagnostic::after_cleanup(&mut io.kernel,path.as_slice(),&report);
+                let reply=scratch_diagnostic::after_cleanup(&mut kernel,path.as_slice(),&report);
                 let ghost warning=match reply {Some(written)=>Some((cleaned,written)),None=>None};
                 proof {
-                    assert(native_commit::unchanged_history(&cleaned,&io.kernel));
-                    assert(native_commit::retains(&cleaned,&io.kernel));
-                    native_commit::retain(&before,&cleaned,&io.kernel);
+                    assert(native_commit::unchanged_history(&cleaned,&kernel));
+                    assert(native_commit::retains(&cleaned,&kernel));
+                    native_commit::retain(&before,&cleaned,&kernel);
                     cleaned.slots_at_current_cut();
-                    io.kernel.slots_at_current_cut();
-                    assert(io.kernel.slots_at(cleaned.history().len() as int)==native_commit::current_slots(&cleaned));
+                    kernel.slots_at_current_cut();
+                    assert(kernel.slots_at(cleaned.history().len() as int)==native_commit::current_slots(&cleaned));
                 }
-                (io.kernel,Ghost(ReleaseCut {target,before,namespace,after:io.kernel,phase:io.stage@,report,warning}))
+                (kernel,Ghost(ReleaseCut {target,before,namespace,after:kernel,report,warning}))
             },
             None=>{
-                let cut=Ghost(ReleaseCut {target,before,namespace:before,after:kernel,phase:LeasePhase::Held,report:None,warning:None});
+                let cut=Ghost(ReleaseCut {target,before,namespace:before,after:kernel,report:None,warning:None});
                 (kernel,cut)
             },
         }
     }
 
-}
-
-use crate::path_coordinates as coordinates;
-use crate::public_files::{Cwd, CwdKernel, cwd_effect};
-verus! {
-    pub(super) struct ScratchPath<K>(pub(super) Vec<u8>,pub(super) K);
-    pub(super) open spec fn anchored<E>(input:Seq<u8>,reads:Seq<Result<Seq<u8>,E>>,after:Vec<u8>,r:Result<(),Reason<E>>)->bool {
-        if r==Err(Reason::InvalidDirectoryPath) {
-            &&& after@==input && reads.len()==0
-            &&& forall|s:int,e:int| #[trigger] acquire::cuts(input,s,e) ==> !prepare::component(input.subrange(s,e))
-        } else {
-            exists|s:int,e:int| #[trigger] acquire::cuts(input,s,e) && prepare::component(input.subrange(s,e)) &&
-                match r {
-                    Ok(())=>coordinates::resolution(input.take(e),reads,Ok(after)) && coordinates::final_name(after@,input.subrange(s,e)),
-                    Err(Reason::Io(errno))=>after@==input && coordinates::resolution(input.take(e),reads,Err(coordinates::ResolveError::CurrentDirectory(errno))),
-                    _=>false,
-                }
-        }
-    }
-    impl<K> ScratchPath<K> {
-        pub(super) fn anchor<D:CwdKernel>(&mut self,io:&mut Cwd<D>)->(r:Result<(),Reason<i32>>)
-            requires old(io).observations().len()==0,
-            ensures anchored(old(self).0@,final(io).observations(),final(self).0,r), final(self).1==old(self).1,
-                cwd_effect(*old(io),*final(io)),
-        {
-            let entry=acquire::directory_entry(self.0.as_slice()).ok_or(ScratchFailure::InvalidDirectoryPath)?;
-            let ghost path=self.0@;
-            let ghost (at,end)=choose|s:int,e:int| #[trigger] acquire::cuts(path,s,e) && entry@==path.take(e) && prepare::component(path.subrange(s,e));
-            proof {
-                assert(entry@.skip(at) =~= path.subrange(at,end));
-                if at>0 { assert(entry@[at-1]==path[at-1]); }
-            }
-            let coordinate=Ghost(at);
-            self.0 = coordinates::absolute_entry(io,entry,coordinate)?;
-            Ok(())
-        }
-    }
 }
 
 verus! {

@@ -2,18 +2,19 @@
 
 use super::*;
 use crate::native_commit::{self, Observations};
-use crate::native_direct_output::close_call;
 use crate::{
-    acquire,
     native_commit::Abi,
     native_fcntl::{self, Target},
     native_mkdir, native_path_status, prepare,
 };
 use native_mkdir::{Error, create as mkdir};
 
+#[verus_verify]
+#[path = "../src/scratch/acquire.rs"]
+pub(crate) mod acquire;
+
 verus! {
-    use acquire::{CandidateDirectory,EEXIST};
-    use super::public::ScratchPath;
+    use acquire::EEXIST;
 
     // The same actor supplies the pathname creation, then any open. The
     // intermediate cut includes the observed namespace effect of mkdir.
@@ -34,45 +35,13 @@ verus! {
         }
     }
 
-    impl<K:Linux+native_mkdir::Kernel> CandidateDirectory for ScratchPath<Option<K>> {
-        type Context=Target;
-        type Handle=Owner;
-        type Error=Error;
-
-        closed spec fn ready(&self)->bool { self.1 is Some }
-        closed spec fn code(error:&Error)->Option<i32> {
-            match *error { Error::Os(e)=>Some(e), Error::InvalidPath=>None }
-        }
-        closed spec fn admitted(start:&Self,current:&Self,target:Target)->bool {
-            &&& start.1 is Some && current.1 is Some && current.0==start.0
-            &&& !start.0@.contains(0u8)
-            &&& {
-                let made=current.1.unwrap();
-                let raw=made.mkdirs().last().raw;
-                native_mkdir::returned(&start.1.unwrap(),&made,
-                    native_mkdir::arguments(target.abi(),0o700),start.0@,raw)
-                    && (native_mkdir::result(raw)==Ok(()) || native_mkdir::result(raw)==Err(Error::Os(EEXIST)))
-            }
-        }
-        closed spec fn attempted(start:&Self,end:&Self,target:Target,r:Result<Option<Owner>,Error>)->bool {
-            &&& start.1 is Some && end.1 is Some && end.0==start.0
-            &&& native_commit::retains(&start.1.unwrap(),&end.1.unwrap())
-            &&& attempted(&start.1.unwrap(),&end.1.unwrap(),target,start.0@,r)
-        }
-
-        fn errno(error:&Error)->Option<i32> {
-            match *error { Error::Os(e)=>Some(e), Error::InvalidPath=>None }
-        }
-        fn create(&mut self,target:Target)->Result<(),Error> {
-            mkdir(self.1.as_mut().unwrap(),target,&self.0,0o700)
-        }
-        fn open(&mut self,target:Target,origin:Ghost<Self>)->Result<Owner,Error> {
-            match open_directory(self.1.as_mut().unwrap(),target,None,&self.0) {
-                Ok(dir)=>Ok(dir),
-                Err(error)=>Err(Error::Os(error)),
-            }
-        }
+    impl Error {
+        fn raw_os_error(&self)->(r:Option<i32>)
+            ensures r == match *self { Error::Os(e)=>Some(e), Error::InvalidPath=>None },
+        { match *self { Error::Os(e)=>Some(e), Error::InvalidPath=>None } }
     }
+
+    fn os(e:i32)->(r:Error) ensures r==Error::Os(e), {Error::Os(e)}
 
     trait CandidateStatus:Linux + PathKernel + Blocking {}
 
@@ -84,11 +53,6 @@ verus! {
             && r==match reply {
                 Ok(s)=>Ok(Some((s.dev,s.ino))),Err(e) if e==ENOENT=>Ok(None),Err(e)=>Err(Error::Os(e)),
             }
-    }
-
-    spec fn returned_close<K:Linux>(before:&K,after:&K,target:Target,h:Owner)->bool {
-        &&& descriptor_frame(before,after)
-        &&& exists|raw:i64| -4095<=raw<=0 && #[trigger] observed_close(before,after,close_call(target.abi(),h.slot() as i32),raw)
     }
 
     // Only consecutive retries of this anchored path need be finite.
@@ -115,12 +79,11 @@ verus! {
         requires !path@.contains(0u8),
         ensures binding_observed(old(io),final(io),target,path@,r),
     {
-        let info=native_path_status::lstat(io,target,path);
-        proof {
-            reveal(sampled);
-            assert(sampled(old(io),io,target,path@,info));
+        let mut witness = Ghost(Err(0));
+        match release_binding(io,target,&mut witness,path) {
+            Ok(id) => Ok(id),
+            Err(e) => Err(Error::Os(e)),
         }
-        match identity_result(info) { Ok(binding)=>Ok(binding), Err(e)=>Err(Error::Os(e)) }
     }
 }
 
@@ -166,10 +129,21 @@ verus! {
                 after.returning_context(), directory_listing(&after, directory@, list@);
     }
 
-    use super::public::{self,Credentials,Reason,ScratchAcquireError,ScratchDirectory};
-    use acquire::Acquire;
+    use super::public::{self,Reason};
+    use crate::native_unlink::Namespace;
     use prepare::Entries;
-    use crate::public_files::{Cwd,CwdKernel};
+    use crate::public_files::{Cwd,CwdKernel,cwd_effect};
+    use public::ScratchDirectory;
+    use crate::path_coordinates::{self as coordinates,absolute_entry as absolute};
+    type ScratchAcquireError=public::ScratchAcquireError<Error>;
+    type PathBuf=Vec<u8>;
+
+    trait Credentials {
+        spec fn effective(&self)->u32;
+        fn geteuid(&self)->(uid:u32) ensures uid==self.effective();
+    }
+    fn effective_uid<U:Credentials>(uid:&U)->(r:u32) ensures r==uid.effective(), { uid.geteuid() }
+    fn bytes(path:&PathBuf)->(r:&[u8]) ensures r@==path@, {path.as_slice()}
 
     const ARM_FLOCK:u32=32;
     const X86_FLOCK:u32=73;
@@ -253,188 +227,54 @@ verus! {
             }
     }
 
-    enum Candidate {
-        Vacant,
-        Open(Owner),
-        Locked(Owner),
-    }
-
-    struct NativeScratch<K:Linux,C> {
-        path:ScratchPath<Option<K>>, cwd:Cwd<C>, target:Target,
-        anchor:Ghost<Option<(Seq<u8>,Result<(),Reason<i32>>)>>,
-        candidate:Ghost<Candidate>,
-    }
-
-    impl<K:Rebindings+ReadDirectory,C:CwdKernel> acquire::Acquire
-        for NativeScratch<K,C> {
-        type Error=Error;
-        type Handle=Owner;
-        type Actor=K;
-
-        closed spec fn physical(&self)->K {
-            self.path.1.unwrap()
-        }
-
-        closed spec fn consistent(&self)->bool {
-            &&& self.candidate() matches Some(f) ==> self.place().anchored && !self.path.0@.contains(0u8) &&
-                live(self.descriptors(),f)
-            &&& self.path.1 matches Some(io) && io.returning_context()
-            &&& C::libc()==self.target
-            &&& self.cwd.first_capture()
-            &&& match self.anchor@ {
-                Some((input,r))=>public::anchored(input,self.cwd.observations(),self.path.0,r),
-                None=>self.cwd.observations().len()==0,
-            }
-        }
-        closed spec fn fresh(&self)->bool { self.anchor@ is None && self.cwd.unused() && self.cwd.observations().len()==0 }
-        closed spec fn descriptors(&self)->DescriptorTable {
-            descriptor_view(&self.physical())
-        }
-        closed spec fn place(&self)->acquire::Place {
-            let anchored = self.anchor@ matches Some((_,Ok(())));
-            let original = match self.anchor@ {Some((s,_))=>s,None=>self.path.0@};
-            acquire::Place {spelling:self.path.0@,anchored,original}
-        }
-        closed spec fn identity(h:Owner)->FileIdentity { crate::file_identity::inode(h.description()) }
-        closed spec fn opened(path:Seq<u8>,h:Owner,before:&K,after:&K)->bool {
-            attempted(before,after,C::libc(),path,Ok(Some(h)))
-        }
-        closed spec fn sampled(h:Owner,result:Result<acquire::Directory,Error>,before:&K,after:&K)->bool {
-            status_for(before,after,h,result)
-        }
-        closed spec fn flocked(h:Owner,result:Result<(),Error>,before:&K,after:&K)->bool {
-            locked_slot(before,after,C::libc(),h,result)
-        }
-        closed spec fn looked_up(path:Seq<u8>,h:Owner,result:Result<Option<FileIdentity>,Error>,before:&K,after:&K)->bool {
-            live(descriptor_view(before),h) && binding_observed(before,after,C::libc(),path,result)
-        }
-        closed spec fn retired(h:Owner,before:&K,after:&K)->bool {
-            &&& live(descriptor_view(before),h) && returned_close(before,after,C::libc(),h)
-            &&& descriptor_view(after)==descriptor_view(before).remove(h.slot())
-        }
-        closed spec fn locked(&self)->Option<Owner> {
-            match self.candidate@ {Candidate::Locked(h)=>Some(h),_=>None}
-        }
-        closed spec fn candidate(&self)->Option<Owner> {
-            match self.candidate@ {Candidate::Open(h)|Candidate::Locked(h)=>Some(h),Candidate::Vacant=>None}
-        }
-        closed spec fn bindings(actor:&K)->crate::native_unlink::Entries { actor.frame().entries }
-        closed spec fn preparation_site(actor:&K,dir:Owner,owner:u32,marker:Seq<u8>) -> prepare::DirectoryContext {
-            prepare::DirectoryContext { directory:Self::identity(dir), parent:actor.slots()[dir.slot()].directory.unwrap(),
-                coordinates:actor.frame().scope, owner, marker_name:marker }
-        }
-        closed spec fn rebindings(actor:&K,path:Seq<u8>)->nat {actor.left(C::libc(),path)}
-
-        fn anchor(&mut self)->Result<(),Reason<Error>> {
-            let ghost input=self.path.0@;
-            let result=ScratchPath::anchor(&mut self.path,&mut self.cwd);
-            proof {
-                Cwd::<C>::first_effect(old(self).cwd,self.cwd);
-                self.anchor=Ghost(Some((input,result)));
-            }
-            match result {
-                Ok(())=>Ok(()),
-                Err(Reason::Io(error))=>Err(Reason::Io(Error::Os(error))),
-                Err(_)=>Err(Reason::InvalidDirectoryPath),
-            }
-        }
-
-        fn open(&mut self)->Result<Option<Owner>,Error> {
-            let result=acquire::open_candidate(&mut self.path,self.target);
-            proof {
-                if result==Ok(None) {
-                    self.physical().missed(&old(self).physical(),self.target,self.place().spelling);
-                }
-                self.candidate=Ghost(match &result {Ok(Some(h))=>Candidate::Open(*h),_=>Candidate::Vacant});
-            }
-            result
-        }
-
-        fn discard(&mut self,dir:Owner,retry:Ghost<Option<(K,K,K,Option<FileIdentity>)>>) {
-            close_owned(self.path.1.as_mut().unwrap(),self.target,dir);
-            proof {
-                if let Some((origin,opened,locked,binding)) = retry@ {
-                    self.physical().retired(&origin,&opened,&locked,&old(self).physical(),self.target,self.place().spelling,dir,binding);
-                }
-                self.candidate=Ghost(Candidate::Vacant);
-            }
-        }
-
-        fn metadata(&mut self,dir:&Owner)->Result<acquire::Directory,Error> {
-            match descriptor_status(self.path.1.as_mut().unwrap(),dir) {
-                Ok(info)=>Ok(acquire::directory(info.dev,info.ino,info.uid,info.mode)),
-                Err(e)=>Err(Error::Os(e)),
-            }
-        }
-
-        fn lock(&mut self,dir:&Owner)->Result<(),Error> {
-            let result=lock_slot(self.path.1.as_mut().unwrap(),self.target,dir);
-            proof {
-                if result is Ok {self.candidate=Ghost(Candidate::Locked(*dir));}
-            }
-            result
-        }
-
-        fn path_identity(&mut self)->Result<Option<FileIdentity>,Error> {
-            binding(self.path.1.as_mut().unwrap(),self.target,&self.path.0)
-        }
-
-        fn prepare_locked(&mut self,dir:&Owner,owner:u32,marker:&[u8],
-            checked:Ghost<(K,acquire::Directory)>,
-            receipt:&mut Ghost<Option<acquire::Preparation<Error,K>>>,
-        )->Result<(),Reason<Error>> {
-            let actor = self.path.1.take().unwrap();
-            match actor.read_directory(self.target, dir, owner, marker) {
-                Err((after,error)) => {
-                    self.path.1=Some(after);
-                    proof { *receipt=Ghost(None); }
-                    Err(Reason::Io(error))
-                }
-                Ok(mut list) => {
-                    let result=prepare::prepare(&mut list,marker,owner);
-                    let ghost listing=list@;
-                    let after=K::close_read_directory(list,Ghost(*dir));
-                    self.path.1=Some(after);
-                    proof { *receipt=Ghost(Some(acquire::Preparation{
-                        marker:listing.marker,removals:listing.removals,result,after,
-                    })); }
-                    result
-                }
-            }
+    fn directory_status<K:CandidateStatus>(io:&mut K,dir:&Owner)->(r:Result<acquire::Directory,Error>)
+        requires live(descriptor_view(old(io)),*dir),
+        ensures status_for(old(io),final(io),*dir,r), status::unchanged(old(io),final(io)),
+            r matches Ok(d) ==> d.identity==crate::file_identity::inode(dir.description()),
+    {
+        match descriptor_status(io,dir) {
+            Ok(info)=>Ok(acquire::directory(info.dev,info.ino,info.uid,info.mode)),
+            Err(e)=>Err(Error::Os(e)),
         }
     }
 
-    impl<K:Rebindings+ReadDirectory,C:CwdKernel> super::public::Location
-        for NativeScratch<K,C> {
-        fn export(&self)->(r:Vec<u8>) { self.path.0.clone() }
+    spec fn prepared<K:ReadDirectory>(before:&K,after:&K,h:Owner,owner:u32,marker:Seq<u8>,
+        listing:Option<prepare::Listing<Error>>,r:Result<(),Reason<Error>>)->bool {
+        &&& native_commit::retains(before,after)
+        &&& after.slots()==before.slots() && after.returning_context()
+        &&& match listing {
+            None=>r matches Err(Reason::Io(_)),
+            Some(list)=> {
+                &&& directory_listing(after,h,list)
+                &&& list.context==prepare::DirectoryContext {
+                    directory:crate::file_identity::inode(h.description()),
+                    parent:before.slots()[h.slot()].directory.unwrap(),
+                    coordinates:before.frame().scope, owner, marker_name:marker,
+                }
+                &&& prepare::prepared(list.context,before.frame().entries,list.frame,list.marker,list.removals,r)
+            },
+        }
     }
 
-    impl<K:Rebindings+ReadDirectory,C:CwdKernel>
-        NativeScratch<K,C> {
-        fn acquire_with_marker<U:Credentials>(&mut self,uid:&U,
-            receipt:&mut Ghost<acquire::Receipt<Self>>,observed:&mut Ghost<Option<public::Record<Owner,Error>>>,marker:&[u8])
-            ->(r:Result<ScratchDirectory<Owner>,ScratchAcquireError<Error>>)
-            requires old(receipt)@ == acquire::empty::<Self>(), old(self).consistent(), old(self).fresh(), old(self).candidate() is None,
-            ensures
-                final(observed)@ matches Some(raw) && public::acquisition(*old(self),*final(self),uid.effective(),marker@,raw,final(receipt)@,r),
-                r matches Ok(dir) ==> public::holds_owner(&final(self).path.1.unwrap(),Some(dir)) && public::release_spelling(Some(dir)),
-        {
-            let result=ScratchDirectory::acquire_with_marker(self,uid,receipt,observed,marker);
-            proof { if let Ok(dir)=&result { public::handoff(&self.path.1.unwrap(),*dir); } }
-            result
-        }
-
-        fn acquire<U:Credentials>(&mut self,uid:&U,
-            receipt:&mut Ghost<acquire::Receipt<Self>>,observed:&mut Ghost<Option<public::Record<Owner,Error>>>)
-            ->(r:Result<ScratchDirectory<Owner>,ScratchAcquireError<Error>>)
-            requires old(receipt)@ == acquire::empty::<Self>(), old(self).consistent(), old(self).fresh(), old(self).candidate() is None,
-            ensures
-                final(observed)@ matches Some(raw) && public::acquisition(*old(self),*final(self),uid.effective(),b".tool-wrapper"@,raw,final(receipt)@,r),
-                r matches Ok(dir) ==> public::holds_owner(&final(self).path.1.unwrap(),Some(dir)) && public::release_spelling(Some(dir)),
-        {
-            let result=ScratchDirectory::acquire(self,uid,receipt,observed);
-            proof { if let Ok(dir)=&result { public::handoff(&self.path.1.unwrap(),*dir); } }
-            result
+    fn prepare_locked<K:ReadDirectory>(io:&mut Option<K>,target:Target,receipt:&mut Ghost<Option<prepare::Listing<Error>>>,
+        dir:&Owner,owner:u32,marker:&[u8])->(r:Result<(),Reason<Error>>)
+        requires *old(io) matches Some(actor) && actor.returning_context() && live(descriptor_view(&actor),*dir),
+            prepare::component(marker@),
+        ensures *final(io) matches Some(after) && prepared(&old(io).unwrap(),&after,*dir,owner,marker@,final(receipt)@,r),
+    {
+        let actor=io.take().unwrap();
+        match actor.read_directory(target,dir,owner,marker) {
+            Err((after,error))=>{
+                *io=Some(after);
+                proof { *receipt=Ghost(None); }
+                Err(Reason::Io(error))
+            }
+            Ok(mut list)=>{
+                let result=prepare::prepare(&mut list,marker,owner);
+                proof { *receipt=Ghost(Some(list@)); }
+                *io=Some(K::close_read_directory(list,Ghost(*dir)));
+                result
+            }
         }
     }
 }

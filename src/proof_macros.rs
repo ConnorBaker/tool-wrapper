@@ -27,12 +27,15 @@ macro_rules! verus_exec_expr {
     };
 }
 
-// Pass the observer through a shared driver. Erasure removes only that
-// first argument. The callee and all runtime operands stay in the call.
+// Pass the observer and its context through a shared driver. Erasure
+// leaves the callee and all runtime operands in the call.
 #[cfg(any(verus_keep_ghost, feature = "wrapper"))]
 macro_rules! with_actor {
     ($actor:ident, $($callee:ident)::+($($arg:expr),* $(,)?)) => {
-        $($callee)::+(#[cfg(verus_keep_ghost)] $actor, $($arg),*)
+        with_actor!(($actor), $($callee)::+($($arg),*))
+    };
+    (($($context:expr),+), $($callee:ident)::+($($arg:expr),* $(,)?)) => {
+        $($callee)::+($(#[cfg(verus_keep_ghost)] $context,)+ $($arg),*)
     };
 }
 

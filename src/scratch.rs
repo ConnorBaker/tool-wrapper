@@ -56,9 +56,11 @@ pub struct ScratchDirectory {
     lease: Option<File>,
 }
 
-fn open_directory(at: impl AsFd, path: &Path) -> io::Result<File> {
+fn open_directory(base: Option<&File>, name: &[u8]) -> io::Result<File> {
+    let at = base.map_or(CWD, AsFd::as_fd);
+    let path = Path::new(OsStr::from_bytes(name));
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    Ok(retry_on_intr(|| openat(&at, path, flags, Mode::empty()))?.into())
+    Ok(retry_on_intr(|| openat(at, path, flags, Mode::empty()))?.into())
 }
 
 impl ScratchDirectory {
@@ -68,7 +70,7 @@ impl ScratchDirectory {
     /// # Errors
     /// Returns the same acquisition errors as [`Self::acquire_with_marker`].
     pub fn acquire(path: PathBuf) -> Result<Self, ScratchAcquireError> {
-        Self::acquire_bytes(path, acquire::default_marker())
+        acquire::acquire_bytes(path, None)
     }
 
     /// Use the same marker as a previous implementation when migrating scratch directories.
@@ -81,25 +83,7 @@ impl ScratchDirectory {
     /// original [`io::Error`]. If clearing fails, some entries may already be gone.
     /// A newly created marker may remain if reading or validating its metadata fails.
     pub fn acquire_with_marker(path: PathBuf, marker: &str) -> Result<Self, ScratchAcquireError> {
-        Self::acquire_bytes(path, marker.as_bytes())
-    }
-
-    fn acquire_bytes(path: PathBuf, marker: &[u8]) -> Result<Self, ScratchAcquireError> {
-        let mut location = ScratchPath(path);
-        let result = acquire::acquire(
-            &mut location,
-            rustix::process::geteuid().as_raw(),
-            marker,
-            #[cfg(verus_keep_ghost)]
-            &mut vstd::prelude::verus_exec_expr!(vstd::prelude::Ghost(None)),
-        );
-        match acquire::located(location.0, result) {
-            Ok((path, lease)) => Ok(Self {
-                path,
-                lease: Some(lease),
-            }),
-            Err((path, reason)) => Err(ScratchAcquireError { path, reason }),
-        }
+        acquire::acquire_bytes(path, Some(marker.as_bytes()))
     }
 
     /// Return the anchored path to pass to the tool.
@@ -118,7 +102,7 @@ impl ScratchDirectory {
     /// Keep path bindings stable during recursive removal, as on drop.
     #[must_use]
     pub fn release(mut self) -> ScratchRelease {
-        let (_, report) = cleanup::release_owned(ScratchLease(&self.path), &mut self.lease);
+        let report = cleanup::release_owned(&self.path, &mut self.lease);
         report.unwrap_or_else(|| {
             ScratchRelease::Unexamined(io::Error::other("missing scratch lease"))
         })
@@ -127,7 +111,7 @@ impl ScratchDirectory {
 
 impl Drop for ScratchDirectory {
     fn drop(&mut self) {
-        let (_, report) = cleanup::release_owned(ScratchLease(&self.path), &mut self.lease);
+        let report = cleanup::release_owned(&self.path, &mut self.lease);
         if let Some(error) = cleanup::removal_error(&report) {
             diagnostic::stderr(diagnostic::Line::Scratch(self.path.as_os_str(), error));
         }
@@ -175,112 +159,39 @@ fn path_identity(path: &Path) -> io::Result<Option<FileIdentity>> {
     }
 }
 
-struct ScratchPath(PathBuf);
-
 const _: () = {
     assert!(rustix::io::Errno::EXIST.raw_os_error() == acquire::EEXIST);
     assert!(rustix::io::Errno::NOENT.raw_os_error() == acquire::ENOENT);
 };
 
-impl acquire::CandidateDirectory for ScratchPath {
-    type Context = ();
-    type Handle = File;
-    type Error = io::Error;
-
-    fn errno(error: &io::Error) -> Option<i32> {
-        error.raw_os_error()
-    }
-
-    fn create(&mut self, (): ()) -> io::Result<()> {
-        DirBuilder::new().mode(0o700).create(&self.0)
-    }
-
-    fn open(&mut self, (): ()) -> io::Result<File> {
-        open_directory(CWD, &self.0)
-    }
+fn effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
-impl acquire::Acquire for ScratchPath {
-    type Handle = File;
-    type Error = io::Error;
-
-    fn anchor(&mut self) -> Result<(), ScratchFailure> {
-        let entry = acquire::directory_entry(self.0.as_os_str().as_bytes())
-            .ok_or(ScratchFailure::InvalidDirectoryPath)?;
-        self.0 = crate::unix_path::absolute(entry)?;
-        Ok(())
-    }
-
-    fn open(&mut self) -> io::Result<Option<File>> {
-        acquire::open_candidate(self, ())
-    }
-
-    fn discard(&mut self, dir: File) {
-        drop(dir);
-    }
-
-    fn metadata(&mut self, dir: &File) -> io::Result<acquire::Directory> {
-        cursor::directory_status(dir)
-    }
-
-    fn lock(&mut self, dir: &File) -> io::Result<()> {
-        dir.lock()
-    }
-
-    fn path_identity(&mut self) -> io::Result<Option<FileIdentity>> {
-        path_identity(&self.0)
-    }
-
-    fn prepare_locked(
-        &mut self,
-        lease: &File,
-        owner: u32,
-        marker: &[u8],
-    ) -> Result<(), ScratchFailure> {
-        let (entries, directory) = cursor::open(lease)?;
-        prepare::prepare(&mut DirectoryEntries { entries, directory }, marker, owner)
-    }
+fn bytes(path: &Path) -> &[u8] {
+    path.as_os_str().as_bytes()
 }
 
-struct ScratchLease<'a>(&'a Path);
+fn mkdir(path: &[u8], mode: u32) -> io::Result<()> {
+    DirBuilder::new().mode(mode).create(OsStr::from_bytes(path))
+}
 
-impl cleanup::Release for ScratchLease<'_> {
-    type Handle = File;
-    type Error = io::Error;
+fn binding(path: &[u8]) -> io::Result<Option<FileIdentity>> {
+    path_identity(Path::new(OsStr::from_bytes(path)))
+}
 
-    fn independent(&mut self, lease: &File) -> io::Result<File> {
-        // The vendor or another invocation can still hold the original lease.
-        open_directory(lease, Path::new("."))
+fn lock_slot(file: &File) -> io::Result<()> {
+    #[cfg(all(test, not(kani)))]
+    if tests::HANDOFF.take() {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o750))?;
     }
+    file.lock()
+}
 
-    fn relinquish(&mut self, lease: File) {
-        drop(lease);
-    }
-
-    fn try_lock(&mut self, file: &File) -> io::Result<bool> {
-        match file.try_lock() {
-            Ok(()) => Ok(true),
-            Err(fs::TryLockError::WouldBlock) => Ok(false),
-            Err(fs::TryLockError::Error(e)) => Err(e),
-        }
-    }
-
-    fn opened_identity(&mut self, file: &File) -> io::Result<FileIdentity> {
-        Ok(file_identity(&file.metadata()?))
-    }
-
-    fn path_identity(&mut self, _: &File) -> io::Result<Option<FileIdentity>> {
-        path_identity(self.0)
-    }
-
-    fn remove(self, _: &File) -> (Self, io::Result<()>) {
-        let reply = fs::remove_dir_all(self.0);
-        (self, reply)
-    }
-
-    fn retire(&mut self, file: File) {
-        drop(file);
-    }
+fn prepare_locked(lease: &File, owner: u32, marker: &[u8]) -> Result<(), ScratchFailure> {
+    let (entries, directory) = cursor::open(lease)?;
+    prepare::prepare(&mut DirectoryEntries { entries, directory }, marker, owner)
 }
 
 #[cfg(test)]
@@ -290,75 +201,42 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    thread_local! {
+        pub(super) static HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[test]
     fn acquisition_rechecks_permissions_after_the_blocking_lock() -> TestResult {
-        use acquire::Acquire;
-        use std::os::unix::fs::PermissionsExt;
-
-        // The previous lessee changes the mode after the first fstat. All
-        // filesystem observations and the lock itself use the native adapter.
-        struct Handoff(ScratchPath);
-        impl Acquire for Handoff {
-            type Handle = File;
-            type Error = io::Error;
-            fn anchor(&mut self) -> Result<(), ScratchFailure> {
-                self.0.anchor()
-            }
-            fn open(&mut self) -> io::Result<Option<File>> {
-                self.0.open()
-            }
-            fn discard(&mut self, h: File) {
-                self.0.discard(h);
-            }
-            fn metadata(&mut self, h: &File) -> io::Result<acquire::Directory> {
-                self.0.metadata(h)
-            }
-            fn lock(&mut self, h: &File) -> io::Result<()> {
-                h.set_permissions(fs::Permissions::from_mode(0o750))?;
-                self.0.lock(h)
-            }
-            fn path_identity(&mut self) -> io::Result<Option<FileIdentity>> {
-                self.0.path_identity()
-            }
-            fn prepare_locked(
-                &mut self,
-                handle: &File,
-                owner: u32,
-                marker: &[u8],
-            ) -> Result<(), ScratchFailure> {
-                self.0.prepare_locked(handle, owner, marker)
-            }
-        }
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("work");
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         fs::write(path.join("marker"), [])?;
         fs::write(path.join("keep"), b"untouched")?;
-        let mut io = Handoff(ScratchPath(path.clone()));
-        let result = acquire::acquire(&mut io, rustix::process::geteuid().as_raw(), b"marker");
-        assert!(matches!(result, Err(ScratchFailure::UnsafeDirectory)));
+        HANDOFF.set(true);
+        let result = ScratchDirectory::acquire_with_marker(path.clone(), "marker");
+        assert!(!HANDOFF.get());
+        assert!(
+            matches!(result, Err(ScratchAcquireError { path: attempted, reason: ScratchFailure::UnsafeDirectory }) if attempted == path)
+        );
         assert_eq!(fs::read(path.join("keep"))?, b"untouched");
         Ok(())
     }
 
     #[test]
     fn acquisition_samples_the_open_inode_and_does_not_follow_a_rebound_name() -> TestResult {
-        use acquire::Acquire;
-
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("work");
         let moved = temp.path().join("moved");
-        let mut location = ScratchPath(path.clone());
-        let file = location.open()?.expect("open creates the directory");
-        let before = location.metadata(&file)?;
-        location.lock(&file)?;
+        let file = acquire::open_candidate(bytes(&path))?.expect("open creates the directory");
+        let before = cursor::directory_status(&file)?;
+        lock_slot(&file)?;
         fs::rename(&path, &moved)?;
         fs::create_dir(&path)?;
-        assert_eq!(before.identity, location.metadata(&file)?.identity);
-        assert_ne!(Some(before.identity), location.path_identity()?);
+        assert_eq!(before.identity, cursor::directory_status(&file)?.identity);
+        assert_ne!(Some(before.identity), path_identity(&path)?);
         fs::remove_dir(&path)?;
         std::os::unix::fs::symlink(&moved, &path)?;
-        let binding = location.path_identity()?.expect("the symlink exists");
+        let binding = path_identity(&path)?.expect("the symlink exists");
         assert_ne!(before.identity, binding);
         Ok(())
     }
@@ -487,7 +365,6 @@ mod tests {
 
     #[test]
     fn cleanup_reopens_the_locked_inode_after_its_path_is_rebound() -> TestResult {
-        use cleanup::Release;
         use rustix::io::{FdFlags, fcntl_getfd};
 
         let temp = tempfile::tempdir()?;
@@ -499,16 +376,15 @@ mod tests {
         fs::rename(&path, temp.path().join("moved"))?;
         fs::create_dir(&path)?;
 
-        let mut lease = ScratchLease(&path);
-        let file = lease.independent(&original)?;
+        let file = open_directory(Some(&original), b".")?;
         let reopened = file_identity(&file.metadata()?);
         assert_eq!(reopened, file_identity(&original.metadata()?));
         assert_ne!(Some(reopened), path_identity(&path)?);
         assert!(fcntl_getfd(&file)?.contains(FdFlags::CLOEXEC));
-        lease.relinquish(original);
-        assert!(!lease.try_lock(&file)?);
+        drop(original);
+        assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
         duplicate.unlock()?;
-        assert!(lease.try_lock(&file)?);
+        file.try_lock()?;
         Ok(())
     }
 
@@ -517,12 +393,12 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("ordinary");
         let mut original = Some(File::create(&path)?);
-        let (lease, result) = cleanup::release_owned(ScratchLease(&path), &mut original);
+        let result = cleanup::release_owned(&path, &mut original);
         assert!(
             matches!(result, Some(ScratchRelease::Unexamined(e)) if e.raw_os_error() == Some(libc::ENOTDIR))
         );
         assert!(original.is_none());
-        assert!(cleanup::release_owned(lease, &mut original).1.is_none());
+        assert!(cleanup::release_owned(&path, &mut original).is_none());
         Ok(())
     }
 

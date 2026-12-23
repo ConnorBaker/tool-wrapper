@@ -134,26 +134,27 @@ verus! {
         &&& io.slots()[slot].directory == Some(io.frame().entries[io.frame().scope.root.1])
     }
 
+    pub(crate) open spec fn removal<K:status::History>(before:&K,after:&K,path:Seq<u8>,r:Result<(),i32>) -> bool {
+        let n = before.status_history().len();
+        let sample = after.status_history()[n as int];
+        &&& before.status_history().is_prefix_of(after.status_history())
+        &&& after.status_history().len() > n && sample.subject == NoFollowPath(path)
+        &&& match sample.report {
+            Err(errno) => r == Err(errno) && status::preserved(before,after) && after.status_history().len()==n+1,
+            Ok(_) => after.history()==before.history().push((
+                native_commit::Call::RemoveTree(path),native_commit::unit_reply(r))),
+        }
+    }
+
     pub(crate) trait Branch: native_unlink::Namespace<Scope=CoordinateScope> + status::History + Sized {
         // One returning std::fs::remove_dir_all call, including its initial no-follow sample.
-        fn remove_dir_all(&mut self,path:&[u8],slot:Ghost<u32>)->(r:Result<(),i32>)
+        fn remove_dir_all(&mut self,slot:Ghost<u32>,path:&[u8])->(r:Result<(),i32>)
             requires !path@.contains(0u8), named_directory(old(self),path@,slot@),
             ensures native_commit::retains(old(self),final(self)),
                 final(self).slots()==old(self).slots(), final(self).allocations()==old(self).allocations(),
                 final(self).frame().stable==old(self).frame().stable,
                 final(self).returning_context()==old(self).returning_context(),
-                old(self).status_history().is_prefix_of(final(self).status_history()),
-                final(self).status_history().len()>old(self).status_history().len(),
-                ({
-                    let sample=final(self).status_history()[old(self).status_history().len() as int];
-                    &&& sample.subject==NoFollowPath(path@)
-                    &&& match sample.report {
-                        Err(errno) => r==Err(errno) && status::preserved(old(self),final(self)) &&
-                            final(self).status_history().len()==old(self).status_history().len()+1,
-                        Ok(_) => final(self).history()==old(self).history().push((
-                            native_commit::Call::RemoveTree(path@),native_commit::unit_reply(r))),
-                    }
-                }),
+                removal(old(self),final(self),path@,r),
                 pruned(old(self),final(self),r);
     }
 }

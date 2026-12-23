@@ -346,6 +346,14 @@ The post-lock no-follow lookup checks the same anchored spelling. A
 missing or changed binding retires the candidate before retry. Any other
 lookup error is returned as observed.
 
+The [acquisition law](../src/scratch/acquire.rs) records the actor at each
+retry. Consecutive observations delimit an entire attempt, including an
+open miss and any close after a changed binding. Progress assumes finitely
+many such losses on this path and returning blocking calls.
+The [listing contract](../proof/scratch_acquire.rs) connects a successful
+check to the marker and the ordered removals. Relating that contract to
+all the installed cursor operations remains open.
+
 The [Kani harness](../proof/native_scratch_open.rs) supplies symbolic
 replies at libc `mkdir`, Rustix `openat` and libc `flock`. It checks
 request operands, descriptor transfer and errno with at most one open
@@ -358,8 +366,10 @@ rebound symlink from the held description.
 · [Linux flock](https://man7.org/linux/man-pages/man2/flock.2.html)
 
 `release` reopens `.` on the same directory with an independent lock identity.
-It retires the original slot even when reopening fails. Each result comes
-from a distinct observation before retiring any reopened slot.
+It retires the original slot even when reopening fails. The [release
+law](../src/scratch/cleanup.rs) follows the actual open, close, lock,
+metadata and removal observations through retirement of the reopened
+slot. Both explicit release and drop use this law.
 
 | Observation | Report |
 | --- | --- |

@@ -203,6 +203,8 @@ mod response_take;
 mod response_walker;
 #[verus_verify]
 mod scratch_lease;
+pub(crate) use scratch_lease::acquisition::acquire;
+pub(crate) use scratch_lease::cleanup;
 mod std_child;
 mod std_command;
 mod std_os_str;
@@ -223,7 +225,6 @@ macro_rules! verified_modules {
 
 verified_modules! {
     installed_tempdir => "../src/output/directory.rs",
-    acquire => "../src/scratch/acquire.rs",
     artifact_admission => "../src/artifact/admission.rs",
     artifact_storage => "../src/artifact/storage.rs",
     artifact_positioned_file => "../src/artifact/positioned_file.rs",
@@ -235,7 +236,6 @@ verified_modules! {
     caller => "../src/process/caller.rs",
     caller_hook => "../src/process/caller_hook.rs",
     child => "../src/process/child.rs",
-    cleanup => "../src/scratch/cleanup.rs",
     command_words => "../src/process/command_words.rs",
     completion => "../src/process/completion.rs",
     decimal => "../src/decimal.rs",

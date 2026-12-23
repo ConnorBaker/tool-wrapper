@@ -267,9 +267,11 @@ marker component. Open the anchored entry after creation succeeds or reports
 Other terminal errors preserve the original cause. Check for the effective
 user and permission bits `0700` on the same open directory before and after
 the blocking lock. The next lookup of the anchored entry must match the
-post-lock identity. Each candidate records the checks reached on its open
-description, any preparation through that descriptor, and its retirement
-if acquisition continues or fails. A refused mode or owner ends the checks
+post-lock identity. Each attempt starts where the preceding one ended.
+An open miss has no descriptor to close. A missing or changed binding
+after locking requires closing that candidate before trying again.
+Preparation uses the matching descriptor. Failure retires it before
+returning the original cause. A refused mode or owner ends the checks
 at that observation. Accept an unmarked directory only if empty. Inspect the
 marker entry itself. It must be a regular empty file with the same owner and
 one link. A valid marker allows clearing old entries in enumeration order.
@@ -278,8 +280,10 @@ entry untouched. A removal error returns the original cause and can leave a
 pruned subtree. Progress requires eventual lock acquisition and stable
 bindings. A metadata failure after creation can leave the new marker.
 
-Release may remove the tree only after acquiring an independent lock and
-matching the reopened directory to the anchored entry. A descendant can keep
+Release reopens `.` relative to the lease and closes the original even if
+reopening failed. It may remove the tree only after acquiring an independent
+lock and matching the reopened directory to the anchored entry. Every exit
+closes any reopened descriptor. A descendant can keep
 the original lock alive. The report distinguishes a busy lock, a detached
 name, failure before removal, possible partial removal and success. Drop
 attempts release without a report. Keep the bindings stable and the tree
