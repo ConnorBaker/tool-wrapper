@@ -333,7 +333,7 @@ impl<
         #[cfg(verus_keep_ghost)]
         let at = verus_exec_expr!(Ghost(_parent.at@.push((_group as int,_start as int))));
         #[cfg(verus_keep_ghost)]
-        let mut receipt = verus_exec_expr!(Ghost(Seq::empty()));
+        let mut receipt = verus_exec_expr!(Ghost(load::Receipt::empty()));
         let loaded = with_actor!(
             (&mut self.reader, &mut receipt),
             load::run(&self.syntax, path, &mut self.remaining)
@@ -345,24 +345,11 @@ impl<
             proof {
                 S::gnu_base();
                 reveal(read_data);
-                let before = old(self).left();
-                let t = start(log,load::projected(loaded));
-                if S::FILE_RELATIVE && !load::absolute_path(path@) {
-                    if let load::Event::Absolute(_,Ok(name),_) = event(t) {
-                        finish_read(end,name,crate::trace::tail(t),before,self.remaining);
-                    } else {
-                        assert(end.unused());
-                    }
-                } else {
-                    finish_read(end,path@,t,before,self.remaining);
-                }
+                finish_read(&self.syntax,end,path@,log,old(self).left(),self.remaining,load::projected(loaded));
                 if S::gnu() {
-                    assert(forall|i:int| 0 <= i < log.len() ==> gnu_event(#[trigger] log[i]));
                     let returned = loaded;
                     if let Ok((_,words)) = returned {
-                        let data = load::input(log);
-                        assert(event(t) == log[0]);
-                        assert(gnu_event(log[0]) && gnu_event(log[1]));
+                        let data = log.parser->Prepare_0;
                         assert(lexer::decoded(data.contents,data.decoded));
                         lexer::decoded_tokens(data.contents,data.decoded);
                         assert(word_bytes(words@) == lexer::tokens(data.contents));
@@ -372,7 +359,7 @@ impl<
             let ghost action = Action::<K,S>::Read(end,log,loaded,at@,path@);
             let ghost reply = action.reply();
             self.reader.storage.after_grammar(&self.syntax,&self.files,
-                Ghost(old(self).log()),Ghost(reply),Ghost(decoded(log)));
+                Ghost(old(self).log()),Ghost(reply),Ghost(log.bytes() is Some));
             proof {
                 native_commit::retain(&old(self).reader.storage,&end.actor(),&self.reader.storage);
                 reveal(crate::paths::follows);

@@ -25,7 +25,7 @@ use crate::native_pipes::{
 };
 use crate::observations::{self, self as obs, History, Reply, Shape};
 use crate::option::{Group, Kind};
-use crate::path_coordinates::{self, ResolveError};
+use crate::path_coordinates;
 use crate::paths;
 use crate::public_exec::Tool;
 use crate::public_producer::submitted;
@@ -40,7 +40,6 @@ use crate::staged::{self, OpenFile, owner_slots};
 use crate::std_wait::io_errno;
 use crate::supervised_command::{self as child_exec, Child};
 use crate::supervision::Admission;
-use crate::trace::{event, start};
 use crate::unix_path::EMPTY_PATH_MESSAGE;
 use core::ops::ControlFlow;
 use gnu::Gnu;
@@ -52,32 +51,27 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 
 // A decode or preparation failure can follow a successful, charged read.
-spec fn parser_input<N:PathIo>(files:RegularInput<N>,log:Seq<load::Event>,before:usize,after:usize) -> bool {
-    let i:int=if log.len()>0 && log.first() is Absolute {1} else {0};
+spec fn parser_input<N:PathIo>(files:RegularInput<N>,log:load::Receipt,before:usize,after:usize) -> bool {
     &&& files.origin().history().len()<files.actor().history().len() ==>
-        forall|image:Seq<u8>| #[trigger] files.available(image) ==> (i<log.len() <==> image.len()<=before)
-    &&& i<log.len() ==> (log[i] matches load::Event::Decode(bytes,_) &&
-        bytes==files.retired()->Some_0.accepted() && before==after+bytes.len() &&
-        forall|image:Seq<u8>| #[trigger] files.stable(image) ==> bytes==image)
+        forall|image:Seq<u8>| #[trigger] files.available(image) ==> (log.bytes() is Some <==> image.len()<=before)
+    &&& log.bytes() matches Some(bytes) ==> bytes==files.retired()->Some_0.accepted() && before==after+bytes.len() &&
+        forall|image:Seq<u8>| #[trigger] files.stable(image) ==> bytes==image
 }
 
-// Only failed resolution can stop a load before it attempts a read.
-// A later decode or preparation error still releases the opened file.
-proof fn finish_read<N:PathIo>(files:RegularInput<N>,path:Seq<u8>,
-    t:load::LoadTrace,before:usize,after:usize,
+proof fn finish_read<N:PathIo,S:Syntax>(syntax:&S,files:RegularInput<N>,spelling:Seq<u8>,
+    log:load::Receipt,before:usize,after:usize,result:load::Report,
 )
-    requires load::parsed(path,&files,t,before,after),
-    ensures files.restored(), files.stream_bound(),
-        parser_input(files,t.events,before,after),
+    requires load::loaded(syntax,spelling,&files,log,before,after,result),
+    ensures parser_input(files,log,before,after),
 {
-    if t.events.len()==0 {
-        if let Err((_,load::LoadError::Read(e))) = t.result { files.finish(path,before,after,Err(e)); }
-    } else {
-        let bytes=event(t)->Decode_0;
+    let path = match result { Ok((p,_)) => p, Err((p,_)) => p };
+    if let Some(bytes)=log.bytes() {
         files.finish(path,before,after,Ok(bytes));
         assert forall|image:Seq<u8>| #[trigger] files.stable(image) implies bytes==image by {
             files.stable_result(path,before,after,Ok(bytes),image);
         }
+    } else if let Err((_,load::LoadError::Read(e))) = result {
+        files.finish(path,before,after,Err(e));
     }
 }
 
@@ -99,9 +93,8 @@ pub(super) trait Vocabulary: Sized {
     spec fn gnu() -> bool;
     spec fn observed(word:&Self::Word<'_>) -> Words;
     spec fn grouping(&self,tail:Words,source:Option<Seq<u8>>,answer:Answer<'_,Self::Word<'_>>) -> bool;
-    spec fn permits(&self,call:FieldCall) -> bool;
+    spec fn permits(&self,call:GrammarCall) -> bool;
     spec fn ordinary(word:Seq<u8>) -> bool;
-    spec fn valid(&self,event:load::Event) -> bool;
     spec fn accepts(&self,word:Seq<u8>,answer:bool) -> bool;
     // A particular encoder chooses a spelling. The traversal needs its meaning.
     spec fn produces(&self,words:Words,bytes:Seq<u8>) -> bool;
@@ -117,17 +110,9 @@ impl Vocabulary for Gnu {
         tail.len()>0 && (answer matches Ok(group) && gnu_group(tail[0],group,|word:&&[u8]| seq![(*word)@]))
     }
     closed spec fn ordinary(word:Seq<u8>) -> bool { !observations::gnu_include(word) }
-    closed spec fn permits(&self,call:FieldCall) -> bool {
-        match call {
-            FieldCall::Check(word,r) => match r {
-                Ok(()) => Self::ordinary(word),
-                Err(e) => !Self::ordinary(word) && invalid(e,Rejection::Replacement),
-            },
-            FieldCall::Scan(input,sep,cursor,r) => plain_field(input,sep,cursor,r),
-            FieldCall::Spell(path,sep,r) => r == if path.len()==0 || (sep matches Some(b) && path.contains(b)) { None } else { Some(path) },
-        }
+    closed spec fn permits(&self,call:GrammarCall) -> bool {
+        gnu_call(call)
     }
-    closed spec fn valid(&self,event:load::Event) -> bool { gnu_event(event) }
 
     closed spec fn accepts(&self,word:Seq<u8>,answer:bool) -> bool { answer == !word.contains(0) }
     closed spec fn produces(&self,words:Words,bytes:Seq<u8>) -> bool { bytes == encoded_lines(words) }
@@ -145,20 +130,20 @@ pub(super) trait Syntax: Vocabulary {
         ensures self.grouping(word_bytes(words@),match source { Some(path) => Some(crate::std_path::spelling(path)), None=>None },r),
             Self::gnu() ==> (r matches Ok(group) && gnu_group(words@[0]@,group,|w:&Self::Word<'_>| Self::observed(w)));
     fn validate_replacement(&self,word:&[u8]) -> (r:io::Result<()>)
-        ensures self.permits(FieldCall::Check(word@,r)), r is Ok ==> Self::ordinary(word@),
+        ensures self.permits(GrammarCall::Check(word@,r)), r is Ok ==> Self::ordinary(word@),
             Self::gnu() ==> (r is Ok) == !observations::gnu_include(word@);
     fn next_file(&self,input:&[u8],separator:Option<u8>,cursor:usize) -> (r:io::Result<Option<IncludeField>>)
-        ensures self.permits(FieldCall::Scan(input@,separator,cursor,r)),
+        ensures self.permits(GrammarCall::Scan(input@,separator,cursor,r)),
             Self::gnu() ==> plain_field(input@,separator,cursor,r);
     fn encode_file(&self,path:Vec<u8>,separator:Option<u8>) -> (r:Option<Vec<u8>>)
-        ensures self.permits(FieldCall::Spell(path@,separator,replay::path_word(r))),
+        ensures self.permits(GrammarCall::Spell(path@,separator,replay::path_word(r))),
             Self::gnu() && separator is None && path.len()>0 ==> r == Some(path);
 
     fn decode(&self, contents:&[u8]) -> (r:io::Result<load::Words>)
-        ensures permitted::<Self>(self,load::Event::Decode(contents@,match r { Ok(words) => Ok(word_bytes(words@)), Err(e)=>Err(e) }));
+        ensures permitted::<Self>(self,GrammarCall::Decode(contents@,match r { Ok(words) => Ok(word_bytes(words@)), Err(e)=>Err(e) }));
 
     fn prepare_file(&self,path:&std::path::Path,words:&mut [Vec<u8>]) -> (r:io::Result<()>)
-        ensures permitted::<Self>(self,load::Event::Prepare(crate::std_path::spelling(path),word_bytes(old(words)@),word_bytes(final(words)@),r)),
+        ensures permitted::<Self>(self,GrammarCall::Prepare(crate::std_path::spelling(path),word_bytes(old(words)@),word_bytes(final(words)@),match r { Ok(_) => None, Err(e) => Some(e) })),
             final(words).len()==old(words).len();
 
     fn can_encode(&self,word:&[u8]) -> (r:bool) ensures self.accepts(word@,r);
@@ -215,7 +200,9 @@ verus! {
 
 // These calls take the grammar by reference. Their typed receipts are
 // needed only until the caller has formed the corresponding observation.
-pub(super) enum FieldCall {
+pub(super) enum GrammarCall {
+    Decode(Seq<u8>,io::Result<Words>),
+    Prepare(Seq<u8>,Words,Words,Option<io::Error>),
     Check(Seq<u8>,io::Result<()>),
     Scan(Seq<u8>,Option<u8>,usize,io::Result<Option<IncludeField>>),
     Spell(Seq<u8>,Option<u8>,Option<Seq<u8>>),
@@ -236,8 +223,8 @@ spec fn verdict<S:Syntax>(syntax:&S,origin:Option<Seq<u8>>,word:Seq<u8>,checked:
     } else {
         &&& S::gnu() ==> (checked is Ok) == !observations::gnu_include(word)
         &&& match checked {
-            Ok(()) => S::ordinary(word) && syntax.permits(FieldCall::Check(word,Ok(()))),
-            Err((path,GrammarError::Replacement(e))) => replay::path_word(path)==origin && syntax.permits(FieldCall::Check(word,Err(e))),
+            Ok(()) => S::ordinary(word) && syntax.permits(GrammarCall::Check(word,Ok(()))),
+            Err((path,GrammarError::Replacement(e))) => replay::path_word(path)==origin && syntax.permits(GrammarCall::Check(word,Err(e))),
             _ => false,
         }
     }
@@ -249,55 +236,24 @@ spec fn empty_source(e:io::Error) -> bool {
     literal(e,Category::InvalidInput,false,EMPTY_PATH_MESSAGE.spec_bytes())
 }
 
-spec fn resolved(path:Seq<u8>,r:io::Result<Seq<u8>>,samples:load::DirectorySamples) -> bool {
-    let result = path_coordinates::resolved_bytes(path,samples);
-    let success = r matches Ok(p) && result==Some(Ok(p));
-    if path.len()==0 {
-        samples.len()==0 && result==Some(Err(ResolveError::EmptyPath))
-            && (r matches Err(e) && empty_source(e))
-    } else if load::absolute_path(path) {
-        samples.len()==0 && success
-    } else {
-        samples.len()==1 && match samples[0] {
-            Ok(_) => success,
-            Err(n) => result==Some(Err(ResolveError::CurrentDirectory(n))) && (r matches Err(e) && io_errno(&e)==Some(n)),
-        }
-    }
-}
-
-spec fn gnu_event(event:load::Event) -> bool {
+spec fn gnu_call(event:GrammarCall) -> bool {
     match event {
-        load::Event::Absolute(_,_,_) => true,
-        load::Event::Decode(bytes,Ok(words)) => lexer::decoded(bytes,words),
-        load::Event::Decode(bytes,Err(e)) => crate::quoting::gnu_decode(bytes) is None
+        GrammarCall::Check(word,r) => match r {
+            Ok(()) => !observations::gnu_include(word),
+            Err(e) => observations::gnu_include(word) && invalid(e,Rejection::Replacement),
+        },
+        GrammarCall::Scan(input,sep,cursor,r) => plain_field(input,sep,cursor,r),
+        GrammarCall::Spell(path,sep,r) => r == if path.len()==0 || (sep matches Some(b) && path.contains(b)) { None } else { Some(path) },
+        GrammarCall::Decode(bytes,Ok(words)) => lexer::decoded(bytes,words),
+        GrammarCall::Decode(bytes,Err(e)) => crate::quoting::gnu_decode(bytes) is None
             && invalid(e,Rejection::Quoting),
-        load::Event::Prepare(_,before,after,result) => before == after && result == Ok(()),
+        GrammarCall::Prepare(_,before,after,result) => before == after && result is None,
     }
 }
 
-// The syntax supplies both operations. Record each actual argument
-// and reply, including the preparation prefix on failure.
-pub(super) closed spec fn permitted<S:Vocabulary>(syntax:&S,e:load::Event) -> bool {
-    match e {
-        load::Event::Absolute(spelling,r,delta) => resolved(spelling,r,delta),
-        _ => syntax.valid(e) && (S::gnu() ==> gnu_event(e)),
-    }
-}
-
-// The last receipt says whether this load reached a user grammar call.
-spec fn decoded(events:Seq<load::Event>) -> bool {
-    events.len()>0 && (events.last() is Decode || events.last() is Prepare)
-}
-
-pub(super) proof fn directory_reply<S:Syntax>(
-    syntax:&S, spelling:Seq<u8>, samples:load::DirectorySamples, result:io::Result<Seq<u8>>,
-)
-    requires crate::unix_path::absolute_reply(spelling,samples,result),
-    ensures permitted(syntax,load::Event::Absolute(spelling,result,samples)),
-        result matches Ok(path) ==> load::absolute_path(path),
-{
-    let expected = path_coordinates::resolved_bytes(spelling,samples)->Some_0;
-    path_coordinates::resolution_samples(spelling,samples,expected);
+// The native walk also needs the GNU law when the syntax is generic.
+pub(super) closed spec fn permitted<S:Vocabulary>(syntax:&S,e:GrammarCall) -> bool {
+    syntax.permits(e) && (S::gnu() ==> gnu_call(e))
 }
 
 pub(super) closed spec fn gnu_group<W>(word:Seq<u8>,group:Group<'_,W>,show:spec_fn(&W)->Words) -> bool {
@@ -311,20 +267,9 @@ pub(super) closed spec fn gnu_group<W>(word:Seq<u8>,group:Group<'_,W>,show:spec_
     }
 }
 
-spec fn received<N:PathIo,S:Syntax>(
-    syntax:&S,files:RegularInput<N>,path:Seq<u8>,before:usize,after:usize,
-    receipt:Seq<load::Event>,result:load::Report,data:Option<load::Input>,
-) -> bool {
-    let log = receipt;
-    &&& parser_input(files,log,before,after)
-    &&& load::loaded(S::FILE_RELATIVE,path,&files,log,before,after,result)
-    &&& forall|i:int| 0 <= i < log.len() ==> permitted::<S>(syntax,#[trigger] log[i])
-    &&& data == if result is Ok { Some(load::input(log)) } else { None }
-}
-
 #[verifier::opaque]
-spec fn read_data(receipt:Seq<load::Event>,r:Loaded) -> Option<load::Input> {
-    if r is Ok { Some(load::input(receipt)) } else { None }
+spec fn read_data(receipt:load::Receipt,r:Loaded) -> Option<load::Input> {
+    if r is Ok { Some(receipt.parser->Prepare_0) } else { None }
 }
 
 // Every successful GNU read can be rendered. Decoding this spelling
@@ -502,7 +447,7 @@ enum Action<K:PathIo,S:Vocabulary> {
     Group(Classified<'static,S::Word<'static>>,Address,int),
     Scan(Address,int,int,Result<Option<IncludeField>,Contextual>),
     Encode(Address,int,int,Seq<u8>,Option<Seq<u8>>),
-    Read(RegularInput<K>,Seq<load::Event>,Loaded,Address,Seq<u8>),
+    Read(RegularInput<K>,load::Receipt,Loaded,Address,Seq<u8>),
     Edit(K,EditResult,Option<Result<(),Contextual>>,(Address,int,S::Word<'static>)),
     Stage(K,int,StageResult),
 }
@@ -600,7 +545,7 @@ spec fn grouped<S:Syntax>(syntax:&S,root:Words,log:History,at:Address,i:int,
 
 spec fn scanned<S:Syntax>(syntax:&S,log:History,at:Address,i:int,cursor:int,answer:io::Result<Option<IncludeField>>) -> bool {
     crate::paths::operand(log,at,i) matches Some((input,sep)) && 0<=cursor<=input.len()
-        && syntax.permits(FieldCall::Scan(input,sep,cursor as usize,answer))
+        && syntax.permits(GrammarCall::Scan(input,sep,cursor as usize,answer))
 }
 
 spec fn word_group(log:History,at:Address,i:int) -> bool {
@@ -639,14 +584,16 @@ spec fn transition<K:PathIo,
             },
         Action::Encode(at,i,_,path,value) => before.owners == after.owners
             && grammar_returned(&before.io,&after.io,before.owners,log,reply,S::gnu())
-            && (crate::paths::operand(log,at,i) matches Some((_,sep)) && syntax.permits(FieldCall::Spell(path,sep,value))),
+            && (crate::paths::operand(log,at,i) matches Some((_,sep)) && syntax.permits(GrammarCall::Spell(path,sep,value))),
         Action::Read(files,receipt,result,_,path) => {
             let data = read_data(receipt,result);
             &&& crate::paths::follows(log,reply,S::FILE_RELATIVE)
             &&& files.origin() == before.io
-            &&& grammar_returned(&files.actor(),&after.io,before.owners,log,reply,S::gnu() || !decoded(receipt))
+            &&& grammar_returned(&files.actor(),&after.io,before.owners,log,reply,S::gnu() || receipt.parser is Idle)
             &&& files.restored() && files.stream_bound() && before.owners == after.owners
-            &&& received::<K,S>(syntax,files,path,before.left,after.left,receipt,load::projected(result),data)
+            &&& parser_input(files,receipt,before.left,after.left)
+            &&& load::loaded(syntax,path,&files,receipt,before.left,after.left,load::projected(result))
+            &&& (data matches Some(input) ==> receipt.parser==load::Parser::Prepare(input))
             &&& match load::projected(result) {
                 Ok(pair) => data matches Some(input) && pair == (input.source,input.prepared),
                 Err(e) => data is None && ((!S::FILE_RELATIVE || load::absolute_path(path)) ==> e.0 == path),
@@ -855,14 +802,14 @@ spec fn stopped_at<S:Syntax>(log:History,root:Words,fault:Failure,syntax:&S) -> 
             GrammarError::Field(e) => log.len()>0 && (log.last() matches Reply::Field(at,i,cursor,Err(_)) &&
                 replay::path_word(path)==observations::origin(log,at) && scanned(syntax,log.drop_last(),at,i,cursor,Err(e))),
             GrammarError::Replacement(e) => replay::replacement(log) matches Some((at,word)) && replay::path_word(path)==at &&
-                !word.contains(0) && syntax.permits(FieldCall::Check(word,Err(e))),
+                !word.contains(0) && syntax.permits(GrammarCall::Check(word,Err(e))),
             GrammarError::Nul => replay::replacement(log) matches Some((at,word)) && replay::path_word(path)==at && word.contains(0),
             _ => replay::structural(log,root,relative,replay::path_word(path),reason),
         },
         Failure::Error(Cause::Grammar((path,reason))) =>
             replay::replacement(log) matches Some((at,raw)) && replay::path_word(path)==at &&
                 if raw.contains(0) { reason is Nul } else {
-                    observations::gnu_include(raw) && (reason matches GrammarError::Replacement(e) && syntax.permits(FieldCall::Check(raw,Err(e))))
+                    observations::gnu_include(raw) && (reason matches GrammarError::Replacement(e) && syntax.permits(GrammarCall::Check(raw,Err(e))))
                 },
     }
 }
@@ -944,7 +891,7 @@ impl<K:Inputs,
             let last = before.log().len() as int;
             assert(trace::<K,F,S>(before.steps@,before.log(),start,before.point()));
             assert(log.take(last) =~= before.log());
-            assert(steps[last] == value && at(steps,start,log.len() as int)==self.point());
+            assert(steps.last() == value && steps[last] == value && at(steps,start,log.len() as int)==self.point());
             append_reply::<K,F,S>(before.steps@,value);
             if S::gnu() { observations::checked_append(before.log(),start.root,reply); }
             native_commit::retain(&start.io,&before.reader.storage,&self.reader.storage);
@@ -1072,20 +1019,19 @@ proof fn resolution<K:Inputs,
             &&& cause.original()==Some(&e) && cause.filename()==Some(path@) && cause.classification()==category(&e)
             &&& after.point()==prior
             &&& steps.last().0 matches Action::Read(files,receipt,Err(failed),..) && cause==Cause::Load(failed) &&
-                files.unused() && files.actor()==prior.io && receipt.len()==1 &&
-                (receipt[0] matches load::Event::Absolute(name,Err(issue),samples) && name==path@ && issue==e &&
+                files.unused() && files.actor()==prior.io && receipt.parser is Idle && ({
+                    let samples=receipt.samples;
                     if path.len()==0 {
                         samples.len()==0 && empty_source(e)
                     } else {
                         samples.len()==1 && (samples[0] matches Err(n) && io_errno(&e)==Some(n))
-                    })
+                    }})
         })
     }),
 {
     // A resolution failure precedes file reads and GNU decoding.
     hide(read_budget::read_result);
-    hide(gnu_event);
-    hide(literal);
+    hide(gnu_call);
     hide(crate::paths::request);
     let steps=after.steps@;
     let log=after.log();
@@ -1096,10 +1042,12 @@ proof fn resolution<K:Inputs,
             assert(steps.last()==steps[i]);
         }
     }
-    if let Err(Cause::Load(FileError {source:load::LoadError::Resolve(_),..}))=output {
+    if let Err(Cause::Load(FileError {path,source:load::LoadError::Resolve(_)}))=output {
         let j=steps.len()-1;
         assert(transition::<K,F,S>(&after.syntax,after.root@,log.take(j),log[j],
             at(steps,after.origin(),j),steps[j].0,steps[j].1));
+        let samples=steps[j].0->Read_1.samples;
+        path_coordinates::resolution_samples(path@,samples,path_coordinates::resolved_bytes(path@,samples)->Some_0);
     }
 }
 
@@ -1119,7 +1067,7 @@ proof fn file_refusal<K:Inputs,
             && after.point().owners==prior.owners && after.point().editor==prior.editor;
         match cause {
             Cause::Load(FileError {path,source:load::LoadError::Read(e)}) => steps.last().0 matches Action::Read(files,receipt,Err(failed),..)
-                && unspent && !decoded(receipt) && failed.path==path && failed.source==load::LoadError::Read(e)
+                && unspent && receipt.parser is Idle && failed.path==path && failed.source==load::LoadError::Read(e)
                 && files.origin()==prior.io
                 && files.restored() && files.stream_bound() && files.failure(path@,e),
             Cause::Stage(issue) => steps.last().0 matches Action::Stage(ready,entered,Err((_,_,words,failed)))
@@ -1207,9 +1155,6 @@ proof fn gnu_rejection<K:Inputs,
         let i=steps.len()-1;
         assert(transition::<K,F,Gnu>(&after.syntax,after.root@,log.take(i),log[i],
             at(steps,after.origin(),i),steps[i].0,steps[i].1));
-        if let Action::Read(_,receipt,..) = steps[i].0 {
-            assert(gnu_event(receipt[0]));
-        }
     }
 }
 
@@ -1400,7 +1345,7 @@ proof fn reopened<K:PathIo,F:FnMut(S::Word<'_>)->EditResult,S:Syntax>(
                 let after=steps[i].1.left;
                 assert(steps[i].0 is Read);
                 assert(parser_input(files,receipt,before,after));
-                assert(receipt[0] is Decode);
+                assert(receipt.bytes()==Some(input.contents));
                 stable_sample(files,path,before,after,input.contents,reads(addr,path));
             }
         }

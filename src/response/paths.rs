@@ -1,48 +1,12 @@
-//! How a field changes when its target is rebased or staged.
+//! Which file a scanned field asks the walker to read.
 
-#[cfg(verus_keep_ghost)]
-use {
-    super::{
-        chronology as order,
-        model::Address,
-        observations::{self as obs, History, Reply},
-    },
-    crate::byte_edits::ByteEdits,
-    vstd::prelude::*,
+use super::{
+    model::Address,
+    observations::{self as obs, History, Reply},
 };
-
-pub(super) enum PathEdit<P = Vec<u8>> {
-    Keep,
-    Rebase(P),
-    Stage(P),
-}
+use vstd::prelude::*;
 
 verus! {
-    pub(super) open spec fn pending(edits:&ByteEdits<'_>,changed:bool) -> order::Edit {
-        if changed { PathEdit::Stage(edits.value()) }
-        else if edits.cursor() is Some { PathEdit::Rebase(edits.value()) }
-        else { PathEdit::Keep }
-    }
-
-    pub(super) open spec fn unchanged(rebased:Option<Seq<u8>>) -> PathEdit<Seq<u8>> {
-        match rebased {Some(path) => PathEdit::Rebase(path), None => PathEdit::Keep}
-    }
-
-    pub(super) open spec fn meaning(edit: PathEdit) -> PathEdit<Seq<u8>> {
-        match edit { PathEdit::Keep => PathEdit::Keep, PathEdit::Rebase(v) => PathEdit::Rebase(v@), PathEdit::Stage(v) => PathEdit::Stage(v@) }
-    }
-
-    pub(super) open spec fn rebase_value(value: Option<Vec<u8>>) -> Option<Seq<u8>> {
-        match value { Some(path) => Some(path@), None => None }
-    }
-
-    pub(super) open spec fn resolved(base: Option<Seq<u8>>, spelling: Seq<u8>) -> Seq<u8> {
-        match base {
-            Some(dir) if !super::load::absolute_path(spelling) => crate::unix_path::prefix(dir) + spelling,
-            _ => spelling,
-        }
-    }
-
     pub(super) open spec fn directory(relative:bool,source:Option<Seq<u8>>) -> Option<Seq<u8>> {
         match source {
             Some(path) if relative => crate::path_coordinates::parent_bytes(path),
@@ -66,7 +30,7 @@ verus! {
             match operand(log,at,group) {
                 Some((input,_)) if field.valid(cursor,input.len()) => Some((
                     at.push((group,field.span.start as int)),
-                    resolved(directory(relative,obs::origin(log,at)),field.filename(input)),
+                    crate::unix_path::rebased(directory(relative,obs::origin(log,at)),field.filename(input)).unwrap_or(field.filename(input)),
                 )),
                 _ => None,
             }

@@ -496,15 +496,23 @@ staging attempts and retained owners on any prefix without replacements.
 The [external contracts](io-model.md#response-files) still cover returning
 user code, destructors and the stability of bytes reopened through procfs.
 
-The [interval law](../src/response/chronology.rs) combines the result of a
-completed prefix with one group or field. Each successful frame has its
-original width. The [field loop](../src/response/include.rs) supplies the
-operand built by those fields, including any provisional rebases. The
-[frame loop](../src/response/include.rs) records which changes require a
-new file. Inserting at the end of a field instead of replacing its span
-fails the interval invariant and the separator test. Counting a rebase
-as an edit fails the edit-history assertion and the [test for unchanged relative
-includes](../src/response/tests.rs).
+The [loader](../src/response/load.rs) pairs the result with directory samples
+and the last parser call reached. A preparation call retains both word
+lists, including any mutation before an error. The [native proof](../proof/response_walker.rs)
+ties the bytes to the closed reader, the charge and both grammar replies.
+Verus rejects reporting the original words as the post-call list. Returning
+success on a preparation error also fails the [charged-read test](../src/response/tests.rs).
+
+The [interval law](../src/response/chronology.rs) checks the updated argv
+after each group. [Field edits](../src/response/include.rs) use the
+[original coordinates](../src/byte_edits.rs). The parent combines any
+staged path with the [rebasing rule](../src/unix_path.rs). A [native test](../src/response/tests.rs)
+checks all 16 edit subsets of four occurrences both in separate words
+and in a list with empty fields. It checks callback order, the exact
+spellings, owner order and staged contents, including an identical-byte
+replacement. Counting a rebase as an edit or preferring it to a staged
+path fails both Verus and this test. Forgetting a refused rebase fails the
+frame invariant and the test for an unspellable list path.
 
 The [GNU proof](../proof/gnu_expansion.rs) interprets those same intervals
 using the [GNU grammar](../src/response/gnu.rs) and its [reply laws](../proof/response_walker.rs).
@@ -827,21 +835,22 @@ The two measures overlap.
 | `a5dffb3` | 5,708 | 6,234 | 27,929 | 29,944 | 6,852 |
 | `5f21a99` | 5,674 | 6,200 | 27,855 | 29,707 | 6,836 |
 | `c1cc223` | 5,657 | 6,183 | 27,743 | 29,685 | 6,835 |
-| Shared publisher | 5,657 | 6,160 | 27,724 | 29,175 | 6,805 |
+| `7f35c04` | 5,657 | 6,160 | 27,724 | 29,175 | 6,805 |
+| Response walk | 5,624 | 6,127 | 27,536 | 29,087 | 6,805 |
 
-Since `a99117f` the filtered wrapper shrank by 1,476 lines. The three
-physical columns went from 76,033 to 63,704 lines, including 498 more
+Since `a99117f` the filtered wrapper shrank by 1,509 lines. The three
+physical columns went from 76,033 to 63,428 lines, including 498 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
 
-Since `ce9d036` the three directories shrank by 6,931 of 70,635 lines
-(9.8%). Source fell by 2,335 lines and separate proofs by 4,629. Checks
+Since `ce9d036` the three directories shrank by 7,207 of 70,635 lines
+(10.2%). Source fell by 2,523 lines and separate proofs by 4,717. Checks
 grew by 33. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 104,007 lines (6.25% smaller). The caller
+in both rows gives 110,938 and 103,731 lines (6.50% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 17,055 (3.3%).
+and the filtered wrapper, the total fell from 17,631 to 17,022 (3.5%).
 The savings in staged publication do not contribute to that last measure.
 
 In the signal pass the first concrete adapter retained a second sequence
@@ -1053,6 +1062,18 @@ in separate proofs and 30 in compiled checks. The filtered `publish`
 library shrank by 23 lines. The `wrapper` expansion and the two
 consumer exports did not change. With four threads on AArch64, Verus
 used 375,983,788 solver units against 379,010,899 at `c1cc223`.
+
+The [response walk](#inputs-and-response-files) saves 33 filtered
+lines from `7f35c04`. Source fell by 188 lines including about 168 of
+inline verification. Separate proofs fell by 88. Neither caller changed.
+Checking each loop with the surrounding function in scope took
+122.18 million solver units in the traversal module. Stating its inputs
+as invariants cost 11 lines and reduced that to 51.67 million, against
+48.94 million at `7f35c04`. The full AArch64 proof used 366,833,068 units
+with four threads. The two new versions had identical compiler expansions.
+On x86-64 the trace proof failed when it identified the appended step
+only by index. Naming it as the last step too proved the same obligation
+on both architectures.
 
 #### Process interfaces
 

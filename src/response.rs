@@ -17,6 +17,7 @@ mod model;
 #[cfg(verus_keep_ghost)]
 mod observations;
 mod option;
+#[cfg(verus_keep_ghost)]
 mod paths;
 #[cfg(verus_keep_ghost)]
 mod render;

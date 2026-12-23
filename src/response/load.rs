@@ -2,27 +2,25 @@
 
 #[cfg(not(verus_keep_ghost))]
 use super::Syntax;
+#[cfg(verus_keep_ghost)]
+pub(super) use crate::path_coordinates::rooted as absolute_path;
 use crate::read_budget;
 #[cfg(verus_keep_ghost)]
-use crate::response_walker::{Syntax, directory_reply, permitted};
+use crate::response_walker::{GrammarCall, Syntax, permitted};
 use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path};
 #[cfg(verus_keep_ghost)]
 use {
     crate::{
-        native_direct_output::PathIo,
-        quoting::word_bytes as argv,
-        response_open::RegularInput,
-        trace::{Trace, consume, end, event, start},
+        native_direct_output::PathIo, quoting::word_bytes as argv, response_open::RegularInput,
     },
     vstd::prelude::*,
 };
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires relative ==> (source matches Some(path) ==> absolute_path(path@)),
-    ensures match result { Some(base) => Some(base@), None => None } == match source {
-        Some(path) if relative => crate::path_coordinates::parent_bytes(path@),
-        _ => None,
-    }, result matches Some(base) ==> absolute_path(base@),
+    ensures match result { Some(base) => Some(base@), None => None }
+        == crate::paths::directory(relative,crate::response_walker::spelling(source)),
+        result matches Some(base) ==> absolute_path(base@),
 ))]
 pub(super) fn base(source: Option<&[u8]>, relative: bool) -> Option<&[u8]> {
     if relative {
@@ -64,82 +62,81 @@ verus! {
     pub(super) type Argv = Seq<Seq<u8>>;
     pub(super) type DirectorySamples = Seq<Result<Seq<u8>,i32>>;
 
-    pub(super) enum Event {
-        Absolute(Seq<u8>, io::Result<Seq<u8>>, DirectorySamples),
-        Decode(Seq<u8>, io::Result<Argv>),
-        Prepare(Seq<u8>, Argv, Argv, io::Result<()>),
-    }
-
     pub(super) type Report = Result<(Seq<u8>,Argv),(Seq<u8>,LoadError)>;
 
     pub(super) open spec fn projected(r: Loaded) -> Report {
         match r { Ok((path,words)) => Ok((path@,argv(words@))), Err(error) => Err((error.path@,error.source)) }
     }
 
-    pub(super) open spec fn absolute_path(path: Seq<u8>) -> bool {
-        path.len() > 0 && path[0] == b'/'
-    }
-}
-
-verus! {
-    pub(super) type LoadTrace = Trace<Event,(Seq<u8>,LoadError),(Seq<u8>,Argv)>;
-
-    pub(super) open spec fn parsed<N:PathIo>(path: Seq<u8>,
-        reads: &RegularInput<N>, t: LoadTrace, before: usize, after: usize) -> bool {
-        if t.events.len() == 0 {
-            t.result matches Err((source,LoadError::Read(e))) && source == path
-                && read_budget::read_result(reads,path,before,after,Err(e))
-        } else {
-            event(t) matches Event::Decode(input, decision) &&
-                read_budget::read_result(reads,path,before,after,Ok(input)) &&
-                consume(t, |t| match decision {
-                    Err(e) => end(t,Err((path,LoadError::Decode(e)))),
-                    Ok(words) => event(t) matches Event::Prepare(source,original,prepared,outcome) &&
-                        source == path && original == words && prepared.len() == original.len() &&
-                        consume(t, |t| match outcome {
-                            Err(e) => end(t,Err((path,LoadError::Prepare(e)))),
-                            Ok(()) => end(t,Ok((source,prepared))),
-                        }),
-                })
-        }
-    }
-
-    pub(super) open spec fn loaded<N:PathIo>(relative: bool, spelling: Seq<u8>,
-        reads: &RegularInput<N>, log: Seq<Event>,
-        before: usize, after: usize, result: Report) -> bool {
-        let t = start(log,result);
-        if relative && !absolute_path(spelling) {
-            event(t) matches Event::Absolute(s,r,_) && s == spelling && consume(t, |t| match r {
-                Err(e) => reads.unused() && before == after && end(t,Err((spelling,LoadError::Resolve(e)))),
-                Ok(path) => absolute_path(path) && parsed(path,reads,t,before,after),
-            })
-        } else { parsed(spelling,reads,t,before,after) }
-    }
-
-}
-
-verus! {
-    /// Canonical successful input for one include occurrence.
+    /// One read that reached preparation. A failed call may have changed the words.
     pub(super) struct Input {
-        pub resolved: bool,
         pub source: Seq<u8>,
         pub contents: Seq<u8>,
         pub decoded: Argv,
         pub prepared: Argv,
     }
 
-    pub(super) open spec fn input(log: Seq<Event>) -> Input {
-        let resolved = log.first() is Absolute;
-        let i: int = if resolved { 1 } else { 0 };
-        Input {
-            resolved, source: log[i+1]->Prepare_0, contents: log[i]->Decode_0,
-            decoded: log[i]->Decode_1->Ok_0, prepared: log[i+1]->Prepare_2,
+    // The error or success supplies the terminal answer. Keep just the call
+    // arguments and the actual words left behind, even on failed preparation.
+    pub(super) enum Parser {
+        Idle,
+        Decode(Seq<u8>),
+        Prepare(Input),
+    }
+
+    pub(super) struct Receipt {
+        pub samples: DirectorySamples,
+        pub parser: Parser,
+    }
+
+    impl Receipt {
+        pub(super) open spec fn empty() -> Self {
+            Self { samples: Seq::empty(), parser: Parser::Idle }
+        }
+
+        pub(super) open spec fn bytes(self) -> Option<Seq<u8>> {
+            match self.parser {
+                Parser::Idle => None,
+                Parser::Decode(bytes) => Some(bytes),
+                Parser::Prepare(data) => Some(data.contents),
+            }
+        }
+    }
+
+    pub(super) open spec fn loaded<N:PathIo,S:Syntax>(grammar:&S, spelling: Seq<u8>,
+        reads:&RegularInput<N>, log:Receipt, before:usize, after:usize, result:Report) -> bool {
+        let relative = S::FILE_RELATIVE && !absolute_path(spelling);
+        let path = match result { Ok((p,_)) => p, Err((p,_)) => p };
+        if let Err((_,LoadError::Resolve(e))) = result {
+            &&& relative && spelling==path && crate::unix_path::absolute_reply(spelling,log.samples,Err(e))
+            &&& reads.unused() && before==after && log.parser is Idle
+        } else {
+            &&& if relative { spelling.len()>0 && crate::unix_path::absolute_reply(spelling,log.samples,Ok(path)) }
+                else { spelling==path && log.samples.len()==0 }
+            &&& match log.parser {
+                Parser::Idle => result matches Err((_,LoadError::Read(e)))
+                    && read_budget::read_result(reads,path,before,after,Err(e)),
+                Parser::Decode(bytes) => result matches Err((_,LoadError::Decode(e)))
+                    && read_budget::read_result(reads,path,before,after,Ok(bytes))
+                    && permitted(grammar,GrammarCall::Decode(bytes,Err(e))),
+                Parser::Prepare(data) => {
+                    &&& read_budget::read_result(reads,path,before,after,Ok(data.contents))
+                    &&& data.source==path
+                    &&& permitted(grammar,GrammarCall::Decode(data.contents,Ok(data.decoded)))
+                    &&& data.decoded.len()==data.prepared.len()
+                    &&& match result {
+                        Ok((_,words)) => words==data.prepared && permitted(grammar,
+                            GrammarCall::Prepare(path,data.decoded,data.prepared,None)),
+                        Err((_,error)) => error matches LoadError::Prepare(e) && permitted(grammar,
+                            GrammarCall::Prepare(path,data.decoded,data.prepared,Some(e))),
+                    }
+                },
+            }
         }
     }
 
     pub(super) open spec fn opened(data: Input, relative: bool, spelling: Seq<u8>) -> bool {
-        &&& data.resolved == (relative && !absolute_path(spelling))
-        &&& if data.resolved { absolute_path(data.source) } else { data.source == spelling }
+        if relative && !absolute_path(spelling) { absolute_path(data.source) } else { data.source == spelling }
     }
 
     pub(super) open spec fn child_input(data: Input, relative: bool, spelling: Seq<u8>, path: Seq<u8>,
@@ -151,18 +148,15 @@ verus! {
 
 }
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(files).unused(), old(log)@.len() == 0,
+    requires old(files).unused(), old(log)@ == Receipt::empty(),
     ensures final(files).origin()==old(files).origin(),
-        forall|i:int| 0 <= i < final(log)@.len() ==> permitted(grammar,#[trigger] final(log)@[i]),
         final(files).restored(), final(files).stream_bound(),
-        *final(remaining) <= *old(remaining), loaded(G::FILE_RELATIVE,spelling@,final(files),final(log)@,
+        *final(remaining) <= *old(remaining), loaded(grammar,spelling@,final(files),final(log)@,
         *old(remaining),*final(remaining),projected(r)),
-        r matches Ok((path,words)) ==> child_input(input(final(log)@),
-            G::FILE_RELATIVE,spelling@,path@,argv(words@),*old(remaining),*final(remaining)),
 ))]
 pub(super) fn run<G: Syntax, #[cfg(verus_keep_ghost)] N: PathIo>(
     #[cfg(verus_keep_ghost)] files: &mut RegularInput<N>,
-    #[cfg(verus_keep_ghost)] log: &mut Ghost<Seq<Event>>,
+    #[cfg(verus_keep_ghost)] log: &mut Ghost<Receipt>,
     grammar: &G,
     spelling: &[u8],
     remaining: &mut usize,
@@ -176,9 +170,9 @@ pub(super) fn run<G: Syntax, #[cfg(verus_keep_ghost)] N: PathIo>(
             &mut samples,
         );
         proof! {
-            let result = match &resolved { Ok(path) => Ok(path@), Err(e) => Err(*e) };
-            directory_reply(grammar,spelling@,samples@,result);
-            *log = Ghost(seq![Event::Absolute(spelling@,result,samples@)]);
+            let expected = crate::path_coordinates::resolved_bytes(spelling@,samples@)->Some_0;
+            crate::path_coordinates::resolution_samples(spelling@,samples@,expected);
+            *log = Ghost(Receipt { samples:samples@, ..log@ });
         }
         match resolved {
             Ok(path) => path,
@@ -192,8 +186,7 @@ pub(super) fn run<G: Syntax, #[cfg(verus_keep_ghost)] N: PathIo>(
         Ok(bytes) => {
             let decoded = grammar.decode(&bytes);
             proof! {
-                let answer = match &decoded { Ok(words) => Ok(argv(words@)), Err(e) => Err(*e) };
-                *log = Ghost(log@.push(Event::Decode(bytes@,answer)));
+                *log = Ghost(Receipt { parser:Parser::Decode(bytes@), ..log@ });
             }
             decoded
         }
@@ -207,7 +200,11 @@ pub(super) fn run<G: Syntax, #[cfg(verus_keep_ghost)] N: PathIo>(
     proof! { crate::std_os_str::borrowed_argument(source); }
     proof_decl! { let ghost original = argv(words@); }
     let prepared = grammar.prepare_file(Path::new(source), &mut words);
-    proof! { *log = Ghost(log@.push(Event::Prepare(path@,original,argv(words@),prepared))); }
+    proof! {
+        let data = Input { source:path@,
+            contents:log@.parser->Decode_0, decoded:original, prepared:argv(words@) };
+        *log = Ghost(Receipt { parser:Parser::Prepare(data), ..log@ });
+    }
     if let Err(e) = prepared {
         return Err(at(path, LoadError::Prepare(e)));
     }

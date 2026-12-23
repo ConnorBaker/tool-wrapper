@@ -310,11 +310,12 @@ sibling names the same file. Exhausting the budget preserves the prefix
 already delivered to the callback.
 
 The callback chooses `Keep`, `Replace` or `Stop` for each effective argument.
-Reading without editing means returning only `Keep` or `Stop`. In the
-absence of any replacement there is no staged file and no transferred
-owner. A file-relative grammar can be asked to spell a rebased include
-when its child returns, even if the enclosing file ultimately stays put.
-An unavailable spelling matters only if that file needs relocation.
+A completed file needs staging exactly when its subtree contains a
+`Replace`, even if the bytes are identical. A staged child supplies the
+path its parent must spell. Otherwise a file-relative grammar may be
+asked to spell a rebased reference when the child returns. Refusing
+that spelling matters only if the parent needs relocation. With only
+`Keep` and `Stop` there is no stage and no ownership transfer.
 
 ```mermaid
 flowchart TD

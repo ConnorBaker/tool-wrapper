@@ -4,8 +4,7 @@ use super::{
     load,
     model::{Address, Words},
     observations::{self as obs, History, Reply, Shape},
-    paths::{self, PathEdit},
-    render,
+    paths, render,
 };
 use vstd::prelude::*;
 
@@ -46,15 +45,15 @@ pub(super) struct Occurrence {
     pub(super) relative: bool,
 }
 
-pub(super) type Edit = PathEdit<Seq<u8>>;
+pub(super) type Child = Result<Option<Seq<u8>>,()>;
 pub(super) enum Work { Frame(Words), Fields(int, Seq<u8>) }
-pub(super) enum End { At(int, Words), Scan(int, Edit), Done(Edit), Cut }
+pub(super) enum End { At(int, Words), Scan(int, Option<Seq<u8>>), Done(Option<Seq<u8>>), Cut }
 
 impl Work {
     pub(super) open spec fn start(self) -> End {
         match self {
             Work::Frame(words) => End::At(0,words),
-            Work::Fields(..) => End::Scan(0,PathEdit::Keep),
+            Work::Fields(..) => End::Scan(0,None),
         }
     }
 }
@@ -101,8 +100,8 @@ pub(super) open spec fn item(log: History, here: Occurrence, work: Work, prior: 
                     Shape::Fields(input,_) => {
                         let fields=Work::Fields(i,input);
                         if end is Cut { segment(log.skip(1),here,fields,End::Cut) }
-                        else { exists|edit:Edit| segment(log.skip(1),here,fields,End::Done(edit))
-                            && end == group_result(previous,next,prefix,#[trigger] edit.replacement()) }
+                        else { exists|edit:Option<Seq<u8>>| segment(log.skip(1),here,fields,End::Done(edit))
+                            && end == #[trigger] group_result(previous,next,prefix,edit) }
                     },
                 },
             }
@@ -131,24 +130,27 @@ pub(super) open spec fn group_result(previous:Words,next:int,prefix:Seq<u8>,valu
 // replacement range. Nothing inside that child can edit the parent operand.
 #[verifier::opaque]
 pub(super) open spec fn field_tail(log:History,here:Occurrence,group:int,input:Seq<u8>,cursor:int,
-    field:super::bounds::IncludeField,previous:Edit,end:End) -> bool
+    field:super::bounds::IncludeField,previous:Option<Seq<u8>>,end:End) -> bool
     decreases log.len(), 2int,
 {
     let start=field.span.start as int;
     let spelling=field.filename(input);
+    let rebased=crate::unix_path::rebased(paths::directory(here.relative,here.source),spelling);
+    let requested=rebased.unwrap_or(spelling);
     match log.last() {
         Reply::Encode(at, index, raw, path, value)
             if log.len() > 0 && at == here.at && index == group && raw == cursor => {
                 let child = log.drop_last();
                 let staged = render::staged_at(child, here.at.push((group, start)), path);
-                let decision = if staged { PathEdit::Stage(path) } else { PathEdit::Rebase(path) };
-                let edit = previous.commit(input,start,field.span.end as int,value,staged);
-                child_visit(child,here,group,start,spelling,Some(decision))
+                let replacement = if staged { Some(path) } else { None };
+                let edit = render::commit(previous,input,start,field.span.end as int,value);
+                child_visit(child,here,group,start,requested,Ok(replacement))
+                    && (staged || rebased==Some(path))
                     && (end is Cut || ((!staged || value is Some) && end == End::Scan(field.next as int,edit)))
             },
-        _ => (end is Cut && child_visit(log,here,group,start,spelling,None))
+        _ => (end is Cut && child_visit(log,here,group,start,requested,Err(())))
             || ((end is Cut || end == End::Scan(field.next as int,previous))
-                && child_visit(log,here,group,start,spelling,Some(PathEdit::Keep))),
+                && rebased is None && child_visit(log,here,group,start,requested,Ok(None))),
     }
 }
 
@@ -168,20 +170,17 @@ pub(super) open spec fn complete(log:History,here:Occurrence,original:Words) -> 
 
 #[verifier::opaque]
 pub(super) open spec fn child_visit(
-    log: History, here: Occurrence, group: int, start: int, spelling: Seq<u8>, decision: Option<PathEdit<Seq<u8>>>,
+    log: History, here: Occurrence, group: int, start: int, requested: Seq<u8>, decision: Child,
 ) -> bool
     decreases log.len(), 1int,
 {
-    if log.len() == 0 { decision is None && here.depth == 0 }
+    if log.len() == 0 { decision is Err && here.depth == 0 }
     else if here.depth == 0 { false }
     else {
         let at = here.at.push((group, start));
-        let base = paths::directory(here.relative, here.source);
-        let requested = paths::resolved(base, spelling);
-        let rebased = if base is Some && !load::absolute_path(spelling) { Some(requested) } else { None };
         log[0] matches Reply::Read(address, request, data) && address == at && request == requested && {
             match data {
-                None => decision is None && log.len() == 1,
+                None => decision is Err && log.len() == 1,
                 Some(input) => {
                     let child = Occurrence { at, source: Some(input.source), depth: (here.depth - 1) as nat, ..here };
                     let stage = log.len() > 1 && log.last().key() == (at, obs::Site::Stage);
@@ -193,18 +192,18 @@ pub(super) open spec fn child_visit(
                     &&& if stage {
                         &&& changed && !render::missed(body,at,0)
                         &&& match log.last() {
-                            Reply::FailedStage(_) => decision is None && complete,
-                            Reply::Stage(reg) => decision == Some(PathEdit::Stage(reg.image.path))
+                            Reply::FailedStage(_) => decision is Err && complete,
+                            Reply::Stage(reg) => decision == Ok(Some(reg.image.path))
                                 && reg.depth == child.depth && segment(body, child, Work::Frame(input.prepared),
                                     End::At(input.prepared.len() as int, reg.image.words)),
                             _ => false,
                         }
-                    } else if decision is None {
+                    } else if decision is Err {
                         complete || segment(body, child, Work::Frame(input.prepared), End::Cut)
                     } else {
                         complete && !changed && (here.relative ||
                             segment(body,child,Work::Frame(input.prepared),End::At(input.prepared.len() as int,input.prepared)))
-                            && decision == Some(paths::unchanged(rebased))
+                            && decision == Ok(None)
                     }
                 },
             }

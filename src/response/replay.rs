@@ -256,16 +256,6 @@ verus! {
         }
     }
 
-    pub(super) proof fn missed_completed_frame(log:History,root:Words,at:Address,words:Words,revised:Words,scope:(int,nat,bool))
-        requires group_end(log,at), obs::source(log,root,at) == Some(words),
-            order::ledger_closed(log,scope.0,at,words,scope.1,scope.2,revised),
-            obs::edited(log.skip(scope.0)), render::missed(log,at,scope.0),
-        ensures invalid_frame(log,root,at),
-    {
-        reveal(invalid_frame);
-        assert(missed_frame(log,at,words));
-    }
-
     pub(super) open spec fn invalid_span(log:History,source:Option<Seq<u8>>) -> bool {
         log.len()>0 && (log.last() matches Reply::Field(at,id,cursor,Ok(Some(field))) &&
             obs::origin(log,at)==source &&
@@ -365,7 +355,6 @@ verus! {
     #[verifier::opaque]
     pub(super) open spec fn staged_arguments(log:History,entered:int,at:Address,source:Seq<u8>,words:Words,depth:nat,relative:bool) -> bool {
         &&& 0 < entered <= log.len()
-        &&& obs::grows(log.take(entered),log,obs::group_suffix(at,0))
         &&& log[entered-1] matches Reply::Read(address,_,Some(input)) && address==at && input.source==source && {
             &&& order::ledger_closed(log,entered,at,input.prepared,depth,!relative,words)
             &&& obs::edited(log.skip(entered))

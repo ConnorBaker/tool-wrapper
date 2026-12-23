@@ -10,7 +10,6 @@ use crate::{
     native_direct_output::PathIo,
     native_invocation::InstalledImage,
     observations::{self as obs, History, Reply, Site},
-    paths::PathEdit,
     quoting::{gnu_represents, tujob_gnu as lexer},
     read_budget as read,
     replay::{self, ReplayResult, prefix},
@@ -566,8 +565,8 @@ proof fn frame(g:Grammar,h:Occurrence,log:History,orig:Words,end:End,d:nat)
         let fields=part.skip(1);
         let start=Work::Fields(i,raw);
         let done=if end is Cut { End::Cut } else {
-            let edit=choose|edit:order::Edit| order::segment(fields,h,start,End::Done(edit))
-                && end==order::group_result(before,i+1,seq![b'@'],#[trigger] edit.replacement());
+            let edit=choose|edit:Option<Bytes>| order::segment(fields,h,start,End::Done(edit))
+                && end== #[trigger] order::group_result(before,i+1,seq![b'@'],edit);
             End::Done(edit)
         };
         assert(g.accepts(fields));
@@ -583,7 +582,7 @@ proof fn frame(g:Grammar,h:Occurrence,log:History,orig:Words,end:End,d:nat)
 // A GNU operand has one field, no separators and no relative rebasing.
 spec fn spelling(g:Grammar,word:Bytes,end:End) -> Bytes {
     match end {
-        End::Done(PathEdit::Stage(path)) | End::Scan(_,PathEdit::Stage(path)) => if g.editing {seq![b'@']+path} else {word},
+        End::Done(Some(path)) | End::Scan(_,Some(path)) => if g.editing {seq![b'@']+path} else {word},
         _ => word,
     }
 }
@@ -594,8 +593,7 @@ proof fn operand(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,end:End,d:n
         order::segment(log,h,Work::Fields(i,word.skip(1)),end), g.editing ==> !(end is Cut),
     ensures
         (end is Done || end is Cut || end is Scan),
-        end matches End::Scan(cursor,edit) ==> if cursor==0 {log.len()==0 && edit is Keep} else {cursor==word.len()-1},
-        !(end is Cut) ==> !((if end is Scan {end->Scan_1} else {end->Done_0}) is Rebase),
+        end matches End::Scan(cursor,edit) ==> if cursor==0 {log.len()==0 && edit is None} else {cursor==word.len()-1},
         (end is Scan && end->Scan_0==0) || agrees(vendor_group(g.files,h.at,spelling(g,word,end),d,i),reported(log,g.editing),g.editing,!(end is Cut)),
     decreases log.len(), 2int,
 {
@@ -624,7 +622,7 @@ proof fn operand(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,end:End,d:n
         assert(end is Cut || spelling(g,word,prior)==spelling(g,word,end));
         return;
     }
-    assert(prior == End::Scan(0,PathEdit::Keep)) by { reveal(order::segment); }
+    assert(prior == End::Scan(0,None)) by { reveal(order::segment); }
     if log.len()==1 && end is Cut {
         assert(log =~= seq![scan]);
         observed_single(scan,false);
@@ -635,7 +633,7 @@ proof fn operand(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,end:End,d:n
         let value=spelling(g,word,end);
         let at=h.at;
         reveal(order::field_tail);
-        assert(order::field_tail(tail,h,i,raw,0,field,PathEdit::Keep,end));
+        assert(order::field_tail(tail,h,i,raw,0,field,None,end));
         trim(log,scan,true,g.files,g.editing);
         if tail.len()>0 && tail.last() is Encode && tail.last()->Encode_0==at
             && tail.last()->Encode_1==i && tail.last()->Encode_2==0 {
@@ -643,16 +641,16 @@ proof fn operand(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,end:End,d:n
             assert(g.admits(encode));
             let child=tail.drop_last();
             let path=encode->Encode_3;
-            let choice=if crate::render::staged_at(child,at.push((i,0)),path) {PathEdit::Stage(path)} else {PathEdit::Rebase(path)};
-            assert(order::child_visit(child,h,i,0,raw,Some(choice)));
+            let choice=Ok(Some(path));
+            assert(order::child_visit(child,h,i,0,raw,choice));
             assert(g.accepts(child));
             trim(tail,encode,false,g.files,g.editing);
-            nested(g,h,child,i,word,Some(choice),d);
+            nested(g,h,child,i,word,choice,d);
             reveal(crate::byte_edits::splice);
             assert(crate::byte_edits::splice(raw.len(),raw,0,raw.len() as int,path) =~= path);
             assert(tail =~= child + seq![encode]);
         } else {
-            let decision=if order::child_visit(tail,h,i,0,raw,None) && end is Cut {None} else {Some(PathEdit::Keep)};
+            let decision=if order::child_visit(tail,h,i,0,raw,Err(())) && end is Cut {Err(())} else {Ok(None)};
             assert(g.accepts(tail));
             nested(g,h,tail,i,word,decision,d);
             assert(value==word && word =~= seq![b'@']+raw);
@@ -661,12 +659,11 @@ proof fn operand(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,end:End,d:n
 }
 
 #[verifier::spinoff_prover]
-proof fn nested(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,choice:Option<order::Edit>,d:nat)
+proof fn nested(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,choice:order::Child,d:nat)
     requires same_contents(log,g.files,g.editing), g.editing ==> d==h.depth, g.accepts(log), !h.relative, include_word(word),
-        order::child_visit(log,h,i,0,word.skip(1),choice), g.editing ==> choice is Some,
-    ensures choice is Some ==> !(choice->Some_0 is Rebase),
-        agrees(vendor_group(g.files,h.at,if g.editing {seq![b'@']+choice->Some_0.replacement().unwrap_or(word.skip(1))} else {word},d,i),
-            reported(log,g.editing),g.editing,choice is Some),
+        order::child_visit(log,h,i,0,word.skip(1),choice), g.editing ==> choice is Ok,
+    ensures agrees(vendor_group(g.files,h.at,if g.editing {seq![b'@']+choice->Ok_0.unwrap_or(word.skip(1))} else {word},d,i),
+            reported(log,g.editing),g.editing,choice is Ok),
     decreases log.len(), 1int,
 {
     reveal_with_fuel(order::child_visit,2);
@@ -714,7 +711,7 @@ proof fn nested(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,choice:Optio
             End::At(words.len() as int,revised)
         } else {End::Cut};
     frame(g,here,body,words,end,(d-1) as nat);
-    let path=if g.editing {choice->Some_0.replacement().unwrap_or(word.skip(1))} else {word.skip(1)};
+    let path=if g.editing {choice->Ok_0.unwrap_or(word.skip(1))} else {word.skip(1)};
     let bytes=if g.editing && staged {
         let image=log.last()->Stage_0.image;
         lexer::encoded_tokens(image.bytes,image.words);
@@ -731,7 +728,7 @@ proof fn nested(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,choice:Optio
     assert((g.files)(at,path)==Some(bytes));
     assert(words_after(words,end,g.editing) =~= lexer::tokens(bytes));
     assert((seq![b'@']+path).skip(1)=~=path && include_word(seq![b'@']+path));
-    assert(choice is Some ==> end is At);
+    assert(choice is Ok ==> end is At);
 }
 
 proof fn interpret<S:Syntax>(root:Words,depth:nat,log:History,output:ReplayResult,files:Files,editing:bool,d:nat)

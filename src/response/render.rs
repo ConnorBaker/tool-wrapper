@@ -3,31 +3,18 @@
 use super::{
     model::Address,
     observations::{self as obs, History, Reply},
-    paths::PathEdit,
 };
 use crate::byte_edits::splice;
 use vstd::prelude::*;
 
 verus! {
 
-// An included file contributes an optional splice at the field that opened it.
-// Rendering a field never examines any replies made by its child.
-impl PathEdit<Seq<u8>> {
-    pub(super) open spec fn replacement(self) -> Option<Seq<u8>> {
-        match self {
-            PathEdit::Keep => None,
-            PathEdit::Rebase(text) | PathEdit::Stage(text) => Some(text),
-        }
-    }
-
-    pub(super) open spec fn commit(self,input:Seq<u8>,start:int,end:int,reply:Option<Seq<u8>>,staged:bool) -> Self {
-        match reply {
-            Some(bytes) => {
-                let text=splice(input.len(),self.replacement().unwrap_or(input),start,end,bytes);
-                if staged || self is Stage { PathEdit::Stage(text) } else { PathEdit::Rebase(text) }
-            },
-            None => self,
-        }
+// The group needs only the bytes. Whether the file needs staging follows from
+// the visitor replies in its subtree, independent of the path encoding.
+pub(super) open spec fn commit(previous:Option<Seq<u8>>,input:Seq<u8>,start:int,end:int,reply:Option<Seq<u8>>) -> Option<Seq<u8>> {
+    match reply {
+        Some(bytes) => Some(splice(input.len(),previous.unwrap_or(input),start,end,bytes)),
+        None => previous,
     }
 }
 

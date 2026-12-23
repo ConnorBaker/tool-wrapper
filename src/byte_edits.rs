@@ -31,6 +31,10 @@ verus! {
             self.output@ + self.input@.skip(self.copied_until.unwrap_or(0) as int)
         }
         pub closed spec fn cursor(&self) -> Option<usize> { self.copied_until }
+        pub open spec fn pending(&self) -> Option<Seq<u8>> {
+            if self.cursor() is Some { Some(self.value()) } else { None }
+        }
+
         pub open spec fn ordered(&self, range: Range<usize>) -> bool {
             self.cursor().unwrap_or(0) <= range.start <= range.end <= self.original().len()
         }
@@ -116,10 +120,7 @@ impl<'a> ByteEdits<'a> {
     /// The output length is the input length minus all removed bytes plus all inserted bytes.
     #[must_use = "finish returns the edited bytes without changing the original input"]
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-        ensures match self.cursor() {
-            None => result is None,
-            Some(_) => result matches Some(bytes) && bytes@ == self.value(),
-        },
+        ensures match result { Some(bytes) => Some(bytes@), None => None } == self.pending(),
     ))]
     pub fn finish(mut self) -> Option<Vec<u8>> {
         proof! { use_type_invariant(&self); }

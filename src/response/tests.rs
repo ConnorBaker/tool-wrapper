@@ -449,47 +449,6 @@ fn repeated_gnu_includes_keep_each_rewritten_image() -> Result<(), Box<dyn std::
 }
 
 #[test]
-fn preserves_list_separators_and_untouched_paths() {
-    let inner = response(b"replace");
-    let sibling = response(b"unchanged");
-    let sibling_path = descriptor_path(&sibling);
-    let paths = format!(",{sibling_path},,{},,", descriptor_path(&inner));
-    let parent = response(format!("@{paths}").as_bytes());
-    let prepared = replace_test_word(
-        &[reference(&parent)],
-        FileRelative(Some(b',')),
-        Limits::default(),
-    )
-    .unwrap()
-    .unwrap();
-    let words = included_args(&prepared.args[0]);
-    let paths: Vec<_> = words[0]
-        .strip_prefix(b"@")
-        .unwrap()
-        .split(|&b| b == b',')
-        .collect();
-    assert_eq!(&paths[..3], &[b"".as_slice(), sibling_path.as_bytes(), b""]);
-    assert_eq!(&paths[4..], &[b"".as_slice(), b""]);
-    assert_eq!(arguments(paths[3]), [b"new \"value\"".as_slice()]);
-}
-
-#[test]
-fn equal_paths_in_distinct_list_fields_each_deliver_their_word() {
-    let child = response(b"same");
-    let path = descriptor_path(&child);
-    let parent = response(format!("@{path},{path}").as_bytes());
-    let args = [reference(&parent)];
-    let mut seen = Vec::new();
-    let prepared = walk(&args, FileRelative(Some(b',')), Limits::default(), |word| {
-        seen.push(word.to_vec());
-        Ok(Edit::Keep)
-    })
-    .unwrap();
-    assert!(matches!(prepared, ControlFlow::Continue(None)));
-    assert_eq!(seen, [b"same", b"same"]);
-}
-
-#[test]
 fn rewrite_reports_inspection_and_edit_errors() {
     let inner = response(b"replace");
     let args = [reference(&inner)];
@@ -714,30 +673,66 @@ impl Syntax for FileRelative {
 }
 
 #[test]
-fn rebases_unchanged_relative_includes_only_when_replaying_an_edit() {
-    let changed = response(b"replace");
-    let unchanged = response(b"untouched");
-    let unchanged_path = descriptor_path(&unchanged);
-    let root = response(format!("@{} @{}", changed.as_raw_fd(), unchanged.as_raw_fd()).as_bytes());
-    let args = [reference(&root)];
-    assert!(
-        walk(&args, FileRelative(None), Limits::default(), |_| Ok(
-            Edit::Keep
-        ))
-        .unwrap()
-        .continue_value()
-        .unwrap()
-        .is_none()
-    );
-    let prepared = replace_test_word(&args, FileRelative(None), Limits::default())
-        .unwrap()
-        .unwrap();
-    let staged_words = included_args(&prepared.args[0]);
-    assert_eq!(staged_words[1][1..], *unchanged_path.as_bytes());
-    assert_eq!(
-        included_args(&staged_words[0]),
-        [b"new \"value\"".as_slice()]
-    );
+fn replay_paths_follow_each_occurrence_and_edit() -> Result<(), Error> {
+    let left = response(b"left");
+    let right = response(b"right");
+    let paths = [descriptor_path(&left), right.as_raw_fd().to_string()];
+    let targets = [&left, &right, &left, &right];
+    let original = [b"left".as_slice(), b"right", b"left", b"right"];
+    // A byte-identical replacement still creates its own image.
+    let edited = [b"left".as_slice(), b"new \"value\"", b"third", b"fourth"];
+    for separator in [None, Some(b',')] {
+        let references = |paths: &[String]| {
+            if separator.is_some() {
+                vec![format!("@,{},,", paths.join(",,")).into_bytes()]
+            } else {
+                paths
+                    .iter()
+                    .map(|path| format!("@{path}").into_bytes())
+                    .collect()
+            }
+        };
+        let parent = response(&Gnu.encode(&references(&[paths.clone(), paths.clone()].concat())));
+        for mask in 0u8..16 {
+            let replaces = |i: usize| mask & (1 << i) != 0;
+            let mut calls = 0;
+            let result = walk(
+                &[reference(&parent)],
+                FileRelative(separator),
+                Limits::default(),
+                |word| {
+                    let i = calls;
+                    calls += 1;
+                    assert_eq!(word, original[i]);
+                    Ok(if replaces(i) {
+                        Edit::replace(edited[i].to_vec())
+                    } else {
+                        Edit::Keep
+                    })
+                },
+            )?
+            .continue_value()
+            .unwrap();
+            assert_eq!(calls, 4);
+            assert_eq!(result.is_some(), mask != 0);
+            if let Some(prepared) = result {
+                let (outer, images) = prepared.inputs.0.split_last().unwrap();
+                assert_eq!(images.len(), mask.count_ones() as usize);
+                assert_eq!(prepared.args, [reference(outer)]);
+                let mut images = images.iter();
+                let expected = std::array::from_fn::<_, 4, _>(|i| {
+                    if !replaces(i) {
+                        return descriptor_path(targets[i]);
+                    }
+                    let path = descriptor_path(images.next().unwrap());
+                    assert_eq!(arguments(path.as_bytes()), [edited[i]]);
+                    path
+                });
+                assert_eq!(included_args(&prepared.args[0]), references(&expected));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -764,6 +759,11 @@ fn validates_relative_list_rebases_only_when_replaying() -> Result<(), Box<dyn s
         .err()
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(matches!(
+        error,
+        Error::Grammar((_, GrammarError::InvalidRebase))
+    ));
+    assert_eq!(error.path(), Some(path.as_path()));
     assert!(error.to_string().contains("cannot preserve the path"));
     let stopped = walk(&args, syntax(), Limits::default(), |word| {
         Ok(if word == b"stop" {

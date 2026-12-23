@@ -9,8 +9,6 @@ compile_error!("the verification root requires Verus ghost code");
 #[path = "../src/proof_macros.rs"]
 mod proof_macros;
 
-mod trace;
-
 #[verus_verify]
 mod public_producer;
 #[verus_verify]

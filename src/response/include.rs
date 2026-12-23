@@ -1,12 +1,10 @@
 //! Walk argv and each included file in depth-first order.
 use super::issue::GrammarError;
-use super::paths::PathEdit;
 #[cfg(not(verus_keep_ghost))]
-use super::{Group, IncludeField, Kind, Syntax, Walker, load, paths, replay};
+use super::{Group, Kind, Syntax, Walker, load, replay};
 use crate::byte_edits::ByteEdits;
 #[cfg(verus_keep_ghost)]
 use crate::{
-    bounds::IncludeField,
     chronology::{self as order, End, Work},
     load,
     model::{Address, Words},
@@ -19,6 +17,13 @@ use replay::{Failure, Frame};
 use std::io;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+
+// One decision per file. A replacement forces relocation even when the bytes agree.
+// Rebasing an unchanged child only matters if this file is relocated.
+pub(super) struct Changes {
+    pub(super) edited: bool,
+    pub(super) missed: bool,
+}
 
 impl<
     S: Syntax,
@@ -55,7 +60,6 @@ impl<
         decreases depth, 2int,
     ))]
     #[cfg_attr(verus_keep_ghost, verifier::rlimit(80))]
-    #[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
     pub(super) fn words(&mut self, frame: &mut Frame<'_>, depth: u8) -> Result<bool, Failure> {
         proof_decl! {
             let ghost at = Frame::address(frame);
@@ -68,24 +72,30 @@ impl<
         }
         let len = replay::args_slice(&frame.args).len();
         let mut index = 0;
-        let mut did_edit = false;
-        let mut invalid_rebase = false;
+        let mut changes = Changes {
+            edited: false,
+            missed: false,
+        };
         proof! {
-            assert(original.take(0) =~= Words::empty());
             assert(self.log().skip(base) =~= Seq::<Reply>::empty());
             assert(order::segment(Seq::<Reply>::empty(),here,work,End::At(0,original))) by {
                 reveal(order::segment);
             }
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant self.origin() == old(self).origin(),
+            invariant
+                old(self).ready(), at == Frame::address(old(frame)), original == Frame::words(old(frame)),
+                len == original.len(), work == Work::Frame(original), region == obs::group_suffix(at,0),
+                first == old(self).log(), base == first.len(),
+                here == replay::occurrence::<S>(old(frame),depth as nat),
+                self.origin() == old(self).origin(),
                 self.left() <= old(self).left(), self.ready(),
                 Frame::address(frame) == at, Frame::words(frame).len() == len,
                 index <= len,
                 Frame::path(frame) == Frame::path(old(frame)),
                 index>0 ==> replay::group_end(self.log(),at),
-                did_edit ==> index > 0 && frame.args is Owned,
-                did_edit == obs::edited(self.log().skip(base)),
+                changes.edited ==> index > 0 && frame.args is Owned,
+                changes.edited == obs::edited(self.log().skip(base)),
                 obs::keys(self.log()).no_duplicates(),
                 S::FILE_RELATIVE ==> (Frame::path(frame) matches Some(path) ==> load::absolute_path(path)),
                 here == replay::occurrence::<S>(frame,depth as nat),
@@ -93,8 +103,8 @@ impl<
                 obs::grows(old(self).log(),self.log(),region),
                 obs::fresh(self.log(),obs::group_suffix(at,index as int)),
                 Frame::words(frame).skip(index as int) == original.skip(index as int),
-                !S::FILE_RELATIVE && !did_edit ==> Frame::words(frame)==original,
-                render::missed(self.log(),at,base) == invalid_rebase,
+                !S::FILE_RELATIVE && !changes.edited ==> Frame::words(frame)==original,
+                render::missed(self.log(),at,base) == changes.missed,
                 obs::source(self.log(),self.origin().root,at) == Some(original),
                 Frame::path(frame) == obs::origin(self.log(),at),
             decreases len-index,
@@ -108,7 +118,6 @@ impl<
                 let ghost group_key = (at,obs::Site::Group(start));
                 let ghost word_key = (at,obs::Site::Word(start));
                 let ghost root_words = self.origin().root;
-                let ghost was_edited = did_edit;
             }
             proof! {
                 assert(Frame::words(frame).skip(start)[0] == original.skip(start)[0]);
@@ -131,11 +140,7 @@ impl<
                     }
                 }
                 let (next, Group { prefix, kind, .. }) = grouped?;
-                proof_decl! { let ghost selected_group = begun.last(); }
-                proof! {
-                    obs::edited_reply(selected_group);
-                    assert(!obs::edited(seq![selected_group]));
-                }
+                proof! { obs::edited_reply(entry); }
                 let replacement = match kind {
                     Kind::Word(word) => {
                         let checked = self.edit(frame, index, word, prefix);
@@ -147,19 +152,14 @@ impl<
                             assert(body =~= seq![progress.last()]);
                             obs::edited_reply(progress.last());
                             order::step_suffix(prior,begun,progress,base);
+                            render::extend_missed(begun,progress,at,base);
                             assert(progress.skip(prior.len() as int) =~= seq![entry,progress.last()]);
                             if checked is Err {
                                 order::append(first,prior,progress,here,work,progress_at,End::Cut);
                             }
                         }
                         let replacement = checked?;
-                        did_edit |= replacement.is_some();
-                        proof! {
-                            let log=self.log();
-                            assert(begun.push(log.last()) =~= log);
-                            render::extend_missed(begun,log,at,base);
-                            assert(obs::edited(self.log().skip(base)) == (was_edited || replacement is Some));
-                        }
+                        changes.edited |= replacement.is_some();
                         replacement
                     }
                     Kind::Files { paths, separator } => {
@@ -167,7 +167,8 @@ impl<
                             obs::lookup_observed(begun,begun.len()-1);
                             assert(entry == Reply::Group(at,start,Some((next as int,prefix@,Shape::Fields(paths@,separator)))));
                         }
-                        let selection = self.fields(frame, index, paths, separator, depth);
+                        let selection =
+                            self.fields(frame, index, paths, separator, depth, &mut changes);
                         proof! {
                             let progress = self.log();
                             let complete = selection is Ok;
@@ -179,53 +180,41 @@ impl<
                                 order::append(first,prior,progress,here,work,progress_at,End::Cut);
                             }
                             order::step_suffix(prior,begun,progress,base);
+                            render::extend_missed(begun,progress,at,base);
                         }
-                        let (selection, missed_here) = selection?;
+                        let selection = selection?;
                         proof! {
                             let log=self.log();
-                            render::extend_missed(begun,log,at,base);
-                            assert(!S::FILE_RELATIVE ==> !(selection is Rebase));
-                            let edit=paths::meaning(selection);
+                            let edit=replay::path_word(selection);
                             assert(order::item(log.skip(prior.len() as int),here,work,progress_at,
-                                order::group_result(before_words,next as int,prefix@,edit.replacement())));
-                            assert(obs::edited(self.log().skip(base)) == (was_edited || selection is Stage));
+                                order::group_result(before_words,next as int,prefix@,edit)));
                         }
-                        invalid_rebase |= missed_here;
-                        did_edit |= matches!(selection, paths::PathEdit::Stage(_));
-                        match selection {
-                            paths::PathEdit::Keep => None,
-                            paths::PathEdit::Stage(word) | paths::PathEdit::Rebase(word) => {
-                                Some(replay::prefixed(prefix, word))
-                            }
-                        }
+                        selection.map(
+                            #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@==prefix@+word@,))]
+                            |word: Vec<u8>| -> Vec<u8> { replay::prefixed(prefix, word) },
+                        )
                     }
                 };
                 (next, replacement)
             };
             proof! {
                 obs::preserve_source(prior,self.log(),root_words,at);
-                assert(obs::edited(self.log().skip(base)) == did_edit);
-            }
-            proof_decl! {
-                let ghost actual=match &replacement {
-                    Some(word) => before_words.update((next-1) as int,word@),
-                    None => before_words,
-                };
-            }
-            proof! {
-                order::append(first,prior,self.log(),here,work,progress_at,End::At(next as int,actual));
-                assert forall|i:int| next <= i < len implies #[trigger] actual[i]==original[i] by {
-                    assert(before_words[i]==before_words.skip(start)[i-start]);
-                    assert(original[i]==original.skip(start)[i-start]);
-                }
-                assert(actual.skip(next as int) =~= original.skip(next as int));
+                assert(obs::edited(self.log().skip(base)) == changes.edited);
             }
             index = next;
             if let Some(word) = replacement {
                 replay::replace_word(&mut frame.args, index - 1, word);
             }
+            proof! {
+                let actual = Frame::words(frame);
+                order::append(first,prior,self.log(),here,work,progress_at,End::At(next as int,actual));
+                assert(actual.skip(next as int) =~= original.skip(next as int)) by {
+                    assert(before_words.skip(next as int) =~= before_words.skip(start).skip(next-start));
+                    assert(original.skip(next as int) =~= original.skip(start).skip(next-start));
+                }
+            }
         }
-        if did_edit && invalid_rebase {
+        if changes.edited && changes.missed {
             proof! {
                 let log=self.log();
                 assert(log.take(base) =~= old(self).log());
@@ -233,17 +222,12 @@ impl<
                 assert(order::ledger_closed(log,scope.0,at,original,scope.1,scope.2,Frame::words(frame))) by {
                     reveal(order::ledger_closed);
                 }
-                assert(replay::group_end(log,at));
-                replay::missed_completed_frame(log,self.origin().root,at,original,Frame::words(frame),scope);
+                assert(replay::invalid_frame(log,self.origin().root,at)) by { reveal(replay::invalid_frame); }
                 order::completed(log.skip(base),here,original,Frame::words(frame));
             }
             return Err(self.reject(frame.source(), GrammarError::InvalidRebase));
         }
-        proof! {
-            assert(original.take(len as int) =~= original);
-            assert(Frame::words(frame).take(len as int) =~= Frame::words(frame));
-        }
-        Ok(did_edit)
+        Ok(changes.edited)
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
@@ -260,25 +244,25 @@ impl<
             let here=replay::occurrence::<S>(frame,depth as nat);
             &&& final(self).observed(old(self),result)
             &&& order::segment(log.skip(before.len() as int),here,Work::Fields(group as int,input@),
-                match result { Ok((edit,_)) => End::Done(paths::meaning(edit)), Err(_) => End::Cut })
+                match result { Ok(edit) => End::Done(replay::path_word(edit)), Err(_) => End::Cut })
             &&& obs::keys(final(self).log()).no_duplicates()
             &&& obs::grows(old(self).log(), final(self).log(),
                 obs::field_suffix(Frame::address(frame),group as int,0))
-            &&& result matches Ok((value, invalid_rebase)) ==> {
+            &&& result matches Ok(value) ==> {
                 let log=final(self).log();
                 let at=Frame::address(frame);
                 &&& replay::group_end(log,at)
                 &&& log.last() matches Reply::Field(address,index,_,Ok(None)) && address==at && index==group
-                &&& (!S::FILE_RELATIVE ==> !(value is Rebase))
-                &&& ((value is Stage) == obs::edited(log.skip(old(self).log().len() as int)))
-                &&& invalid_rebase == render::missed(log,at,before.len() as int)
+                &&& final(changes).edited == (old(changes).edited || obs::edited(log.skip(before.len() as int)))
+                &&& final(changes).missed == (old(changes).missed || render::missed(log,at,before.len() as int))
+                &&& (value is None ==> final(changes).edited == old(changes).edited)
+                &&& (!S::FILE_RELATIVE && !final(changes).edited ==> value is None)
             }
         },
         decreases depth, 1int,
     ))]
     #[cfg_attr(verus_keep_ghost, verifier::rlimit(80))]
     #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
-    #[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
     pub(super) fn fields(
         &mut self,
         frame: &Frame<'_>,
@@ -286,7 +270,8 @@ impl<
         input: &[u8],
         sep: Option<u8>,
         depth: u8,
-    ) -> Result<(PathEdit, bool), Failure> {
+        changes: &mut Changes,
+    ) -> Result<Option<Vec<u8>>, Failure> {
         proof_decl! {
             let ghost at = Frame::address(frame);
             let ghost initial = *self;
@@ -296,31 +281,38 @@ impl<
             let ghost here=replay::occurrence::<S>(frame,depth as nat);
         }
         let mut cursor = 0;
-        let mut changed = false;
-        let mut invalid_rebase = false;
         let mut edits = ByteEdits::new(input);
+        let directory = load::base(frame.source(), S::FILE_RELATIVE);
         proof! {
             assert(self.log().skip(base) =~= Seq::<Reply>::empty());
-            assert(order::segment(self.log().skip(base),here,work,End::Scan(0,PathEdit::Keep))) by { reveal(order::segment); }
+            assert(order::segment(self.log().skip(base),here,work,End::Scan(0,None))) by { reveal(order::segment); }
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant self.origin() == initial.origin(),
+            invariant
+                old(self).ready(), initial == *old(self), base == initial.log().len(), at == Frame::address(frame),
+                work == Work::Fields(group as int,input@), here==replay::occurrence::<S>(frame,depth as nat),
+                lane == obs::field_suffix(at,group as int,0),
+                paths::operand(initial.log(),at,group as int)==Some((input@,sep)),
+                obs::source(initial.log(),initial.origin().root,at) is Some,
+                Frame::path(frame)==obs::origin(initial.log(),at),
+                crate::response_walker::spelling(directory)==paths::directory(S::FILE_RELATIVE,Frame::path(frame)),
+                self.origin() == initial.origin(),
                 self.left() <= initial.left(), self.ready(),
-                order::segment(self.log().skip(base),here,work,End::Scan(cursor as int,paths::pending(&edits,changed))),
+                order::segment(self.log().skip(base),here,work,End::Scan(cursor as int,edits.pending())),
                 obs::keys(self.log()).no_duplicates(),
                 obs::grows(initial.log(),self.log(),lane),
                 obs::fresh(self.log(),obs::field_suffix(at,group as int,cursor as int)),
                 cursor <= input.len(), edits.original() == input@, edits.cursor().unwrap_or(0) <= cursor,
-                edits.cursor() is None ==> !changed && edits.value() == input@,
-                !S::FILE_RELATIVE && !changed ==> edits.cursor() is None,
-                changed == obs::edited(self.log().skip(base)),
-                invalid_rebase == render::missed(self.log(),at,base),
+                edits.cursor() is None ==> changes.edited == old(changes).edited && edits.value() == input@,
+                !S::FILE_RELATIVE && !changes.edited ==> edits.cursor() is None,
+                changes.edited == (old(changes).edited || obs::edited(self.log().skip(base))),
+                changes.missed == (old(changes).missed || render::missed(self.log(),at,base)),
             decreases input.len()-cursor,
         ))]
         loop {
             proof_decl! {
                 let ghost prior = self.log();
-                let ghost previous = paths::pending(&edits,changed);
+                let ghost previous = edits.pending();
                 let ghost scan_start = End::Scan(cursor as int,previous);
             }
             proof! {
@@ -350,12 +342,7 @@ impl<
                     order::step_suffix(prior,prior,log,base);
                     order::append(initial.log(),prior,log,here,work,scan_start,End::Done(previous));
                 }
-                let value = match edits.finish() {
-                    None => PathEdit::Keep,
-                    Some(text) if changed => PathEdit::Stage(text),
-                    Some(text) => PathEdit::Rebase(text),
-                };
-                return Ok((value, invalid_rebase));
+                return Ok(edits.finish());
             };
             if !field.in_bounds(cursor, input.len()) {
                 return Err(self.reject(frame.source(), GrammarError::InvalidSpan));
@@ -375,7 +362,22 @@ impl<
                 obs::lookup_observed(scanned,scanned.len()-1);
                 assert(obs::lookup(scanned,field_key) == Some(Reply::Field(at,group as int,prior_cursor,Ok(Some(field)))));
             }
-            let decision = self.visit(frame, group, input, &field, depth);
+            let original = match &field.decoded {
+                Some(path) => path.as_slice(),
+                None => &input[start_byte..end_byte],
+            };
+            let rebased = crate::unix_path::rebase(directory, original);
+            let path = match &rebased {
+                Some(path) => path.as_slice(),
+                None => original,
+            };
+            proof! {
+                assert(original@ == field.filename(input@));
+                assert(replay::path_word(rebased) == crate::unix_path::rebased(paths::directory(here.relative,here.source),original@));
+            }
+            // A new child path always wins. A rebase is provisional until this
+            // frame has a replacement and must itself be staged.
+            let decision = self.visit(frame, group, start_byte, path, depth);
             proof! {
                 let current = self.log();
                 assert forall|key:obs::Key| #[trigger] child_region(key) implies key.0 != at by {
@@ -386,7 +388,7 @@ impl<
                 let complete = decision is Ok;
                 if body.len() > 0 { assert(child_region(current.last().key())); }
                 order::step_suffix(prior,scanned,current,base);
-                if !complete || decision matches Ok(PathEdit::Keep) {
+                if !complete || (decision == Ok(None) && rebased is None) {
                     let end=if complete { End::Scan(field.next as int,previous) } else { End::Cut };
                     assert(order::item(seq![scan]+body,here,work,scan_start,end)) by {
                         assert(current.skip(prior.len() as int) =~= seq![scan]+body);
@@ -399,12 +401,10 @@ impl<
             }
             let decision = decision?;
             cursor = field.next;
-            let staged = matches!(decision, PathEdit::Stage(_));
-            proof_decl! { let ghost child_edit=paths::meaning(decision); }
-            proof! { assert(S::FILE_RELATIVE || staged || decision is Keep); }
-            let decoded = match decision {
-                PathEdit::Keep => continue,
-                PathEdit::Rebase(v) | PathEdit::Stage(v) => v,
+            let (decoded, staged) = match (decision, rebased) {
+                (Some(path), _) => (path, true),
+                (None, Some(path)) => (path, false),
+                (None, None) => continue,
             };
             proof_decl! { let ghost before_encode = self.log(); let ghost path = decoded@; }
             proof! {
@@ -432,12 +432,11 @@ impl<
                 assert(body =~= body.drop_last()+seq![current.last()]);
                 obs::edited_join(body.drop_last(),seq![current.last()]);
                 let complete = !staged || encoded is Some;
-                let updated=previous.commit(input@,start_byte as int,end_byte as int,value,staged);
+                let updated=render::commit(previous,input@,start_byte as int,end_byte as int,value);
                 let end=if complete { End::Scan(field.next as int,updated) } else { End::Cut };
                 order::step_suffix(prior,scanned,current,base);
                 assert(body.drop_last().len()>0 && body.drop_last().last()==before_encode.last());
                 assert(render::staged_at(body.drop_last(),child_at,path)==staged);
-                assert(child_edit == if staged { PathEdit::Stage(path) } else { PathEdit::Rebase(path) });
                 assert(order::item(seq![scan]+body,here,work,scan_start,end)) by {
                     assert(current.skip(prior.len() as int) =~= seq![scan]+body);
                     assert((seq![scan]+body).skip(1) =~= body);
@@ -449,11 +448,11 @@ impl<
                 if staged {
                     return Err(self.reject(None, GrammarError::InvalidPath));
                 }
-                invalid_rebase = true;
+                changes.missed = true;
                 continue;
             };
             edits.replace(start_byte..end_byte, &value);
-            changed |= staged;
+            changes.edited |= staged;
         }
     }
 
@@ -466,40 +465,35 @@ impl<
         _: &[u8],
         _: Option<u8>,
         _: u8,
-    ) -> Result<(PathEdit, bool), Failure> {
+        _: &mut Changes,
+    ) -> Result<Option<Vec<u8>>, Failure> {
         unreachable!("the model supplies ordinary argv words")
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires old(self).ready(),
             obs::keys(old(self).log()).no_duplicates(),
-            S::FILE_RELATIVE ==> (Frame::path(parent) matches Some(path) ==> load::absolute_path(path)),
-            Frame::path(parent) == obs::origin(old(self).log(),Frame::address(parent)),
             paths::request(old(self).log(),S::FILE_RELATIVE) == Some((
-                Frame::address(parent).push((group as int,field.span.start as int)),
-                paths::resolved(paths::directory(S::FILE_RELATIVE,Frame::path(parent)),field.filename(input@)))),
-            obs::fresh(old(self).log(),obs::subtree(Frame::address(parent).push((group as int,field.span.start as int)))),
-            field.valid(0, input@.len()),
+                Frame::address(parent).push((group as int,start as int)),path@)),
+            obs::fresh(old(self).log(),obs::subtree(Frame::address(parent).push((group as int,start as int)))),
         ensures {
             &&& final(self).observed(old(self),r)
             &&& order::child_visit(final(self).log().skip(old(self).log().len() as int),
                 replay::occurrence::<S>(parent,depth as nat),
-                group as int,field.span.start as int,field.filename(input@),
-                match r { Ok(value) => Some(paths::meaning(value)), Err(_) => None })
+                group as int,start as int,path@,
+                match r { Ok(value) => Ok(replay::path_word(value)), Err(_) => Err(()) })
             &&& obs::keys(final(self).log()).no_duplicates()
             &&& obs::grows(old(self).log(),final(self).log(),
-                obs::subtree(Frame::address(parent).push((group as int,field.span.start as int))))
+                obs::subtree(Frame::address(parent).push((group as int,start as int))))
             &&& r matches Ok(decision) ==> {
                 let at = Frame::address(parent);
-                let place = at.push((group as int,field.span.start as int));
+                let place = at.push((group as int,start as int));
                 let log = final(self).log();
-                let spelling = field.filename(input@);
                 let child_trace = log.skip(old(self).log().len() as int);
-                &&& (!S::FILE_RELATIVE ==> !(decision is Rebase))
-                &&& ((decision is Stage) == obs::edited(child_trace))
-                &&& decision matches PathEdit::Stage(path) ==> log.len()>0 &&
+                &&& ((decision is Some) == obs::edited(child_trace))
+                &&& decision matches Some(path) ==> log.len()>0 &&
                     (log.last() matches Reply::Stage(reg) && reg.address == place && reg.image.path == path@ && path.len() > 0)
-                &&& !(decision is Stage) ==> !(log.last() matches Reply::Stage(reg) && reg.address == place)
+                &&& decision is None ==> !(log.last() matches Reply::Stage(reg) && reg.address == place)
                 &&& depth > 0 && child_trace.len() > 0
             }
         },
@@ -511,40 +505,21 @@ impl<
         &mut self,
         parent: &Frame<'_>,
         group: usize,
-        input: &[u8],
-        field: &IncludeField,
+        start: usize,
+        path: &[u8],
         depth: u8,
-    ) -> Result<PathEdit, replay::Failure> {
+    ) -> Result<Option<Vec<u8>>, replay::Failure> {
         proof_decl! {
             let ghost parent_address = Frame::address(parent);
-            let ghost at = parent_address.push((group as int,field.span.start as int));
+            let ghost at = parent_address.push((group as int,start as int));
             let ghost here = replay::occurrence::<S>(parent,depth as nat);
             let ghost prior_state = self.log();
-            let ghost spelling = field.filename(input@);
-        }
-        let start = field.span.start;
-        let original = match &field.decoded {
-            Some(path) => path.as_slice(),
-            None => &input[start..field.span.end],
-        };
-        let rebased =
-            crate::unix_path::rebase(load::base(parent.source(), S::FILE_RELATIVE), original);
-        let path = match &rebased {
-            Some(path) => path.as_slice(),
-            None => original,
-        };
-        proof! {
-            let base = paths::directory(here.relative,here.source);
-            assert(original@ == spelling);
-            assert(path@ == paths::resolved(base,spelling));
-            assert(!S::FILE_RELATIVE ==> path@ == spelling);
-            assert(paths::rebase_value(rebased) == if base is Some && !load::absolute_path(spelling) { Some(path@) } else { None });
         }
         let Some(child_depth) = depth.checked_sub(1) else {
             proof! {
                 let suffix = self.log().skip(prior_state.len() as int);
                 assert(suffix =~= Seq::<Reply>::empty());
-                assert(order::child_visit(suffix,here,group as int,field.span.start as int,spelling,None)) by {
+                assert(order::child_visit(suffix,here,group as int,start as int,path@,Err(()))) by {
                     reveal(order::child_visit);
                 }
             }
@@ -560,7 +535,7 @@ impl<
             assert(suffix =~= seq![self.log().last()]);
             if loaded is Err {
                 assert(suffix[0] == Reply::Read(at,path@,None));
-                assert(order::child_visit(suffix,here,group as int,field.span.start as int,spelling,None)) by {
+                assert(order::child_visit(suffix,here,group as int,start as int,path@,Err(()))) by {
                     reveal(order::child_visit);
                 }
             }
@@ -571,11 +546,7 @@ impl<
             let ghost data = entered.last()->Read_2->Some_0;
         }
         proof! {
-            assert(at.len() > 0);
-            assert(data.prepared == original_args);
-            assert(entered.last() == Reply::Read(at,path@,Some(data)));
-            assert(obs::source(entered,self.origin().root,at) == Some(original_args));
-            assert(obs::origin(entered,at) == Some(data.source));
+            assert(at.len()>0);
         }
         let result = self.words(&mut child, child_depth);
         proof_decl! {
@@ -586,46 +557,33 @@ impl<
         }
         proof! {
             let groups = obs::group_suffix(at,0);
-            assert(at =~= here.at.push((group as int,field.span.start as int)));
-            assert(child_here.depth == (here.depth - 1) as nat);
-            if body.len() > 0 { assert(groups(append.last().key())); }
-            else { assert(append == entered); }
-            assert(!(append.last() matches Reply::Stage(reg) && reg.address==at));
-            order::step_suffix(prior_state,entered,append,prior_state.len() as int);
-            assert(entered =~= prior_state.push(entered.last()));
-            assert(suffix =~= seq![entered.last()]+body);
-            assert(suffix[0] == Reply::Read(at,path@,Some(data)));
-            assert(load::opened(data,here.relative,path@));
-            assert(append =~= entered+body);
-            assert(order::walk_prefix(body,child_here,original_args,
-                if result is Ok { order::End::At(original_args.len() as int,Frame::words(&child)) } else { order::End::Cut }));
-            obs::edited_reply(entered.last());
+            assert(suffix[0]==entered.last() && suffix.subrange(1,suffix.len() as int) =~= body);
             assert forall|i:int| 0<=i<body.len() implies groups(#[trigger] body[i].key()) by {
-                assert(append[entered.len()+i] == body[i]);
+                assert(append[entered.len()+i]==body[i]);
             }
-            obs::edited_join(seq![entered.last()],body);
-            assert(result matches Ok(edited) ==> edited == obs::edited(suffix));
+            if body.len()>0 { assert(groups(body.last().key())); }
+            if result is Ok { order::completed(body,child_here,original_args,Frame::words(&child)); }
             if result != Ok(true) {
-                let choice = if result is Ok {
-                    Some(paths::unchanged(paths::rebase_value(rebased)))
-                } else { None };
-                let end = if result is Ok { order::End::At(original_args.len() as int,Frame::words(&child)) } else { order::End::Cut };
-                close_visit(prior_state,entered.last(),body,None,here,child_here,
-                    group as int,field.span.start as int,spelling,data,end,choice);
+                let choice = if result is Ok { Ok(None) } else { Err(()) };
+                assert(order::child_visit(suffix,here,group as int,start as int,path@,choice)) by {
+                    reveal(order::child_visit);
+                    assert(suffix.len()>1 ==> suffix.last()==body.last());
+                }
+                assert(suffix =~= seq![entered.last()]+body);
+                obs::edited_reply(entered.last());
+                obs::edited_join(seq![entered.last()],body);
             }
         }
         if !result? {
-            return Ok(match rebased {
-                Some(path) => PathEdit::Rebase(path),
-                None => PathEdit::Keep,
-            });
+            return Ok(None);
         }
-        proof_decl! { let ghost before = self.log(); let ghost rewritten=Frame::words(&child); }
         proof! {
-            assert(result == Ok(true));
-            ready_stage(entered,before,child_here,data,rewritten);
-            assert(replay::staged_arguments(before,entered.len() as int,Frame::address(&child),
-                Frame::path(&child)->Some_0,Frame::words(&child),child_depth as nat,S::FILE_RELATIVE));
+            assert(append.take(entered.len() as int) =~= entered);
+            assert(replay::staged_arguments(append,entered.len() as int,Frame::address(&child),Frame::path(&child)->Some_0,
+                Frame::words(&child),child_depth as nat,S::FILE_RELATIVE)) by {
+                reveal(replay::staged_arguments);
+                reveal(order::ledger_closed);
+            }
         }
         #[cfg(verus_keep_ghost)]
         let label = S::staged_name();
@@ -633,95 +591,22 @@ impl<
         let label = S::STAGED_NAME;
         let staged = self.stage(child, child_depth, label);
         proof! {
-            let groups = obs::group_suffix(at,0);
-            let key = (at,obs::Site::Stage);
-            obs::appended(before,self.log(),key);
+            obs::appended(append,self.log(),(at,obs::Site::Stage));
+            let visit = self.log().skip(prior_state.len() as int);
             let reply = self.log().last();
-            let body = before.skip(entered.len() as int);
-            if body.len() > 0 { assert(groups(before.last().key())); }
-            let complete = self.log();
-            let suffix = complete.skip(prior_state.len() as int);
-            assert(suffix =~= seq![entered.last()]+body+seq![reply]);
-            obs::edited_join(seq![entered.last()]+body,seq![reply]);
-            assert(obs::edited(suffix));
-            let choice = match &staged { Ok(path) => Some(PathEdit::Stage(path@)), Err(_) => None };
-            close_visit(prior_state,entered.last(),body,Some(reply),here,child_here,
-                group as int,field.span.start as int,spelling,data,
-                order::End::At(original_args.len() as int,rewritten),choice);
-        }
-        Ok(PathEdit::Stage(staged?))
-    }
-}
-
-verus! {
-    #[verifier::spinoff_prover]
-    proof fn ready_stage(entered:History, log:History, child:order::Occurrence,
-        input:load::Input, words:Words)
-        requires entered.len()>0,
-            entered.last() matches Reply::Read(at,_,Some(data)) && at==child.at && data==input,
-            child.source==Some(input.source), obs::origin(entered,child.at)==child.source,
-            obs::grows(entered,log,obs::group_suffix(child.at,0)),
-            order::walk_prefix(log.skip(entered.len() as int),child,input.prepared,
-                order::End::At(input.prepared.len() as int,words)),
-            obs::edited(log.skip(entered.len() as int)),
-            !render::missed(log,child.at,entered.len() as int),
-        ensures replay::staged_arguments(log,entered.len() as int,child.at,input.source,words,
-            child.depth,child.relative),
-    {
-        reveal(order::ledger_closed);
-        reveal(replay::staged_arguments);
-        assert(log.take(entered.len() as int) =~= entered);
-        assert(log[entered.len()-1] == entered.last());
-    }
-
-    #[verifier::spinoff_prover]
-    proof fn close_visit(before:History, read:Reply, body:History, stage:Option<Reply>,
-        here:order::Occurrence, child:order::Occurrence, group:int, start:int, spelling:Seq<u8>,
-        input:load::Input, end:order::End, choice:Option<PathEdit<Seq<u8>>>)
-        requires here.depth>0,
-            child==(order::Occurrence { at:here.at.push((group,start)),source:Some(input.source),
-                depth:(here.depth-1) as nat,..here }),
-            read==Reply::Read(child.at, paths::resolved(paths::directory(here.relative,here.source),spelling),Some(input)),
-            load::opened(input,here.relative,read->Read_1),
-            order::walk_prefix(body,child,input.prepared,end),
-            obs::fresh(body,|k:obs::Key| k.0 == child.at && (k.1==obs::Site::Read || k.1==obs::Site::Stage)),
-            !here.relative && stage is None && end is At ==> end->At_1 == input.prepared,
-            end is Cut || (end matches order::End::At(cursor,_) && cursor == input.prepared.len()),
-            end matches order::End::At(_,revised) ==> revised.len() == input.prepared.len(),
-            stage is Some ==> obs::edited(body) && !render::missed(before.push(read)+body,child.at,(before.len()+1) as int),
-            match stage {
-                Some(Reply::Stage(reg)) => reg.address==child.at && reg.depth==child.depth
-                    && end==order::End::At(input.prepared.len() as int,reg.image.words)
-                    && choice==Some(PathEdit::Stage(reg.image.path)),
-                Some(Reply::FailedStage(at)) => at==child.at && end is At && choice is None,
-                Some(_) => false,
-                None => {
-                    let base=paths::directory(here.relative,here.source);
-                    let rebased=if base is Some && !load::absolute_path(spelling) { Some(read->Read_1) } else { None };
-                    &&& (body.len()>0 ==> body.last().key()!=(child.at,obs::Site::Stage))
-                    &&& if end is Cut { choice is None }
-                        else { !obs::edited(body) && choice==Some(paths::unchanged(rebased)) }
-                },
-            },
-        ensures order::child_visit(match stage { Some(reply) => seq![read]+body+seq![reply], None => seq![read]+body },
-            here,group,start,spelling,choice),
-    {
-        reveal(order::child_visit);
-        if let Some(reply) = stage {
-            let visit=seq![read]+body+seq![reply];
-            assert(visit[0]==read && visit.last()==reply);
+            assert(visit[0]==entered.last() && visit.last()==reply);
             assert(visit.subrange(1,visit.len() as int-1) =~= body);
-        } else {
-            let visit=seq![read]+body;
-            assert(visit[0]==read && visit.subrange(1,visit.len() as int) =~= body);
-        }
-        if stage is Some {
-            assert forall|i:int| 0<=i<body.len() implies !render::refused(#[trigger] body[i],child.at) by {
-                assert((before.push(read)+body)[before.len()+1+i] == body[i]);
+            assert forall|i:int| 0<=i<body.len() implies !render::refused(#[trigger] body[i],at) by {
+                assert(append[entered.len()+i] == body[i]);
             }
+            let choice = match &staged { Ok(path) => Ok(Some(path@)), Err(_) => Err(()) };
+            assert(order::child_visit(visit,here,group as int,start as int,path@,choice)) by {
+                reveal(order::child_visit);
+            }
+            assert(visit =~= seq![entered.last()]+body+seq![reply]);
+            obs::edited_join(seq![entered.last()],body);
+            obs::edited_join(seq![entered.last()]+body,seq![reply]);
         }
-        if let order::End::At(cursor,revised) = end {
-            order::completed(body,child,input.prepared,revised);
-        }
+        Ok(Some(staged?))
     }
 }
