@@ -18,11 +18,6 @@ use crate::staged::{self, InputFiles, Owners};
 #[cfg(verus_keep_ghost)]
 use crate::tool::PreparedArgs;
 #[cfg(verus_keep_ghost)]
-use crate::{
-    native_commit::{Observations, current_slots},
-    native_directory::descriptors,
-};
-#[cfg(verus_keep_ghost)]
 use crate::{native_direct_output::PathIo, response_stage::descriptor_table as table};
 #[cfg(verus_keep_ghost)]
 use core::ops::ControlFlow;
@@ -198,35 +193,6 @@ verus! {
         a.len() <= b.len() && forall|i: int| 0 <= i < a.len() ==> a[i] == (#[trigger] b[i])
     }
 
-    pub(super) struct Progress<K:Observations,O> {
-        pub history: History,
-        pub root_words: Words,
-        pub bytes_left: usize,
-        pub owners: Seq<File>,
-        pub storage: K,
-        // A certified prefix identifies its initial actor, limit and callback.
-        pub input_origin: Option<O>,
-        pub fault: Option<Failure>,
-        pub diagnosed: bool,
-    }
-
-    impl<K:Observations,O> Progress<K,O> {
-        pub(super) open spec fn ready(self) -> bool {
-            self.fault is None && self.input_origin is Some
-        }
-        pub(super) open spec fn reports<T>(self,result:Result<T,Failure>) -> bool {
-            match result {
-                Ok(_) => self.fault is None,
-                Err(e) => self.fault == Some(e) && self.diagnosed,
-            }
-        }
-        pub(super) open spec fn registrations(self) -> model::Registrations { obs::registrations(self.history) }
-        pub(super) open spec fn holds_stages(self) -> bool {
-            &&& model::backed(self.registrations(),self.owners)
-            &&& registered(self.registrations(),descriptors(current_slots(&self.storage)))
-        }
-    }
-
     // Only internally staged files have registrations. An editor can
     // contribute additional owners under its own descriptor contract.
     pub(super) open spec fn registered(regs:model::Registrations, table:crate::inheritance::DescriptorTable) -> bool {
@@ -235,19 +201,6 @@ verus! {
             &&& image.slot >= 3 && table.contains_key(image.slot)
             &&& table[image.slot] == (crate::inheritance::Descriptor { description:image.description, close_on_exec:true })
         }
-    }
-
-    // Each reply ends at one point in the same history. The first failure is
-    // meaningful together with that history and carries no second copy of it.
-    pub(super) open spec fn observed<T,K:Observations,O>(before: Progress<K,O>, after: Progress<K,O>, reply: Result<T,Failure>) -> bool {
-        &&& after.root_words == before.root_words
-        &&& before.input_origin is Some && after.input_origin == before.input_origin
-        &&& after.reports(reply)
-    }
-
-    pub(super) open spec fn local<T,K:Observations,O>(before: Progress<K,O>, after: Progress<K,O>, reply: Result<T,Failure>) -> bool {
-        &&& observed(before, after, reply)
-        &&& after.bytes_left == before.bytes_left
     }
 
     // The grammar may inspect every word remaining in this occurrence, even on
@@ -339,33 +292,8 @@ verus! {
 }
 
 verus! {
-    pub(super) trait Traversal {
-        type Native: Observations;
-        type Origin;
-        #[verifier::prophetic]
-        spec fn progress(&self) -> Progress<Self::Native,Self::Origin>;
-        type Grammar: Syntax;
-    }
-}
-
-verus! {
-    // The fixed initial state and each recorded primitive reply determine the
-    // observed prefix. The concrete trace justifies the descriptor state at finish.
-    pub(super) open spec fn traversal_result<T,K:Observations,O>(before: Progress<K,O>, after: Progress<K,O>, result: Result<T,Failure>) -> bool {
-        observed(before,after,result) && after.bytes_left <= before.bytes_left
-    }
-}
-
-verus! {
-    pub(super) open spec fn occurrence<I:Traversal>(frame:&Frame<'_>,depth:nat) -> order::Occurrence {
-        order::Occurrence { at:Frame::address(frame),source:Frame::path(frame),depth,
-            relative:I::Grammar::FILE_RELATIVE }
-    }
-
-    pub(super) open spec fn gnu_rewrite<I:Traversal>() -> bool {
-        &&& I::Grammar::gnu() && !I::Grammar::FILE_RELATIVE
-        &&& forall|word:Seq<u8>| #[trigger] I::Grammar::ordinary(word) ==> !obs::gnu_include(word)
-        &&& I::Grammar::encoding() == |words:Words,bytes:Seq<u8>| crate::quoting::gnu_represents(bytes,words)
+    pub(super) open spec fn occurrence<S:Syntax>(frame:&Frame<'_>,depth:nat) -> order::Occurrence {
+        order::Occurrence { at:Frame::address(frame),source:Frame::path(frame),depth,relative:S::FILE_RELATIVE }
     }
 }
 
@@ -398,43 +326,28 @@ pub(super) fn finish_owners<#[cfg(verus_keep_ghost)] D: PathIo>(
 }
 
 verus! {
-    #[verifier::prophetic]
-    pub(super) open spec fn returned<I: Traversal>(root: &Frame<'_>, depth:nat, before: I, after: I,
-        output: ReplayResult) -> bool {
-        let progress = after.progress();
-        let here=occurrence::<I>(root,depth);
-        let first=before.progress().history;
-        let edited=obs::edited(progress.history.skip(first.len() as int));
-        &&& progress.holds_stages()
-        &&& obs::encoded_stages(progress.history,I::Grammar::encoding())
-        &&& obs::source(first,before.progress().root_words,here.at) == Some(Frame::words(root))
-        &&& I::Grammar::gnu() ==> obs::gnu_profile(progress.history,progress.root_words)
-        &&& {
-            let original = Frame::words(root);
-            let log = progress.history.skip(first.len() as int);
-            if progress.fault is Some { order::walk_prefix(log,here,original,End::Cut) }
-            else if let Ok(ControlFlow::Continue(Some(PreparedArgs{args,..}))) = output {
-                order::walk_prefix(log,here,original,End::At(original.len() as int,crate::quoting::word_bytes(args@)))
-            } else if !I::Grammar::FILE_RELATIVE {
-                order::walk_prefix(log,here,original,End::At(original.len() as int,original))
-            } else {
-                exists|words:Words| #[trigger] order::walk_prefix(log,here,original,End::At(original.len() as int,words))
-            }
-        }
-        &&& obs::keys(progress.history).no_duplicates()
-        &&& obs::grows(before.progress().history,progress.history,obs::group_suffix(Frame::address(root),0))
-        &&& traversal_result(before.progress(),progress,match progress.fault { None => Ok(()), Some(e) => Err(e) })
-        &&& (progress.fault is None ==> obs::admissible(progress.history,|word:Seq<u8>| I::Grammar::ordinary(word)))
-        &&& match progress.fault {
-            Some(Failure::Error(e)) => output == Err(e),
-            Some(Failure::Stopped) => output == Ok(ControlFlow::Break(())),
-            None if edited => output matches Ok(ControlFlow::Continue(Some(PreparedArgs{inputs:files,..})))
-                && !render::missed(progress.history,here.at,first.len() as int)
-                && files.0@ == progress.owners && model::backed(progress.registrations(),files.0@),
-            None => output == Ok(ControlFlow::Continue(None)),
+    // An expansion depends on the original arguments and their ordered observations.
+    // It does not require the editor, the descriptor table or a second traversal.
+    pub(super) open spec fn ordered<S:Syntax>(root:Words,depth:nat,log:History,output:ReplayResult) -> bool {
+        let here=order::Occurrence { at:Address::empty(),source:None,depth,relative:S::FILE_RELATIVE };
+        &&& obs::keys(log).no_duplicates()
+        &&& obs::grows(Seq::empty(),log,obs::group_suffix(here.at,0))
+        &&& S::gnu() ==> obs::gnu_profile(log,root)
+        &&& obs::encoded_stages(log,S::encoding())
+        &&& match output {
+            Ok(ControlFlow::Continue(value)) => {
+                &&& obs::admissible(log,|word:Seq<u8>| S::ordinary(word))
+                &&& obs::edited(log) == (value is Some)
+                &&& value is Some ==> !render::missed(log,here.at,0)
+                &&& match value {
+                    Some(p) => order::walk_prefix(log,here,root,End::At(root.len() as int,crate::quoting::word_bytes(p.args@))),
+                    None if !S::FILE_RELATIVE => order::walk_prefix(log,here,root,End::At(root.len() as int,root)),
+                    None => order::complete(log,here,root),
+                }
+            },
+            _ => order::walk_prefix(log,here,root,End::Cut),
         }
     }
-
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == prefix@ + value@,))]

@@ -1,7 +1,7 @@
 //! Compare native response visits with the pinned C-locale GNU expansion.
 
 use super::{Address, Image, Registration, Words, backs};
-use crate::response_walker::{Syntax, Vocabulary};
+use crate::response_walker::{Syntax, Vocabulary, built_in};
 use crate::{
     chronology::{self as order, End, Occurrence, Work},
     exec_runtime::{install_effects, installed_descriptor},
@@ -13,10 +13,11 @@ use crate::{
     paths::PathEdit,
     quoting::{gnu_represents, tujob_gnu as lexer},
     read_budget as read,
-    replay::{self, Frame, prefix},
+    replay::{self, ReplayResult, prefix},
     response_open::{self, RegularInput},
     staged::OpenFile,
 };
+use core::ops::ControlFlow;
 use vstd::prelude::*;
 
 verus! {
@@ -188,19 +189,13 @@ pub(crate) closed spec fn visited(log:History,argv:Words,complete:bool,files:Fil
     }
 }
 
-pub(crate) proof fn native_visits<I:replay::Traversal>(
-    frame:&Frame<'_>,depth:nat,initial:I,observed:I,output:replay::ReplayResult,files:Files)
-    requires replay::returned(frame,depth,initial,observed,output),
-        Frame::address(frame)==Address::empty(), !I::Grammar::FILE_RELATIVE, initial.progress().history.len()==0,
-        I::Grammar::gnu(), same_contents(observed.progress().history,files,false),
-    ensures visited(observed.progress().history,Frame::words(frame),
-        output matches Ok(core::ops::ControlFlow::Continue(_)),files),
+pub(crate) proof fn native_visits<S:Syntax>(orig:Words,depth:nat,log:History,output:ReplayResult,files:Files)
+    requires replay::ordered::<S>(orig,depth,log,output), built_in::<S>(), same_contents(log,files,false),
+    ensures visited(log,orig,output matches Ok(ControlFlow::Continue(_)),files),
 {
-    let log=observed.progress().history;
-    let orig=Frame::words(frame);
     assert forall|d:nat| #[trigger] vendor(files,Address::empty(),orig,d,0) is Some implies
-        visit_agrees(reported(log,false),vendor(files,Address::empty(),orig,d,0)->Some_0,observed.progress().fault is None) by {
-        interpret(frame,depth,initial,observed,output,files,false,d);
+        visit_agrees(reported(log,false),vendor(files,Address::empty(),orig,d,0)->Some_0,output matches Ok(ControlFlow::Continue(_))) by {
+        interpret::<S>(orig,depth,log,output,files,false,d);
     }
 }
 
@@ -299,13 +294,13 @@ spec fn supplies(log:History,files:Files) -> bool {
         files(reg.address,reg.image.path)==Some(reg.image.bytes))
 }
 
-pub(crate) proof fn installed_rewrite<F:OpenFile, I:replay::Traversal>(
-    root:&Frame<'_>,before:I,after:I,output:replay::ReplayResult,
+pub(crate) proof fn installed_rewrite<F:OpenFile,S:Syntax>(
+    root:Words,output:ReplayResult,
     log:History,depth:nat,owners:Seq<F>,ready:DescriptorTable,installed:InstalledImage,
     reads:ChildReads,object:spec_fn(int)->FileIdentity,contents:spec_fn(FileIdentity)->Bytes,
 )
     requires
-        successful(root,depth,before,after,output), log==after.progress().history,
+        replay::ordered::<S>(root,depth,log,output), built_in::<S>(), output matches Ok(ControlFlow::Continue(_)),
         argv(root,output)==crate::quoting::word_bytes(installed.1.skip(1)),
         same_contents(log,child_bytes(reads),true),
         super::backed(obs::registrations(log),owners),
@@ -327,39 +322,30 @@ pub(crate) proof fn installed_rewrite<F:OpenFile, I:replay::Traversal>(
             installed_stage(reg.image,owner,ready,installed);
         }
     }
-    interpret(root,depth,before,after,output,child_bytes(reads),true,depth);
+    interpret::<S>(root,depth,log,output,child_bytes(reads),true,depth);
 }
 
 pub(crate) closed spec fn rewritten_agrees(log:History,depth:nat,actual:Words,files:Files) -> bool {
     vendor(replay_files(log,files),Seq::empty(),actual,depth,0) == Some(reported(log,true))
 }
 
-pub(crate) open spec fn argv(root:&Frame<'_>,output:replay::ReplayResult) -> Words {
+pub(crate) open spec fn argv(root:Words,output:ReplayResult) -> Words {
     match output {
         Ok(core::ops::ControlFlow::Continue(Some(prepared))) => crate::quoting::word_bytes(prepared.args@),
-        _ => Frame::words(root),
+        _ => root,
     }
 }
 
-#[verifier::prophetic]
-pub(crate) open spec fn successful<I:replay::Traversal>(root:&Frame<'_>,depth:nat,before:I,after:I,r:replay::ReplayResult) -> bool {
-    &&& replay::returned(root,depth,before,after,r)
-    &&& before.progress().history.len()==0 && Frame::address(root)==Address::empty()
-    &&& replay::gnu_rewrite::<I>()
-    &&& after.progress().fault is None
-}
-
-pub(crate) proof fn native_rewrite<I:replay::Traversal>(root:&Frame<'_>,depth:nat,before:I,after:I,
-    output:replay::ReplayResult,files:Files)
-    requires successful(root,depth,before,after,output), same_contents(after.progress().history,files,true),
-    ensures rewritten_agrees(after.progress().history,depth,argv(root,output),files),
+pub(crate) proof fn native_rewrite<S:Syntax>(root:Words,depth:nat,log:History,output:ReplayResult,files:Files)
+    requires replay::ordered::<S>(root,depth,log,output), built_in::<S>(), output matches Ok(ControlFlow::Continue(_)),
+        same_contents(log,files,true),
+    ensures rewritten_agrees(log,depth,argv(root,output),files),
 {
-    let log=after.progress().history;
     let image=replay_files(log,files);
     assert forall|i:int| 0<=i<log.len() implies (#[trigger] log[i] matches Reply::Stage(reg) ==>
         image(reg.address,reg.image.path)==Some(reg.image.bytes)) by { obs::lookup_observed(log,i); }
     assert(same_contents(log,image,true));
-    interpret(root,depth,before,after,output,image,true,depth);
+    interpret::<S>(root,depth,log,output,image,true,depth);
 }
 
 spec fn agrees(expected:Option<Words>,actual:Words,installed:bool,complete:bool) -> bool {
@@ -748,22 +734,18 @@ proof fn nested(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,choice:Optio
     assert(choice is Some ==> end is At);
 }
 
-proof fn interpret<I:replay::Traversal>(root:&Frame<'_>,depth:nat,before:I,after:I,output:replay::ReplayResult,
-    files:Files,editing:bool,d:nat)
-    requires replay::returned(root,depth,before,after,output), Frame::address(root)==Address::empty(),
-        before.progress().history.len()==0, !I::Grammar::FILE_RELATIVE, I::Grammar::gnu(),
-        same_contents(after.progress().history,files,editing),
-        editing ==> successful(root,depth,before,after,output) && supplies(after.progress().history,files) && d==depth,
-    ensures agrees(vendor(files,Address::empty(),if editing {argv(root,output)} else {Frame::words(root)},d,0),
-        reported(after.progress().history,editing),editing,after.progress().fault is None),
+proof fn interpret<S:Syntax>(root:Words,depth:nat,log:History,output:ReplayResult,files:Files,editing:bool,d:nat)
+    requires replay::ordered::<S>(root,depth,log,output), built_in::<S>(),
+        same_contents(log,files,editing),
+        editing ==> (output matches Ok(ControlFlow::Continue(_))) && supplies(log,files) && d==depth,
+    ensures agrees(vendor(files,Address::empty(),if editing {argv(root,output)} else {root},d,0),
+        reported(log,editing),editing,output matches Ok(ControlFlow::Continue(_))),
 {
-    let orig=Frame::words(root);
-    let h=replay::occurrence::<I>(root,depth);
-    let log=after.progress().history;
+    let orig=root;
+    let h=Occurrence { at:Address::empty(),source:None,depth,relative:false };
     let g=Grammar{all:log,root:orig,editing,files};
-    assert(log.skip(0) =~= log);
-    grammar(g,|w:Bytes| I::Grammar::ordinary(w));
-    if after.progress().fault is None {
+    grammar(g,|w:Bytes| S::ordinary(w));
+    if output matches Ok(ControlFlow::Continue(_)) {
         let words=argv(root,output);
         frame(g,h,log,orig,End::At(orig.len() as int,words),d);
         assert(words.take(orig.len() as int) =~= words && orig.take(orig.len() as int) =~= orig);

@@ -284,49 +284,12 @@ pub(super) proof fn append_unique(log:History,reply:Reply)
     }
 }
 
-pub(super) proof fn recorded(a:History,b:History,key:Key,region:Region)
-    requires b == a.push(b.last()), b.last().key() == key, region(key), keys(a).no_duplicates(),
+pub(super) proof fn appended(a:History,b:History,key:Key)
+    requires b == a.push(b.last()), b.last().key() == key, keys(a).no_duplicates(),
         fresh(a,|candidate:Key| candidate == key),
-    ensures grows(a,b,region), keys(b).no_duplicates(),
+    ensures keys(b).no_duplicates(),
 {
     append_unique(a,b.last());
-}
-
-pub(super) proof fn fresh_subset(log:History,region:Region,smaller:Region)
-    requires fresh(log,region), forall|key:Key| #[trigger] smaller(key) ==> region(key),
-    ensures fresh(log,smaller),
-{}
-
-pub(super) proof fn combine(a:History,b:History,c:History,r:Region,step:Region)
-    requires grows(a,b,r), grows(b,c,step), forall|key:Key| #[trigger] step(key) ==> r(key),
-    ensures grows(a,c,r),
-{}
-
-pub(super) proof fn preserve_fresh(a:History,b:History,changed:Region,unvisited:Region,untouched:Region)
-    requires grows(a,b,changed), fresh(a,unvisited),
-        forall|key:Key| #[trigger] untouched(key) ==> unvisited(key),
-        forall|key:Key| #[trigger] changed(key) ==> !untouched(key),
-    ensures fresh(b,untouched),
-{}
-
-// Replies at a settled occurrence survive unrelated later effects, including absence.
-pub(super) proof fn settles(a:History,b:History,region:Region,key:Key)
-    requires grows(a,b,region), !region(key),
-    ensures lookup(a,key) == lookup(b,key),
-{
-    if lookup(a,key) is Some {
-        lookup_prefix(a,b,key);
-    } else if lookup(b,key) is Some {
-        let index = keys(b).index_of_first(key)->Some_0;
-        keys(b).index_of_first_ensures(key);
-        assert(b[index].key() == key);
-        if index < a.len() {
-            assert(a[index] == b[index]);
-            keys(a).lemma_index_contains(index);
-            keys(a).index_of_first_ensures(key);
-        } else { assert(region(b[index].key())); }
-        assert(false);
-    }
 }
 
 pub(super) open spec fn child_input(log:History,at:Address) -> Option<load::Input> {

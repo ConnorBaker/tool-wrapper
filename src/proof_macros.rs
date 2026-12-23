@@ -99,5 +99,5 @@ macro_rules! walker {
 }
 #[cfg(verus_keep_ghost)]
 macro_rules! walker {
-    () => { Walker<S, F, D, K> };
+    () => { Walker<S, F, K> };
 }

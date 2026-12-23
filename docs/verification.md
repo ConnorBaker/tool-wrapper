@@ -411,10 +411,14 @@ uses two read replies and rejects any stage before its early stop.
 The [storage harness](../proof/response_storage.rs) runs the walker's
 stage on a completed child with injected descriptor operations.
 
-The [progress view](../src/response/replay.rs) carries the root, reply
-history, remaining bytes and first failure. The recorded read supplies
-the child's original input. Distinct [occurrence keys](../src/response/observations.rs)
-exclude an earlier read at the same address. The native proof establishes
+The [walker's trace](../proof/response_walker.rs) starts with the supplied
+arguments, byte limit, editor and storage. Each native transition uses
+the preceding editor, storage, owners and remaining bytes. The first
+failure is the last action's result or a structural refusal at that prefix.
+The [order law](../src/response/replay.rs) takes just the original words,
+depth, replies and result. The recorded read supplies the child's input.
+Distinct [occurrence keys](../src/response/observations.rs) exclude an
+earlier read at the same address. The native proof establishes
 ownership and encoding at the step that observes a reply. This includes
 callback transfers before failed validation, and the absence of both
 staging attempts and retained owners on any prefix without replacements.
