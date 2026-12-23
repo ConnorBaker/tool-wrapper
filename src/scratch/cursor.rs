@@ -123,27 +123,6 @@ pub(super) fn open<F: OpenFile>(lease: &F) -> io::Result<(ReadDir, PathBuf)> {
     Ok((stream, directory))
 }
 
-#[inline]
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-    origin(final(cursor)) == origin(old(cursor)),
-    match r {
-        Ok(Some((entry, name))) => observed_next(old(cursor), final(cursor), Some(Ok(entry))) &&
-            entry_origin(&entry) == origin(old(cursor)) && entry_name(&entry) == name@ && component(name@),
-        Ok(None) => observed_next(old(cursor), final(cursor), None),
-        Err(error) => observed_next(old(cursor), final(cursor), Some(Err(error))),
-    },
-))]
-pub(super) fn next(cursor: &mut ReadDir) -> io::Result<Option<(DirEntry, Vec<u8>)>> {
-    match <ReadDir as Iterator>::next(cursor) {
-        Some(Ok(entry)) => {
-            let name = entry.file_name().into_vec();
-            Ok(Some((entry, name)))
-        }
-        Some(Err(error)) => Err(error),
-        None => Ok(None),
-    }
-}
-
 // Stable local bindings confine std's effect to the selected child.
 // The two primitives have distinct preconditions at the call site.
 #[rustfmt::skip] // rustfmt reindents the nested Verus attribute on every pass.
@@ -216,25 +195,24 @@ pub(super) fn clear(
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires spelling(directory)==old(state)@.root, component(marker@),
-        !old(state)@.frame.contains_key((old(state)@.context.parent,marker@)),
+    requires spelling(path)==prefix(old(state)@.root)+old(state)@.context.marker_name,
+        !old(state)@.frame.contains_key((old(state)@.context.parent,old(state)@.context.marker_name)),
     ensures final(state)@==(Listing {frame:final(state)@.frame,..old(state)@}),
         ({
-            let key=(old(state)@.context.parent,marker@);
+            let key=(old(state)@.context.parent,old(state)@.context.marker_name);
             &&& final(state)@.frame.remove(key)==old(state)@.frame.remove(key)
             &&& r is Ok ==> final(state)@.frame.contains_key(key)
         }),
 ))]
 pub(super) fn create(
     #[cfg(verus_keep_ghost)] state: &mut Ghost<Listing>,
-    directory: &Path,
-    marker: &[u8],
+    path: &Path,
 ) -> io::Result<Metadata> {
     let file = OpenOptions::new()
         .write(true)
         .mode(0o600)
         .create_new(true)
-        .open(directory.join(OsStr::from_bytes(marker)))?;
+        .open(path)?;
     file.metadata()
 }
 
@@ -297,51 +275,27 @@ pub(super) fn binding<#[cfg(verus_keep_ghost)] K: Kernel>(
 ) -> io::Result<Option<Metadata>> {
     let word = OsStr::from_bytes(path);
     proof! { crate::std_os_str::borrowed_argument(word); }
-    #[cfg(verus_keep_ghost)]
-    let mut sample = verus_exec_expr!(Ghost(Ok(arbitrary())));
-    let found = lookup(
-        Path::new(word),
-        #[cfg(verus_keep_ghost)]
-        &mut sample,
-    );
+    let sample = Path::new(word).symlink_metadata();
     #[cfg(verus_keep_ghost)]
     io.record_status(verus_exec_expr!(Ghost(Observation {
-        subject:Subject::NoFollowPath(path@), report:reported(sample@)
+        subject:Subject::NoFollowPath(path@), report:reported(sample)
     })));
-    proof! {assert(received(old(io),io,path@,reported(sample@))); }
-    found
+    proof! {assert(received(old(io),io,path@,reported(sample))); }
+    lookup(sample)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires component(marker@),
-    ensures nofollow(prefix(spelling(directory)) + marker@, final(sample)@),
-        r == lookup_result(final(sample)@),
+    ensures path_bytes(&r)==prefix(spelling(directory))+marker@,
 ))]
-pub(super) fn inspect_marker(
-    directory: &Path,
-    marker: &[u8],
-    #[cfg(verus_keep_ghost)] sample: &mut Ghost<io::Result<Metadata>>,
-) -> io::Result<Option<Metadata>> {
+pub(super) fn marker_path(directory: &Path, marker: &[u8]) -> PathBuf {
     let name = OsStr::from_bytes(marker);
     proof! { path_from_string(name); }
-    let path = directory.join(name);
-    lookup(
-        path.as_path(),
-        #[cfg(verus_keep_ghost)]
-        sample,
-    )
+    directory.join(name)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures nofollow(spelling(path),final(sample)@),r==lookup_result(final(sample)@),
-        !spelling(path).contains(0u8) && final(sample)@ is Err ==> io_errno(&(final(sample)@->Err_0)) is Some,
-))]
-fn lookup(
-    path: &Path,
-    #[cfg(verus_keep_ghost)] sample: &mut Ghost<io::Result<Metadata>>,
-) -> io::Result<Option<Metadata>> {
-    let reply = path.symlink_metadata();
-    proof! { *sample = Ghost(reply); }
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r==lookup_result(reply),))]
+pub(super) fn lookup(reply: io::Result<Metadata>) -> io::Result<Option<Metadata>> {
     match reply {
         Ok(info) => Ok(Some(info)),
         Err(e) if e.raw_os_error() == Some(super::acquire::ENOENT) => Ok(None),

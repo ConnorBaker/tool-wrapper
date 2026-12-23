@@ -15,7 +15,7 @@ use crate::{
 use std::{
     fs::{Metadata, ReadDir},
     io,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStringExt, fs::MetadataExt},
     path::Path,
 };
 #[cfg(verus_keep_ghost)]
@@ -268,9 +268,10 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires opened(old(entries), spelling(path), old(state)@, sample, owner, marker@),
-    ensures cursor::origin(final(entries))==spelling(path), final(state)@.context==old(state)@.context,
-        final(state)@.root == spelling(path),
+    requires opened(old(entries), old(state)@.root, old(state)@, sample, owner, marker@),
+        spelling(path) == crate::unix_path::prefix(old(state)@.root)+marker@,
+    ensures cursor::origin(final(entries))==old(state)@.root, final(state)@.context==old(state)@.context,
+        final(state)@.root == old(state)@.root,
         prepared(final(state)@,old(state)@.frame,r),
         sample matches Ok(Some(m)) ==> final(state)@.marker == Some(m),
 ))]
@@ -284,12 +285,12 @@ pub(super) fn prepare(
 ) -> Result<(), ScratchFailure> {
     proof! { reveal_with_fuel(readable,1); }
     let Some(existing) = sample? else {
-        let next = cursor::next(entries);
-        proof! { *state = Ghost(Listing { failed:next.err(), ..state@ }); }
-        if next?.is_some() {
+        if let Some(entry) = <ReadDir as Iterator>::next(entries) {
+            proof! { *state = Ghost(Listing { failed:entry.err(), ..state@ }); }
+            entry?;
             return Err(ScratchFailure::UnmarkedContents);
         }
-        let created = with_actor!(state, cursor::create(path, marker));
+        let created = with_actor!(state, cursor::create(path));
         proof! {
             assert(only_marker(state@.context,state@.frame)) by {
                 let key=(state@.context.parent,marker@);
@@ -308,20 +309,21 @@ pub(super) fn prepare(
         invariant
             state@.context == old(state)@.context, marker@ == state@.context.marker_name,
             sample==Ok(Some(existing)), state@.marker == Some(existing), recognized(state@.marker,state@.context.owner),
-            state@.failed is None, state@.root==spelling(path),
+            state@.failed is None, state@.root==old(state)@.root,
             old(state)@.frame.contains_key((state@.context.parent,marker@)),
-            cursor::origin(entries)==spelling(path), readable(entries,state@.context,state@.frame),
+            cursor::origin(entries)==old(state)@.root, readable(entries,state@.context,state@.frame),
             history(state@.context,old(state)@.frame,state@.frame,state@.removals),
             state@.removals.len() > 0 ==> state@.removals.last().result is Ok,
         decreases cursor::left(entries),
     ))]
     loop {
         proof! { reveal_with_fuel(readable,1); }
-        let next = cursor::next(entries);
-        proof! { *state = Ghost(Listing { failed:next.err(), ..state@ }); }
-        let Some((entry, name)) = next? else {
+        let Some(next) = <ReadDir as Iterator>::next(entries) else {
             return Ok(());
         };
+        proof! { *state = Ghost(Listing { failed:next.err(), ..state@ }); }
+        let entry = next?;
+        let name = entry.file_name().into_vec();
         if name.as_slice() == marker {
             proof! { assert(name@ == marker@); }
             continue;

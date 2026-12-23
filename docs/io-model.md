@@ -439,6 +439,13 @@ names during mutation, so this condition depends on the filesystem.
 [GNU libc directory iteration](https://sourceware.org/glibc/manual/2.42/html_node/Reading_002fClosing-Directory.html)
 · [Linux NTFS3 cursor repair](https://github.com/torvalds/linux/commit/dffc7f2f177b7f1ca52067dc23d0304d7a25d45c)
 
+[Acquisition](../src/scratch/acquire.rs) calls `read_dir` through the
+[descriptor path](../src/scratch/cursor.rs). The [marker contract](../proof/scratch_acquire.rs)
+assumes a no-follow metadata reply at the computed path and a consistent
+namespace for that stream and the held directory. Verus checks the path
+and distinguishes absence from other errors. The metadata operation,
+enumeration guarantees and final stream retirement remain external.
+
 The [native cursor calls](../src/scratch/cursor.rs) carry the opened path
 and selected name to removal. The cursor and each live entry retain the
 descriptor. The last owner retires it. The installed clear operation

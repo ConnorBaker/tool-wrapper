@@ -106,12 +106,6 @@ fn lock_slot(file: &File) -> io::Result<()> {
     file.lock()
 }
 
-fn prepare_locked(lease: &File, owner: u32, marker: &[u8]) -> Result<(), ScratchFailure> {
-    let (mut entries, directory) = cursor::open(lease)?;
-    let sample = cursor::inspect_marker(&directory, marker);
-    prepare::prepare(&mut entries, &directory, sample, marker, owner)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,7 +163,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let requested_owner = temp.path().metadata()?.uid() ^ 1;
         let lease = File::open(temp.path())?;
-        let result = prepare_locked(&lease, requested_owner, b"marker");
+        let result = acquire::prepare_locked(&lease, requested_owner, b"marker");
         assert!(matches!(result, Err(ScratchFailure::InvalidMarker)));
         let created = temp.path().join("marker").metadata()?;
         assert_ne!(created.uid(), requested_owner);
@@ -355,10 +349,16 @@ mod tests {
             Err(e) => return Err(e.into()),
         }
         fs::write(work.join("marker"), [])?;
-        let _lease = ScratchDirectory::acquire_with_marker(work.clone(), "marker")?;
+        let lease = ScratchDirectory::acquire_with_marker(work.clone(), "marker")?;
         assert_eq!(fs::read_dir(&work)?.count(), 1);
         assert!(work.join("marker").is_file());
         assert_eq!(fs::read(outside.join("file"))?, b"outside");
+
+        // Release checks the lock and identity even if the mode changed.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o750))?;
+        assert!(matches!(lease.release(), ScratchRelease::Removed));
+        assert!(!work.try_exists()?);
         Ok(())
     }
 

@@ -5,8 +5,8 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use super::{
     ScratchAcquireError, ScratchDirectory, bytes,
-    cursor::{binding, directory_status},
-    effective_uid, lock_slot, mkdir, open_directory, prepare, prepare_locked,
+    cursor::{self, binding, directory_status},
+    effective_uid, lock_slot, mkdir, open_directory, prepare,
 };
 use crate::file_identity::same_file;
 use crate::unix_path::absolute;
@@ -156,7 +156,7 @@ verus! {
             Ok(dir)=>live(current_slots(&sample),h) &&
                 exists|seen:K,found| #[trigger] binding_observed(&sample,&seen,path,found) && match found {
                     Ok(Some(m)) if identity(&m)==identity(&dir)=>
-                        exists|list,report| #[trigger] prepared(&seen,end,h,owner,marker,list,report)
+                        exists|report| #[trigger] prepared(&seen,end,h,owner,marker,report)
                             && r==match report {Ok(())=>Ok(true),Err(e)=>Err(e)},
                     Ok(_)=>seen==*end && r==Ok(false),
                     Err(e)=>seen==*end && r==Err(ScratchFailure::Io(e)),
@@ -180,6 +180,36 @@ fn inspect<#[cfg(verus_keep_ghost)] K: Rebindings>(
     } else {
         Err(ScratchFailure::UnsafeDirectory)
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(io).returning_context(), live(current_slots(old(io)),*dir), prepare::component(marker@),
+    ensures prepared(old(io),final(io),*dir,owner,marker@,r),
+))]
+pub(super) fn prepare_locked<#[cfg(verus_keep_ghost)] K: ReadDirectory>(
+    #[cfg(verus_keep_ghost)] io: &mut K,
+    dir: &Owner,
+    owner: u32,
+    marker: &[u8],
+) -> Result<(), ScratchFailure<Error>> {
+    let (mut entries, directory) = cursor::open(dir)?;
+    let path = cursor::marker_path(directory.as_path(), marker);
+    #[cfg(not(verus_keep_ghost))]
+    let raw = path.symlink_metadata();
+    #[cfg(verus_keep_ghost)]
+    let (raw, mut list) = io.marker(&entries, dir, path.as_path(), owner, marker);
+    let result = prepare::prepare(
+        #[cfg(verus_keep_ghost)]
+        &mut list,
+        &mut entries,
+        path.as_path(),
+        cursor::lookup(raw),
+        marker,
+        owner,
+    );
+    #[cfg(verus_keep_ghost)]
+    verus_exec_expr!(io.close_read_directory(entries, Ghost(*dir), list, Ghost(result)));
+    result
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -211,16 +241,10 @@ fn prepare_candidate<#[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory>(
         return Ok(false);
     }
     proof_decl! {let ghost seen=*io;}
-    #[cfg(verus_keep_ghost)]
-    let mut receipt = verus_exec_expr!(Ghost(None));
-    let result = with_actor!(
-        (io, target, &mut receipt),
-        prepare_locked(dir, owner, marker)
-    );
+    let result = with_actor!(io, prepare_locked(dir, owner, marker));
     proof! {
         native_commit::retain(old(io),&seen,&*io);
         assert(binding_observed(&checked,&seen,path@,Ok(Some(current))));
-        assert(prepared(&seen,&*io,*dir,owner,marker@,receipt@,result));
     }
     result?;
     Ok(true)

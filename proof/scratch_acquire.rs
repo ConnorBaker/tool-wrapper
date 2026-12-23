@@ -75,27 +75,18 @@ verus! {
         &&& listing.frame == entries
     }
 
-    // Open and inspect the marker on the same procfs directory. The actor
-    // supplies the environment for the actual ReadDir and its eventual close.
-    type Opened = (ReadDir,std::path::PathBuf,Result<Option<std::fs::Metadata>,Error>,Ghost<prepare::Listing>);
+    // The native sample and stream describe the same live directory under
+    // the stable-binding and enumeration assumptions of scratch preparation.
     trait ReadDirectory: Linux + Branch {
-        fn read_directory(&mut self, target:Target, dir:&Owner, owner:u32, marker:&[u8])
-            -> (r:Result<Opened,Error>)
-            requires live(current_slots(old(self)),*dir), old(self).returning_context(), prepare::component(marker@),
-            ensures match r {
-                Ok((stream,path,sample,list)) => {
-                    &&& *final(self)==*old(self)
-                    &&& prepare::opened(&stream,path_bytes(&path),list@,sample,owner,marker@)
-                    &&& crate::staged::names_slot(path_bytes(&path),dir.slot())
-                    &&& list@.context.directory == crate::file_identity::inode(dir.description())
-                    &&& directory_listing(old(self),*dir,list@)
-                    &&& exists|reply| #[trigger] cursor::nofollow(crate::unix_path::prefix(path_bytes(&path))+marker@,reply)
-                        && cursor::lookup_result(reply)==sample
-                },
-                Err(_) => native_commit::retains(old(self),final(self)) &&
-                    native_commit::current_slots(final(self))==native_commit::current_slots(old(self)) && final(self).allocations()==old(self).allocations() &&
-                    final(self).returning_context(),
-            };
+        fn marker(&self, stream:&ReadDir, dir:&Owner, path:&std::path::Path, owner:u32, marker:&[u8])
+            -> (r:(Result<std::fs::Metadata,Error>,Ghost<prepare::Listing>))
+            requires live(current_slots(self),*dir), self.returning_context(), prepare::component(marker@),
+                crate::staged::names_slot(cursor::origin(stream),dir.slot()),
+                crate::std_path::spelling(path)==crate::unix_path::prefix(cursor::origin(stream))+marker@,
+            ensures cursor::nofollow(crate::std_path::spelling(path),r.0),
+                prepare::opened(stream,cursor::origin(stream),r.1@,cursor::lookup_result(r.0),owner,marker@),
+                r.1@.context.directory == crate::file_identity::inode(dir.description()),
+                directory_listing(self,*dir,r.1@);
 
         fn close_read_directory(&mut self, stream:ReadDir, directory:Ghost<Owner>, list:Ghost<prepare::Listing>,
             result:Ghost<Result<(),Reason<Error>>>)
@@ -195,40 +186,18 @@ verus! {
     }
 
     spec fn prepared<K:ReadDirectory>(before:&K,after:&K,h:Owner,owner:u32,marker:Seq<u8>,
-        listing:Option<prepare::Listing>,r:Result<(),Reason<Error>>)->bool {
+        r:Result<(),Reason<Error>>)->bool {
         &&& native_commit::retains(before,after)
         &&& native_commit::current_slots(after)==native_commit::current_slots(before) && after.returning_context()
-        &&& match listing {
-            None=>r matches Err(Reason::Io(_)),
-            Some(list)=> {
-                &&& directory_listing(after,h,list)
+        &&& (*before==*after && r matches Err(Reason::Io(_))) ||
+            exists|list| {
+                &&& #[trigger] directory_listing(after,h,list)
                 &&& list.context==prepare::DirectoryContext {
                     directory:crate::file_identity::inode(h.description()),
                     parent:native_commit::current_slots(before)[h.slot()].directory.unwrap(),
                     coordinates:before.frame().scope, owner, marker_name:marker,
                 }
                 &&& prepare::prepared(list,before.frame().entries,r)
-            },
-        }
-    }
-
-    fn prepare_locked<K:ReadDirectory>(io:&mut K,target:Target,receipt:&mut Ghost<Option<prepare::Listing>>,
-        dir:&Owner,owner:u32,marker:&[u8])->(r:Result<(),Reason<Error>>)
-        requires old(io).returning_context() && live(current_slots(old(io)),*dir),
-            prepare::component(marker@),
-        ensures prepared(old(io),final(io),*dir,owner,marker@,final(receipt)@,r),
-    {
-        match io.read_directory(target,dir,owner,marker) {
-            Err(error)=>{
-                proof { *receipt=Ghost(None); }
-                Err(Reason::Io(error))
             }
-            Ok((mut entries,path,sample,mut list))=>{
-                let result=prepare::prepare(&mut list,&mut entries,path.as_path(),sample,marker,owner);
-                proof { *receipt=Ghost(Some(list@)); }
-                io.close_read_directory(entries,Ghost(*dir),list,Ghost(result));
-                result
-            }
-        }
     }
 }

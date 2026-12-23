@@ -655,7 +655,7 @@ Neither run identifies a failed assertion.
 | Preserve the borrowed descriptor across the metadata and flag checks. Reject a changed length before invoking the editor. | [Artifact admission](../src/artifact/admission.rs) composes actual metadata and [`F_GETFL`](../src/artifact/positioned_file.rs) on the same [descriptor history](../proof/native_publication_io.rs). | Verus rejects dropping the length check or testing a different status bit. [Rust tests](../src/tests.rs) distinguish a size change or a change to append mode through an alias. |
 | Publish after producer and editor admission. Use the coordinates captured at reservation. Preserve the meaning of sync and rename replies, including uncertainty. | [Reservation](../src/output/reservation.rs) captures the coordinates. The [publication driver](../src/output/publication.rs) checks the [native history](../proof/publication_commit.rs), from file admission through reverse-order retirement. | [Verus and MIR controls](#staged-publication) distinguish incorrect reports, operands and lifetimes. [Native faults](../verification/tests/producer_effects.py) and [Kani](../proof/native_publication.rs) distinguish pre-rename failure, unknown rename and unknown durability. |
 | Retire the reserved directory after the preceding publication or caller effects. Keep the original cleanup result and any partially removed subtree. | [Installed TempDir close](../src/output/directory.rs) consumes the real owner. [Reservation cleanup](../proof/native_reservation.rs) projects its returning observation onto the same native history, preserving prior slots. Implicit rollback uses the [pinned Drop contract](io-model.md#staged-output). | Verus rejects replacing a cleanup error with success. [Producer effects](../verification/tests/producer_effects.py) distinguish descriptor retirement before recursive removal. |
-| A scratch lease binds the resolved path, lock and marker. Release rechecks the binding and reports the first removal failure. | [Acquisition](../src/scratch/acquire.rs), [native observation contracts](../proof/scratch_acquire.rs), [preparation](../src/scratch/prepare.rs), [release](../src/scratch/cleanup.rs), [lease proof](../proof/scratch_lease.rs) and [ID framing](../src/scratch/stable_id.rs). [Installed entry clearing](../src/scratch/cursor.rs) reads the returned entry's type and uses its same path for the selected removal. The [stream contract](../proof/scratch_acquire.rs) supplies opening, completeness and retirement. | Verus rejects a substituted removal path and a wrong removal branch. [Native preparation faults](../verification/tests/process_lifecycle.py) distinguish a successful unlink prefix before the returned recursive error. Verus and the [native permission handoff](../src/scratch.rs) reject reuse of the pre-lock sample. The native rebinding test distinguishes a symlink from the held description. Other lease cases distinguish unmarked contents and a competing holder. Stable IDs can collide. |
+| A scratch lease binds the resolved path, lock and marker. Release rechecks the binding and reports the first removal failure. | [Acquisition](../src/scratch/acquire.rs), [native observation contracts](../proof/scratch_acquire.rs), [preparation](../src/scratch/prepare.rs), [release](../src/scratch/cleanup.rs), [lease proof](../proof/scratch_lease.rs) and [ID framing](../src/scratch/stable_id.rs). [Installed entry clearing](../src/scratch/cursor.rs) reads the returned entry's type and uses its same path for the selected removal. The [stream contract](../proof/scratch_acquire.rs) relates the marker lookup to the opened directory, listing and retirement. | Verus rejects a substituted removal path and a wrong removal branch. [Native preparation faults](../verification/tests/process_lifecycle.py) distinguish a successful unlink prefix before the returned recursive error. Verus and the [native permission handoff](../src/scratch.rs) reject reuse of the pre-lock sample. The native rebinding test distinguishes a symlink from the held description. Other lease cases distinguish unmarked contents and a competing holder. Stable IDs can collide. |
 
 #### Lease observations
 
@@ -729,8 +729,17 @@ across unlink to distinguish unlink from undoing writes.
 
 ### Recursive directory stream ownership
 
-The [preparation loop](../src/scratch/prepare.rs) calls the [installed
-cursor and removal functions](../src/scratch/cursor.rs) directly.
+[Locked preparation](../src/scratch/acquire.rs) opens the descriptor path
+and constructs the marker path once for lookup and possible creation.
+At `7819931` substituting `b"wrong"` for the requested marker at lookup
+failed three native tests but passed the focused proof. The same change
+at [marker path construction](../src/scratch/cursor.rs) now fails the
+[lookup precondition](../proof/scratch_acquire.rs). The [recovery test](../src/scratch.rs)
+also checks that changing permissions to `0750` after acquisition still
+permits removal after a successful independent lock and identity check.
+
+The [preparation loop](../src/scratch/prepare.rs) polls `ReadDir`
+directly. Only a marked directory needs individual entry names.
 The trusted filesystem signatures use the `Listing` and `Removal` record
 declarations. Only the namespace may change in a primitive call. The
 verified caller appends each removal and carries the marker, error and
