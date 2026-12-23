@@ -156,6 +156,17 @@ Dropping the refused editor before directory cleanup failed those checks.
 The compiled checks follow the borrowed files and the editor between
 functions. They leave the native operations subject to their contracts.
 
+A separate AArch64 Linux check used the public `PendingOutput` API to
+write four bytes at offset 4 GiB in a sparse file. For both create-only and
+replacement, injecting `EIO` with strace at rename entry left the target
+untouched. Letting the same syscall succeed and changing only its return
+register to `-EIO` in GDB left the new inode and the four edited bytes at
+the target. Both runs returned `PublicationUnknown`. Changing the reply
+of the second successful `fsync` instead returned
+`PublishedDurabilityUnknown`. All runs reported successful cleanup.
+This one-off comparison simulates lost replies. It cannot establish what
+survives a crash.
+
 ### Entry and execution
 
 | Law | Production and proof | Distinguishing evidence |
@@ -708,8 +719,9 @@ The verifiers consume the original source.
 
 #### Response, artifact, lease and supervision changes
 
-The first row predates the ownership and API changes. The second row
-includes the direct length and write checks. The physical
+The first row predates the ownership and API changes. The consumer
+comparison starts at `ce9d036`. The next row includes the direct
+length and write checks. The physical
 columns count every tracked file in each directory, including tests,
 contracts and manifests. Filtered counts use the pinned expansion above.
 The two measures overlap.
@@ -717,6 +729,7 @@ The two measures overlap.
 | Tree | Filtered `wrapper` | Filtered `publish` | `src/` | `proof/` | `verification/` |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `a99117f` | 7,133 | 7,735 | 32,336 | 37,390 | 6,307 |
+| `ce9d036` | 6,233 | 6,795 | 30,059 | 33,804 | 6,772 |
 | `721355b` | 6,233 | 6,795 | 30,066 | 33,869 | 6,815 |
 | `289ccb8` | 6,190 | 6,752 | 29,785 | 33,546 | 6,811 |
 | `2d0298f` | 6,125 | 6,687 | 29,430 | 33,204 | 6,811 |
@@ -729,12 +742,22 @@ The two measures overlap.
 | `5dda1ed` | 5,918 | 6,480 | 28,747 | 32,463 | 6,832 |
 | `d3aaa3d` | 5,874 | 6,436 | 28,885 | 31,921 | 6,829 |
 | `001f281` | 5,832 | 6,394 | 28,639 | 31,636 | 6,785 |
-| Staged publication | 5,832 | 6,358 | 28,463 | 31,144 | 6,797 |
+| `028cedd` | 5,832 | 6,358 | 28,463 | 31,144 | 6,797 |
 
 Since `a99117f` the filtered wrapper shrank by 1,301 lines. The three
 physical columns went from 76,033 to 66,404 lines, including 490 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
+
+Since `ce9d036` the three directories shrank by 4,231 of 70,635 lines
+(6.0%). Source fell by 1,596 lines and separate proofs by 2,660. Checks
+grew by 25. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
+in both rows gives 110,938 and 106,707 lines (3.8% smaller). The caller
+count includes 1,457 CUDA and 38,846 tujob Rust lines under package
+`src/` directories. The common API migrations add 64 and one of those
+lines respectively. With just the three [filtered caller libraries](#producer-and-editor)
+and the filtered wrapper, the total fell from 17,631 to 17,230 (2.3%).
+The savings in staged publication do not contribute to that last measure.
 
 Between `721355b` and `0c38e00`, Verus discharged 51 lemmas with their
 original contracts and empty bodies.
