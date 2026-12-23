@@ -29,21 +29,6 @@ verus! {
 
 type Files = Owners<File>;
 
-fn open_regular<N:PathIo>(io:&mut RegularInput<N>, path:&[u8]) -> (r:read_budget::OpenResult)
-    requires old(io).events().len() == 0,
-    ensures final(io).origin()==old(io).origin(), final(io).recorded(),
-        read_budget::opened(final(io).events(),path@,r), match r {
-        Ok((file,info)) => final(io).handed_over(path@,file,info),
-        Err(e) => final(io).restored() && final(io).stream_bound() && final(io).failure(path@,e),
-    },
-{
-    let result=read_budget::open(io,path);
-    proof {
-        io.finish_open(path@,result);
-    }
-    result
-}
-
 fn reserve<K:PathIo>(files:&mut Files, storage:&mut K, name:&CStr) -> (r:ReservedInput)
     ensures inputs::reserved(old(storage),final(storage),name,old(files).0@,final(files).0@,r),
         match r {
@@ -90,9 +75,9 @@ spec fn rewritten<K:Rewrite,C:FnOnce(&[u8])->Edit>(
     files:Files,out:Files,reader:RegularInput<K>,ready:K,end:K,
     name:&CStr,path:&[u8],editor:C,r:Rewritten,
 ) -> bool {
-    &&& reader.recorded() && reader.restored() && reader.stream_bound()
+    &&& reader.restored() && reader.stream_bound()
     &&& exists|remaining:usize,read:Result<Seq<u8>,read_budget::ReadError>|
-        #[trigger] read_budget::read_result(reader.events(),path@,usize::MAX,remaining,read)
+        #[trigger] read_budget::read_result(&reader,path@,usize::MAX,remaining,read)
         && returned(&reader.actor(),&ready,files,match read { Ok(bytes)=>Some(bytes), Err(_)=>None })
         && inputs::after_read(files,out,&ready,&end,name,read,editor,r)
     &&& match r {

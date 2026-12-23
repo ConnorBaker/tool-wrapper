@@ -1,18 +1,16 @@
 //! Refine the shared reader's file effects to the Linux adapter contract.
 
-use crate::file_identity::StatusSource;
 use crate::file_identity::{Entry, Version};
-use crate::installed_open::{self as native, State, convert, description, slot};
+use crate::installed_open::{description, slot};
 use crate::native_commit::{
     Call, Observations, Reply, allocated, borrowed, carrying_close, current_slots, finished,
-    open_call, opening, restored_slots, retain, retains, unchanged_slots,
+    open_call, restored_slots, retains, unchanged_slots,
 };
 use crate::native_direct_output::{
-    PathIo, close_call, entry_reply, entry_value, followed_entry, stat_fd,
+    PathIo, close_call, entry_value, followed_entry, stat_at, stat_fd,
 };
-use crate::native_publication_io::installed_files::{allocating, follows, stable, trace_agrees};
 use crate::native_task::HOST;
-use crate::read_budget::{self, FileEvent, ReadError, ReadOperation, ReadState};
+use crate::read_budget::{self, ReadError, ReadOperation, ReadState};
 use crate::regular_file::Stream;
 use crate::std_wait::io_errno;
 use std::fs::File;
@@ -20,10 +18,6 @@ use std::io;
 use vstd::prelude::*;
 
 verus! {
-
-spec fn preserves_errno<T>(reply:io::Result<T>) -> bool {
-    reply matches Err(e) ==> io_errno(&e) is Some
-}
 
 // A reused descriptor number alone cannot identify the stream. The
 // installed File must name the description held in that slot at this cut.
@@ -35,111 +29,137 @@ pub(crate) open spec fn input_call(path:Seq<u8>)->Call {
     open_call(HOST,path,0o2004400,0)
 }
 
-// Each operation accounts for exactly the intervening native calls.
-// A retry is part of the same open and has no separate public event.
-pub(crate) closed spec fn checked<N:PathIo>(before:&N,after:&N,event:FileEvent) -> bool {
-    let start=before.history();
-    let seen=after.history();
-    let reply=seen.last().1;
-    match event {
-        FileEvent::Path(path,result) => unchanged_slots(before,after) && start.is_prefix_of(seen) &&
-            preserves_errno(result) && followed_entry(HOST,path,seen.skip(start.len() as int),convert(result)),
-        FileEvent::Open(path,result) => {
-            let call=input_call(path);
-            &&& !path.contains(0u8) && finished(call,start,seen,reply) && opening(before,after,call,reply)
-            &&& preserves_errno(result) && native::open_reply(convert(result))==reply
-            &&& result matches Ok(file) ==> bound(after,&file)
-        },
-        FileEvent::Stat(file,result) => unchanged_slots(before,after) && bound(before,&file) &&
-            seen==start.push((stat_fd(HOST,slot(&file)),reply)) &&
-            crate::native_metadata::sampled(current_slots(before),seen.last()) &&
-            preserves_errno(result) && entry_reply(convert(result),reply),
-        FileEvent::Closed(stream) => {
-            let fd=slot(&stream.owner);
-            &&& stream.on_owner(fd as int) && bound(before,&stream.owner)
-            &&& seen==start.push((close_call(HOST,fd),reply)) && carrying_close(before,after,fd,reply)
-        },
-    }
-}
-
-spec fn run<N:PathIo>(before:&N,after:&N,log:Seq<FileEvent>) -> bool
-    decreases log.len(),
-{
-    if log.len()==0 { *after==*before } else {
-        exists|mid:N| #[trigger] checked(&mid,after,log.last()) && run(before,&mid,log.drop_last())
-    }
-}
-
-proof fn predecessor<N:PathIo>(start:&N,end:&N,log:Seq<FileEvent>) -> (prior:N)
-    requires run(start,end,log), log.len() > 0,
-    ensures checked(&prior,end,log.last()), run(start,&prior,log.drop_last()),
-        log.len() == 1 ==> prior == *start,
-{
-    reveal_with_fuel(run,2);
-    choose|mid:N| #[trigger] checked(&mid,end,log.last()) && run(start,&mid,log.drop_last())
-}
-
+// Lookup, open, fstat and close already have a descriptor history.
+// Keep the read boundary and what it cannot tell us: the consumed stream
+// and the Rust error, whose OS number alone cannot identify the object.
 pub(crate) struct RegularInput<N:PathIo> {
     pub(crate) storage:N,
     pub(crate) start:Ghost<N>,
-    pub(crate) log:Ghost<Seq<FileEvent>>,
+    pub(crate) stream:Ghost<Option<Stream>>,
+    pub(crate) error:Ghost<Option<io::Error>>,
 }
 
-impl<N: PathIo> RegularInput<N> {
-    pub(crate) open spec fn actor(&self) -> N { self.storage }
-
+impl<N:PathIo> RegularInput<N> {
     pub(crate) fn new(actor:N) -> (r:Self)
-        ensures r.actor()==actor, r.events().len()==0, r.stream_bound(), r.origin()==actor,
+        ensures r.actor()==actor, r.unused(),
     {
-        Self { storage:actor, start:Ghost(actor), log:Ghost(Seq::empty()) }
+        Self { storage:actor, start:Ghost(actor), stream:Ghost(None), error:Ghost(None) }
     }
 
-    // Only the observations of the last read are local. The descriptor
-    // history continues across loads, callback returns and staging.
     pub(crate) fn begin(&mut self)
-        ensures final(self).actor()==old(self).actor(), final(self).events().len()==0,
-            final(self).stream_bound(), final(self).origin()==old(self).actor(),
+        ensures final(self).actor()==old(self).actor(), final(self).unused(),
     {
-        self.log=Ghost(Seq::empty());
+        self.start = Ghost(self.storage);
+        self.stream = Ghost(None);
+        self.error = Ghost(None);
     }
 
-    pub(crate) closed spec fn origin(&self) -> N {
-        if self.log@.len()==0 {self.actor()} else {self.start@}
+    pub(crate) open spec fn actor(&self) -> N { self.storage }
+    pub(crate) open spec fn origin(&self) -> N { self.start@ }
+    pub(crate) open spec fn retired(&self) -> Option<Stream> { self.stream@ }
+    pub(crate) open spec fn unused(&self) -> bool {
+        self.actor()==self.origin() && self.retired() is None && self.error@ is None
     }
 
-    pub(crate) closed spec fn recorded(&self) -> bool {
-        retains(&self.origin(),&self.actor()) && run(&self.origin(),&self.actor(),self.log@)
+    pub(crate) open spec fn sample(&self) -> Option<Entry> {
+        let seen = self.actor().history();
+        match seen[seen.len()-2].1 {
+            Reply::Metadata(m) if self.retired() is Some => Some(entry_value(m)),
+            _ => None,
+        }
     }
 
-    pub(crate) closed spec fn events(&self) -> Seq<FileEvent> { self.log@ }
-
-    pub(crate) closed spec fn retired(&self) -> Option<Stream> {
-        if self.events().len()>0 && self.events().last() is Closed {
-            Some(self.events().last()->Closed_0)
-        } else { None }
+    // A regular path authorizes an open. Its metadata may differ from
+    // the descriptor sample, which alone determines the version.
+    pub(crate) open spec fn permitted(&self,path:Seq<u8>) -> bool {
+        let i = self.origin().history().len() as int;
+        let log = self.actor().history();
+        &&& !path.contains(0u8) && log.len()>i
+        &&& log[i].0==stat_at(HOST,-100i32,path,0)
+        &&& log[i].1 matches Reply::Metadata(m) && entry_value(m).regular
     }
 
-    // The descriptor is live from the successful open through fstat and
-    // every seek/read. Closing consumes this same owner on either outcome.
+    pub(crate) open spec fn inspected(&self,path:Seq<u8>,owner:File) -> bool {
+        let before=self.origin();
+        let after=self.actor();
+        let from=before.history().len() + 1;
+        let log=after.history();
+        let fd=slot(&owner);
+        let request=input_call(path);
+        let reply=Reply::Opened(fd);
+        &&& self.retired() is None && retains(&before,&after)
+        &&& self.permitted(path) && from+2 <= log.len()
+        &&& finished(request,log.take(from as int),log.drop_last(),reply)
+        &&& log[log.len()-2] == (request,reply)
+        &&& log.last().0 == stat_fd(HOST,fd)
+        &&& crate::native_metadata::sampled(current_slots(&after),log.last())
+        &&& bound(&after,&owner) && current_slots(&after)[fd as u32].descriptor.close_on_exec
+        &&& allocated(current_slots(&before),current_slots(&after),request,reply)
+        &&& forall|i:int| before.history().len()<=i<log.len()-1 ==>
+            #[trigger] after.slots_at(i)==current_slots(&before)
+        &&& after.slots_at(log.len()-1)==current_slots(&after)
+    }
+
+    pub(crate) open spec fn handed_over(&self,path:Seq<u8>,file:File,info:Version) -> bool {
+        &&& self.error@ is None && self.inspected(path,file)
+        &&& self.actor().history().last().1 matches Reply::Metadata(s)
+            && entry_value(s).regular && info==entry_value(s).version && info.sampled_length()==s.size
+        &&& crate::native_metadata::describes(current_slots(&self.actor()),slot(&file),info.sampled_identity())
+    }
+
+    pub(crate) open spec fn closed(&self,path:Seq<u8>) -> bool {
+        let before=self.origin();
+        let end=self.actor();
+        let log=end.history();
+        let n=log.len();
+        let fd=self.retired()->Some_0.handle() as i32;
+        let request=input_call(path);
+        &&& self.permitted(path) && n>=before.history().len()+4
+        &&& finished(request,log.take(before.history().len() as int+1),log.drop_last().drop_last(),Reply::Opened(fd))
+        &&& log[n-3]==(request,Reply::Opened(fd))
+        &&& allocated(current_slots(&before),end.slots_at(n-2),request,Reply::Opened(fd))
+        &&& crate::native_metadata::sampled(end.slots_at(n-2),log[n-2])
+        &&& crate::native_commit::released(end.slots_at(n-1),current_slots(&end),fd,log.last().1)
+        &&& forall|i:int| before.history().len()<=i<n-2 ==> #[trigger] end.slots_at(i)==current_slots(&before)
+    }
+
     pub(crate) open spec fn stream_bound(&self) -> bool {
         let end=self.actor();
-        let n=end.history().len();
-        if self.events().len()>1 && self.events()[1] matches FileEvent::Open(_,Ok(_)) {
-            let owner=self.events()[1]->Open_1->Ok_0;
-            let fd=slot(&owner);
-            let slot=fd as u32;
-            &&& self.events().len()==4 && 0<=fd<=i32::MAX
-            &&& n>=self.origin().history().len()+3
-            &&& end.history()[n-3]==(input_call(self.events()[1]->Open_0),Reply::Opened(fd as i32))
-            &&& end.history()[n-2].0==stat_fd(HOST,fd as i32)
-            &&& end.history()[n-1].0==close_call(HOST,fd as i32)
-            &&& end.slots_at(n-2).contains_key(slot) && end.slots_at(n-2)==end.slots_at(n-1)
-            &&& self.events()[2] matches FileEvent::Stat(_,Ok(info)) ==>
-                crate::native_metadata::describes(end.slots_at(n-2),fd as i32,info.version.sampled_identity())
-            &&& !current_slots(&end).contains_key(slot)
-            &&& self.retired() matches Some(file) && file.initial==owner && file.on_owner(fd as int) &&
-                borrowed(end.slots_at(n-2),fd,description(&file.owner))
-        } else { self.events().len()<=2 && self.retired() is None }
+        let log=end.history();
+        let n=log.len();
+        self.retired() matches Some(file) ==> {
+            let fd=slot(&file.initial);
+            &&& file.on_owner(fd as int) && 0<=fd && n>=self.origin().history().len()+4
+            &&& log[n-3].1==Reply::Opened(fd)
+            &&& log[n-2].0==stat_fd(HOST,fd) && log[n-1].0==close_call(HOST,fd)
+            &&& end.slots_at(n-2)==end.slots_at(n-1) && !current_slots(&end).contains_key(fd as u32)
+            &&& borrowed(end.slots_at(n-2),fd,description(&file.owner))
+            &&& self.sample() matches Some(info) ==> self.identifies(info.version.sampled_identity())
+        }
+    }
+
+    pub(crate) open spec fn restored(&self) -> bool {
+        &&& restored_slots(&self.origin(),&self.actor())
+        &&& self.retired() matches Some(file) ==> slot(&file.initial)>=0 &&
+            !current_slots(&self.origin()).contains_key(slot(&file.initial) as u32)
+    }
+
+    pub(crate) open spec fn refused(&self,path:Seq<u8>,e:ReadError) -> bool {
+        let before = self.origin();
+        let end = self.actor();
+        let log = end.history();
+        &&& self.restored() && self.stream_bound() && self.failure(path,e)
+        &&& self.error@ == match e { ReadError::Io(_,cause) => Some(cause), _ => None }
+        &&& match e {
+            ReadError::PathNotRegular | ReadError::Io(ReadOperation::Lookup,_) =>
+                self.retired() is None && unchanged_slots(&before,&end),
+            ReadError::Io(ReadOperation::Open,_) => self.retired() is None && self.permitted(path)
+                && unchanged_slots(&before,&end)
+                && finished(input_call(path),log.take(before.history().len() as int+1),log,log.last().1),
+            ReadError::OpenedNotRegular | ReadError::Io(ReadOperation::Metadata,_) =>
+                self.closed(path) && (self.retired() matches Some(file) && file==Stream::unread(file.initial)),
+            _ => false,
+        }
     }
 
     // A stable stream constrains syscall replies, not the returned buffer.
@@ -155,12 +175,12 @@ impl<N: PathIo> RegularInput<N> {
 
     pub(crate) proof fn stable_result(&self,path:Seq<u8>,before:usize,after:usize,
         result:Result<Seq<u8>,ReadError>,image:Seq<u8>)
-        requires self.stream_bound(),read_budget::read_result(self.events(),path,before,after,result),
+        requires self.stream_bound(),read_budget::read_result(self,path,before,after,result),
             self.stable(image),
         ensures self.retired() matches Some(file) ==> file.accepted().is_prefix_of(image),
         match result {
             Ok(data) => data==image && before==after+image.len() &&
-                (self.events()[2] matches FileEvent::Stat(_,Ok(sample)) && sample.regular &&
+                (self.sample() matches Some(sample) && sample.regular &&
                     self.identifies(sample.version.sampled_identity())),
             Err(ReadError::LengthMismatch{measured,collected}) =>
                 measured!=image.len() && before==after &&
@@ -205,7 +225,7 @@ impl<N: PathIo> RegularInput<N> {
     proof fn progress(&self,path:Seq<u8>,before:usize,after:usize,
         result:Result<Seq<u8>,ReadError>,image:Seq<u8>)
         requires !path.contains(0u8), self.available(image), self.stream_bound(), self.restored(),
-            read_budget::read_result(self.events(),path,before,after,result),
+            read_budget::read_result(self,path,before,after,result),
             result matches Err(e) ==> self.failure(path,e),
         ensures self.budgeted(before,after,result,image),
     {
@@ -214,11 +234,6 @@ impl<N: PathIo> RegularInput<N> {
         let seen=self.actor().history();
         let from=self.origin().history().len() as int;
         if from<seen.len() { assert(seen.skip(from)[0]==seen[from]); }
-        if result matches Err(ReadError::PathNotRegular) {
-            let info=choose|info:Entry| !info.regular &&
-                #[trigger] followed_entry(HOST,path,seen.skip(from),Ok(info));
-            assert(info.regular);
-        }
     }
 
     // An admission errno belongs to its original call. In particular, a
@@ -229,8 +244,9 @@ impl<N: PathIo> RegularInput<N> {
         let from=start.history().len() as int;
         let n=seen.len();
         match cause {
-            ReadError::PathNotRegular => exists|info:Entry| !info.regular &&
-                #[trigger] followed_entry(HOST,path,seen.skip(from),Ok(info)),
+            ReadError::PathNotRegular => !path.contains(0u8) && n==from+1 &&
+                seen[from].0==stat_at(HOST,-100i32,path,0) &&
+                (seen[from].1 matches Reply::Metadata(s) && !entry_value(s).regular),
             ReadError::OpenedNotRegular => n>=from+2 &&
                 (seen[n-2].1 matches Reply::Metadata(s) && !entry_value(s).regular),
             ReadError::Io(ReadOperation::Lookup,e) => io_errno(&e) matches Some(code)
@@ -246,189 +262,52 @@ impl<N: PathIo> RegularInput<N> {
         }
     }
 
-    // A successful open moves one fresh owner to the caller. The second
-    // stat supplies its version, even if the path was rebound after lookup.
-    pub(crate) open spec fn handed_over(&self,path:Seq<u8>,file:File,info:Version) -> bool {
-        let fd=slot(&file);
-        let start=self.origin();
-        let end=self.actor();
-        let n=end.history().len();
-        let call=input_call(path);
-        let reply=Reply::Opened(fd as i32);
-        &&& bound(&end,&file) && self.retired() is None
-        &&& retains(&start,&end) && n>=start.history().len()+2
-        &&& end.history()[n-2]==(call,reply)
-        &&& end.history()[n-1].0==stat_fd(HOST,fd as i32)
-        &&& end.history()[n-1].1 matches Reply::Metadata(s)
-            && entry_value(s).regular && info==entry_value(s).version
-            && info.sampled_length()==s.size
-        &&& crate::native_metadata::describes(current_slots(&end),fd as i32,info.sampled_identity())
-        &&& forall|i:int| start.history().len()<=i<n-1 ==>
-            #[trigger] end.slots_at(i)==current_slots(&start)
-        &&& end.slots_at(n-1)==current_slots(&end)
-        &&& allocated(current_slots(&start),current_slots(&end),call,reply)
-        &&& current_slots(&end)[fd as u32].descriptor.close_on_exec
-    }
-
-    pub(crate) proof fn finish_open(&self,path:Seq<u8>,result:read_budget::OpenResult)
-        requires self.recorded(), read_budget::opened(self.events(),path,result),
-        ensures match result {
-            Ok((file,info)) => self.handed_over(path,file,info),
-            Err(e) => self.restored() && self.stream_bound() && self.failure(path,e),
-        },
+    // The last effect consumes the exact owner used by the probes and reads.
+    pub(crate) proof fn finish_close(&self,live:&Self,path:Seq<u8>,stream:Stream)
+        requires live.inspected(path,stream.initial), stream.on_owner(slot(&stream.initial) as int),
+            self.retired()==Some(stream), self.origin()==live.origin(),
+            self.actor().history()==live.actor().history().push((
+                close_call(HOST,slot(&stream.owner)),self.actor().history().last().1)),
+            carrying_close(&live.actor(),&self.actor(),slot(&stream.owner),self.actor().history().last().1),
+        ensures self.closed(path), self.restored(), self.stream_bound(),
+            self.actor().history()[self.actor().history().len()-2]==live.actor().history().last(),
     {
-        if let Err(e)=result {
-            self.finish(path,0,0,Err(e));
-        } else {
-            let log=self.log@;
-            let first=self.origin();
-            let last=self.actor();
-            let acquired=predecessor(&first,&last,log);
-            let inspected=predecessor(&first,&acquired,log.drop_last());
-            predecessor(&first,&inspected,log.drop_last().drop_last());
-            assert(last.history()[last.history().len()-2]==acquired.history().last());
-            assert(last.slots_at(last.history().len()-1)==current_slots(&acquired));
-            let extra=if HOST is Arm {0o400000u32} else {0o100000u32};
-            assert(((0o2004400u32 | extra) & 0o2000000u32) != 0) by (bit_vector);
-            assert(input_call(path)->Open_3 & 0o2000000u32 != 0);
-        }
+        let start=self.origin();
+        let seen=self.actor();
+        let log=seen.history();
+        let n=log.len();
+        let at=live.actor();
+        assert(log.take(start.history().len() as int+1) =~= at.history().take(start.history().len() as int+1));
+        assert(log.drop_last() =~= at.history());
+        assert(log[n-2]==at.history().last());
+        assert(log[n-3]==at.history()[n-3]);
+        assert(seen.slots_at(n-2)==current_slots(&at));
+        assert(current_slots(&seen) =~= current_slots(&start));
+        assert(current_slots(&start).submap_of(current_slots(&at)));
     }
-
-    // A full regular read releases its temporary slot, even on failure.
-    // Every preexisting binding survives every intermediate Linux cut.
-    pub(crate) open spec fn restored(&self) -> bool {
-        let slots = current_slots(&self.origin());
-        &&& restored_slots(&self.origin(),&self.actor())
-        &&& forall|i:int| 0 <= i < self.events().len() ==>
-            (#[trigger] self.events()[i] matches FileEvent::Open(_,Ok(file)) ==>
-                slot(&file)>=0 && !slots.contains_key(slot(&file) as u32))
-    }
-
-    pub(crate) proof fn no_read(&self)
-        requires self.events().len()==0,
-        ensures self.restored(), self.actor()==self.origin(),
-    {}
 
     pub(crate) proof fn finish(&self,path:Seq<u8>,before:usize,after:usize,result:Result<Seq<u8>,ReadError>)
-        requires self.recorded(), read_budget::read_result(self.events(),path,before,after,result),
+        requires read_budget::read_result(self,path,before,after,result),
         ensures self.restored(), self.stream_bound(), result matches Err(e) ==> self.failure(path,e),
             forall|image:Seq<u8>| !path.contains(0u8) && #[trigger] self.available(image) ==>
                 self.budgeted(before,after,result,image),
     {
-        let log = self.log@;
-        let first = self.origin();
-        let last = self.actor();
-        let slots = current_slots(&first);
-        let prior = predecessor(&first,&last,log);
-        if log.len() == 4 {
-            let acquired = predecessor(&first,&prior,log.drop_last());
-            let inspected = predecessor(&first,&acquired,log.drop_last().drop_last());
-            predecessor(&first,&inspected,log.drop_last().drop_last().drop_last());
-            assert(last.history()[last.history().len()-3]==acquired.history().last());
-            assert(last.history()[last.history().len()-2]==prior.history().last());
-            assert(last.slots_at(last.history().len()-2)==current_slots(&acquired));
-            assert(last.slots_at(last.history().len()-1)==current_slots(&prior));
-            assert(current_slots(&last) =~= slots);
-            assert(slots.submap_of(current_slots(&acquired)));
-        } else if log.len() == 2 {
-            predecessor(&first,&prior,log.drop_last());
-        }
-        assert forall|i:int| 0 <= i < log.len() implies
-            (#[trigger] log[i] matches FileEvent::Open(_,Ok(file)) ==>
-                slot(&file)>=0 && !slots.contains_key(slot(&file) as u32)) by {
-            assert(i==0 || i==1 || i==2 || i==3);
-        }
         assert forall|image:Seq<u8>| !path.contains(0u8) && #[trigger] self.available(image) implies
             self.budgeted(before,after,result,image) by {
             self.progress(path,before,after,result,image);
         }
     }
-
-    pub(crate) fn append(&mut self,Ghost(before):Ghost<Self>,Ghost(event):Ghost<FileEvent>)
-        requires before.events().len()==0 || before.recorded(), checked(&before.actor(),&old(self).actor(),event),
-        ensures final(self).actor()==old(self).actor(), final(self).events()==before.events().push(event),
-            final(self).origin()==before.origin(), final(self).recorded(),
-    {
-        self.start=Ghost(before.origin());
-        assert(self.actor().history().take(before.actor().history().len() as int) =~= before.actor().history());
-        proof { retain(&self.start@,&before.actor(),&self.actor()); }
-        self.log=Ghost(before.log@.push(event));
-        assert(self.log@.drop_last() =~= before.log@);
-        assert(run(&self.start@,&before.actor(),before.log@));
-        assert(checked(&before.actor(),&self.actor(),self.log@.last()));
-        reveal_with_fuel(run,2);
-        assert(run(&self.start@,&self.actor(),self.log@));
-    }
-}
-
-pub(crate) proof fn looked_up<N:PathIo>(before:&N,after:&N,first:State,last:State,
-    reply:io::Result<Entry>,bytes:&[u8]) -> (r:FileEvent)
-    requires trace_agrees(before,first), trace_agrees(after,last),
-        native::stable_slots(first,last), reply matches Err(e) ==> io_errno(&e) is Some,
-        StatusSource::Path(None,bytes,true).recorded(first.1.last(),first.0,last.0,convert(reply)),
-    ensures checked(before,after,r),
-        reply is Ok ==> !bytes@.contains(0u8),
-        r == FileEvent::Path(bytes@,reply),
-{
-    stable(before,after,first,last);
-    let path=bytes@;
-    assert(StatusSource::Path(None,bytes,true).recorded(first.1.last(),first.0,last.0,convert(reply)));
-    let receipt=after.history().skip(before.history().len() as int);
-    if !path.contains(0u8) { assert(receipt =~= seq![after.history().last()]); }
-    assert(followed_entry(HOST,path,receipt,convert(reply)));
-    FileEvent::Path(path,reply)
-}
-
-pub(crate) proof fn acquired<N:PathIo>(before:&N,after:&N,first:State,last:State,
-    reply:io::Result<File>,path:Seq<u8>) -> (r:FileEvent)
-    requires trace_agrees(before,first), trace_agrees(after,last),
-        !path.contains(0u8), reply matches Err(e) ==> io_errno(&e) is Some,
-        native::opened(path,input_call(path),first,last,convert(reply)),
-    ensures checked(before,after,r),
-        reply matches Ok(file) ==> bound(after,&file),
-        r == FileEvent::Open(path,reply),
-{
-    allocating(before,after,first,last);
-    FileEvent::Open(path,reply)
-}
-
-pub(crate) proof fn inspected<N:PathIo>(before:&N,after:&N,first:State,last:State,
-    reply:io::Result<Entry>,file:&File) -> (r:FileEvent)
-    requires trace_agrees(before,first), trace_agrees(after,last),
-        native::stable_slots(first,last), reply matches Err(e) ==> io_errno(&e) is Some,
-        bound(before,file), StatusSource::Descriptor(file).recorded(first.1.last(),first.0,last.0,convert(reply)),
-    ensures checked(before,after,r),
-        bound(after,file),
-        r == FileEvent::Stat(*file,reply),
-{
-    stable(before,after,first,last);
-    assert(first.1.last()==current_slots(before));
-    assert(entry_reply(convert(reply),after.history().last().1));
-    FileEvent::Stat(*file,reply)
-}
-
-pub(crate) proof fn closed<N:PathIo>(before:&N,after:&N,first:State,last:State,
-    reply:(),file:Stream) -> (r:FileEvent)
-    requires trace_agrees(before,first), trace_agrees(after,last),
-        native::preserves(first,last), bound(before,&file.owner), file.on_owner(file.handle()),
-        last.0 == first.0.push((close_call(HOST,slot(&file.owner)),last.0.last().1)),
-        crate::native_commit::released(first.1.last(),last.1.last(),slot(&file.owner),last.0.last().1),
-    ensures checked(before,after,r), r==FileEvent::Closed(file),
-{
-    follows(before,after,first,last);
-    assert(after.slots_at(after.history().len()-1)==current_slots(before));
-    FileEvent::Closed(file)
 }
 
 pub(crate) fn read_regular<N: PathIo>(io: &mut RegularInput<N>, path: &[u8], remaining: &mut usize)
     -> (r: Result<Vec<u8>,ReadError>)
-    requires old(io).events().len() == 0,
-    ensures final(io).origin()==old(io).origin(), final(io).recorded(), final(io).restored(), final(io).stream_bound(),
+    requires old(io).unused(),
+    ensures final(io).origin()==old(io).origin(), final(io).restored(), final(io).stream_bound(),
         r matches Err(e) ==> final(io).failure(path@,e),
         forall|image:Seq<u8>| !path@.contains(0u8) && #[trigger] final(io).available(image) ==>
             final(io).budgeted(*old(remaining),*final(remaining),match r { Ok(b)=>Ok(b@),Err(e)=>Err(e) },image),
         crate::read_budget::read_result(
-        final(io).events(), path@, *old(remaining), *final(remaining),
+        final(io), path@, *old(remaining), *final(remaining),
         match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),
 {
     let result=read_budget::regular(io,path,remaining);

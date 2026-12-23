@@ -36,21 +36,6 @@ use crate::{
 #[cfg(verus_keep_ghost)]
 use {std::ffi::CString, vstd::prelude::*};
 
-// Each returning operation borrows the actor's original descriptor timeline.
-macro_rules! file_trace {
-    ($actor:ident, $law:ident, $operation:path, $($arg:expr),+) => {{
-        proof_decl! { let ghost input = *$actor; }
-        #[cfg(verus_keep_ghost)]
-        let trace = $actor.file_trace();
-        proof_decl! { let ghost before = trace@; }
-        let reply = $operation($($arg,)+ #[cfg(verus_keep_ghost)] trace);
-        proof_decl! { let ghost after = trace@; }
-        proof! { crate::native_publication_io::installed_files::$law(&input,$actor,before,after); }
-        reply
-    }};
-}
-pub(crate) use file_trace;
-
 #[cfg_attr(verus_keep_ghost, verus_spec(ensures bits(BASE) == 0o2004000u32,))]
 const BASE: OFlags = {
     proof! { assert((0o4000u32 | 0o2000000u32) == 0o2004000u32) by (bit_vector); }

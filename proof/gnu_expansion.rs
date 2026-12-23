@@ -12,7 +12,7 @@ use crate::{
     observations::{self as obs, History, Reply, Site},
     paths::PathEdit,
     quoting::{gnu_represents, tujob_gnu as lexer},
-    read_budget::{self as read, FileEvent},
+    read_budget as read,
     replay::{self, Frame, prefix},
     response_open::{self, RegularInput},
     staged::OpenFile,
@@ -226,10 +226,10 @@ fn read_staged<N:PathIo>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut us
     Ghost(stage):Ghost<Image>,Ghost(installed):Ghost<InstalledImage>,
     Ghost(contents):Ghost<spec_fn(FileIdentity)->Bytes>)
     -> (r:Result<Vec<u8>,read::ReadError>)
-    requires old(input).events().len()==0, path@==stage.path,
+    requires old(input).unused(), path@==stage.path,
         installed.3.contains_key(stage.slot), installed.3[stage.slot]==stage.description,
         contents(crate::file_identity::inode(stage.description))==stage.bytes,
-    ensures read::read_result(final(input).events(),stage.path,*old(remaining),*final(remaining),
+    ensures read::read_result(final(input),stage.path,*old(remaining),*final(remaining),
             match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),
         ({
             let id=crate::file_identity::inode(installed.3[stage.slot]);
@@ -237,7 +237,7 @@ fn read_staged<N:PathIo>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut us
                 final(input).budgeted(*old(remaining),*final(remaining),match r {Ok(b)=>Ok(b@),Err(e)=>Err(e)},stage.bytes)
             &&& final(input).identifies(id) && final(input).stable(contents(id)) ==> match r {
                 Ok(bytes) => bytes@==stage.bytes && *old(remaining)==*final(remaining)+stage.bytes.len()
-                    && (final(input).events()[2] matches FileEvent::Stat(_,Ok(sample)) && sample.regular &&
+                    && (final(input).sample() matches Some(sample) && sample.regular &&
                         sample.version.sampled_identity()==id),
                 Err(_) => *old(remaining)==*final(remaining),
             }

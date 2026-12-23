@@ -9,11 +9,10 @@ use std::{ffi::OsStr, fs::File, io, os::unix::ffi::OsStrExt, path::Path};
 
 #[cfg(verus_keep_ghost)]
 use {
-    crate::file_identity::Entry,
+    crate::native_commit::Observations,
     crate::native_direct_output::PathIo,
     crate::regular_file::Stream,
     crate::response_open::{self, RegularInput},
-    crate::trace::{Trace, consume, end, event, start, then},
     vstd::prelude::*,
 };
 
@@ -108,113 +107,113 @@ pub(super) fn observe_io<T>(at: ReadOperation, reply: io::Result<T>) -> Result<T
 }
 
 verus! {
-    // Retain each actual reply. The descriptor, file version, read state and
-    // public error are views of these observations.
-    pub(super) enum FileEvent {
-        Path(Seq<u8>, io::Result<Entry>),
-        Open(Seq<u8>, io::Result<File>),
-        Stat(File, io::Result<Entry>),
-        Closed(Stream),
-    }
-
-    type FileTrace<R> = Trace<FileEvent,ReadError,R>;
-
-    // An initial regular lookup authorizes open. Only the opened owner's
-    // metadata determines the version and whether that owner may be used.
-    pub(super) open spec fn opening<R>(t:FileTrace<R>,path:Seq<u8>,
-        ready:spec_fn(FileTrace<R>,File,Version)->bool) -> bool {
-        event(t) matches FileEvent::Path(p,reply) && p==path && then(t,match reply {
-            Err(e) => Err(ReadError::Io(ReadOperation::Lookup,e)),
-            Ok(entry) => if entry.regular { Ok(()) } else { Err(ReadError::PathNotRegular) },
-        },|t,_| event(t) matches FileEvent::Open(p,reply) && p==path && then(t,match reply {
-            Err(e) => Err(ReadError::Io(ReadOperation::Open,e)),
-            Ok(file) => Ok(file),
-        },|t,file| event(t) matches FileEvent::Stat(target,meta) && target==file && consume(t,|t|
-            match meta {
-                Ok(info) if info.regular => ready(t,file,info.version),
-                outcome => {
-                    let cause = match outcome {
-                        Err(e) => ReadError::Io(ReadOperation::Metadata,e),
-                        _ => ReadError::OpenedNotRegular,
-                    };
-                    event(t)==FileEvent::Closed(Stream::unread(file)) && consume(t,|t| end(t,Err(cause)))
-                },
-            })))
-    }
-
-    pub(super) open spec fn opened(log:Seq<FileEvent>,path:Seq<u8>,result:OpenResult) -> bool {
-        opening(start(log,result),path,|t,file,version| end(t,Ok((file,version))))
-    }
-
-    pub(super) open spec fn read_result(log:Seq<FileEvent>,path:Seq<u8>,
-        before:usize,after:usize,r:Result<Seq<u8>,ReadError>) -> bool {
-        &&& r is Err ==> after==before
-        &&& opening(start(log,r),path,|t,file,_|
-            event(t) matches FileEvent::Closed(stream) && stream.initial==file && consume(t,|t|
-                end(t,r) && settled(stream.state(),before,after,r)))
+    // A refusal stops at the first rejecting probe. Only an admitted
+    // descriptor may supply a measured stream or spend the byte budget.
+    pub(super) open spec fn read_result<N:PathIo>(input:&RegularInput<N>,path:Seq<u8>,
+        before:usize,after:usize,result:Result<Seq<u8>,ReadError>) -> bool {
+        &&& result is Err ==> before==after
+        &&& input.restored() && input.stream_bound()
+        &&& (result matches Err(e) && input.refused(path,e)) || {
+            &&& input.closed(path) && input.error@ is None
+            &&& input.sample() matches Some(info) && info.regular
+            &&& input.retired() matches Some(stream) && settled(stream.state(),before,after,result)
+        }
     }
 }
 
 pub(super) type OpenResult = Result<(File, Version), ReadError>;
 
-// Borrow the walker's descriptor history for exactly one installed operation.
-// Keep its original operands and reply in the receipt.
-macro_rules! observe {
-    ($files:ident, $operation:ident($($arg:expr),+) => $record:ident($($data:tt)*)) => {{
-        proof_decl! { let ghost before = *$files; }
-        #[cfg(verus_keep_ghost)]
-        let trace = $files.storage.file_trace();
-        proof_decl! { let ghost first = trace@; }
-        let reply = $operation(
-            $($arg,)+
-            #[cfg(verus_keep_ghost)]
-            trace,
-        );
-        proof_decl! { let ghost last = trace@; }
-        proof_decl! {
-            let ghost observed = response_open::$record(
-                &before.storage,&$files.storage,first,last,reply,$($data)*
-            );
-        }
-        #[cfg(verus_keep_ghost)]
-        $files.append(verus_exec_expr!(Ghost(before)),verus_exec_expr!(Ghost(observed)));
-        reply
-    }};
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(files).events().len() == 0,
-    ensures final(files).origin()==old(files).origin(), final(files).recorded(),
-        opened(final(files).events(),path@,r),
-        r matches Ok((h,_)) ==> response_open::bound(&final(files).actor(),&h),
+    requires old(files).unused(),
+    ensures final(files).origin()==old(files).origin(), match r {
+        Ok((file,info)) => final(files).handed_over(path@,file,info),
+        Err(e) => final(files).refused(path@,e),
+    },
 ))]
 pub(super) fn open<#[cfg(verus_keep_ghost)] N: PathIo>(
     #[cfg(verus_keep_ghost)] files: &mut RegularInput<N>,
     path: &[u8],
 ) -> OpenResult {
     // Check before opening special devices, then check the descriptor to handle rebinding.
-    let entry = observe!(files, status(StatusSource::Path(None, path, true)) => looked_up(path));
+    #[cfg(verus_keep_ghost)]
+    let storage = &mut files.storage;
+    let entry = status(
+        StatusSource::Path(None, path, true),
+        #[cfg(verus_keep_ghost)]
+        storage.file_trace(),
+    );
+    proof! {
+        if let Err(e)=&entry { files.error=Ghost(Some(*e)); }
+        let log=storage.history();
+        let from=old(files).actor().history().len() as int;
+        if !path@.contains(0u8) {
+            assert(log.skip(from) =~= seq![log.last()]);
+        }
+    }
     if !observe_io(ReadOperation::Lookup, entry)?.regular {
         return Err(ReadError::PathNotRegular);
     }
     let word = OsStr::from_bytes(path);
     proof! { crate::std_os_str::borrowed_argument(word); }
-    let opened = observe!(files, open_file(Path::new(word), OPEN_INPUT) => acquired(path@));
+    proof_decl! { let ghost allowed = *storage; }
+    let opened = open_file(
+        Path::new(word),
+        OPEN_INPUT,
+        #[cfg(verus_keep_ghost)]
+        storage.file_trace(),
+    );
+    proof! {
+        assert(crate::native_commit::opening(&allowed,storage,response_open::input_call(path@),storage.history().last().1));
+        if let Err(e)=&opened { files.error=Ghost(Some(*e)); }
+    }
     let file = observe_io(ReadOperation::Open, opened)?;
-    let entry = observe!(files, status(StatusSource::Descriptor(&file)) => inspected(&file));
+    proof_decl! { let ghost acquired = *storage; }
+    let entry = status(
+        StatusSource::Descriptor(&file),
+        #[cfg(verus_keep_ghost)]
+        storage.file_trace(),
+    );
+    proof! {
+        if let Err(e)=&entry { files.error=Ghost(Some(*e)); }
+        let log = storage.history();
+        let n = log.len();
+        let i = old(files).actor().history().len() as int;
+        assert(log[i]==allowed.history().last());
+        assert(log.take(i+1) =~= allowed.history());
+        assert(log.drop_last() =~= acquired.history());
+        assert(log[n-2]==acquired.history().last());
+        let extra=if crate::native_task::HOST is Arm {0o400000u32} else {0o100000u32};
+        assert(((0o2004400u32 | extra) & 0o2000000u32) != 0) by (bit_vector);
+        assert(response_open::input_call(path@)->Open_3 & 0o2000000u32 != 0);
+        assert(crate::native_commit::unchanged_slots(&acquired,storage));
+        assert(crate::native_commit::retains(&files.origin(),storage));
+        assert(files.inspected(path@,file));
+    }
     let error = match observe_io(ReadOperation::Metadata, entry) {
         Ok(info) if info.regular => return Ok((file, info.version)),
         Ok(_) => ReadError::OpenedNotRegular,
         Err(error) => error,
     };
-    observe!(files, retire_file(file) => closed(Stream::unread(file)));
+    proof_decl! { let ghost live = *files; }
+    #[cfg(verus_keep_ghost)]
+    let storage = &mut files.storage;
+    retire_file(
+        file,
+        #[cfg(verus_keep_ghost)]
+        storage.file_trace(),
+    );
+    proof! {
+        let stream = Stream::unread(file);
+        files.stream = Ghost(Some(stream));
+        files.finish_close(&live,path@,stream);
+    }
     Err(error)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(files).events().len() == 0,
-    ensures final(files).origin()==old(files).origin(), final(files).recorded(),
-        read_result(final(files).events(),path@,*old(remaining),*final(remaining),
+    requires old(files).unused(),
+    ensures final(files).origin()==old(files).origin(),
+        read_result(final(files),path@,*old(remaining),*final(remaining),
         match r { Ok(data) => Ok(data@), Err(e) => Err(e) }),
 ))]
 pub(super) fn regular<#[cfg(verus_keep_ghost)] N: PathIo>(
@@ -223,7 +222,7 @@ pub(super) fn regular<#[cfg(verus_keep_ghost)] N: PathIo>(
     remaining: &mut usize,
 ) -> Result<Vec<u8>, ReadError> {
     let (mut file, _) = with_actor!(files, open(path))?;
-    proof_decl! { let ghost initial = file; }
+    proof_decl! { let ghost initial = file; let ghost live = *files; }
     #[cfg(verus_keep_ghost)]
     let mut collection = verus_exec_expr!(Ghost(None));
     let result = read_bounded(
@@ -232,6 +231,17 @@ pub(super) fn regular<#[cfg(verus_keep_ghost)] N: PathIo>(
         #[cfg(verus_keep_ghost)]
         &mut collection,
     );
-    observe!(files, retire_file(file) => closed(Stream { initial, owner:file, stream:collection@ }));
+    #[cfg(verus_keep_ghost)]
+    let storage = &mut files.storage;
+    retire_file(
+        file,
+        #[cfg(verus_keep_ghost)]
+        storage.file_trace(),
+    );
+    proof! {
+        let stream = Stream { initial, owner:file, stream:collection@ };
+        files.stream = Ghost(Some(stream));
+        files.finish_close(&live,path@,stream);
+    }
     result
 }

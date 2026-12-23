@@ -3,7 +3,7 @@
 use crate::artifact_admission::{self as admission, Inspection};
 use crate::artifact_positioned_file::{appended, flag_call};
 use crate::file_identity::{Entry, StatusSource, Version};
-use crate::installed_open::{self as installed, file_trace};
+use crate::installed_open as installed;
 use crate::native_artifact::{APPEND, Error};
 use crate::native_commit::{
     Abi, Call, DescriptorKey, File, Observations, Reply, borrowed, carries_slots, current_slots,
@@ -287,35 +287,13 @@ pub(crate) mod installed_files {
         &&& forall|i:int| 0 <= i < state.1.len() ==> state.1[i] == #[trigger] actor.slots_at(i)
     }
 
-    pub(crate) proof fn follows<K:Observations>(before:&K,after:&K,first:native::State,last:native::State)
-        requires trace_agrees(before,first), trace_agrees(after,last), native::preserves(first,last)
-        ensures crate::native_commit::retains(before,after),
-            first.1.last()==current_slots(before), last.1.last()==current_slots(after),
-    {}
-
-    // Failed attempts and interruptions cannot allocate a slot. Only
-    // the last reply can change the descriptor map.
-    pub(crate) proof fn allocating<K:Observations>(before:&K,after:&K,first:native::State,last:native::State)
-        requires trace_agrees(before,first), trace_agrees(after,last), native::preserves(first,last),
-            forall|i:int| first.0.len() <= i < last.0.len() ==> #[trigger] last.1[i]==first.1.last(),
-        ensures crate::native_commit::retains(before,after),
-            first.1.last()==current_slots(before), last.1.last()==current_slots(after),
-            forall|i:int| before.history().len() <= i < after.history().len() ==>
-                #[trigger] after.slots_at(i)==current_slots(before),
-    {}
-
-    pub(crate) proof fn stable<K:Observations>(before:&K,after:&K,first:native::State,last:native::State)
-        requires trace_agrees(before,first), trace_agrees(after,last), native::stable_slots(first,last)
-        ensures unchanged_slots(before,after)
-    {}
-
     pub(crate) fn sync_installed<K:PathIo>(actor:&mut K,file:&StdFile) -> (r:io::Result<()>)
         ensures r matches Err(error) ==> crate::std_wait::io_errno(&error) is Some,
             unchanged_slots(old(actor),final(actor)),
             finished(sync_call(native::abi(),native::slot(file)),old(actor).history(),final(actor).history(),
                 crate::native_commit::unit_reply(native::convert(r)))
     {
-        file_trace!(actor,stable,native::sync_file,file)
+        native::sync_file(file, actor.file_trace())
     }
 
     pub(super) fn appends_installed<K:PathIo>(actor:&mut K,file:&StdFile) -> (r:Result<bool,Error>)
@@ -324,7 +302,7 @@ pub(crate) mod installed_files {
             final(actor).history() == old(actor).history().push((flag_call(native::abi(),native::slot(file)),final(actor).history().last().1)),
             r == os_result(appended(final(actor).history().last().1)),
     {
-        project(file_trace!(actor,stable,crate::artifact_positioned_file::appends,file))
+        project(crate::artifact_positioned_file::appends(file, actor.file_trace()))
     }
 
     pub(crate) fn open_installed<K:PathIo>(actor:&mut K,bytes:&[u8],flags:rustix::fs::OFlags) -> (r:Result<StdFile,Error>)
@@ -343,7 +321,7 @@ pub(crate) mod installed_files {
     {
         let word = OsStr::from_bytes(bytes);
         proof { crate::std_os_str::borrowed_argument(word); }
-        project(file_trace!(actor,allocating,native::open_file,Path::new(word),flags))
+        project(native::open_file(Path::new(word),flags, actor.file_trace()))
     }
 
     pub(crate) fn open_generated<I:PathIo>(io:&mut I,target:Target,path:&[u8]) -> (r:Result<(StdFile,Entry),Error>)
@@ -353,14 +331,14 @@ pub(crate) mod installed_files {
     {
         let word = OsStr::from_bytes(path);
         proof { crate::std_os_str::borrowed_argument(word); }
-        project(file_trace!(io,follows,native::open_generated,Path::new(word)))
+        project(native::open_generated(Path::new(word), io.file_trace()))
     }
 
     pub(crate) fn status_installed<K:PathIo>(actor:&mut K,source:StatusSource<'_>) -> (r:Result<Entry,i32>)
         ensures unchanged_slots(old(actor),final(actor)),
             source.recorded(current_slots(old(actor)),old(actor).history(),final(actor).history(),r),
     {
-        raw(file_trace!(actor,stable,crate::file_identity::status,source))
+        raw(crate::file_identity::status(source, actor.file_trace()))
     }
 
     pub(crate) fn rename_installed<K:PathIo>(actor:&mut K,path:&[u8],parent:&StdFile,name:&[u8],exclusive:bool)
@@ -368,14 +346,14 @@ pub(crate) mod installed_files {
         ensures unchanged_slots(old(actor),final(actor)),
             native::changed_entry(native::abi(),path@,Some((native::slot(parent),name@,exclusive)),old(actor).history(),final(actor).history(),r),
     {
-        raw(file_trace!(actor,stable,native::rename_file,path,parent,name,exclusive))
+        raw(native::rename_file(path,parent,name,exclusive, actor.file_trace()))
     }
 
     pub(crate) fn unlink_installed<K:PathIo>(actor:&mut K,path:&[u8]) -> (r:Result<(),i32>)
         ensures unchanged_slots(old(actor),final(actor)),
             native::changed_entry(native::abi(),path@,None,old(actor).history(),final(actor).history(),r),
     {
-        raw(file_trace!(actor,stable,native::unlink_file,path))
+        raw(native::unlink_file(path, actor.file_trace()))
     }
 
     fn raw<T>(r: io::Result<T>) -> (answer:Result<T,i32>)
@@ -396,7 +374,7 @@ pub(crate) mod installed_files {
         requires target.abi() == native::abi(),
         ensures crate::native_commit::retains(old(io),final(io)), crate::native_direct_output::closed(old(io),final(io),target,native::slot(&file),r),
     {
-        project(file_trace!(io,follows,native::close_output,file,verus_exec_expr!(Ghost(target))))
+        project(native::close_output(file,verus_exec_expr!(Ghost(target)), io.file_trace()))
     }
 
     pub(crate) fn retire_installed<K:PathIo>(actor:&mut K,file:StdFile)
@@ -405,7 +383,7 @@ pub(crate) mod installed_files {
             released(current_slots(old(actor)),current_slots(final(actor)),native::slot(&file),final(actor).history().last().1),
             final(actor).history().last().1 == Reply::Done || (final(actor).history().last().1 matches Reply::Error(code) && 1<=code<=4095)
     {
-        file_trace!(actor,follows,native::retire_file,file)
+        native::retire_file(file, actor.file_trace())
     }
 
 }

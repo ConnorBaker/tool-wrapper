@@ -361,7 +361,7 @@ impl<
                     if let load::Event::Absolute(_,Ok(name),_) = event(t) {
                         finish_read(end,name,crate::trace::tail(t),before,self.remaining);
                     } else {
-                        end.no_read();
+                        assert(end.unused());
                     }
                 } else {
                     finish_read(end,path@,t,before,self.remaining);
@@ -370,7 +370,7 @@ impl<
                     assert(forall|i:int| 0 <= i < log.len() ==> gnu_event(#[trigger] log[i]));
                     let returned = loaded;
                     if let Ok((_,words)) = returned {
-                        let data = load::input(end.events(),log);
+                        let data = load::input(log);
                         assert(event(t) == log[0]);
                         assert(gnu_event(log[0]) && gnu_event(log[1]));
                         assert(lexer::decoded(data.contents,data.decoded));

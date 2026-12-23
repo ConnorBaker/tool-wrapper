@@ -38,7 +38,7 @@ pub(super) open spec fn close_call(abi: Abi, fd: i32) -> Call {
 pub(super) trait PathIo: Observations + Sized {
     fn file_trace(&mut self) -> (r:&mut Tracked<installed::State>)
         ensures crate::native_publication_io::installed_files::trace_agrees(old(self),r@),
-            crate::native_publication_io::installed_files::trace_agrees(final(self),final(r)@);
+            installed::well_formed(final(r)@) ==> crate::native_publication_io::installed_files::trace_agrees(final(self),final(r)@);
 }
 
 type PathReply = Result<Option<Entry>,i32>;

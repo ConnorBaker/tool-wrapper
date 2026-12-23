@@ -216,8 +216,13 @@ a second normalization needs no writes.
 ### Regular inputs
 
 [open_regular](../src/files.rs) requires both the followed path and the
-opened file to report a regular file. `FileVersion` gets its device, inode
-and length from the descriptor sample. Empty means that length is zero.
+opened file to report a regular file. A failed or nonregular lookup stops
+before open. The name can change between probes. Only the descriptor
+sample supplies the device, inode and length of the returned `FileVersion`.
+Empty means that length is zero. The caller receives the sampled owner
+on success. A refusal after open releases that owner, even when the
+descriptor sample fails. A close error leaves the original result intact.
+
 `read_regular` measures that file, checks the budget, rewinds and
 reads up to one byte beyond the measurement. Success spends exactly the
 returned length. For a stable stream, success returns the whole file.

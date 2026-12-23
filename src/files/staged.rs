@@ -5,7 +5,7 @@ use crate::command_drop::{append_close, batch_close, close_attempt};
 pub(crate) use crate::inheritance::OpenFile;
 #[cfg(verus_keep_ghost)]
 use crate::inheritance::{Descriptor, DescriptorTable};
-use crate::installed_open::{self as installed, file_trace};
+use crate::installed_open as installed;
 #[cfg(verus_keep_ghost)]
 use crate::native_commit::{current_slots, retain, retains};
 #[cfg(verus_keep_ghost)]
@@ -228,7 +228,11 @@ fn release<#[cfg(verus_keep_ghost)] D: PathIo>(
     #[cfg(verus_keep_ghost)] storage: &mut D,
     file: File,
 ) {
-    file_trace!(storage, follows, installed::retire_file, file);
+    installed::retire_file(
+        file,
+        #[cfg(verus_keep_ghost)]
+        storage.file_trace(),
+    );
     proof! {
         let prior = old(storage);
         assert(storage.slots_at(prior.history().len() as int)==current_slots(prior));
@@ -302,7 +306,11 @@ pub fn anonymous_file<#[cfg(verus_keep_ghost)] D: PathIo>(
     #[cfg(verus_keep_ghost)] storage: &mut D,
     name: &CStr,
 ) -> std::io::Result<File> {
-    let reply = file_trace!(storage, follows, installed::memfd_file, name);
+    let reply = installed::memfd_file(
+        name,
+        #[cfg(verus_keep_ghost)]
+        storage.file_trace(),
+    );
     proof! {
         if let Ok(file) = &reply {
             let prior = table(old(storage));
@@ -363,7 +371,11 @@ pub(super) fn register_duplicate<#[cfg(verus_keep_ghost)] D: PathIo>(
     files: &mut Vec<File>,
     file: File,
 ) -> ReservedInput {
-    let reply = file_trace!(storage, follows, installed::duplicate_file, &file);
+    let reply = installed::duplicate_file(
+        &file,
+        #[cfg(verus_keep_ghost)]
+        storage.file_trace(),
+    );
     proof! {
         response_stage::slot_number(&file);
         if let Ok(copy)=&reply {

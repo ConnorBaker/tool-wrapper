@@ -30,10 +30,13 @@ seek position and close-on-exec bit.
   interrupted opens, transfers a fresh owner to `File` on success and
   preserves errno through `io::Error`. A standalone open returns the owner
   and sampled version. The [read driver](../src/files/read_budget.rs)
-  records each actual reply on the walker's descriptor history. The
-  [open proof](../proof/response_open.rs) checks that the returned `File`
-  is the owner from [open](../src/files/open.rs) and the target of the
-  second sample. Reusing a slot number cannot establish ownership.
+  uses the walker's descriptor history directly. Each read begins at the
+  current end of that history. An interrupted open leaves the original
+  slots unchanged. The [open proof](../proof/response_open.rs) checks the
+  fresh binding, the descriptor sample and the transfer or close of that
+  owner. Reusing a slot number cannot establish ownership. The reader keeps
+  the original Rust error for a failed probe or open, and the consumed
+  stream for seeks and reads. Neither follows from the descriptor table.
 - `File` makes one seek per measurement or rewind and preserves the kernel
   error. The installed measurement requests `SEEK_END(0)` and the rewind
   requests `SEEK_SET(0)`. They use the same owner as

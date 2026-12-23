@@ -84,8 +84,8 @@ verus! {
 verus! {
     pub(super) type LoadTrace = Trace<Event,(Seq<u8>,LoadError),(Seq<u8>,Argv)>;
 
-    pub(super) open spec fn parsed(path: Seq<u8>,
-        reads: Seq<read_budget::FileEvent>, t: LoadTrace, before: usize, after: usize) -> bool {
+    pub(super) open spec fn parsed<N:PathIo>(path: Seq<u8>,
+        reads: &RegularInput<N>, t: LoadTrace, before: usize, after: usize) -> bool {
         if t.events.len() == 0 {
             t.result matches Err((source,LoadError::Read(e))) && source == path
                 && read_budget::read_result(reads,path,before,after,Err(e))
@@ -104,13 +104,13 @@ verus! {
         }
     }
 
-    pub(super) open spec fn loaded(relative: bool, spelling: Seq<u8>,
-        reads: Seq<read_budget::FileEvent>, log: Seq<Event>,
+    pub(super) open spec fn loaded<N:PathIo>(relative: bool, spelling: Seq<u8>,
+        reads: &RegularInput<N>, log: Seq<Event>,
         before: usize, after: usize, result: Report) -> bool {
         let t = start(log,result);
         if relative && !absolute_path(spelling) {
             event(t) matches Event::Absolute(s,r,_) && s == spelling && consume(t, |t| match r {
-                Err(e) => reads.len() == 0 && before == after && end(t,Err((spelling,LoadError::Resolve(e)))),
+                Err(e) => reads.unused() && before == after && end(t,Err((spelling,LoadError::Resolve(e)))),
                 Ok(path) => absolute_path(path) && parsed(path,reads,t,before,after),
             })
         } else { parsed(spelling,reads,t,before,after) }
@@ -128,11 +128,11 @@ verus! {
         pub prepared: Argv,
     }
 
-    pub(super) open spec fn input(reads: Seq<read_budget::FileEvent>, log: Seq<Event>) -> Input {
+    pub(super) open spec fn input(log: Seq<Event>) -> Input {
         let resolved = log.first() is Absolute;
         let i: int = if resolved { 1 } else { 0 };
         Input {
-            resolved, source: reads[1]->Open_0, contents: reads[3]->Closed_0.accepted(),
+            resolved, source: log[i+1]->Prepare_0, contents: log[i]->Decode_0,
             decoded: log[i]->Decode_1->Ok_0, prepared: log[i+1]->Prepare_2,
         }
     }
@@ -151,13 +151,13 @@ verus! {
 
 }
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(files).events().len() == 0, old(log)@.len() == 0,
+    requires old(files).unused(), old(log)@.len() == 0,
     ensures final(files).origin()==old(files).origin(),
         forall|i:int| 0 <= i < final(log)@.len() ==> permitted(grammar,#[trigger] final(log)@[i]),
-        if G::FILE_RELATIVE && final(files).events().len()==0 { *final(files)==*old(files) } else { final(files).recorded() },
-        *final(remaining) <= *old(remaining), loaded(G::FILE_RELATIVE,spelling@,final(files).events(),final(log)@,
+        final(files).restored(), final(files).stream_bound(),
+        *final(remaining) <= *old(remaining), loaded(G::FILE_RELATIVE,spelling@,final(files),final(log)@,
         *old(remaining),*final(remaining),projected(r)),
-        r matches Ok((path,words)) ==> child_input(input(final(files).events(),final(log)@),
+        r matches Ok((path,words)) ==> child_input(input(final(log)@),
             G::FILE_RELATIVE,spelling@,path@,argv(words@),*old(remaining),*final(remaining)),
 ))]
 pub(super) fn run<G: Syntax, #[cfg(verus_keep_ghost)] N: PathIo>(

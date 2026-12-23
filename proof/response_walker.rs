@@ -30,7 +30,7 @@ use crate::paths;
 use crate::public_exec::Tool;
 use crate::public_producer::submitted;
 use crate::quoting::{encoded_lines, gnu_represents, tujob_gnu as lexer, word_bytes};
-use crate::read_budget::{self, FileEvent};
+use crate::read_budget;
 use crate::replay::{self, Args, Failure, Frame, Traversal};
 use crate::response_diagnostic::{Category, Details, carries, category, literal};
 use crate::response_open::RegularInput;
@@ -54,10 +54,10 @@ verus! {
 // A decode or preparation failure can follow a successful, charged read.
 spec fn parser_input<N:PathIo>(files:RegularInput<N>,log:Seq<load::Event>,before:usize,after:usize) -> bool {
     let i:int=if log.len()>0 && log.first() is Absolute {1} else {0};
-    &&& files.events().len()>0 && !files.events()[0]->Path_0.contains(0u8) ==>
+    &&& files.origin().history().len()<files.actor().history().len() ==>
         forall|image:Seq<u8>| #[trigger] files.available(image) ==> (i<log.len() <==> image.len()<=before)
     &&& i<log.len() ==> (log[i] matches load::Event::Decode(bytes,_) &&
-        bytes==files.events()[3]->Closed_0.accepted() && before==after+bytes.len() &&
+        bytes==files.retired()->Some_0.accepted() && before==after+bytes.len() &&
         forall|image:Seq<u8>| #[trigger] files.stable(image) ==> bytes==image)
 }
 
@@ -66,9 +66,8 @@ spec fn parser_input<N:PathIo>(files:RegularInput<N>,log:Seq<load::Event>,before
 proof fn finish_read<N:PathIo>(files:RegularInput<N>,path:Seq<u8>,
     t:load::LoadTrace,before:usize,after:usize,
 )
-    requires load::parsed(path,files.events(),t,before,after),
-        files.events().len()>0 ==> files.recorded(),
-    ensures files.restored(), files.stream_bound(), files.events().len()>0,
+    requires load::parsed(path,&files,t,before,after),
+    ensures files.restored(), files.stream_bound(),
         parser_input(files,t.events,before,after),
 {
     if t.events.len()==0 {
@@ -329,15 +328,14 @@ spec fn received<N:PathIo,S:Syntax>(
 ) -> bool {
     let log = receipt;
     &&& parser_input(files,log,before,after)
-    &&& if S::FILE_RELATIVE && files.events().len()==0 { files.origin()==files.actor() } else { files.recorded() }
-    &&& load::loaded(S::FILE_RELATIVE,path,files.events(),log,before,after,result)
+    &&& load::loaded(S::FILE_RELATIVE,path,&files,log,before,after,result)
     &&& forall|i:int| 0 <= i < log.len() ==> permitted::<S>(syntax,#[trigger] log[i])
-    &&& data == if result is Ok { Some(load::input(files.events(),log)) } else { None }
+    &&& data == if result is Ok { Some(load::input(log)) } else { None }
 }
 
 #[verifier::opaque]
-spec fn read_data<N:PathIo>(files:RegularInput<N>,receipt:Seq<load::Event>,r:Loaded) -> Option<load::Input> {
-    if r is Ok { Some(load::input(files.events(),receipt)) } else { None }
+spec fn read_data(receipt:Seq<load::Event>,r:Loaded) -> Option<load::Input> {
+    if r is Ok { Some(load::input(receipt)) } else { None }
 }
 
 // Every successful GNU read can be rendered. Decoding this spelling
@@ -526,7 +524,7 @@ impl<K:PathIo,S:Vocabulary> Action<K,S> {
             Self::Group(r,at,i) => replay::group_reply(at,i,r),
             Self::Scan(at,i,cursor,r) => Reply::Field(at,i,cursor,match r { Ok(field) => Ok(field), Err(_) => Err(()) }),
             Self::Encode(at,i,cursor,path,r) => Reply::Encode(at,i,cursor,path,r),
-            Self::Read(files,receipt,r,at,path) => Reply::Read(at,path,read_data(files,receipt,r)),
+            Self::Read(files,receipt,r,at,path) => Reply::Read(at,path,read_data(receipt,r)),
             Self::Edit(_,decision,_,(at,i,word)) => {
                 let proposal: Result<Option<Vec<u8>>, Failure> =
                     replay::project_proposal(decision);
@@ -654,7 +652,7 @@ spec fn transition<K:PathIo,
             && grammar_returned(&before.io,&after.io,before.owners,log,reply,S::gnu())
             && (crate::paths::operand(log,at,i) matches Some((_,sep)) && syntax.permits(FieldCall::Spell(path,sep,value))),
         Action::Read(files,receipt,result,_,path) => {
-            let data = read_data(files,receipt,result);
+            let data = read_data(receipt,result);
             &&& crate::paths::follows(log,reply,S::FILE_RELATIVE)
             &&& files.origin() == before.io
             &&& grammar_returned(&files.actor(),&after.io,before.owners,log,reply,S::gnu() || !decoded(receipt))
@@ -1056,7 +1054,7 @@ proof fn resolution<'a,D:Inputs<K>,K:PathIo,
             &&& cause.original()==Some(&e) && cause.filename()==Some(path@) && cause.classification()==category(&e)
             &&& after.point()==prior
             &&& steps.last().0 matches Action::Read(files,receipt,Err(failed),..) && cause==Cause::Load(failed) &&
-                files.events().len()==0 && files.actor()==prior.io && receipt.len()==1 &&
+                files.unused() && files.actor()==prior.io && receipt.len()==1 &&
                 (receipt[0] matches load::Event::Absolute(name,Err(issue),samples) && name==path@ && issue==e &&
                     if path.len()==0 {
                         samples.len()==0 && empty_source(e)
@@ -1131,7 +1129,7 @@ proof fn file_refusal<'a,D:Inputs<K>,K:PathIo,
             prior,steps[i].0,steps[i].1));
         if let Cause::Load(FileError {path,source:load::LoadError::Read(e)})=cause {
             let files=steps[i].0->Read_0;
-            assert(read_budget::read_result(files.events(),path@,prior.left,after.remaining,Err(e)));
+            assert(read_budget::read_result(&files,path@,prior.left,after.remaining,Err(e)));
             files.finish(path@,prior.left,after.remaining,Err(e));
         }
     }
@@ -1346,8 +1344,8 @@ spec fn same_object<N:PathIo>(files:RegularInput<N>,sample:Option<(FileIdentity,
 proof fn stable_sample<N:PathIo>(files:RegularInput<N>,path:Seq<u8>,before:usize,after:usize,
     data:Seq<u8>,sample:Option<(FileIdentity,Seq<u8>)>)
     requires files.stream_bound(), same_object(files,sample),
-        read_budget::read_result(files.events(),path,before,after,Ok(data)),
-    ensures files.events()[2] matches FileEvent::Stat(_,Ok(entry)) && entry.regular &&
+        read_budget::read_result(&files,path,before,after,Ok(data)),
+    ensures files.sample() matches Some(entry) && entry.regular &&
         sample==Some((entry.version.sampled_identity(),data)),
 {
     files.stable_result(path,before,after,Ok(data),sample->Some_0.1);
@@ -1366,7 +1364,7 @@ spec fn sampled<K:PathIo,F,S:Vocabulary>(steps:Steps<K,F,S>,log:History,reads:Ch
     forall|i:int| 0<=i<log.len() ==> match #[trigger] log[i] {
         Reply::Read(addr,path,Some(input)) => uses_original(log,addr,edited) ==> {
             let files=steps[i].0->Read_0;
-            steps[i].0 is Read && (files.events()[2] matches FileEvent::Stat(_,Ok(entry)) && entry.regular &&
+            steps[i].0 is Read && (files.sample() matches Some(entry) && entry.regular &&
                 reads(addr,path)==Some((entry.version.sampled_identity(),input.contents)))
         },
         _ => true,
@@ -1381,7 +1379,7 @@ proof fn reopened<K:PathIo,F:FnMut(S::Word<'_>)->EditResult,S:Syntax>(
     assert forall|i:int| 0<=i<log.len() implies match #[trigger] log[i] {
         Reply::Read(addr,path,Some(input)) => uses_original(log,addr,edited) ==> {
             let files=steps[i].0->Read_0;
-            steps[i].0 is Read && (files.events()[2] matches FileEvent::Stat(_,Ok(entry)) && entry.regular &&
+            steps[i].0 is Read && (files.sample() matches Some(entry) && entry.regular &&
                 reads(addr,path)==Some((entry.version.sampled_identity(),input.contents)))
         },
         _ => true,
