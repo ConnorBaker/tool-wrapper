@@ -288,6 +288,20 @@ mask operations and disposition changes are allowed. Substituting a
 successful exit at release still fails the precondition. Discarding an
 unrestored disposition from the reported outcome fails the launch contract.
 
+The [wait driver](../src/process/waiting.rs) issues one of three requests
+on the admitted handle. The [child contract](../src/process/supervision.rs)
+uses the same returned status and history for supervision, the single
+cleanup probe, and blocking waits. [Cleanup](../src/process/reap.rs)
+owns the decision to wait again. Every blocking attempt requires a prior
+termination request for that PID with success or `ESRCH`. Only interruptions
+and nonterminal statuses may intervene. The [trace-stop test](../src/process/linux/tests.rs)
+exercises that distinction with a live child.
+
+Verus rejected retrying a probe, using blocking flags for it, starting
+with a blocking wait, ignoring a terminal probe and mistaking a trace
+stop for lost ownership. The [MIR check](../verification/tests/editor-unwind.py)
+rejected forwarding the events mode in place of the requested mode.
+
 #### Channel observations
 
 [`installed_command`](../proof/launch_channel.rs) starts from the
@@ -786,21 +800,22 @@ The two measures overlap.
 | `dd7575b` | 5,792 | 6,318 | 28,240 | 30,905 | 6,808 |
 | `8c2ce8a` | 5,715 | 6,241 | 27,930 | 30,490 | 6,833 |
 | `a5dffb3` | 5,708 | 6,234 | 27,929 | 29,944 | 6,852 |
-| Shared entry | 5,674 | 6,200 | 27,855 | 29,707 | 6,836 |
+| `5f21a99` | 5,674 | 6,200 | 27,855 | 29,707 | 6,836 |
+| Shared wait | 5,657 | 6,183 | 27,743 | 29,685 | 6,835 |
 
-Since `a99117f` the filtered wrapper shrank by 1,459 lines. The three
-physical columns went from 76,033 to 64,398 lines, including 529 more
+Since `a99117f` the filtered wrapper shrank by 1,476 lines. The three
+physical columns went from 76,033 to 64,263 lines, including 528 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
 
-Since `ce9d036` the three directories shrank by 6,237 of 70,635 lines
-(8.8%). Source fell by 2,204 lines and separate proofs by 4,097. Checks
-grew by 64. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 104,701 lines (5.6% smaller). The caller
+Since `ce9d036` the three directories shrank by 6,372 of 70,635 lines
+(9.0%). Source fell by 2,316 lines and separate proofs by 4,119. Checks
+grew by 63. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
+in both rows gives 110,938 and 104,566 lines (5.7% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 17,072 (3.2%).
+and the filtered wrapper, the total fell from 17,631 to 17,055 (3.3%).
 The savings in staged publication do not contribute to that last measure.
 
 In the signal pass the first concrete adapter retained a second sequence
@@ -992,6 +1007,18 @@ follows the two status values through cleanup of the empty launcher slot
 to the return register. Changing startup failure from 1 to 2 failed both
 that check and the status proof. The linked check shrank by 16 lines.
 With four threads on AArch64, Verus used 378,783,341 solver units against 381,805,642 at `a5dffb3`.
+
+The [shared wait](#child-release) saves 17 filtered lines, 112 source
+lines including about 69 of inline verification, 22 separate proof
+lines and one line of checks. The whole proof took 379,010,899 solver
+units on AArch64 after tying all blocking retries to the termination
+request. The first version checked only the preceding observation
+and took 376,895,575 units. A local comparison at `f0703c2` replaced `DirectChild`
+with inherent methods. It saved 40 filtered and 160 physical lines
+relative to `5f21a99`, but required a type macro and added 64 lines to
+`proof/`. It took 384,269,409 units. Both versions rejected retrying
+the probe, using blocking flags for it and ending cleanup at a trace
+stop. Keeping the interface leaves the kernel type out of the policy.
 
 #### Process interfaces
 

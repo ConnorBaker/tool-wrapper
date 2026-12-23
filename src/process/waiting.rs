@@ -1,6 +1,6 @@
 //! Request and interpret wait observations for the owned child.
 
-use super::child::{self, Child, WaitStatus};
+use super::child::{self, Child};
 #[cfg(verus_keep_ghost)]
 use crate::native_wait as wait;
 #[cfg(verus_keep_ghost)]
@@ -57,7 +57,7 @@ fn retry_wait<T, F: Fn() -> rustix::io::Result<T>>(
         r == child::interpreted(std_child::pid(child),
             from_os(wait::receipt(wait::last_wait(final(io).chronology())))),
 ))]
-fn wait<#[cfg(verus_keep_ghost)] K: wait::Kernel>(
+pub(super) fn wait<#[cfg(verus_keep_ghost)] K: wait::Kernel>(
     #[cfg(verus_keep_ghost)] io: &mut K,
     child: &StdChild,
     request: Request,
@@ -134,127 +134,5 @@ verus! {
     pub(super) open spec fn bound(child:&StdChild,birth:(int,i32)) -> bool {
         &&& std_child::pid(child) == birth.1 && birth.1 > 0
         &&& std_child::fork_point(child) matches Some((owner,_)) && owner == birth
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires bound(owned,old(io).owner()),
-    ensures ({
-        let before = old(io);
-        let after = *final(io);
-        let log = after.chronology();
-        let last = wait::last_wait(log);
-        &&& observed(before,&after,Request::Events)
-        &&& r == child::interpreted(std_child::pid(owned),from_os(wait::receipt(last)))
-        &&& super::supervision::outside_stop(before.chronology(),log)
-        &&& super::supervision::wait_timing(before.schedule(),after.schedule(),r)
-        &&& r matches Ok(Child::Exited(status)) ==>
-            wait::consumed(last,before.owner(),SUPERVISE_FLAGS,status) && wait::reaped_at(log,after.schedule(),status)
-    }),
-))]
-pub(super) fn poll<#[cfg(verus_keep_ghost)] K: wait::Kernel>(
-    #[cfg(verus_keep_ghost)] io: &mut K,
-    owned: &StdChild,
-) -> Result<Child, Error> {
-    with_actor!(io, wait(owned, Request::Events))
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires bound(owned,old(io).owner()),
-    ensures ({
-        let before = old(io);
-        let after = *final(io);
-        let log = after.chronology();
-        let last = wait::last_wait(log);
-        &&& observed(before,&after,Request::Probe) && wait::valid_poll(last)
-        &&& r matches Err(error) ==> wait::failed_at(log,after.schedule(),error)
-        &&& r matches Ok(Some(status)) ==> wait::reaped_at(log,after.schedule(),status)
-            && wait::consumed(last,before.owner(),1,status)
-        &&& r == match child::interpreted(std_child::pid(owned),from_os(wait::receipt(last))) {
-            Ok(Child::Exited(status)) => Ok(Some(status)),
-            Ok(_) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }),
-))]
-pub(super) fn probe<#[cfg(verus_keep_ghost)] K: wait::Kernel>(
-    #[cfg(verus_keep_ghost)] io: &mut K,
-    owned: &StdChild,
-) -> Result<Option<WaitStatus>, Error> {
-    Ok(match with_actor!(io, wait(owned, Request::Probe))? {
-        Child::Exited(status) => Some(status),
-        _ => None,
-    })
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires bound(child,old(io).owner()),
-    ensures ({
-        let before = old(io);
-        let after = *final(io);
-        let log = after.chronology();
-        &&& after.owner() == before.owner()
-        &&& wake::same_configuration(before,&after)
-        &&& wake::undrained(before.schedule(),after.schedule())
-        &&& wait::reaping(before.chronology(),log,before.owner())
-        &&& wait::timed(before.chronology().len(),log,before.schedule(),after.schedule())
-        &&& log.last() is Wait
-        &&& r matches Ok(s) ==> wait::reaped_at(log,after.schedule(),s)
-            && wait::consumed(wait::last_wait(log),before.owner(),0,s)
-        &&& r matches Err(e) ==> wait::failed_at(log,after.schedule(),e)
-    }),
-))]
-pub(super) fn reap<#[cfg(verus_keep_ghost)] K: wait::Kernel>(
-    #[cfg(verus_keep_ghost)] io: &mut K,
-    child: &StdChild,
-) -> Result<WaitStatus, Error> {
-    proof_decl! {
-        let ghost initial = *old(io);
-        let ghost start = initial.chronology();
-        let ghost boot = initial.schedule();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
-            initial == *old(io), start == initial.chronology(), boot == initial.schedule(),
-            io.owner() == initial.owner(), bound(child,initial.owner()),
-            wait::timed(start.len(),io.chronology(),boot,io.schedule()),
-            wait::retiring(start,io.chronology(),initial.owner(),io.chronology().len() as int),
-            wake::undrained(boot,io.schedule()), wake::prefix(start,io.chronology()),
-            wake::same_configuration(&initial,io),
-        decreases io.schedule().to_exit(),
-    ))]
-    loop {
-        proof_decl! { let ghost before = *io; }
-        let result = with_actor!(io, wait(child, Request::Reap));
-        proof! {
-            let after = *io;
-            let log = after.chronology();
-            let last = wait::last_wait(log);
-            wait::carry(start,before.chronology(),log,after.owner());
-            wait::extend(start.len(),before.chronology(),log,boot,before.schedule(),after.schedule());
-            wake::undrained_chain(boot,before.schedule(),after.schedule());
-            assert(log[log.len()-1] == log.last());
-            assert(wait::eligible(after.schedule(),last));
-            assert(wait::valid_poll(last));
-            assert(last.owner == initial.owner() && last.flags == 0);
-            wait::poll_abi();
-            assert(last.raw != -4);
-            match result {
-                Ok(Child::Exited(status)) => {
-                    assert(wait::consumed(last,initial.owner(),0,status));
-                    assert(wait::reaped_at(log,after.schedule(),status));
-                    assert(!wait::continues(last));
-                },
-                Err(error) => {
-                    assert(wait::failed_at(log,after.schedule(),error));
-                    assert(!wait::continues(last));
-                },
-                _ => assert(wait::continues(last)),
-            }
-        }
-        if let Child::Exited(status) = result? {
-            return Ok(status);
-        }
-        proof! { assert(wait::continues(wait::last_wait(io.chronology()))); }
     }
 }

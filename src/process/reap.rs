@@ -1,13 +1,16 @@
 //! Finish a supervised operation while its single-threaded caller still owns reaping.
 
-use super::child::WaitStatus;
 #[cfg(verus_keep_ghost)]
-use super::child::{self, Child, WaitError};
+use super::child::{self, WaitError};
+use super::child::{Child, WaitStatus};
 use super::supervision::DirectChild;
 #[cfg(verus_keep_ghost)]
 use super::supervision::{self, Admission};
+use super::waiting::Request;
 #[cfg(verus_keep_ghost)]
 use super::wake;
+#[cfg(verus_keep_ghost)]
+use crate::native_wait as wait;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -29,6 +32,15 @@ pub enum ChildCleanup<E> {
 pub(super) type Completed<E> = Result<WaitStatus, (E, ChildCleanup<E>)>;
 
 verus! {
+    // Every blocking wait follows our termination request. Only interruptions
+    // and nonterminal statuses may intervene before the next attempt.
+    pub(super) open spec fn outstanding(a:Admission,log:Seq<wake::Observation>) -> bool {
+        exists|sent:Seq<wake::Observation>| wake::prefix(sent,log) && a.first<sent.len()
+            && (sent.last() matches wake::Observation::Kill(k)
+                && k.address==a.pid && k.signal==9 && (k.raw==0 || k.raw == -3))
+            && #[trigger] wait::retiring(sent,log,(a.handle,a.pid),log.len() as int)
+    }
+
     pub(super) open spec fn probe_result<E: WaitError>(admission: Admission, log: Seq<wake::Observation>,
         result: Result<Option<WaitStatus>,E>,
     ) -> bool {
@@ -84,6 +96,7 @@ verus! {
 
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(child).consistent(),
         crate::primary::failed(old(child).state().admission,old(child).chronology(),*error,old(child).state().unrestored_stop),
@@ -99,9 +112,9 @@ pub(super) fn finish<C: DirectChild>(child: &mut C, error: &C::Error) -> ChildCl
     if C::lost_child(error) {
         return ChildCleanup::OwnershipLost;
     }
-    match child.poll() {
-        Ok(None) => (),
-        Ok(Some(status)) => return ChildCleanup::Reaped(status),
+    match child.wait(Request::Probe) {
+        Ok(Child::Exited(status)) => return ChildCleanup::Reaped(status),
+        Ok(_) => (),
         Err(error) => return ChildCleanup::ProbeFailed(error),
     }
     proof_decl! { let ghost after_probe = child.schedule(); let ghost probe_trace = child.chronology(); }
@@ -117,17 +130,34 @@ pub(super) fn finish<C: DirectChild>(child: &mut C, error: &C::Error) -> ChildCl
         Err(error) if !C::no_such_process(&error) => return ChildCleanup::KillFailed(error),
         _ => (),
     }
-    proof_decl! { let ghost after_kill = child.schedule(); let ghost kill_trace = child.chronology(); }
-    let waited = child.reap();
-    proof! {
-        wake::undrained_chain(old(child).schedule(),after_kill,child.schedule());
-        wake::prefix_transitive(old(child).chronology(),kill_trace,child.chronology());
-        let log = child.chronology();
-        assert(probe_trace == old(child).chronology().push(log[old(child).chronology().len() as int]));
-        assert(kill_trace == probe_trace.push(log[probe_trace.len() as int]));
+    proof_decl! {
+        let ghost after_kill = child.schedule();
+        let ghost kill_trace = child.chronology();
+        let ghost a = child.state().admission;
     }
-    match waited {
-        Ok(status) => ChildCleanup::Reaped(status),
-        Err(error) => ChildCleanup::WaitFailed(error),
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant child.consistent(), child.state()==old(child).state(), a==child.state().admission,
+            wake::prefix(kill_trace,child.chronology()),
+            wait::retiring(kill_trace,child.chronology(),(a.handle,a.pid),child.chronology().len() as int),
+            wake::undrained(after_kill,child.schedule()),
+        decreases child.schedule().to_exit(),
+    ))]
+    loop {
+        proof_decl! { let ghost prior=child.chronology(); let ghost at=child.schedule(); }
+        let result = child.wait(Request::Reap);
+        proof! {
+            wait::carry(kill_trace,prior,child.chronology(),(a.handle,a.pid));
+            wake::undrained_chain(after_kill,at,child.schedule());
+            wake::undrained_chain(old(child).schedule(),after_kill,child.schedule());
+            wake::prefix_transitive(old(child).chronology(),kill_trace,child.chronology());
+            let log = child.chronology();
+            assert(probe_trace == old(child).chronology().push(log[old(child).chronology().len() as int]));
+            assert(kill_trace == probe_trace.push(log[probe_trace.len() as int]));
+        }
+        match result {
+            Ok(Child::Exited(status)) => return ChildCleanup::Reaped(status),
+            Err(error) => return ChildCleanup::WaitFailed(error),
+            _ => (),
+        }
     }
 }

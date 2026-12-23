@@ -12,6 +12,7 @@ use super::reap;
 use super::reap::ChildCleanup;
 #[cfg(verus_keep_ghost)]
 use super::signals::UnrestoredStop;
+use super::waiting::Request;
 use super::wake::Notice;
 #[cfg(verus_keep_ghost)]
 use super::wake::{self, Observation};
@@ -377,20 +378,34 @@ proof_trait! {
 
         fn has_output_pipes(&self) -> (r: bool) { requires self.consistent(), ensures r == (self.state().admission.pipes() != (false,false)), }
 
-        fn wait(&mut self) -> (r: Result<Child, Self::Error>) {
-            requires old(self).consistent(), old(self).state().unrestored_stop is None,
-                primary::live(old(self).state().admission,old(self).chronology()),
-                primary::poll_due(old(self).state().admission,old(self).chronology()),
-            ensures final(self).consistent(), wake::prefix(old(self).chronology(),final(self).chronology()),
-                old(self).chronology().len() < final(self).chronology().len(), final(self).chronology().last() is Wait,
-                crate::native_wait::complete(old(self).chronology(),final(self).chronology(),
-                    (old(self).state().admission.handle,old(self).state().admission.pid),crate::native_wait::FLAGS),
-                r matches Ok(c) && !(c is Exited) ==>
-                    owned_poll(final(self).chronology(),final(self).chronology().len()-1,old(self).state().admission),
-                outside_stop(old(self).chronology(),final(self).chronology()),
-                returned_wait(old(self).state().admission,final(self).chronology(),final(self).schedule(),
-                    crate::native_wait::FLAGS,r),
-                final(self).state()==old(self).state(), wait_timing(old(self).schedule(),final(self).schedule(),r),
+        fn wait(&mut self, request: Request) -> (r: Result<Child, Self::Error>) {
+            requires old(self).consistent(), ({
+                let prior = old(self).chronology();
+                let state = old(self).state();
+                let a = state.admission;
+                match request {
+                    Request::Events => state.unrestored_stop is None && primary::live(a,prior) && primary::poll_due(a,prior),
+                    Request::Probe => exists|e| #[trigger] primary::failed(a,prior,e,state.unrestored_stop) && e!=Self::Error::os(10),
+                    Request::Reap => reap::outstanding(a,prior),
+                }
+            }),
+            ensures final(self).consistent(), final(self).state()==old(self).state(), ({
+                let prior = old(self).chronology();
+                let log = final(self).chronology();
+                let a = old(self).state().admission;
+                let end = final(self).schedule();
+                let last = crate::native_wait::last_wait(log);
+                &&& prior.len() < log.len() && log.last() is Wait && wake::prefix(prior,log)
+                &&& crate::native_wait::valid_poll(last)
+                &&& returned_wait(a,log,end,request.bits(),r)
+                &&& wait_timing(old(self).schedule(),end,r)
+                &&& r matches Err(e) ==> crate::native_wait::failed_at(log,end,e)
+                &&& if request is Probe { log == prior.push(log.last()) }
+                    else { crate::native_wait::complete(prior,log,(a.handle,a.pid),request.bits()) }
+                &&& request is Events ==> outside_stop(prior,log)
+                    && (r matches Ok(c) && !(c is Exited) ==> owned_poll(log,log.len()-1,a))
+                &&& request is Reap ==> (crate::native_wait::continues(last) == (r matches Ok(c) && !(c is Exited)))
+            }),
         }
 
         fn suspend(&mut self, signal: i32) -> (result: Result<(), Self::Error>) {
@@ -459,18 +474,6 @@ proof_trait! {
         fn no_such_process(error: &Self::Error) -> (gone: bool) {
             ensures gone == (*error == Self::Error::os(3)),
         }
-        fn poll(&mut self) -> (r: Result<Option<WaitStatus>, Self::Error>) {
-            requires old(self).consistent(), exists|e| #[trigger] primary::failed(old(self).state().admission,old(self).chronology(),e,old(self).state().unrestored_stop)
-                && e!=Self::Error::os(10),
-            ensures final(self).consistent(), wake::undrained(old(self).schedule(),final(self).schedule()),
-                wake::prefix(old(self).chronology(),final(self).chronology()),
-                final(self).chronology() == old(self).chronology().push(final(self).chronology().last()),
-                reap::probe_result(old(self).state().admission,final(self).chronology(),r),
-                r matches Err(e) ==> crate::native_wait::failed_at(final(self).chronology(),final(self).schedule(),e),
-                r matches Ok(Some(status)) ==> crate::native_wait::reaped_at(
-                    final(self).chronology(),final(self).schedule(),status),
-                final(self).state()==old(self).state(),
-        }
         fn terminate(&mut self) -> (r: Result<(), Self::Error>) {
             requires old(self).consistent(), reap::probe_result::<Self::Error>(old(self).state().admission,old(self).chronology(),Ok(None)),
             ensures final(self).consistent(), wake::undrained(old(self).schedule(),final(self).schedule()),
@@ -478,21 +481,6 @@ proof_trait! {
                 crate::native_forward::attempted(final(self).chronology(),old(self).chronology(),old(self).state().admission.pid,9),
                 r == from_os(crate::native_forward::reply(final(self).chronology().last()->Kill_0.raw)),
                 r==Err(Self::Error::os(3)) ==> final(self).chronology().last()->Kill_0.raw == -3,
-                final(self).state()==old(self).state(),
-        }
-        fn reap(&mut self) -> (r: Result<WaitStatus,Self::Error>) {
-            requires old(self).consistent(), old(self).chronology().last() matches Observation::Kill(k)
-                && k.address==old(self).state().admission.pid && k.signal==9 && (k.raw==0 || k.raw == -3),
-            ensures final(self).consistent(), wake::undrained(old(self).schedule(),final(self).schedule()),
-                wake::prefix(old(self).chronology(),final(self).chronology()),
-                final(self).chronology().len() > old(self).chronology().len(),
-                crate::native_wait::reaping(old(self).chronology(),final(self).chronology(),
-                    (old(self).state().admission.handle,old(self).state().admission.pid)),
-                observed_wait(old(self).state().admission,final(self).chronology(),0,
-                    match r { Ok(status) => Ok(Child::Exited(status)), Err(error) => Err(error) }),
-                r matches Err(e) ==> crate::native_wait::failed_at(final(self).chronology(),final(self).schedule(),e),
-                r matches Ok(status) ==> crate::native_wait::reaped_at(
-                    final(self).chronology(),final(self).schedule(),status),
                 final(self).state()==old(self).state(),
         }
     }
@@ -616,7 +604,7 @@ fn relay<S: DirectChild>(
         let ghost received = effects.chronology();
     }
     if shared_group && matches!(delivery.kind, SignalKind::Continue) {
-        let polled = effects.wait();
+        let polled = effects.wait(Request::Events);
         proof! {
             let checked=effects.chronology();
             routing::polled(owner,received,checked,polled,*job);
@@ -706,7 +694,7 @@ pub(super) fn supervise<S: DirectChild>(
     ))]
     loop {
         proof_decl! { let ghost before_poll = effects.schedule(); let ghost before_wait = effects.chronology(); }
-        let polled = effects.wait();
+        let polled = effects.wait(Request::Events);
         proof! {
             routing::polled(owner,before_wait,effects.chronology(),polled,job);
             wake::prefix_transitive(old(effects).chronology(),before_wait,effects.chronology());

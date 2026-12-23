@@ -254,9 +254,8 @@ def supervised_parent(mir, abort):
     # and delivered signal that the supervision proof uses.
     child = r"^process::linux::<impl at .*>::{}\(_1: &mut Supervised<"
     handle = r"&\(\(\*_1\)\.0: std::process::Child\);"
-    for method, driver in (("wait", "waiting::poll"), ("poll", "probe"), ("reap", "reap")):
-        Body(mir, child.format(method)).returning(
-            rf"(_\d+) = {handle} _0 = {driver}\(copy \1\)", abort=abort)
+    Body(mir, child.format("wait")).returning(
+        rf"(_\d+) = {handle} _0 = waiting::wait\(copy \1, copy _2\)", abort=abort)
     Body(mir, child.format("forward")).returning(
         rf"(_\d+) = {handle} _5 = child_pid\(copy \1\)",
         r"(_\d+) = copy \(_3\.0: rustix::process::Signal\); _\d+ = forwarding::send\(move _5, copy _2, move \1\)",

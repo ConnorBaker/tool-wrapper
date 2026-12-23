@@ -188,8 +188,8 @@ impl supervision::DirectChild for LinuxChild {
         stdio::has_output(&self.handle)
     }
 
-    fn wait(&mut self) -> io::Result<child::Child> {
-        waiting::poll(&self.handle)
+    fn wait(&mut self, request: waiting::Request) -> io::Result<child::Child> {
+        waiting::wait(&self.handle, request)
     }
 
     fn receive(&mut self) -> io::Result<wake::Notice<Delivery<Signal>>> {
@@ -212,16 +212,8 @@ impl supervision::DirectChild for LinuxChild {
         error.raw_os_error() == Some(libc::ESRCH)
     }
 
-    fn poll(&mut self) -> io::Result<Option<child::WaitStatus>> {
-        waiting::probe(&self.handle)
-    }
-
     fn terminate(&mut self) -> io::Result<()> {
         kill_process(stdio::child_pid(&self.handle), Signal::KILL).map_err(io::Error::from)
-    }
-
-    fn reap(&mut self) -> io::Result<child::WaitStatus> {
-        waiting::reap(&self.handle)
     }
 }
 

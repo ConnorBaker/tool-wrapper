@@ -1,6 +1,6 @@
 //! Compose the shared supervision and cleanup protocol under Linux child contracts.
 
-use crate::child::{self, WaitStatus};
+use crate::child;
 use crate::group::Group;
 use crate::native_delivery::{self as delivery, Mask, receive_signal};
 use crate::native_forward::{self as forward, kill_process};
@@ -11,6 +11,7 @@ use crate::native_task::Current;
 use crate::native_wait::{self as wait, Error};
 use crate::signals::{SignalState, UnrestoredStop};
 use crate::supervision::{self, Admission, Delivery, DirectChild, Observations, Target};
+use crate::waiting::Request;
 use crate::wake::{self, Notice, Observation, Schedule, Scheduled, Timeline};
 use vstd::prelude::*;
 
@@ -106,19 +107,13 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     fn has_output_pipes(&self) -> bool { self.child.has_output_pipes() }
 
-    fn wait(&mut self) -> Result<child::Child,Error> {
-        let ghost start = self.state();
+    fn wait(&mut self, request:Request) -> Result<child::Child,Error> {
         proof { self.child.waiting_on(); }
-        let result = crate::waiting::poll(&mut self.native,&self.child.handle);
-        let ghost receipt = result;
+        let result = crate::waiting::wait(&mut self.native,&self.child.handle,request);
         proof {
             wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology());
-            let log = self.chronology();
-            let at = log.len() - 1;
-            assert(log[at] == log.last());
-            if receipt matches Ok(c) && !(c is Exited) {
-                assert(supervision::owned_poll(log,at,start.admission));
-            }
+            wait::poll_abi();
+            assert(self.chronology()[self.chronology().len()-1] == self.chronology().last());
         }
         result
     }
@@ -159,15 +154,6 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     fn no_such_process(error: &Error) -> bool { raw_os_error(*error) == Some(ESRCH) }
 
-    fn poll(&mut self) -> Result<Option<WaitStatus>,Error> {
-        proof { self.child.waiting_on(); }
-        let result = crate::waiting::probe(&mut self.native,&self.child.handle);
-        proof {
-            wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology());
-        }
-        result
-    }
-
     fn terminate(&mut self) -> Result<(),Error> {
         let native = &mut self.native;
         let ghost prior = native.chronology();
@@ -179,14 +165,6 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         result
     }
 
-    fn reap(&mut self) -> Result<WaitStatus,Error> {
-        proof { self.child.waiting_on(); }
-        let result = crate::waiting::reap(&mut self.native,&self.child.handle);
-        proof {
-            wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology());
-        }
-        result
-    }
 }
 
 pub(super) fn admit<K: Kernel>(child: native_pipes::LinuxChild<Mask>, native: K, Ghost(group): Ghost<Group>)
