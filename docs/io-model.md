@@ -564,7 +564,7 @@ Rustix status has private ABI padding. Its public fields supply the one
 runtime `Entry`. The proof uses an erased view of the needed status fields.
 The [Kani status fixtures](../proof/native_direct.rs) check the `Entry`
 projection. Staged identity compares descriptor and pathname samples.
-Artifact admission reads `F_GETFL` on the same borrowed open description.
+[Artifact admission](../src/artifact/admission.rs) reads `F_GETFL` on the same borrowed open description.
 It rejects `O_APPEND` and preserves the original errno if the flag sample
 fails. The shared check records the exact Linux reply on the owner history.
 [Artifact descriptor boundary](../src/artifact/positioned_file.rs)

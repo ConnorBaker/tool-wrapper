@@ -123,6 +123,13 @@ Omitting the expected length failed Verus, MIR and the [changed-length
 test](../src/tests.rs). Adding one to the length only at the Rust callback
 failed MIR and the same test.
 
+The standalone [constructor](../src/artifact/admission.rs) proves the
+same observation law without an expected size. The [file loan](../proof/public_producer_direct.rs)
+uses that returned descriptor and length under the stable image contract.
+A constructor returning zero for every length failed the native ELF
+seek-offset test but passed the former Verus root. It now fails the public
+postcondition. Skipping the flag test fails the admission law.
+
 The [whole-file proof](../proof/native_artifact.rs) uses progress of the
 individual operations on their observed transfers. Removing the evidence
 for resize breaks the proof that a successful replacement has the requested

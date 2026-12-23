@@ -2,6 +2,7 @@
 
 use super::{Signals, coordinate};
 use crate::direct::{self, DirectCleanup, DirectEditCause, DirectEditOutcome};
+use crate::elf_exact_read::Allocator as _;
 use crate::file_identity::{Entry, Version, same_identity};
 use crate::inheritance::captured_bindings;
 use crate::installed_open::{self as installed, description, slot};
@@ -126,6 +127,32 @@ fn lend<K:EditIo>(io:&K,file:&File,size:u64,checked:Ghost<(Abi,K)>) -> (b:Buffer
 }
 
 type Input<'a,K> = native_artifact::Artifact<'a,<K as EditIo>::Kernel,<K as EditIo>::Allocator>;
+
+// The public constructor returns a borrow of the actual input File. On
+// success the same stable view used by producers supplies its byte image.
+fn file_artifact<'a,I:EditIo>(io:&mut I,source:&'a Owner,allocator:&mut Option<I::Allocator>)
+    -> (r:Result<Input<'a,I>,FileError>)
+    requires *old(allocator) matches Some(a) && a.permitted_reservations().contains(a.reservations()),
+    ensures retains(old(io),final(io)), unchanged_slots(old(io),final(io)),
+        *final(allocator) == if r is Err { *old(allocator) } else { None },
+        match r {
+            Err(e) => admission::admitted(installed::abi(),old(io).history().len(),
+                final(io).history(),slot(source),None,Err(e)),
+            Ok(Artifact::File(open)) => admitted(old(io),final(io),installed::abi(),key(source),open.size,Ok(open.size))
+                && view(final(io),key(source),open.size,&open.file)
+                && open.file.allocator == old(allocator).unwrap() && open.file.ready(),
+            _ => false,
+        },
+{
+    let start = Ghost((installed::abi(),*io));
+    let storage = crate::artifact_storage::Storage::file(source,io)?;
+    let crate::artifact_storage::Storage::File(open) = storage else { unreachable!() };
+    let fd = native_publication_io::descriptor(open.file);
+    let mut file = lend(io,&fd,open.size,start);
+    file.allocator = allocator.take().unwrap();
+    Ok(Artifact::File(native_artifact::FileArtifact {file,size:open.size}))
+}
+
 type Claim<K> = spec_fn(Buffer<K>,Option<Buffer<K>>,Result<(),FileError>)->bool;
 
 spec fn backing<K:EditIo>(arg:Input<'_,K>)->Option<Buffer<K>> {

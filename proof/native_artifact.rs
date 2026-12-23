@@ -1,6 +1,6 @@
 //! Public descriptor admission and artifact mutation through the native operations.
 
-use crate::artifact_admission::{self as admission, Inspection as _};
+use crate::artifact_admission as admission;
 use crate::artifact_exact_write::{self as write, pwrite};
 use crate::elf_exact_read as read;
 use crate::file_bytes::positioned_write;
@@ -15,9 +15,6 @@ verus! {
 pub(crate) const F_GETFL: u32 = 3;
 #[verus::trusted]
 pub const APPEND: u32 = 0o2000;
-pub(crate) const KIND: u32 = 0o170000;
-pub(crate) const REGULAR: u32 = 0o100000;
-
 #[derive(Clone, Copy)]
 #[verus::trusted]
 pub(crate) enum Error {
@@ -48,10 +45,7 @@ pub(crate) fn outside() -> (e: Error)
     ensures e == Error::Outside,
 { Error::Outside }
 
-pub(crate) struct Metadata { pub(crate) st_mode: u32, pub(crate) st_size: i64 }
-
 pub(crate) enum Control {
-    Stat(u32, Result<Metadata,Error>),
     Flags(u32, u32, Result<u32,Error>),
     Resize(u32, i64, Result<(),Error>),
 }
@@ -78,16 +72,6 @@ pub(crate) trait Kernel: read::Reader<ReadFrame=ReadFrame> + pwrite::Write<Write
                 pwrite::Kernel::calls(self),pwrite::Kernel::errno_reads(self)),
             self.write_frame() == (self.flags(),self.control(),read::Reader::calls(self),read::Reader::errno_reads(self)),
             self.fd() as int == self.slot();
-
-    fn fstat(&mut self, fd: u32) -> (r: Result<Metadata,Error>)
-        ensures transfers_unchanged(old(self),final(self)), same_descriptor(old(self), final(self)),
-            final(self).bytes() == old(self).bytes(),
-            final(self).flags() == old(self).flags(), final(self).buffered() == old(self).buffered(),
-            final(self).control() == old(self).control().push(Control::Stat(fd,r)),
-            r matches Ok(meta) ==> (fd == old(self).slot() && meta.st_mode & KIND == REGULAR
-                ==> meta.st_size == old(self).bytes().len()),
-            r matches Err(e) ==> e is Os,
-        no_unwind;
 
     fn fcntl_getfl(&mut self, fd: u32, command: u32) -> (r: Result<u32,Error>)
         requires command == F_GETFL,
@@ -151,82 +135,6 @@ fn positioned<K: Kernel>(file: &mut K) -> (r: Result<(),Error>)
     ensures flag_event(*old(file), *final(file), r),
         r is Ok ==> final(file).flags() & APPEND == 0,
 { admission::require_positioned(appends(file)) }
-
-spec fn observation(c: Control) -> admission::Observation<u32> {
-    match c {
-        Control::Stat(fd,r) => admission::Observation::Metadata(fd,match r {
-            Err(e) => Err(e),
-            Ok(meta) => Ok((meta.st_mode & KIND == REGULAR, meta.st_size as u64)),
-        }),
-        Control::Flags(fd,_,r) => admission::Observation::Appends(fd,match r {
-            Err(e) => Err(e),
-            Ok(bits) => Ok(bits & APPEND != 0),
-        }),
-        Control::Resize(fd,_,_) => admission::Observation::Metadata(fd,Err(Error::InvalidSize)),
-    }
-}
-
-// Admission can append only the metadata and flag observations. It
-// cannot move either transfer cursor or change the descriptor's contents.
-spec fn observed<K:Kernel>(origin:&K, c:Control) -> bool {
-    match c {
-        Control::Stat(fd,Ok(meta)) => fd == origin.slot() && meta.st_mode & KIND == REGULAR ==>
-            meta.st_size == origin.bytes().len(),
-        Control::Stat(_,Err(e)) => e is Os,
-        Control::Flags(fd,command,r) => command == F_GETFL && match r {
-            Ok(flags) => fd == origin.slot() ==> flags == origin.flags(),
-            Err(e) => e is Os,
-        },
-        Control::Resize(..) => false,
-    }
-}
-
-spec fn inspected<K:Kernel>(origin:&K, end:&K) -> bool {
-    &&& same_descriptor(origin,end) && origin.bytes() == end.bytes()
-    &&& origin.flags() == end.flags() && origin.buffered() == end.buffered()
-    &&& transfers_unchanged(origin,end) && origin.control().is_prefix_of(end.control())
-    &&& forall|i:int| origin.control().len() <= i < end.control().len() ==>
-        observed(origin,#[trigger] end.control()[i])
-}
-
-impl<K: Kernel> admission::Inspection<u32> for K {
-    type Key = u32;
-    closed spec fn key(file:&u32) -> u32 { *file }
-    closed spec fn preserved(before:&K,after:&K) -> bool { inspected(before,after) }
-    proof fn preserve(before:&K,middle:&K,after:&K) {
-        assert forall|i:int| before.control().len() <= i < after.control().len()
-            implies observed(before,#[trigger] after.control()[i]) by {
-            if i < middle.control().len() { assert(after.control()[i] == middle.control()[i]); }
-        }
-    }
-    closed spec fn events(&self) -> Seq<admission::Observation<u32>> {
-        self.control().map_values(|c:Control| observation(c))
-    }
-
-    fn metadata(&mut self,file:&u32) -> (r:Result<(bool,u64),Error>) {
-        let stat = self.fstat(*file);
-        assert(self.events() =~= old(self).events().push(observation(self.control().last())));
-        let metadata = stat?;
-        Ok((metadata.st_mode & KIND == REGULAR, #[verifier::truncate] (metadata.st_size as u64)))
-    }
-
-    fn appends(&mut self,file:&u32) -> (r:Result<bool,Error>) {
-        let result = appends_at(self,*file);
-        assert(self.events() =~= old(self).events().push(observation(self.control().last())));
-        result
-    }
-}
-
-fn inspect<K:Kernel>(io:&mut K, file:&u32, expected:Option<u64>)
-    -> (r:Result<u64,Error>)
-    requires *file == old(io).slot(),
-    ensures
-        inspected(old(io),final(io)),
-        admission::admitted(final(io).events().skip(old(io).events().len() as int), *file,expected,r),
-        r matches Ok(size) ==> size == final(io).bytes().len() && final(io).flags() & APPEND == 0,
-{
-    admission::admit(io,file,expected)
-}
 
 pub(crate) fn appends_at<K: Kernel>(kernel: &mut K, fd: u32) -> (r: Result<bool,Error>)
     ensures match final(kernel).control().last() {
@@ -294,7 +202,6 @@ pub(crate) open spec fn writable<K:Kernel>(a:K,b:K) -> bool {
         match #[trigger] b.control()[i] {
             Control::Flags(_,_,reply) => reply matches Ok(bits) && bits & APPEND == 0,
             Control::Resize(_,_,reply) => reply is Ok || reply == Err(Error::Os(EINTR)),
-            _ => true,
         }
 }
 
@@ -553,34 +460,6 @@ pub(crate) proof fn rewrite_progress<K:Kernel,A:read::Allocator,C:FnOnce(&[u8])-
     broadcast use mode_progress;
     if let Some((_,Ok(Some(bytes)))) = actual {
         assert(after.file.kernel.bytes() =~= bytes@);
-    }
-}
-
-impl<K: Kernel,A:read::Allocator> Artifact<'_,K,A> {
-    fn file(inspection: &mut K, file: &u32, allocator: &mut Option<A>)
-        -> (r: Result<Self,Error>)
-        requires *file == old(inspection).slot(),
-            *old(allocator) matches Some(a) && a.permitted_reservations().contains(a.reservations()),
-        ensures
-            inspected(old(inspection),final(inspection)),
-            *final(allocator) == if r is Err { *old(allocator) } else { None },
-            exists|status: Result<u64,Error>|
-                #[trigger] admission::admitted(final(inspection).events().skip(old(inspection).events().len() as int),
-                    *file,None,status) && match (r,status) {
-                    (Ok(Self::File(open)),Ok(size)) => open.size == size,
-                    (Err(error),Err(cause)) => error == cause,
-                    _ => false,
-                },
-            r matches Ok(Self::File(open)) ==> open.size == final(inspection).bytes().len() &&
-                open.file.kernel == *final(inspection) && open.file.kernel.flags() & APPEND == 0 && open.file.ready(),
-            r matches Ok(Self::File(open)) ==> open.file.allocator == old(allocator).unwrap(),
-    {
-        let size = inspect(inspection,file,None)?;
-        let file = Backing {
-            kernel: *inspection,
-            allocator: allocator.take().unwrap(),
-        };
-        Ok(Self::File(FileArtifact { file, size }))
     }
 }
 }

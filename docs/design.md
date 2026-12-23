@@ -95,6 +95,15 @@ with its recorded length. File admission rejects append mode. Keep the open
 description, flags, length and bytes stable outside the requested edits,
 including through aliases held by callbacks.
 
+Admission observes the borrowed descriptor in order. An unsuccessful
+status request or a nonregular file ends the attempt before any flag
+query. Otherwise query the flags of that same descriptor. Report the
+first system error or reject append mode before comparing an expected
+length. A standalone borrow accepts the observed length. A producer
+supplies the earlier length and requires a match. Neither path changes
+the descriptor table. The same description and the observed flags and
+length must describe the bytes lent for positioned operations.
+
 A range fits exactly when `offset <= size` and `count <= size - offset`.
 This admits an empty range at EOF. An invalid range causes no allocation or
 file operation. A successful read owns the selected bytes. A whole-file

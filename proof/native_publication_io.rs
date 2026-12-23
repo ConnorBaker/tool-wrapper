@@ -1,7 +1,7 @@
 //! Relate each staged publication operation to its native Linux observations.
 
-use crate::artifact_admission::{self as admission, Inspection};
-use crate::artifact_positioned_file::{appended, flag_call};
+use crate::artifact_admission as admission;
+use crate::artifact_positioned_file::flag_call;
 use crate::file_identity::{Entry, StatusSource, Version};
 use crate::installed_open as installed;
 use crate::native_artifact::{APPEND, Error};
@@ -13,7 +13,6 @@ use crate::native_direct_output::{PathIo, close_call, stat_at, stat_fd};
 use crate::native_directory::{Slots, has_slot};
 use crate::native_fcntl::Target;
 use crate::native_metadata::{describes, sampled};
-use crate::native_task::HOST;
 use crate::publication::Lookup;
 use std::{
     ffi::OsStr,
@@ -99,7 +98,7 @@ pub(super) proof fn retain_loan<I:Observations>(before:&I, during:&I, after:&I, 
 
 pub(super) open spec fn admitted<K:PathIo>(before:&K,after:&K,abi:Abi,file:File,size:u64,r:Result<u64,Error>) -> bool {
     &&& crate::native_commit::retains(before,after) && unchanged_slots(before,after)
-    &&& admission::admitted(preparation(abi,before.history(),after.history()),file,Some(size),r)
+    &&& admission::admitted(abi,before.history().len(),after.history(),file.descriptor,Some(size),r)
     &&& sampled(current_slots(after),after.history()[before.history().len() as int])
 }
 
@@ -141,33 +140,6 @@ pub(super) proof fn report_invocation<C:Editor>(
     ensures invocation(archive,editor,file,version,r),
 {}
 
-spec fn metadata(reply:Reply) -> Result<(bool,u64),Error> {
-    match reply {
-        Reply::Metadata(stat) => Ok((stat.mode & 0xf000 == 0x8000,stat.size)),
-        Reply::Error(e) => Err(Error::Os(e)),
-        _ => arbitrary(),
-    }
-}
-
-spec fn inspection(abi:Abi, receipt:(Call,Reply)) -> admission::Observation<File> {
-    let (call,reply) = receipt;
-    match call {
-        Call::StatFd(_,descriptor) if call == stat_fd(abi,descriptor) && (reply is Metadata || reply is Error) =>
-            admission::Observation::Metadata(DescriptorKey { descriptor },metadata(reply)),
-        Call::StatusFlags(_,descriptor,_) if call == flag_call(abi,descriptor) && (reply is Flags || reply is Error) =>
-            admission::Observation::Appends(DescriptorKey { descriptor },os_result(appended(reply))),
-        _ => admission::Observation::Unrelated,
-    }
-}
-
-spec fn inspection_history(abi:Abi, h:History) -> Seq<admission::Observation<File>> {
-    h.map_values(|receipt:(Call,Reply)| inspection(abi,receipt))
-}
-
-pub(super) closed spec fn preparation(abi:Abi, before:History, after:History) -> Seq<admission::Observation<File>> {
-    inspection_history(abi,after).skip(before.len() as int)
-}
-
 // Recover the native observations behind the accepted length. Only
 // those replies can justify lending this descriptor to the editor.
 pub(super) proof fn regular_input<I:PathIo>(abi:Abi,before:&I,after:&I,file:File,size:u64)
@@ -186,43 +158,6 @@ pub(super) proof fn regular_input<I:PathIo>(abi:Abi,before:&I,after:&I,file:File
 {}
 
 
-impl<I:PathIo> admission::Inspection<StdFile> for I {
-    type Key = DescriptorKey;
-    closed spec fn key(file:&StdFile) -> Self::Key { key(file) }
-    closed spec fn preserved(before:&I,after:&I) -> bool {
-        &&& crate::native_commit::retains(before,after) && unchanged_slots(before,after)
-        &&& forall|i:int| before.history().len() <= i < after.history().len() ==>
-            sampled(current_slots(before),#[trigger] after.history()[i])
-    }
-    proof fn preserve(before:&I,middle:&I,after:&I) {
-        crate::native_commit::retain(before,middle,after);
-        crate::native_commit::frame_slots(before,middle,after);
-        assert forall|i:int| before.history().len() <= i < after.history().len()
-            implies sampled(current_slots(before),#[trigger] after.history()[i]) by {
-            if i < middle.history().len() { assert(after.history()[i] == middle.history()[i]); }
-            else { assert(current_slots(before) == current_slots(middle)); }
-        }
-    }
-    closed spec fn events(&self) -> Seq<admission::Observation<File>> {
-        inspection_history(HOST,self.history())
-    }
-
-    fn metadata(&mut self,file:&StdFile) -> (r:Result<(bool,u64),Error>) {
-        let stat = os(installed_files::status_installed(self,StatusSource::Descriptor(file)));
-        assert(self.events() =~= old(self).events().push(inspection(HOST,self.history().last())));
-        match stat {
-            Ok(entry) => Ok((entry.is_regular(),entry.version.len())),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn appends(&mut self,file:&StdFile) -> (r:Result<bool,Error>) {
-        let observed = installed_files::appends_installed(self,file);
-        assert(self.events() =~= old(self).events().push(inspection(HOST,self.history().last())));
-        observed
-    }
-}
-
 #[verifier::prophetic]
 pub(super) open spec fn edit_observed<C:Editor>(
     abi:Abi,before:History,slots:Slots,after:&C::Io,file:File,size:u64,editor:C,r:EditResult,
@@ -238,8 +173,8 @@ pub(super) open spec fn edit_at<C:Editor>(
     &&& before.is_prefix_of(at.history()) && crate::native_commit::retains(at,after)
     &&& match r {
         Err(error) => editor.retired(at,after,Some(file)) &&
-            admission::admitted(preparation(abi,before,at.history()),file,Some(size),Err(error)),
-        Ok(reply) => admission::admitted(preparation(abi,before,at.history()),file,Some(size),Ok(size))
+            admission::admitted(abi,before.len(),at.history(),file.descriptor,Some(size),Err(error)),
+        Ok(reply) => admission::admitted(abi,before.len(),at.history(),file.descriptor,Some(size),Ok(size))
             && editor.performed(at,after,file,size,reply),
     }
 }
@@ -289,15 +224,6 @@ pub(crate) mod installed_files {
                 crate::native_commit::unit_reply(native::convert(r)))
     {
         native::sync_file(file, actor.file_trace())
-    }
-
-    pub(super) fn appends_installed<K:PathIo>(actor:&mut K,file:&StdFile) -> (r:Result<bool,Error>)
-        ensures unchanged_slots(old(actor),final(actor)),
-            final(actor).history().last().1 is Flags || final(actor).history().last().1 is Error,
-            final(actor).history() == old(actor).history().push((flag_call(native::abi(),native::slot(file)),final(actor).history().last().1)),
-            r == os_result(appended(final(actor).history().last().1)),
-    {
-        project(crate::artifact_positioned_file::appends(file, actor.file_trace()))
     }
 
     pub(crate) fn open_installed<K:PathIo>(actor:&mut K,bytes:&[u8],flags:rustix::fs::OFlags) -> (r:Result<StdFile,Error>)

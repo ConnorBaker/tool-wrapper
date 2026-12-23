@@ -35,25 +35,6 @@ pub type Artifact<'a> = storage::Storage<'a, &'a File>;
 /// A borrowed file and the length observed on its descriptor.
 pub type FileArtifact<'a> = storage::FileStorage<&'a File>;
 
-impl<'a> Artifact<'a> {
-    /// Borrow an ordinary, byte-addressable regular file whose reported length
-    /// describes its contents. Read-only handles support inspection.
-    ///
-    /// Keep the backing contents, length, and file status flags stable outside
-    /// this artifact, including through aliases held by callbacks. Duplicated
-    /// descriptors share status flags. A concurrent flag change can race a
-    /// positioned write. The partial-prefix guarantee on a failed buffered
-    /// write requires a backing store with ordinary buffered file semantics.
-    ///
-    /// # Errors
-    /// Returns an error if descriptor inspection fails, the file is not regular,
-    /// or append mode is set.
-    pub fn file(file: &'a File) -> io::Result<Self> {
-        let size = admission::admit(file, None)?;
-        Ok(Self::File(FileArtifact { file, size }))
-    }
-}
-
 fn outside() -> io::Error {
     io::Error::other("byte range exceeds the artifact")
 }
