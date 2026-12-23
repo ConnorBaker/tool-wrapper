@@ -1043,19 +1043,20 @@ The two measures overlap.
 | `3146d58` | 5,339 | 5,842 | 26,827 | 28,002 | 6,821 |
 | `da73c04` | 5,296 | 5,799 | 26,750 | 27,744 | 6,821 |
 | `429569b` | 5,292 | 5,795 | 26,727 | 27,656 | 6,823 |
+| `4af1a4a` | 5,286 | 5,789 | 26,707 | 27,625 | 6,823 |
 
-Since `a99117f` the filtered wrapper shrank by 1,841 lines. The three
-physical columns went from 76,033 to 61,206 lines, including 516 more
+Since `a99117f` the filtered wrapper shrank by 1,847 lines. The three
+physical columns went from 76,033 to 61,155 lines, including 516 more
 lines of checks under `verification/`.
 
-Since `ce9d036` the three directories shrank by 9,429 of 70,635 lines
-(13.3%). Source fell by 3,332 lines and separate proofs by 6,148. Checks
+Since `ce9d036` the three directories shrank by 9,480 of 70,635 lines
+(13.4%). Source fell by 3,352 lines and separate proofs by 6,179. Checks
 grew by 51. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 101,509 lines (8.5% smaller). The caller
+in both rows gives 110,938 and 101,458 lines (8.5% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 16,690 (5.3%).
+and the filtered wrapper, the total fell from 17,631 to 16,684 (5.4%).
 The savings in staged publication do not contribute to that last measure.
 
 The physical source column includes proof code. To estimate the overlap,
@@ -1070,6 +1071,12 @@ The remaining lines include tests, imports and mixed Rust declarations.
 | Verification blocks and attributes | 12,587 | 11,252 | 11,257 |
 | Shared traits and their contracts | 1,638 | 292 | 242 |
 | Remaining source | 15,834 | 15,283 | 15,251 |
+
+The [locked directory change](#recursive-directory-stream-ownership)
+saves six filtered lines and 51 physical lines. The same two caller
+exports passed 37 selected tests, 37 predictions and the workflows
+without further edits. With four threads on AArch64 the whole Verus
+proof went from 363,764,320 to 363,159,587 solver units.
 
 The [channel change](#channel-observations) saves four filtered lines
 and 109 physical lines. Of the 23 lines saved in source, 16 come from
