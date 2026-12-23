@@ -1,4 +1,5 @@
 use super::*;
+use crate::file_identity::file_identity;
 use crate::files::InputFiles;
 use std::ffi::OsString;
 use std::{
@@ -56,7 +57,7 @@ fn the_relocated_vendor_inherits_the_installed_name_and_staged_input() -> io::Re
         PROBE.map(|arg| arg.as_bytes().to_vec()).into(),
         inputs,
     )));
-    let id = crate::files::file_identity(&fs::metadata(&path)?);
+    let id = file_identity(&fs::metadata(&path)?);
     drop(tool);
     let unrelated = Command::new(executable)
         .args(PROBE)
@@ -68,10 +69,10 @@ fn the_relocated_vendor_inherits_the_installed_name_and_staged_input() -> io::Re
     for _ in 0..2 {
         let result = prepared.output()?;
         assert!(result.status.success(), "{result:?}");
-        assert_eq!(crate::files::file_identity(&fs::metadata(&path)?), id);
+        assert_eq!(file_identity(&fs::metadata(&path)?), id);
     }
     drop(prepared);
-    assert!(!fs::metadata(&path).is_ok_and(|info| crate::files::file_identity(&info) == id));
+    assert!(!fs::metadata(&path).is_ok_and(|info| file_identity(&info) == id));
     Ok(())
 }
 
@@ -376,11 +377,7 @@ fn independent_prepared_commands_retire_only_their_owners() -> io::Result<()> {
         let old_command = tool.command_prepared(Some(first_batch));
         let (second, second_batch) = make_batch()?;
         let new_command = tool.command_prepared(Some(second_batch));
-        let identity = |path: &OsStr| {
-            fs::metadata(path)
-                .ok()
-                .map(|meta| crate::files::file_identity(&meta))
-        };
+        let identity = |path: &OsStr| fs::metadata(path).ok().map(|meta| file_identity(&meta));
         let [first_file, second_file] = [identity(&first), identity(&second)];
         assert!(first_file.is_some() && second_file.is_some() && first_file != second_file);
         drop(tool);

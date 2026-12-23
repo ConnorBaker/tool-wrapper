@@ -275,7 +275,11 @@ Use the descriptor table as the editor left it, including on failure.
 ### Scratch leases
 
 [ScratchDirectory](../src/scratch.rs) anchors a relative path at
-acquisition. Require an ordinary final directory name and a single ordinary
+acquisition. A relative spelling observes the working directory once,
+including a possible failure. An absolute spelling needs no such
+observation. Both the lease and output reservation use the path returned
+by that call. Resolution preserves the caller's live descriptors.
+Require an ordinary final directory name and a single ordinary
 marker component. Open the anchored entry after creation succeeds or reports
 `EEXIST`. A subsequent open returning `ENOENT` retries without a lease.
 Other terminal errors preserve the original cause. Check for the effective
@@ -298,6 +302,11 @@ A removal error returns the original cause and can leave a
 pruned subtree. Progress requires eventual lock acquisition and stable
 bindings. A metadata failure after creation can leave the new marker.
 
+Acquisition returns the anchored path and locked file together. Command
+setup borrows that file to make an inheritable duplicate. Release consumes
+the original lease. A returned I/O failure retains the error from the
+failed operation. The errno describes the kernel reply when available.
+
 Release reopens `.` relative to the lease and closes the original even if
 reopening failed. It may remove the tree only after acquiring an independent
 lock and matching the reopened directory to the anchored entry. Every exit
@@ -305,7 +314,9 @@ closes any reopened descriptor. A descendant can keep
 the original lock alive. The report distinguishes a busy lock, a detached
 name, failure before removal, possible partial removal and success. Drop
 attempts release without a report. Keep the bindings stable and the tree
-free of unrelated data, including mounted subtrees.
+free of unrelated data, including mounted subtrees. Only a failed
+removal produces a drop warning. Explicit release returns that error
+and leaves no second cleanup or warning for drop.
 
 [StableId](../src/scratch/stable_id.rs) renders the 64-bit FNV-1a hash of
 the ordered fields, each followed by NUL, as 16 lowercase hex digits. Use

@@ -7,6 +7,8 @@ use rustix::io as rx;
 #[cfg(any(feature = "wrapper", verus_keep_ghost))]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 use std::{fs::File, io};
+#[cfg(any(feature = "wrapper", verus_keep_ghost))]
+use std::{fs::Metadata, os::unix::fs::MetadataExt};
 
 #[cfg(verus_keep_ghost)]
 use crate::{
@@ -30,6 +32,70 @@ verus! {
     // reuses an fd. Reopening an inode can name the same file.
     #[verus::trusted]
     pub(crate) uninterp spec fn inode(description:int) -> FileIdentity;
+}
+
+verus! {
+    #[verus::trusted]
+    pub(crate) mod metadata {
+        use super::*;
+        #[verifier::external_type_specification]
+        #[verifier::external_body]
+        pub struct ExMetadata(Metadata);
+
+        pub uninterp spec fn metadata_fields(info: &Metadata) -> Stat;
+
+        pub open(crate) spec fn descriptor_inode(file: &File) -> (u64,u64) {
+            inode(crate::installed_open::description(file))
+        }
+
+        pub assume_specification[File::metadata](file: &File) -> (r: io::Result<Metadata>)
+            ensures match r {
+                Ok(info) => {
+                    let s = metadata_fields(&info);
+                    (s.dev,s.ino) == descriptor_inode(file)
+                },
+                Err(error) => io_errno(&error) is Some,
+            };
+
+        pub assume_specification[<Metadata as MetadataExt>::dev](info: &Metadata) -> (r: u64)
+            ensures r == metadata_fields(info).dev;
+
+        pub assume_specification[<Metadata as MetadataExt>::ino](info: &Metadata) -> (r: u64)
+            ensures r == metadata_fields(info).ino;
+
+        pub assume_specification[<Metadata as MetadataExt>::mode](info: &Metadata) -> (r: u32)
+            ensures r == metadata_fields(info).mode;
+
+        pub assume_specification[Metadata::is_file](info: &Metadata) -> (r: bool)
+            ensures r == crate::native_metadata::regular(&metadata_fields(info));
+
+        pub assume_specification[<Metadata as MetadataExt>::uid](info: &Metadata) -> (r: u32)
+            ensures r == metadata_fields(info).uid;
+
+        pub assume_specification[<Metadata as MetadataExt>::nlink](info: &Metadata) -> (r: u64)
+            ensures r == metadata_fields(info).links;
+
+        pub assume_specification[Metadata::len](info: &Metadata) -> (r: u64)
+            ensures r == metadata_fields(info).size;
+
+        pub open spec fn identity(m:&Metadata)->(u64,u64) {
+            (metadata_fields(m).dev,metadata_fields(m).ino)
+        }
+    }
+}
+
+/// Compare the device and inode numbers reported by two metadata snapshots.
+#[cfg(any(feature = "wrapper", verus_keep_ghost))]
+#[must_use]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r==(metadata::identity(a)==metadata::identity(b)),))]
+pub fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    same_identity(file_identity(a), file_identity(b))
+}
+
+#[cfg(any(feature = "wrapper", verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r==metadata::identity(info),))]
+pub(crate) fn file_identity(info: &Metadata) -> FileIdentity {
+    (info.dev(), info.ino())
 }
 
 verus! {

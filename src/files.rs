@@ -21,8 +21,8 @@ pub use crate::read_budget::{ReadError, ReadOperation};
 use crate::staged;
 pub use crate::staged::{InputFiles, StoreError, StoreOperation, anonymous_file};
 
-pub use crate::file_identity::Version as FileVersion;
-use crate::file_identity::{FileIdentity, StatusSource, same_identity, status};
+use crate::file_identity::{StatusSource, status};
+pub use crate::file_identity::{Version as FileVersion, same_file};
 use crate::path_prefix_map::PathPrefixMap;
 #[cfg(test)]
 use rustix::fs::OFlags;
@@ -30,14 +30,13 @@ use rustix::fs::OFlags;
 use rustix::io::FdFlags;
 use std::env;
 use std::ffi::{CStr, OsStr, OsString};
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io;
 #[cfg(test)]
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(test)]
-use std::os::unix::fs::FileExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 /// Return the procfs path for the open descriptor. It is valid while the
@@ -95,16 +94,6 @@ pub fn mapped_working_directory(paths: &PathPrefixMap) -> Option<PathBuf> {
     let cwd = env::current_dir().ok()?;
     crate::path_prefix_map::working_directory(paths, cwd.as_os_str().as_bytes())
         .map(|path| PathBuf::from(OsString::from_vec(path)))
-}
-
-/// Compare the device and inode numbers reported by two metadata snapshots.
-#[must_use]
-pub fn same_file(a: &Metadata, b: &Metadata) -> bool {
-    same_identity(file_identity(a), file_identity(b))
-}
-
-pub(crate) fn file_identity(info: &Metadata) -> FileIdentity {
-    (info.dev(), info.ino())
 }
 
 /// Check whether the existing path resolves to a nonregular entry.

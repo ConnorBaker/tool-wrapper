@@ -406,18 +406,20 @@ discards the editor while the file is still borrowed.
 · [File drop contract](../proof/native_dirstream_close.rs)
 · [Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
 
-Each status observation records its subject and the corresponding metadata
-fields or errno. Path and directory-entry status leave the final symlink
-unresolved. GNU uses the live directory descriptor and entry name. Musl
-uses the directory spelling and entry name, so the directory spelling must
-retain its binding.
+A [scratch metadata observation](../src/scratch/cursor.rs) records the
+subject and the metadata fields or errno from one standard-library call.
 `File::metadata` samples the open description even after pathname rebinding.
-The [installed sample](../src/scratch/cursor.rs) projects the existing
-descriptor observation and returns the same metadata fields or terminal
-error. The observation covers internal `statx` probes, caches and fallbacks.
-[Metadata contracts](../proof/native_path_status.rs)
+`Path::symlink_metadata` samples the final entry without following a symlink.
+For these NUL-free Linux paths and live descriptors we assume an error has
+an errno. Internal `statx` probes and fallbacks belong to the one returned
+sample. [Recording](../proof/native_path_status.rs) appends that reply and
+preserves the caller's namespace, slots and native operation history.
+
+[Identity](../src/file_identity.rs), owner, mode, link count and length
+come from the same `Metadata`. Across a blocking lock, sample again.
+The stream uses `DirEntry::file_type` to choose removal. It does not
+make a separate `DirEntry::metadata` request.
 [Path metadata](https://doc.rust-lang.org/std/fs/fn.symlink_metadata.html)
-[Directory entry metadata](https://doc.rust-lang.org/std/fs/struct.DirEntry.html#method.metadata)
 [Pinned Unix descriptor metadata](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/fs/unix.rs#L1245-L1261)
 
 ### Directory streams during recursive removal
@@ -491,7 +493,11 @@ or custom cause. Rooted input only normalizes its spelling. On a
 relative call the contract records the one `current_dir` result from the
 calling task. Its terminal errno is returned unchanged and internal libc
 retries and temporary descriptors preserve the caller's live bindings at
-return. The [response resolver](../src/unix_path.rs) returns the absolute
+return. [Scratch](../src/scratch/acquire.rs) uses the returned `PathBuf`.
+[Reservation](../src/output/reservation.rs) and response loading take
+its bytes. Each operation has its own sequence of zero or one cwd replies.
+The alias lookup separately appends one current-directory capture only
+after successful configuration decoding. The [response resolver](../src/unix_path.rs) returns the absolute
 bytes or the original std error. The [walker proof](../proof/response_walker.rs)
 records the sample and projects the original error's observations to the
 namespace's error type.

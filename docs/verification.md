@@ -586,10 +586,49 @@ Neither run identifies a failed assertion.
 marker default and public result construction. `retries` includes unsuccessful
 opens. Each `attempt` relates adjacent states of the same actor, with both
 status samples tied to the descriptor returned by that open. The listing
-records the marker and ordered removal prefix. [Release](../src/scratch/cleanup.rs)
+keeps the initial marker metadata across all visits or the newly
+created marker's metadata. The [validity rule](../src/scratch/prepare.rs)
+requires the regular file itself, the requested owner, one link and size
+zero. The ordered removal prefix still determines permitted changes to
+the namespace. [Release](../src/scratch/cleanup.rs)
 uses the same open and close observations for explicit release and drop.
 It checks the independent description, lock result, lookup and possible
 partial removal before retiring the reopened slot.
+
+The [public owner](../src/scratch/owner.rs) carries the same `PathBuf`
+and file through the acquisition result, borrowing for command setup
+and explicit release. `ScratchRelease` now carries `io::Error` directly.
+Callers that specified an error type argument must remove it. The
+[release proof](../proof/scratch_public.rs) also checks that the
+destructor after explicit release has no remaining work. The release
+warning uses the error from the removal result. The [native test](../src/scratch.rs)
+checks the escaped acquisition path and the identity of the error source.
+Formatting itself and Rust's invocation of the destructor remain external
+to Verus.
+
+[Scratch](../src/scratch/acquire.rs), [response loading](../src/response/load.rs)
+and [reservation](../src/output/reservation.rs) relate their paths to the
+same [absolute path contract](../src/unix_path.rs). The [alias
+proof](../proof/public_files.rs) checks the exact capture prefix and
+live descriptors. Verus rejects a second capture, reversing the
+identity decision during cleanup and always returning `Removed` from
+the public method. Verus also rejects accepting a marker with multiple
+links and treating an error other than ENOENT as a missing entry.
+
+The [native lifecycle test](../verification/tests/process_lifecycle.py)
+locates three successful no-follow lookups of the scratch root. It
+injects EACCES at each in turn. A failed acquisition leaves an empty
+directory. A failed release lookup returns `Unexamined`. A failed lookup
+inside recursive removal returns `RemovalFailed`. Both release errors leave
+the prepared tree intact. A separate fault at the second unlink checks
+partial cleanup.
+
+The [descriptor view](../proof/scratch_lease.rs) now comes from the last
+slot table of the [native history](../proof/native_commit.rs). The
+[producer](../proof/public_producer.rs) carries the same binding across
+supervision. The close contract removes the descriptor from that table
+even on a reported late failure. No second table is supplied by the
+directory interface.
 
 In disposable controls Verus rejected reusing the first sample, treating
 a missing binding as a match, reversing the open retry, opening a different
@@ -614,8 +653,12 @@ across unlink to distinguish unlink from undoing writes.
 ### Recursive directory stream ownership
 
 The [preparation loop](../src/scratch/prepare.rs) calls the [installed
-cursor and removal functions](../src/scratch/cursor.rs) directly. The
-next observation must be valid for the namespace left by this visit.
+cursor and removal functions](../src/scratch/cursor.rs) directly.
+The trusted filesystem signatures use the `Listing` and `Removal` record
+declarations. Only the namespace may change in a primitive call. The
+verified caller appends each removal and carries the marker, error and
+iterator facts. The next observation must be valid for the namespace
+left by this visit.
 An error ends the traversal with the same I/O error and the ordered
 prefix of attempted removals. At `037a83d` changing the adapter to
 return success without removal passed the scratch proofs. The [stale

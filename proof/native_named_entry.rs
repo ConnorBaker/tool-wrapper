@@ -2,7 +2,6 @@
 
 use crate::{
     native_dirstream::DirectoryScope,
-    native_fcntl::Target,
     native_metadata::Stat,
     native_path_status::{self as status, Kernel},
     native_unlink::Namespace,
@@ -13,12 +12,12 @@ use vstd::prelude::*;
 verus! {
 
 pub(super) open spec fn received<K:Kernel>(
-    before:&K,after:&K,target:Target,path:Seq<u8>,result:Result<Stat,i32>,
+    before:&K,after:&K,path:Seq<u8>,result:Result<Stat,i32>,
 ) -> bool {
-    let prefix=before.status_history();
-    &&& status::unchanged(before,after)
-    &&& prefix.is_prefix_of(after.status_history())
-    &&& status::observed(target,path,after.status_history().skip(prefix.len() as int),result)
+    &&& status::preserved(before,after)
+    &&& after.status_history()==before.status_history().push(status::Observation{
+        subject:status::Subject::NoFollowPath(path),report:result,
+    })
 }
 
 pub(super) open spec fn current_binding<K:Namespace<Scope=CoordinateScope>>(io:&K,path:Seq<u8>,info:Stat)->bool {

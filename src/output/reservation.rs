@@ -21,7 +21,7 @@ use crate::{
     native_wait::Error as WaitError,
     path_coordinates::{named_parent, spelled_parts},
     producer,
-    public_files::{Cwd, CwdKernel, cwd_effect},
+    public_files::{Samples, sampled},
     public_publication::{
         self as law, Attempt, BuilderWorld, Caller, CompletedStage, ProducerEditor, StagedEditor,
         close,
@@ -125,19 +125,15 @@ pub(super) fn staging_prefix(name: &[u8]) -> &'static [u8] {
 
 // Only the proof needs the working-directory, lookup and mkdir observations.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(cwd).observations().len() == 0, old(stat).history().len() == 0,
+    requires old(cwd)@.len() == 0, old(stat).history().len() == 0,
         old(actor).mkdirs().len() == 0, old(actor).native_target().abi() == crate::installed_open::abi(),
-    ensures reserved(input@,old(actor).native_target(),final(cwd).observations(),final(stat).history(),final(actor).mkdirs(),r),
-        native_commit::unchanged_history(old(actor),final(actor)), cwd_effect(*old(cwd),*final(cwd)),
+    ensures reserved(input@,old(actor).native_target(),final(cwd)@,final(stat).history(),final(actor).mkdirs(),r),
+        native_commit::unchanged_history(old(actor),final(actor)), sampled(final(cwd)@),
         r is Ok ==> crate::native_mkdir::at_latest(final(actor)),
         r matches Err(e) ==> e is NotPublished,
 ))]
-pub(super) fn reserve<
-    #[cfg(verus_keep_ghost)] D: CwdKernel,
-    #[cfg(verus_keep_ghost)] F: PathIo,
-    #[cfg(verus_keep_ghost)] K: Create,
->(
-    #[cfg(verus_keep_ghost)] cwd: &mut Cwd<D>,
+pub(super) fn reserve<#[cfg(verus_keep_ghost)] F: PathIo, #[cfg(verus_keep_ghost)] K: Create>(
+    #[cfg(verus_keep_ghost)] cwd: &mut Ghost<Samples>,
     #[cfg(verus_keep_ghost)] stat: &mut F,
     #[cfg(verus_keep_ghost)] actor: &mut K,
     input: &[u8],
@@ -234,15 +230,14 @@ impl Reserved {
 // A refused command returns its complete report and closes the directory
 // before discarding the editor. Only a restored zero exit can enter publish.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires target.abi() == crate::installed_open::abi(), old(cwd).unused(), old(cwd).observations().len() == 0,
-        old(stat).history().len() == 0, actor.mkdirs().len() == 0, target == D::libc(), target == actor.native_target(),
+    requires target.abi() == crate::installed_open::abi(), old(cwd)@.len() == 0,
+        old(stat).history().len() == 0, actor.mkdirs().len() == 0, target == actor.native_target(),
         old(signals).native is Some, crate::native_task::matches_target::<C::Io>(target,MUSL),
-        law::builder_domain::<D,F,C::Io,B>(input@,target,build),
-    ensures law::produced(input@,target,final(cwd),final(stat),build,editor,&actor,old(signals),final(signals),r,final(evidence)@),
-        cwd_effect(*old(cwd),*final(cwd)), final(cwd).first_capture(),
+        law::builder_domain::<F,C::Io,B>(input@,target,build),
+    ensures law::produced(input@,target,final(cwd)@,final(stat),build,editor,&actor,old(signals),final(signals),r,final(evidence)@),
+        sampled(final(cwd)@),
 ))]
 pub(super) fn produce<
-    #[cfg(verus_keep_ghost)] D: CwdKernel,
     #[cfg(verus_keep_ghost)] F: PathIo,
     #[cfg(verus_keep_ghost)] P: ProcessId<Task = <C::Io as crate::native_task::Participant>::Task>,
     C: ProducerEditor,
@@ -250,7 +245,7 @@ pub(super) fn produce<
     #[cfg(verus_keep_ghost)] const MUSL: bool,
 >(
     #[cfg(verus_keep_ghost)] mut actor: C::Io,
-    #[cfg(verus_keep_ghost)] cwd: &mut Cwd<D>,
+    #[cfg(verus_keep_ghost)] cwd: &mut Ghost<Samples>,
     #[cfg(verus_keep_ghost)] stat: &mut F,
     #[cfg(verus_keep_ghost)] signals: &mut Caller<C, MUSL>,
     #[cfg(verus_keep_ghost)] process: &mut P,
@@ -263,7 +258,6 @@ pub(super) fn produce<
     proof! { reveal(law::produced); }
     proof_decl! { let ghost prior = actor; }
     let reservation = with_actor!((cwd, stat, &mut actor), reserve(input));
-    proof! { Cwd::<D>::first_effect(*old(cwd),*cwd); }
     proof_decl! { let ghost ready = actor; }
     let reserved = match reservation {
         Ok(owner) => owner,
@@ -283,7 +277,7 @@ pub(super) fn produce<
             return result;
         }
     };
-    proof! { crate::native_reservation::reserved_owner(input@,target,cwd.observations(),stat.history(),ready.mkdirs(),reserved); }
+    proof! { crate::native_reservation::reserved_owner(input@,target,cwd@,stat.history(),ready.mkdirs(),reserved); }
     let path = reserved.staged.path();
     let reply = build(path);
     #[cfg(verus_keep_ghost)]
@@ -291,7 +285,7 @@ pub(super) fn produce<
     proof_decl! { let ghost returned = actor; }
     proof! {
         native_commit::retain(&prior,&ready,&returned);
-        assert(law::built(input@,target,cwd,stat,build,&prior,&ready,reserved,&returned,reply));
+        assert(law::built(input@,target,cwd@,stat,build,&prior,&ready,reserved,&returned,reply));
     }
     #[cfg(verus_keep_ghost)]
     let mut removal = verus_exec_expr!(Ghost(arbitrary()));

@@ -23,10 +23,7 @@ use crate::{
     public_exec::Tool,
     scratch_lease::{
         completion::{self as physical, CallbackEffects, EmptyCompletion, Invoke, ResourceCut},
-        public::{
-            ProducerScratch, holds_owner, no_scratch, no_scratch_cut, owner_retained, owner_slot,
-            release_spelling,
-        },
+        public::{ProducerScratch, holds_owner, no_scratch_cut, release_spelling},
     },
     signals,
     staged::OpenFile,
@@ -140,8 +137,6 @@ verus! {
         proof {
             original@.0.stderr_parent_context();
             actor.stderr_parent_context();
-            owner_slot(&original@.0,scratch);
-            owner_retained(&original@.0,&actor,scratch);
         }
         let ((after,observed), directive) = physical::finish(actor,target,report,scratch,callback);
         let result = native_exit_signal::apply(directive,signals,exit);
@@ -281,7 +276,6 @@ verus! {
                         || (r.0.0 == Ok(None) && status.cause() is Signal),
                 },
         {
-            proof { no_scratch(&pipes); }
             let name = self.name().as_bytes();
             let state = crate::native_invocation::load(word,Tracked(permission.borrow()));
             let command = self.assemble_slice(state,&self.args,None,Ghost(old(permission)@.value()),identity);

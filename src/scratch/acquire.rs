@@ -4,17 +4,17 @@
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use super::{
-    ScratchAcquireError, ScratchDirectory, binding, bytes, cursor::directory_status, effective_uid,
-    lock_slot, mkdir, open_directory, prepare, prepare_locked,
+    ScratchAcquireError, ScratchDirectory, bytes,
+    cursor::{binding, directory_status},
+    effective_uid, lock_slot, mkdir, open_directory, prepare, prepare_locked,
 };
-use crate::file_identity::{FileIdentity, same_identity};
-#[cfg(not(verus_keep_ghost))]
+use crate::file_identity::same_file;
 use crate::unix_path::absolute;
 use prepare::ScratchFailure;
+use std::fs::Metadata;
+use std::os::unix::fs::MetadataExt;
 #[cfg(not(verus_keep_ghost))]
-use std::{
-    convert::identity as os, fs::File as Owner, io::Error, mem::drop as close_owned, path::PathBuf,
-};
+use std::{fs::File as Owner, io::Error, mem::drop as close_owned, path::PathBuf};
 
 pub(crate) const ENOENT: i32 = 2;
 pub(crate) const EEXIST: i32 = 17;
@@ -36,37 +36,14 @@ pub(super) fn open_candidate<#[cfg(verus_keep_ghost)] K: Linux + native_mkdir::K
     proof! { native_commit::retain(old(io),&made,&*io); }
     match opened {
         Ok(dir) => Ok(Some(dir)),
-        Err(e) => {
-            let error = os(e);
-            if error.raw_os_error() == Some(ENOENT) {
-                Ok(None)
-            } else {
-                Err(error)
-            }
-        }
+        Err(e) if e.raw_os_error() == Some(ENOENT) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(marker => ensures marker@ == b".tool-wrapper"@,))]
 pub(crate) fn default_marker() -> &'static [u8] {
     b".tool-wrapper"
-}
-
-pub(crate) struct Directory {
-    pub identity: FileIdentity,
-    pub uid: u32,
-    pub mode: u32,
-}
-
-#[inline]
-#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(directory_fields), open))]
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == directory_fields(dev,ino,uid,mode),))]
-pub(crate) fn directory(dev: u64, ino: u64, uid: u32, mode: u32) -> Directory {
-    Directory {
-        identity: (dev, ino),
-        uid,
-        mode,
-    }
 }
 
 verus! {
@@ -78,55 +55,16 @@ verus! {
         &&& forall|i: int| start <= i < end ==> #[trigger] path[i] != b'/'
     }
 
-    proof fn unique(path: Seq<u8>, start: int, end: int, other_start: int, other_end: int)
-        requires cuts(path,start,end), cuts(path,other_start,other_end),
-        ensures (start,end) == (other_start,other_end),
-    {}
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures match result {
-    Some(bytes) => exists|start: int, end: int| #[trigger] cuts(path@,start,end)
-        && bytes@ == path@.take(end) && prepare::component(path@.subrange(start,end)),
-    None => forall|start: int, end: int| #[trigger] cuts(path@,start,end) ==>
-        !prepare::component(path@.subrange(start,end)),
-},))]
-fn directory_entry(path: &[u8]) -> Option<&[u8]> {
-    let mut end = path.len();
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant end <= path.len(),
-        forall|i: int| end <= i < path.len() ==> #[trigger] path@[i] == b'/', decreases end,))]
-    while end > 0 && path[end - 1] == b'/' {
-        end -= 1;
-    }
-    let mut start = end;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant start <= end <= path.len(),
-        forall|i: int| start <= i < end ==> #[trigger] path@[i] != b'/', decreases start,))]
-    while start > 0 && path[start - 1] != b'/' {
-        start -= 1;
-    }
-    let named = prepare::marker_component(&path[start..end]);
-    proof! {
-        assert(cuts(path@, start as int, end as int));
-        if !named {
-            assert forall|s: int, e: int| #[trigger] cuts(path@,s,e) implies
-                !prepare::component(path@.subrange(s,e)) by {
-                unique(path@, start as int, end as int, s, e);
-            }
-        }
-    }
-    if named { Some(&path[..end]) } else { None }
-}
-
-verus! {
     spec fn anchored(input:Seq<u8>,reads:Seq<Result<Seq<u8>,i32>>,path:PathBuf,r:Result<(),ScratchFailure<Error>>)->bool {
         if r==Err(ScratchFailure::InvalidDirectoryPath) {
-            &&& path@==input && reads.len()==0
+            &&& path_bytes(&path)==input && reads.len()==0
             &&& forall|s:int,e:int| #[trigger] cuts(input,s,e) ==> !prepare::component(input.subrange(s,e))
         } else {
             exists|s:int,e:int| #[trigger] cuts(input,s,e) && prepare::component(input.subrange(s,e)) &&
                 match r {
-                    Ok(())=>coordinates::resolution(input.take(e),reads,Ok(path)) && coordinates::final_name(path@,input.subrange(s,e)),
-                    Err(ScratchFailure::Io(error))=>io_errno(&error) matches Some(errno) && path@==input &&
-                        coordinates::resolution(input.take(e),reads,Err(coordinates::ResolveError::CurrentDirectory(errno))),
+                    Ok(())=>coordinates::resolved_bytes(input.take(e),reads)==Some(Ok(path_bytes(&path))) && coordinates::final_name(path_bytes(&path),input.subrange(s,e)),
+                    Err(ScratchFailure::Io(error))=>io_errno(&error) matches Some(errno) && path_bytes(&path)==input &&
+                        coordinates::resolved_bytes(input.take(e),reads)==Some(Err(coordinates::ResolveError::CurrentDirectory(errno))),
                     _=>false,
                 }
         }
@@ -134,42 +72,53 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(cwd).observations().len()==0,
-    ensures anchored(old(path)@,final(cwd).observations(),*final(path),r), cwd_effect(*old(cwd),*final(cwd)),
+    requires old(cwd)@.len()==0,
+    ensures anchored(path_bytes(old(path)),final(cwd)@,*final(path),r),
+        one_sample(final(cwd)@),
 ))]
-fn anchor<#[cfg(verus_keep_ghost)] C: CwdKernel>(
-    #[cfg(verus_keep_ghost)] cwd: &mut Cwd<C>,
+fn anchor(
+    #[cfg(verus_keep_ghost)] cwd: &mut Ghost<crate::public_files::Samples>,
     path: &mut PathBuf,
-) -> Result<(), ScratchFailure<Error>> {
-    let entry = directory_entry(bytes(path)).ok_or(ScratchFailure::InvalidDirectoryPath)?;
-    proof_decl! {
-        let ghost (at,end)=choose|s:int,e:int| #[trigger] cuts(path@,s,e) && entry@==path@.take(e) && prepare::component(path@.subrange(s,e));
+) -> Result<(), ScratchFailure> {
+    let input = bytes(path.as_path());
+    let mut end = input.len();
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant end <= input.len(),
+        forall|i: int| end <= i < input.len() ==> #[trigger] input@[i] == b'/', decreases end,))]
+    while end > 0 && input[end - 1] == b'/' {
+        end -= 1;
     }
+    let mut start = end;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant start <= end <= input.len(),
+        forall|i: int| start <= i < end ==> #[trigger] input@[i] != b'/', decreases start,))]
+    while start > 0 && input[start - 1] != b'/' {
+        start -= 1;
+    }
+    proof! { assert(cuts(input@,start as int,end as int)); }
+    if !prepare::marker_component(&input[start..end]) {
+        proof! {
+            assert forall|s:int,e:int| #[trigger] cuts(input@,s,e) implies !prepare::component(input@.subrange(s,e)) by {
+                assert(s==start && e==end);
+            }
+        }
+        return Err(ScratchFailure::InvalidDirectoryPath);
+    }
+    let entry = &input[..end];
     proof! {
-        assert(entry@.skip(at) =~= path@.subrange(at,end));
-        if at>0 { assert(entry@[at-1]==path@[at-1]); }
+        assert(entry@.skip(start as int) =~= input@.subrange(start as int,end as int));
+        if start>0 { assert(entry@[start-1]==input@[start-1]); }
+        coordinates::scratch_name(entry@,start as int);
     }
-    match absolute(
-        #[cfg(verus_keep_ghost)]
-        cwd,
+    let result = absolute(
         entry,
         #[cfg(verus_keep_ghost)]
-        verus_exec_expr!(Ghost(at)),
-    ) {
-        Ok(anchored) => {
-            *path = anchored;
-            Ok(())
-        }
-        Err(e) => Err(ScratchFailure::Io(os(e))),
+        cwd,
+    );
+    proof! {
+        let reports=cwd@;
+        coordinates::resolution_samples(entry@,reports,coordinates::resolved_bytes(entry@,reports)->Some_0);
     }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(permitted)))]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == (directory.uid == owner && directory.mode & 0o777 == 0o700),
-))]
-fn private(directory: &Directory, owner: u32) -> bool {
-    directory.uid == owner && directory.mode & 0o777 == 0o700
+    *path = result?;
+    Ok(())
 }
 
 // Each successful sample identifies the opened description. Neither the
@@ -178,36 +127,39 @@ verus! {
     struct Request { target:Target, path:Seq<u8>, owner:u32, marker:Seq<u8> }
     type Decision=Result<bool,ScratchFailure<Error>>;
     type Outcome=Result<Option<Owner>,ScratchFailure<Error>>;
-    type Sample=Result<FileIdentity,ScratchFailure<Error>>;
+    type Sample=Result<Metadata,ScratchFailure<Error>>;
 
     spec fn admitted<K:Rebindings>(start:&K,end:&K,h:Owner,owner:u32,r:Sample)->bool {
         &&& status::preserved(start,end)
-        &&& r matches Ok(id) ==> id==crate::file_identity::inode(h.description())
+        &&& r matches Ok(d) ==> identity(&d)==crate::file_identity::inode(h.description())
         &&& exists|reply| #[trigger] status_for(start,end,h,reply) && r==match reply {
             Err(e)=>Err(ScratchFailure::Io(e)),
-            Ok(d) if permitted(&d,owner)=>Ok(d.identity),
+            Ok(d) if metadata_fields(&d).uid==owner && metadata_fields(&d).mode & 0o777 == 0o700=>Ok(d),
             Ok(_)=>Err(ScratchFailure::UnsafeDirectory),
         }
     }
 
-    spec fn checked<K:Rebindings>(start:&K,end:&K,target:Target,path:Seq<u8>,owner:u32,h:Owner,r:Decision)->bool {
+    spec fn evaluated<K:Rebindings+ReadDirectory>(start:&K,end:&K,target:Target,path:Seq<u8>,owner:u32,marker:Seq<u8>,h:Owner,r:Decision)->bool {
         exists|sample:K,first| #[trigger] admitted(start,&sample,h,owner,first) && match first {
             Err(e)=>*end==sample && r==Err(e),
             Ok(_)=>exists|locked:K,lock| #[trigger] locked_slot(&sample,&locked,target,h,lock) && match lock {
                 Err(e)=>*end==locked && r==Err(ScratchFailure::Io(e)),
-                Ok(())=>rechecked(&locked,end,target,path,owner,h,r),
+                Ok(())=>rechecked(&locked,end,path,owner,marker,h,r),
             },
         }
     }
 
-    spec fn rechecked<K:Rebindings>(locked:&K,end:&K,target:Target,path:Seq<u8>,owner:u32,h:Owner,r:Decision)->bool {
+    // Only a match on the rechecked directory authorizes a listing.
+    spec fn rechecked<K:Rebindings+ReadDirectory>(locked:&K,end:&K,path:Seq<u8>,owner:u32,marker:Seq<u8>,h:Owner,r:Decision)->bool {
         exists|sample:K,last| #[trigger] admitted(locked,&sample,h,owner,last) && match last {
             Err(e)=>*end==sample && r==Err(e),
-            Ok(id)=>live(descriptor_view(&sample),h) &&
-                exists|found| #[trigger] binding_observed(&sample,end,target,path,found) &&
-                r==match found {
-                    Err(e)=>Err(ScratchFailure::Io(e)),
-                    Ok(current)=>Ok(current==Some(id)),
+            Ok(dir)=>live(descriptor_view(&sample),h) &&
+                exists|seen:K,found| #[trigger] binding_observed(&sample,&seen,path,found) && match found {
+                    Ok(Some(m)) if identity(&m)==identity(&dir)=>
+                        exists|list,report| #[trigger] prepared(&seen,end,h,owner,marker,list,report)
+                            && r==match report {Ok(())=>Ok(true),Err(e)=>Err(e)},
+                    Ok(_)=>seen==*end && r==Ok(false),
+                    Err(e)=>seen==*end && r==Err(ScratchFailure::Io(e)),
                 },
         }
     }
@@ -221,10 +173,10 @@ fn inspect<#[cfg(verus_keep_ghost)] K: Rebindings>(
     #[cfg(verus_keep_ghost)] io: &mut K,
     dir: &Owner,
     owner: u32,
-) -> Result<FileIdentity, ScratchFailure<Error>> {
+) -> Result<Metadata, ScratchFailure<Error>> {
     let status = with_actor!(io, directory_status(dir))?;
-    if private(&status, owner) {
-        Ok(status.identity)
+    if status.uid() == owner && status.mode() & 0o777 == 0o700 {
+        Ok(status)
     } else {
         Err(ScratchFailure::UnsafeDirectory)
     }
@@ -232,50 +184,53 @@ fn inspect<#[cfg(verus_keep_ghost)] K: Rebindings>(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires live(descriptor_view(old(io)),*dir), !path@.contains(0u8),
-    ensures status::preserved(old(io),final(io)), checked(old(io),final(io),target,path@,owner,*dir,r),
-        r==Ok(false) ==> exists|sample:K,id| #[trigger] binding_observed(&sample,final(io),target,path@,Ok(id))
+        old(io).returning_context(),prepare::component(marker@),
+    ensures native_commit::retains(old(io),final(io)),native_commit::current_slots(final(io))==native_commit::current_slots(old(io)),
+        final(io).returning_context(),evaluated(old(io),final(io),target,path@,owner,marker@,*dir,r),
+        r!=Err(ScratchFailure::InvalidMarkerName) && r!=Err(ScratchFailure::InvalidDirectoryPath),
+        r==Ok(false) ==> exists|sample:K,id| #[trigger] binding_observed(&sample,final(io),path@,Ok(id))
             && live(descriptor_view(&sample),*dir) && native_commit::retains(old(io),&sample)
-            && id!=Some(crate::file_identity::inode(dir.description())),
+            && !(id matches Some(m) && identity(&m)==crate::file_identity::inode(dir.description())),
 ))]
-fn check<#[cfg(verus_keep_ghost)] K: Rebindings>(
+fn prepare_candidate<#[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory>(
     #[cfg(verus_keep_ghost)] io: &mut K,
     #[cfg(verus_keep_ghost)] target: Target,
     path: &[u8],
     dir: &Owner,
     owner: u32,
+    marker: &[u8],
 ) -> Result<bool, ScratchFailure<Error>> {
     with_actor!(io, inspect(dir, owner))?;
     with_actor!((io, target), lock_slot(dir))?;
-    proof_decl! { let ghost locked = *io; }
-    let id = with_actor!(io, inspect(dir, owner))?;
-    let found = with_actor!((io, target), binding(path));
-    let result = match found {
-        Ok(Some(current)) => Ok(same_identity(id, current)),
-        Ok(None) => Ok(false),
-        Err(e) => Err(ScratchFailure::Io(e)),
+    let sample = with_actor!(io, inspect(dir, owner))?;
+    proof_decl! {let ghost checked=*io;}
+    let Some(current) = with_actor!(io, binding(path))? else {
+        return Ok(false);
     };
-    proof! { assert(rechecked(&locked,&*io,target,path@,owner,*dir,result)); }
-    result
+    if !same_file(&sample, &current) {
+        return Ok(false);
+    }
+    proof_decl! {let ghost seen=*io;}
+    #[cfg(verus_keep_ghost)]
+    let mut receipt = verus_exec_expr!(Ghost(None));
+    let result = with_actor!(
+        (io, target, &mut receipt),
+        prepare_locked(dir, owner, marker)
+    );
+    proof! {
+        native_commit::retain(old(io),&seen,&*io);
+        assert(binding_observed(&checked,&seen,path@,Ok(Some(current))));
+        assert(prepared(&seen,&*io,*dir,owner,marker@,receipt@,result));
+    }
+    result?;
+    Ok(true)
 }
 
 verus! {
-    // A successful check authorizes the listing. All other exits leave
-    // the directory untouched and stop at the final observation.
-    spec fn evaluated<K:Rebindings+ReadDirectory>(
-        opened:&K,done:&K,q:Request,h:Owner,r:Decision,
-    )->bool {
-        exists|seen:K,decision| #[trigger] checked(opened,&seen,q.target,q.path,q.owner,h,decision)
-            && match decision {
-                Ok(true)=>exists|list,report| #[trigger] prepared(&seen,done,h,q.owner,q.marker,list,report)
-                    && r==match report {Ok(())=>Ok(true),Err(e)=>Err(e)},
-                _=>*done==seen && r==decision,
-            }
-    }
-
     spec fn finished<K:Rebindings+ReadDirectory>(
         opened:&K,end:&K,q:Request,h:Owner,r:Outcome,
     )->bool {
-        exists|done:K,decision| #[trigger] evaluated(opened,&done,q,h,decision) &&
+        exists|done:K,decision| #[trigger] evaluated(opened,&done,q.target,q.path,q.owner,q.marker,h,decision) &&
             match decision {
                 Ok(true)=>*end==done && r==Ok(Some(h)),
                 _=>live(descriptor_view(&done),h) && returned_close(&done,end,q.target,h) &&
@@ -300,78 +255,6 @@ verus! {
             Ok(Some(h))=>fresh(prior,h) && live(descriptor_view(end),h) && descriptor_view(end)==prior.insert(
                 h.slot(),Descriptor{description:h.description(),close_on_exec:true}),
             _=>descriptor_view(end)==prior,
-        }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).returning_context(), prepare::component(marker@),
-    ensures {
-        let (start,end)=(*old(io),*final(io));
-        &&& retained(&start,&end,r)
-        &&& attempt(&start,&end,Request{target,path:path@,owner,marker:marker@},r)
-        &&& r==Ok(None) ==> end.left(target,path@)<start.left(target,path@)
-        &&& r matches Ok(Some(_)) ==> !path@.contains(0u8)
-        &&& r!=Err(ScratchFailure::InvalidMarkerName) && r!=Err(ScratchFailure::InvalidDirectoryPath)
-    },
-))]
-fn try_once<#[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory>(
-    #[cfg(verus_keep_ghost)] io: &mut K,
-    #[cfg(verus_keep_ghost)] target: Target,
-    path: &[u8],
-    owner: u32,
-    marker: &[u8],
-) -> Result<Option<Owner>, ScratchFailure<Error>> {
-    proof_decl! { let ghost start=*old(io); let ghost q=Request{target,path:path@,owner,marker:marker@}; }
-    let reply = with_actor!((io, target), open_candidate(path));
-    proof_decl! { let ghost opened=*io; }
-    proof! { assert(attempted(&start,&opened,q.target,q.path,reply)); }
-    let Some(dir) = reply? else {
-        proof! { io.missed(&start,target,path@); }
-        return Ok(None);
-    };
-    let decision = with_actor!((io, target), check(path, &dir, owner));
-    proof_decl! { let ghost seen=*io; }
-    #[cfg(verus_keep_ghost)]
-    let mut receipt = verus_exec_expr!(Ghost(None));
-    let result = match decision {
-        Ok(true) => {
-            let p = with_actor!(
-                (io, target, &mut receipt),
-                prepare_locked(&dir, owner, marker)
-            );
-            proof! { assert(prepared(&seen,&*io,dir,q.owner,q.marker,receipt@,p)); }
-            match p {
-                Ok(()) => Ok(true),
-                Err(e) => Err(e),
-            }
-        }
-        other => other,
-    };
-    proof_decl! { let ghost done=*io; }
-    proof! {
-        native_commit::retain(&opened,&seen,&done);
-        native_commit::retain(&start,&opened,&done);
-        assert(checked(&opened,&seen,q.target,q.path,q.owner,dir,decision));
-        assert(evaluated(&opened,&done,q,dir,result));
-    }
-    match result {
-        Ok(true) => Ok(Some(dir)),
-        _ => {
-            with_actor!((io, target), close_owned(dir));
-            proof! {
-                let end=*io;
-                native_commit::retain(&start,&done,&end);
-                assert(descriptor_view(&end) =~= descriptor_view(&start));
-                if result==Ok(false) {
-                    let (sample,id)=choose|sample:K,id| #[trigger] binding_observed(&sample,&done,target,path@,Ok(id))
-                        && live(descriptor_view(&sample),dir) && native_commit::retains(&opened,&sample)
-                        && id!=Some(crate::file_identity::inode(dir.description()));
-                    end.retired(&start,&opened,&sample,&done,target,path@,dir,id);
-                }
-            }
-            result?;
-            Ok(None)
         }
     }
 }
@@ -425,12 +308,40 @@ fn lease<#[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory>(
     ))]
     loop {
         proof_decl! { let ghost last=*io; }
-        let attempt = with_actor!((io, target), try_once(path, owner, marker));
-        proof! { native_commit::retain(&start,&last,&*io); }
-        if let Some(dir) = attempt? {
-            return Ok(dir);
+        let reply = with_actor!((io, target), open_candidate(path));
+        proof_decl! { let ghost opened=*io; }
+        proof! {
+            assert(attempted(&last,&opened,q.target,q.path,reply));
+            native_commit::retain(&start,&last,&opened);
+        }
+        if let Some(dir) = reply? {
+            let result = with_actor!((io, target), prepare_candidate(path, &dir, owner, marker));
+            proof_decl! { let ghost done=*io; }
+            proof! {
+                native_commit::retain(&last,&opened,&done);
+                native_commit::retain(&start,&last,&done);
+                assert(evaluated(&opened,&done,q.target,q.path,q.owner,q.marker,dir,result));
+            }
+            if matches!(result, Ok(true)) {
+                return Ok(dir);
+            }
+            with_actor!((io, target), close_owned(dir));
+            proof! {
+                native_commit::retain(&last,&done,&*io);
+                native_commit::retain(&start,&last,&*io);
+                assert(descriptor_view(io) =~= descriptor_view(&last));
+            }
+            result?;
+            proof! {
+                let (sample,id)=choose|sample:K,id| #[trigger] binding_observed(&sample,&done,path@,Ok(id))
+                    && live(descriptor_view(&sample),dir) && native_commit::retains(&opened,&sample)
+                    && !(id matches Some(m) && identity(&m)==crate::file_identity::inode(dir.description()));
+                io.retired(&last,&opened,&sample,&done,target,path@,dir,id);
+            }
         }
         proof! {
+            if reply==Ok(None) { io.missed(&last,target,path@); }
+            assert(attempt(&last,&*io,q,Ok(None)));
             assert(prior.push(last).drop_last() =~= prior);
             prior=prior.push(last);
         }
@@ -439,68 +350,59 @@ fn lease<#[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory>(
 
 verus! {
     type Acquired=Result<ScratchDirectory,ScratchAcquireError>;
-    pub(super) closed spec fn acquisition<K:Rebindings+ReadDirectory,C:CwdKernel>(start:&K,end:&K,cwd:&Cwd<C>,after:&Cwd<C>,
+    pub(super) closed spec fn acquisition<K:Rebindings+ReadDirectory>(start:&K,end:&K,reads:crate::public_files::Samples,target:Target,
         input:Seq<u8>,owner:u32,marker:Seq<u8>,r:Acquired)->bool {
         let (path,reply)=match r {
             Ok(dir)=>(dir.path,Ok(dir.lease.unwrap())),
             Err(e)=>(e.path,Err(e.reason)),
         };
-        &&& cwd_effect(*cwd,*after) && after.first_capture()
+        &&& one_sample(reads)
         &&& r matches Ok(dir) ==> dir.lease is Some && public::holds_owner(end,Some(dir)) && public::release_spelling(Some(dir))
         &&& if !prepare::component(marker) {
-            &&& *start==*end && *cwd==*after && path@==input && reply==Err(ScratchFailure::InvalidMarkerName)
-        } else if anchored(input,after.observations(),path,Ok(())) {
-            leased(start,end,Request{target:C::libc(),path:path@,owner,marker},reply)
+            &&& *start==*end && reads.len()==0 && path_bytes(&path)==input && reply==Err(ScratchFailure::InvalidMarkerName)
+        } else if anchored(input,reads,path,Ok(())) {
+            leased(start,end,Request{target,path:path_bytes(&path),owner,marker},reply)
         } else {
-            &&& *start==*end && path@==input
-            &&& reply matches Err(e) && anchored(input,after.observations(),path,Err(e))
+            &&& *start==*end && path_bytes(&path)==input
+            &&& reply matches Err(e) && anchored(input,reads,path,Err(e))
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).returning_context(),
-        old(cwd).observations().len()==0, old(cwd).unused(), C::libc()==target,
-    ensures acquisition(old(io),final(io),old(cwd),final(cwd),path@,uid.effective(),
+        old(cwd)@.len()==0,
+    ensures acquisition(old(io),final(io),final(cwd)@,target,path_bytes(&path),uid.effective(),
         match supplied {Some(name)=>name@,None=>b".tool-wrapper"@},r),
         r matches Ok(dir) ==> public::holds_owner(final(io),Some(dir)) && public::release_spelling(Some(dir)),
 ))]
 pub(super) fn acquire_bytes<
     #[cfg(verus_keep_ghost)] K: Rebindings + ReadDirectory,
-    #[cfg(verus_keep_ghost)] C: CwdKernel,
     #[cfg(verus_keep_ghost)] U: Credentials,
 >(
     #[cfg(verus_keep_ghost)] io: &mut K,
     #[cfg(verus_keep_ghost)] target: Target,
-    #[cfg(verus_keep_ghost)] cwd: &mut Cwd<C>,
+    #[cfg(verus_keep_ghost)] cwd: &mut Ghost<crate::public_files::Samples>,
     #[cfg(verus_keep_ghost)] uid: &U,
     mut path: PathBuf,
     supplied: Option<&[u8]>,
 ) -> Result<ScratchDirectory, ScratchAcquireError> {
     let owner = with_actor!(uid, effective_uid());
-    let marker = match supplied {
-        Some(name) => name,
-        None => default_marker(),
+    let marker = supplied.unwrap_or(default_marker());
+    let result = if prepare::marker_component(marker) {
+        match with_actor!(cwd, anchor(&mut path)) {
+            Ok(()) => with_actor!((io, target), lease(bytes(path.as_path()), owner, marker)),
+            Err(reason) => Err(reason),
+        }
+    } else {
+        Err(ScratchFailure::InvalidMarkerName)
     };
-    if !prepare::marker_component(marker) {
-        proof! { Cwd::<C>::first_effect(*old(cwd),*cwd); }
-        return Err(ScratchAcquireError {
-            path,
-            reason: ScratchFailure::InvalidMarkerName,
-        });
-    }
-    let resolution = with_actor!(cwd, anchor(&mut path));
-    proof! { Cwd::<C>::first_effect(*old(cwd),*cwd); }
-    if let Err(reason) = resolution {
-        return Err(ScratchAcquireError { path, reason });
-    }
-    match with_actor!((io, target), lease(bytes(&path), owner, marker)) {
+    match result {
         Ok(lease) => {
             let dir = ScratchDirectory {
                 path,
                 lease: Some(lease),
             };
-            proof! { public::handoff(&*io,dir); }
             Ok(dir)
         }
         Err(reason) => Err(ScratchAcquireError { path, reason }),

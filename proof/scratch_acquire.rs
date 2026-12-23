@@ -6,10 +6,10 @@ use crate::std_wait::io_errno;
 use crate::{
     native_commit::Abi,
     native_fcntl::{self, Target},
-    native_mkdir, native_path_status, prepare,
+    native_mkdir, prepare,
 };
 use crate::{scratch_cursor as cursor, std_path::path_bytes};
-use native_mkdir::{Error as Code, create as mkdir, report};
+use native_mkdir::create as mkdir;
 use std::{fs::ReadDir, io::Error};
 
 #[verus_verify]
@@ -39,19 +39,7 @@ verus! {
         }
     }
 
-    fn os(e:i32)->(r:Error) ensures io_errno(&r)==Some(e), { Error::from_raw_os_error(e) }
-
     trait CandidateStatus:Linux + PathKernel + Blocking {}
-
-    spec fn binding_observed<K:native_path_status::Kernel>(
-        before:&K,after:&K,target:Target,path:Seq<u8>,r:Result<Option<FileIdentity>,Error>,
-    )->bool {
-        &&& native_path_status::unchanged(before,after)
-        &&& exists|reply:Result<Stat,i32>| sampled(before,after,target,path,reply)
-            && report(r)==match reply {
-                Ok(s)=>Ok(Some((s.dev,s.ino))),Err(e) if e==ENOENT=>Ok(None),Err(e)=>Err(Code::Os(e)),
-            }
-    }
 
     // Only consecutive retries of this anchored path need be finite.
     // A successful mkdir or EEXIST alone never requires a decrease.
@@ -63,26 +51,14 @@ verus! {
             ensures self.left(target,path)<before.left(target,path);
 
         proof fn retired(&self,before:&Self,opened:&Self,locked:&Self,sampled:&Self,
-            target:Target,path:Seq<u8>,h:Owner,binding:Option<FileIdentity>)
+            target:Target,path:Seq<u8>,h:Owner,binding:Option<std::fs::Metadata>)
             requires attempted(before,opened,target,path,Ok(Some(h))),
                 native_commit::retains(opened,locked), live(descriptor_view(locked),h),
-                binding_observed(locked,sampled,target,path,Ok(binding)),
-                binding!=Some(crate::file_identity::inode(h.description())), returned_close(sampled,self,target,h),
+                binding_observed(locked,sampled,path,Ok(binding)),
+                !(binding matches Some(m) && identity(&m)==crate::file_identity::inode(h.description())), returned_close(sampled,self,target,h),
             ensures self.left(target,path)<before.left(target,path);
     }
 
-    fn binding<K:native_path_status::Kernel>(
-        io:&mut K,target:Target,path:&[u8],
-    )->(r:Result<Option<FileIdentity>,Error>)
-        requires !path@.contains(0u8),
-        ensures binding_observed(old(io),final(io),target,path@,r),
-    {
-        let mut witness = Ghost(Err(0));
-        match release_binding(io,target,&mut witness,path) {
-            Ok(id) => Ok(id),
-            Err(e) => Err(os(e)),
-        }
-    }
 }
 
 verus! {
@@ -92,16 +68,16 @@ verus! {
         actor: &K, owner: Owner, listing: prepare::Listing,
     ) -> bool {
         let entries = actor.frame().entries;
-        &&& actor.slots().contains_key(owner.slot())
-        &&& actor.slots()[owner.slot()].descriptor.description == owner.description()
-        &&& actor.slots()[owner.slot()].directory matches Some(parent)
+        &&& native_commit::current_slots(actor).contains_key(owner.slot())
+        &&& native_commit::current_slots(actor)[owner.slot()].descriptor.description == owner.description()
+        &&& native_commit::current_slots(actor)[owner.slot()].directory matches Some(parent)
         &&& listing.context.parent == parent && listing.context.coordinates == actor.frame().scope
         &&& listing.frame == entries
     }
 
     // Open and inspect the marker on the same procfs directory. The actor
     // supplies the environment for the actual ReadDir and its eventual close.
-    type Opened = (ReadDir,std::path::PathBuf,Result<Option<prepare::MarkerFile>,Error>,Ghost<prepare::Listing>);
+    type Opened = (ReadDir,std::path::PathBuf,Result<Option<std::fs::Metadata>,Error>,Ghost<prepare::Listing>);
     trait ReadDirectory: Linux + Branch {
         fn read_directory(&mut self, target:Target, dir:&Owner, owner:u32, marker:&[u8])
             -> (r:Result<Opened,Error>)
@@ -114,10 +90,10 @@ verus! {
                     &&& list@.context.directory == crate::file_identity::inode(dir.description())
                     &&& directory_listing(old(self),*dir,list@)
                     &&& exists|reply| #[trigger] cursor::nofollow(crate::unix_path::prefix(path_bytes(&path))+marker@,reply)
-                        && cursor::project_marker(reply)==sample
+                        && cursor::lookup_result(reply)==sample
                 },
                 Err(_) => native_commit::retains(old(self),final(self)) &&
-                    final(self).slots()==old(self).slots() && final(self).allocations()==old(self).allocations() &&
+                    native_commit::current_slots(final(self))==native_commit::current_slots(old(self)) && final(self).allocations()==old(self).allocations() &&
                     final(self).returning_context(),
             };
 
@@ -128,24 +104,23 @@ verus! {
                 directory_listing(old(self),directory@,prepare::Listing {frame:old(self).frame().entries,..list@}),
                 prepare::prepared(list@,old(self).frame().entries,result@),
             ensures native_commit::retains(old(self),final(self)),
-                final(self).slots()==old(self).slots(), final(self).allocations()==old(self).allocations(),
+                native_commit::current_slots(final(self))==native_commit::current_slots(old(self)), final(self).allocations()==old(self).allocations(),
                 final(self).returning_context(), directory_listing(final(self),directory@,list@);
     }
 
     use super::public::{self,Reason};
     use crate::native_unlink::Namespace;
-    use crate::public_files::{Cwd,CwdKernel,cwd_effect};
-    use public::ScratchDirectory;
-    use crate::path_coordinates::{self as coordinates,absolute_entry as absolute};
-    type ScratchAcquireError=public::ScratchAcquireError<Error>;
-    type PathBuf=Vec<u8>;
+    use crate::public_files::sampled as one_sample;
+    use crate::path_coordinates as coordinates;
+    use super::owner::{ScratchDirectory,ScratchAcquireError,bytes};
+    use std::path::PathBuf;
 
     trait Credentials {
         spec fn effective(&self)->u32;
         fn geteuid(&self)->(uid:u32) ensures uid==self.effective();
     }
     fn effective_uid<U:Credentials>(uid:&U)->(r:u32) ensures r==uid.effective(), { uid.geteuid() }
-    fn bytes(path:&PathBuf)->(r:&[u8]) ensures r@==path@, {path.as_slice()}
+
 
     const ARM_FLOCK:u32=32;
     const X86_FLOCK:u32=73;
@@ -154,7 +129,7 @@ verus! {
     }
 
     pub(crate) open spec fn same_status<K:status::History>(before:&K,after:&K)->bool {
-        &&& status::unchanged(before,after)
+        &&& status::preserved(before,after)
         &&& before.status_history()==after.status_history()
     }
 
@@ -166,9 +141,9 @@ verus! {
             requires slot>=0,
             ensures -4095<=r<=0, final(self).flock_request()==(opcode,slot,flags,r),
                 same_status(old(self),final(self)),
-                old(self).slots().contains_key(slot as u32) ==> {
+                native_commit::current_slots(old(self)).contains_key(slot as u32) ==> {
                     let competing=final(self).blocker() matches Some(other) &&
-                        other!=old(self).slots()[slot as u32].descriptor.description;
+                        other!=native_commit::current_slots(old(self))[slot as u32].descriptor.description;
                     &&& ((flags==LOCK_EX || flags==LOCK_EX|LOCK_NB) && r==0 ==> !competing)
                     &&& (flags==LOCK_EX|LOCK_NB && r==-(EWOULDBLOCK as i64) ==> competing)
                 };
@@ -179,9 +154,9 @@ verus! {
         ensures final(kernel).flock_request().0==flock_number(target) && final(kernel).flock_request().1==slot &&
             final(kernel).flock_request().2==flags, same_status(old(kernel),final(kernel)),
             -4095<=final(kernel).flock_request().3<=0,
-            old(kernel).slots().contains_key(slot as u32) ==> {
+            native_commit::current_slots(old(kernel)).contains_key(slot as u32) ==> {
                 let competing=final(kernel).blocker() matches Some(other) &&
-                    other!=old(kernel).slots()[slot as u32].descriptor.description;
+                    other!=native_commit::current_slots(old(kernel))[slot as u32].descriptor.description;
                 &&& ((flags==LOCK_EX || flags==LOCK_EX|LOCK_NB) && r is Ok ==> !competing)
                 &&& (flags==LOCK_EX|LOCK_NB && r==Err(EWOULDBLOCK) ==> competing)
             },
@@ -215,42 +190,21 @@ verus! {
     {
         match libc_flock(kernel,target,dir.as_raw_fd(),LOCK_EX) {
             Ok(_) => Ok(()),
-            Err(error) => Err(os(error)),
-        }
-    }
-
-    spec fn status_for<K:CandidateStatus>(
-        before:&K,after:&K,h:Owner,result:Result<acquire::Directory,Error>,
-    )->bool {
-        exists|raw:Result<Stat,i32>| #[trigger] descriptor_sample(before,after,h,raw) &&
-            report(result)==match raw {
-                Ok(info)=>Ok(acquire::directory_fields(info.dev,info.ino,info.uid,info.mode)),
-                Err(e)=>Err(Code::Os(e)),
-            }
-    }
-
-    fn directory_status<K:CandidateStatus>(io:&mut K,dir:&Owner)->(r:Result<acquire::Directory,Error>)
-        requires live(descriptor_view(old(io)),*dir),
-        ensures status_for(old(io),final(io),*dir,r), status::unchanged(old(io),final(io)),
-            r matches Ok(d) ==> d.identity==crate::file_identity::inode(dir.description()),
-    {
-        match descriptor_status(io,dir) {
-            Ok(info)=>Ok(acquire::directory(info.dev,info.ino,info.uid,info.mode)),
-            Err(e)=>Err(os(e)),
+            Err(error) => Err(Error::from_raw_os_error(error)),
         }
     }
 
     spec fn prepared<K:ReadDirectory>(before:&K,after:&K,h:Owner,owner:u32,marker:Seq<u8>,
         listing:Option<prepare::Listing>,r:Result<(),Reason<Error>>)->bool {
         &&& native_commit::retains(before,after)
-        &&& after.slots()==before.slots() && after.returning_context()
+        &&& native_commit::current_slots(after)==native_commit::current_slots(before) && after.returning_context()
         &&& match listing {
             None=>r matches Err(Reason::Io(_)),
             Some(list)=> {
                 &&& directory_listing(after,h,list)
                 &&& list.context==prepare::DirectoryContext {
                     directory:crate::file_identity::inode(h.description()),
-                    parent:before.slots()[h.slot()].directory.unwrap(),
+                    parent:native_commit::current_slots(before)[h.slot()].directory.unwrap(),
                     coordinates:before.frame().scope, owner, marker_name:marker,
                 }
                 &&& prepare::prepared(list,before.frame().entries,r)

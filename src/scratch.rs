@@ -6,33 +6,27 @@ mod cursor;
 #[cfg(kani)]
 #[path = "../proof/native_scratch_open.rs"]
 mod native_scratch_open;
+mod owner;
 mod prepare;
+use owner::bytes;
+pub use owner::{ScratchAcquireError, ScratchDirectory};
 mod stable_id;
 pub use cleanup::ScratchRelease;
 pub use prepare::ScratchFailure;
 pub use stable_id::StableId;
 
 use crate::diagnostic;
-use crate::file_identity::FileIdentity;
-use crate::files::file_identity;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::retry_on_intr;
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, File};
+#[cfg(test)]
+use std::fs;
+use std::fs::{DirBuilder, File};
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-
-/// Acquisition failure with the attempted path and the original cause.
-#[derive(Debug)]
-pub struct ScratchAcquireError {
-    /// Anchored path, or the supplied path if validation or anchoring failed.
-    pub path: PathBuf,
-    /// The domain rejection or original operating-system error.
-    pub reason: ScratchFailure,
-}
 
 impl std::fmt::Display for ScratchAcquireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -48,12 +42,6 @@ impl std::error::Error for ScratchAcquireError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.reason.presentation().err().map(|error| error as _)
     }
-}
-
-/// A private scratch directory held open and locked for an invocation.
-pub struct ScratchDirectory {
-    path: PathBuf,
-    lease: Option<File>,
 }
 
 fn open_directory(base: Option<&File>, name: &[u8]) -> io::Result<File> {
@@ -85,28 +73,6 @@ impl ScratchDirectory {
     pub fn acquire_with_marker(path: PathBuf, marker: &str) -> Result<Self, ScratchAcquireError> {
         acquire::acquire_bytes(path, Some(marker.as_bytes()))
     }
-
-    /// Return the anchored path to pass to the tool.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Return the open directory lock that may be inherited by the tool.
-    #[must_use]
-    pub const fn lease(&self) -> Option<&File> {
-        self.lease.as_ref()
-    }
-
-    /// Release this invocation's lease and report whether cleanup was possible.
-    /// Keep path bindings stable during recursive removal, as on drop.
-    #[must_use]
-    pub fn release(mut self) -> ScratchRelease {
-        let report = cleanup::release_owned(&self.path, &mut self.lease);
-        report.unwrap_or_else(|| {
-            ScratchRelease::Unexamined(io::Error::other("missing scratch lease"))
-        })
-    }
 }
 
 impl Drop for ScratchDirectory {
@@ -115,14 +81,6 @@ impl Drop for ScratchDirectory {
         if let Some(error) = cleanup::removal_error(&report) {
             diagnostic::stderr(diagnostic::Line::Scratch(self.path.as_os_str(), error));
         }
-    }
-}
-
-fn path_identity(path: &Path) -> io::Result<Option<FileIdentity>> {
-    match fs::symlink_metadata(path) {
-        Ok(info) => Ok(Some(file_identity(&info))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
     }
 }
 
@@ -135,16 +93,8 @@ fn effective_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-fn bytes(path: &Path) -> &[u8] {
-    path.as_os_str().as_bytes()
-}
-
 fn mkdir(path: &[u8], mode: u32) -> io::Result<()> {
     DirBuilder::new().mode(mode).create(OsStr::from_bytes(path))
-}
-
-fn binding(path: &[u8]) -> io::Result<Option<FileIdentity>> {
-    path_identity(Path::new(OsStr::from_bytes(path)))
 }
 
 fn lock_slot(file: &File) -> io::Result<()> {
@@ -165,7 +115,12 @@ fn prepare_locked(lease: &File, owner: u32, marker: &[u8]) -> Result<(), Scratch
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_identity::{FileIdentity, file_identity};
     use std::os::unix::fs::MetadataExt;
+
+    fn binding(path: &[u8]) -> io::Result<Option<FileIdentity>> {
+        Ok(cursor::binding(path)?.as_ref().map(file_identity))
+    }
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -196,16 +151,16 @@ mod tests {
         let path = temp.path().join("work");
         let moved = temp.path().join("moved");
         let file = acquire::open_candidate(bytes(&path))?.expect("open creates the directory");
-        let before = cursor::directory_status(&file)?;
+        let before = file_identity(&cursor::directory_status(&file)?);
         lock_slot(&file)?;
         fs::rename(&path, &moved)?;
         fs::create_dir(&path)?;
-        assert_eq!(before.identity, cursor::directory_status(&file)?.identity);
-        assert_ne!(Some(before.identity), path_identity(&path)?);
+        assert_eq!(before, file_identity(&cursor::directory_status(&file)?));
+        assert_ne!(Some(before), binding(bytes(&path))?);
         fs::remove_dir(&path)?;
         std::os::unix::fs::symlink(&moved, &path)?;
-        let binding = path_identity(&path)?.expect("the symlink exists");
-        assert_ne!(before.identity, binding);
+        let binding = binding(bytes(&path))?.expect("the symlink exists");
+        assert_ne!(before, binding);
         Ok(())
     }
 
@@ -344,7 +299,7 @@ mod tests {
         let file = open_directory(Some(&original), b".")?;
         let reopened = file_identity(&file.metadata()?);
         assert_eq!(reopened, file_identity(&original.metadata()?));
-        assert_ne!(Some(reopened), path_identity(&path)?);
+        assert_ne!(Some(reopened), binding(bytes(&path))?);
         assert!(fcntl_getfd(&file)?.contains(FdFlags::CLOEXEC));
         drop(original);
         assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));

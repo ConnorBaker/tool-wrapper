@@ -24,7 +24,7 @@ use crate::{
     native_signals::LinuxSignalIo as Signals,
     native_wait::Error as WaitError,
     producer,
-    public_files::{Cwd, CwdKernel},
+    public_files::Samples,
     reservation::Reserved,
     scratch_lease::CoordinateScope,
 };
@@ -50,7 +50,7 @@ pub(super) fn close<I:CleanupView>(
 ) -> (r:Result<(),Error>)
     requires !owner_path(&directory).contains(0u8),
     ensures cleaned(old(actor),final(actor),target,owner_path(&directory),final(evidence)@),
-        native_commit::retains(old(actor),final(actor)), final(actor).slots() == old(actor).slots(),
+        native_commit::retains(old(actor),final(actor)), native_commit::current_slots(final(actor)) == native_commit::current_slots(old(actor)),
         r == cleanup_result(final(evidence)@),
 {
     let mut retired = Tracked(None);
@@ -108,7 +108,7 @@ pub(super) open spec fn attempted<I:PathIo+CleanupScope,C:Editor<Io=I>>(
     &&& match unused { Some(edit) => edit.retired(&closed,&at,None), None => at==closed }
     &&& native_commit::retains(&closed,&at) && native_commit::retains(&at,end) && native_commit::retains(&closed,end)
     &&& cleaned(&at,end,target,owner_path(&reserved.directory),removal)
-    &&& end.slots()==at.slots()
+    &&& native_commit::current_slots(end)==native_commit::current_slots(&at)
 }
 
 pub(super) open spec fn builder_returned<M:Create+StatusHistory>(before:&M,after:&M,staged:Seq<u8>,built:bool) -> bool {
@@ -143,14 +143,14 @@ pub(super) open spec fn command_bindings<M:native_commit::Observations + ?Sized>
 }
 
 #[verifier::prophetic]
-pub(super) open spec fn builder_domain<K,S,M,B>(
+pub(super) open spec fn builder_domain<S,M,B>(
     input:Seq<u8>,target:crate::native_fcntl::Target,command:B,
 ) -> bool
-    where K:CwdKernel, S:PathIo, M:BuilderWorld,
+    where S:PathIo, M:BuilderWorld,
         B:FnOnce(&Path)->Result<Command,Error>,
 {
-    forall|c:Cwd<K>,s:S,before:M,owner:Reserved,path:&Path|
-        #[trigger] reserved(input,target,c.observations(),s.history(),before.mkdirs(),Ok(owner))
+    forall|c:Samples,s:S,before:M,owner:Reserved,path:&Path|
+        #[trigger] reserved(input,target,c,s.history(),before.mkdirs(),Ok(owner))
         && #[trigger] spelling(path) == owner.staged.path_bytes() ==> command.requires((path,))
 }
 
@@ -171,10 +171,10 @@ pub(super) enum Attempt<I,S,C> {
 }
 
 #[verifier::prophetic]
-pub(super) open spec fn built<D:CwdKernel,F:PathIo,K:BuilderWorld,B:FnOnce(&Path)->Result<Command,Error>>(
-    input:Seq<u8>,target:Target,cwd:&Cwd<D>,stat:&F,build:B,prior:&K,ready:&K,owner:Reserved,returned:&K,reply:Result<Command,Error>,
+pub(super) open spec fn built<F:PathIo,K:BuilderWorld,B:FnOnce(&Path)->Result<Command,Error>>(
+    input:Seq<u8>,target:Target,cwd:Samples,stat:&F,build:B,prior:&K,ready:&K,owner:Reserved,returned:&K,reply:Result<Command,Error>,
 ) -> bool {
-    &&& reserved(input,target,cwd.observations(),stat.history(),ready.mkdirs(),Ok(owner))
+    &&& reserved(input,target,cwd,stat.history(),ready.mkdirs(),Ok(owner))
     &&& native_commit::unchanged_history(prior,ready)
     &&& exists|p:&Path| #[trigger] spelling(p) == owner.staged.path_bytes() && build.ensures((p,),reply)
     &&& builder_returned(ready,returned,owner.staged.path_bytes(),reply is Ok)
@@ -183,13 +183,13 @@ pub(super) open spec fn built<D:CwdKernel,F:PathIo,K:BuilderWorld,B:FnOnce(&Path
 
 #[verifier::prophetic]
 #[verifier::opaque]
-pub(super) open spec fn produced<K,D,F,S,B,C,const MUSL:bool>(
-    input:Seq<u8>,target:Target,cwd:&Cwd<D>,stat:&F,build:B,editor:C,prior:&K,
+pub(super) open spec fn produced<K,F,S,B,C,const MUSL:bool>(
+    input:Seq<u8>,target:Target,cwd:Samples,stat:&F,build:B,editor:C,prior:&K,
     caller:&Signals<S,MUSL>,signals:&Signals<S,MUSL>,result:RunResult<Error,WaitError>,
     receipt:(K,Attempt<K,Signals<S,MUSL>,C>),
 ) -> bool
     where K:ForkTimeline<Child=S>+command_drop::Runtime+PathIo+CleanupView+BuilderWorld<MkdirScope=CoordinateScope>,
-        D:CwdKernel,F:PathIo,S:native_child::Kernel,C:Editor<Io=K>,B:FnOnce(&Path)->Result<Command,Error>,
+        F:PathIo,S:native_child::Kernel,C:Editor<Io=K>,B:FnOnce(&Path)->Result<Command,Error>,
 {
     let (after,attempt) = receipt;
     &&& native_commit::retains(prior,&after)
@@ -197,7 +197,7 @@ pub(super) open spec fn produced<K,D,F,S,B,C,const MUSL:bool>(
     &&& match attempt {
         Attempt::Unreserved(ready,discarded) => {
             &&& *signals == *caller && result.cleanup == StagingCleanup::NoOwner
-            &&& result.outcome matches Err(e) && reserved(input,target,cwd.observations(),stat.history(),ready.mkdirs(),Err(e))
+            &&& result.outcome matches Err(e) && reserved(input,target,cwd,stat.history(),ready.mkdirs(),Err(e))
             &&& native_commit::unchanged_history(prior,&ready)
             &&& editor.retired(&ready,&discarded,None) && native_commit::retains(&ready,&discarded)
             &&& unused_builder_dropped(&discarded,&after)

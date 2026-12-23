@@ -10,8 +10,8 @@ use crate::{
     native_path_status::{self, History},
     native_publication_io::{initial_observation, initially_examined},
     native_unlink::Namespace,
-    path_coordinates::{ResolveError, coordinates, resolve_output, resolved_bytes, same_name},
-    public_files::{Cwd, CwdKernel, cwd_effect},
+    path_coordinates::{ResolveError, coordinates, output_name, resolved_bytes, same_name},
+    public_files::{Samples, sampled},
     publication::{self, PublicationError, PublicationOperation::*, UnpublishedCause},
     reservation::{Reserved, child_named, chosen, directory_spelling},
     scratch_lease::{CoordinateScope, named_admitted, traversal::pruned},
@@ -117,7 +117,7 @@ pub(super) closed spec fn cleaned<K:CleanupScope>(
     let lookup = observed.status_history().last().report;
     &&& attempt.removal.path == path
     &&& native_commit::unchanged_history(before,observed)
-    &&& observed.slots() == before.slots() && observed.allocations() == before.allocations()
+    &&& observed.allocations() == before.allocations()
     &&& before.frame().entries == observed.frame().entries
     &&& observed.status_history() == status.push(native_path_status::Observation {
         subject: native_path_status::Subject::NoFollowPath(path), report: lookup,
@@ -125,7 +125,7 @@ pub(super) closed spec fn cleaned<K:CleanupScope>(
     &&& observed.status_history().is_prefix_of(after.status_history())
     &&& native_commit::retains(before,after)
     &&& after.history() == before.history().push((StatCall::StageCleanup(path),native_commit::unit_reply(attempt.removal.raw)))
-    &&& after.slots() == before.slots() && after.allocations() == before.allocations()
+    &&& native_commit::current_slots(after) == native_commit::current_slots(before) && after.allocations() == before.allocations()
     &&& after.returning_context() == observed.returning_context()
     &&& after.frame().scope == observed.frame().scope
     &&& after.frame().stable == observed.frame().stable
@@ -148,7 +148,7 @@ pub(super) proof fn cleanup_retains<K:CleanupScope>(
     before:&K, after:&K, target:Target, path:Seq<u8>, attempt:NativeCleanup<K>,
 )
     requires cleaned(before,after,target,path,attempt),
-    ensures native_commit::retains(before,after), after.slots() == before.slots(),
+    ensures native_commit::retains(before,after), native_commit::current_slots(after) == native_commit::current_slots(before),
 {}
 
 }
@@ -189,20 +189,24 @@ pub(super) closed spec fn resolution_error(error:ResolveError<i32>) -> Error {
     }
 }
 
-pub(super) fn resolve<K:CwdKernel>(io:&mut Cwd<K>,input:&[u8]) -> (r:Result<Vec<u8>,Error>)
-    requires old(io).observations().len() == 0, !directory_spelling(input@),
-    ensures resolved_bytes(input@,final(io).observations()) matches Some(answer) &&
+pub(super) fn resolve(io:&mut Ghost<Samples>,input:&[u8]) -> (r:Result<Vec<u8>,Error>)
+    requires !directory_spelling(input@),
+    ensures resolved_bytes(input@,final(io)@) matches Some(answer) &&
         match answer {
             Ok(path) => r matches Ok(absolute) && absolute@ == path,
             Err(error) => r == Err(resolution_error(error)),
         },
-        cwd_effect(*old(io),*final(io)),
+        sampled(final(io)@),
         r matches Ok(path) ==> same_name(input@,path@),
 {
-    match resolve_output(io,input) {
+    let result = crate::unix_path::absolute_bytes(input,io);
+    proof { output_name(input@,io@,match &result {Ok(p)=>Ok(p@),Err(e)=>Err(*e)}); }
+    match result {
         Ok(path) => Ok(path),
-        Err(ResolveError::EmptyPath) => Err(Error::EmptyDestination),
-        Err(ResolveError::CurrentDirectory(errno)) => Err(Error::Os(errno)),
+        Err(error) => match error.raw_os_error() {
+            Some(errno) => Err(Error::Os(errno)),
+            None => Err(Error::EmptyDestination),
+        },
     }
 }
 

@@ -33,11 +33,6 @@ verus! {
 }
 
 verus! {
-    #[verus::trusted]
-    pub(crate) open spec fn cwd_sample(sample:Option<Result<Seq<u8>,i32>>) -> Seq<Result<Seq<u8>,i32>> {
-        match sample { Some(result) => seq![result], None => Seq::empty() }
-    }
-
     pub(crate) const EMPTY_PATH_MESSAGE: &str = "cannot make an empty path absolute";
 
     #[verus::trusted(spec)]
@@ -68,14 +63,14 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus::trusted)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-    absolute_reply(path@,cwd_sample(final(sample)@),match r {
+    absolute_reply(path@,final(sample)@,match r {
         Ok(path) => Ok(crate::std_path::path_bytes(&path)),
         Err(error) => Err(error),
     }),
 ))]
 pub(crate) fn absolute(
     path: &[u8],
-    #[cfg(verus_keep_ghost)] sample: &mut Ghost<Option<Result<Seq<u8>, i32>>>,
+    #[cfg(verus_keep_ghost)] sample: &mut Ghost<Seq<Result<Seq<u8>, i32>>>,
 ) -> std::io::Result<PathBuf> {
     std::path::absolute(OsStr::from_bytes(path))
 }
@@ -90,14 +85,11 @@ pub(crate) fn absolute_bytes(
     path: &[u8],
     #[cfg(verus_keep_ghost)] reports: &mut Ghost<Seq<Result<Seq<u8>, i32>>>,
 ) -> std::io::Result<Vec<u8>> {
-    #[cfg(verus_keep_ghost)]
-    let mut sample = verus_exec_expr!(Ghost(None));
     let result = absolute(
         path,
         #[cfg(verus_keep_ghost)]
-        &mut sample,
+        reports,
     );
-    proof! { *reports = Ghost(cwd_sample(sample@)); }
     Ok(result?.into_os_string().into_vec())
 }
 

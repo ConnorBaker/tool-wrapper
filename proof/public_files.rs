@@ -4,11 +4,9 @@ use crate::inputs::{Edit, ReservedInput, RewriteError};
 use crate::response_open::{self, RegularInput, read_regular};
 use crate::response_stage::{self, appended, copied, created, descriptor_table};
 use crate::{
-    file_identity::{Entry, FileIdentity, same_identity},
+    file_identity::{Entry, FileIdentity},
     native_commit::{self, Abi, Call, Observations, Reply, current_slots, restored_slots},
     native_direct_output::{PathIo, entry_follow, followed_entry},
-    native_metadata::{Stat, file_identity},
-    path_coordinates::{self, ResolveError, bare_name, final_name, rooted, terminal},
     public_values::{
         self, PathPrefixMap, Rules,
         environment::{Environment, lookup},
@@ -338,7 +336,7 @@ impl<I:PathIo> NativeFollow<I> {
     }
 }
 
-type CwdReport = Result<Seq<u8>,i32>;
+pub(crate) type CwdReport = Result<Seq<u8>,i32>;
 
 pub(crate) open spec fn cwd_reply(r: Result<Vec<u8>,i32>) -> CwdReport {
     match r { Ok(path) => Ok(path@), Err(error) => Err(error) }
@@ -357,93 +355,27 @@ pub(crate) open spec fn cwd_report(report:CwdReport) -> bool {
 pub(crate) trait CwdKernel {
     spec fn libc() -> Libc;
     spec fn live(&self) -> Set<i32>;
+    spec fn captures(&self) -> Samples;
     spec fn captured(before:&Self, after:&Self, report:CwdReport) -> bool;
 
     fn target(&self) -> (target: Libc) ensures target == Self::libc();
 
     fn capture(&mut self) -> (r: Result<Vec<u8>,i32>)
         ensures final(self).live() == old(self).live(),
+            final(self).captures()==old(self).captures().push(cwd_reply(r)),
             Self::captured(old(self),final(self),cwd_reply(r)),
             cwd_report(cwd_reply(r));
 }
 
-pub(crate) open spec fn cwd_effect<K:CwdKernel>(before:Cwd<K>,after:Cwd<K>) -> bool {
-    after == before || ({
-        let reports = after.observations();
-        &&& reports.len()>0
-        &&& reports == before.observations().push(reports.last())
-        &&& before.live()==after.live()
-        &&& cwd_report(reports.last())
-    })
+pub(crate) type Samples = Seq<CwdReport>;
+
+pub(crate) open spec fn sampled(cwd:Samples) -> bool {
+    cwd.len() == 0 || (cwd.len() == 1 && cwd_report(cwd[0]))
 }
 
-pub(crate) struct Cwd<K> { kernel: K, calls: Ghost<Seq<CwdReport>> }
-
-impl<K:CwdKernel> Cwd<K> {
-    pub(crate) closed spec fn observations(&self) -> Seq<CwdReport> { self.calls@ }
-
-    pub(crate) closed spec fn live(&self) -> Set<i32> { self.kernel.live() }
-
-    pub(crate) open spec fn covers<I:Observations>(&self,io:&I) -> bool {
-        forall|fd:i32| fd>=0 && native_commit::current_slots(io).contains_key(fd as u32)
-            ==> #[trigger] self.live().contains(fd)
-    }
-
-    pub(crate) closed spec fn unused(&self) -> bool { self.calls@.len() == 0 }
-
-    pub(crate) closed spec fn first_capture(&self) -> bool {
-        self.unused() || (self.calls@.len() == 1 && cwd_report(self.calls@.last()))
-    }
-
-    pub(crate) proof fn first_effect(before:Self, after:Self)
-        requires before.unused(), cwd_effect(before,after),
-        ensures after.first_capture(),
-    {}
-
-    fn current_dir(&mut self) -> (result: Result<Vec<u8>,i32>)
-        ensures final(self).calls@==old(self).calls@.push(cwd_reply(result)),
-            cwd_effect(*old(self),*final(self)),
-            K::captured(&old(self).kernel,&final(self).kernel,cwd_reply(result)),
-            result matches Ok(path) ==> crate::path_coordinates::clean_root(path@),
-    {
-        let result = self.kernel.capture();
-        self.calls = Ghost(self.calls@.push(cwd_reply(result)));
-        result
-    }
-
-    pub(crate) fn absolute(&mut self,path:&[u8]) -> (r:Result<Vec<u8>,ResolveError<i32>>)
-        ensures path_coordinates::resolution(path@,
-                final(self).observations().skip(old(self).observations().len() as int),r),
-            cwd_effect(*old(self),*final(self)),
-            path@.len()==0 || rooted(path@) ==> *final(self)==*old(self),
-            r matches Ok(p) ==> rooted(p@) &&
-                (forall|at:int| terminal(path@,at) && bare_name(path@.skip(at)) ==>
-                    #[trigger] final_name(p@,path@.skip(at))),
-    {
-        let mut captured = Ghost(Seq::empty());
-        let result = crate::unix_path::absolute_bytes(path,&mut captured);
-        let ghost reports = captured@;
-        let ghost prior = self.calls@;
-        self.calls = Ghost(prior + reports);
-        proof {
-            let expected = path_coordinates::resolved_bytes(path@,reports)->Some_0;
-            path_coordinates::resolution_samples(path@,reports,expected);
-            assert(self.calls@.skip(prior.len() as int) =~= reports);
-            if reports.len()==1 {
-                assert(self.calls@ =~= prior.push(reports[0]));
-            } else {
-                assert(self.calls@ =~= prior);
-            }
-        }
-        match result {
-            Ok(path) => Ok(path),
-            Err(error) => match error.raw_os_error() {
-                Some(errno) => Err(ResolveError::CurrentDirectory(errno)),
-                None => Err(ResolveError::EmptyPath),
-            },
-        }
-    }
-
+spec fn covers<K:CwdKernel,I:Observations>(cwd:&K,io:&I) -> bool {
+    forall|fd:i32| fd>=0 && native_commit::current_slots(io).contains_key(fd as u32)
+        ==> #[trigger] cwd.live().contains(fd)
 }
 
 // The map decoded by the public API is also the map used for cwd aliases.
@@ -457,39 +389,43 @@ spec fn alias<S:Directories,E>(rules:Rules,cwd:Result<Bytes,E>,before:&S,after:&
     }
 }
 
-spec fn native_alias<K:CwdKernel,I:PathIo>(rules:Rules,before:&Cwd<K>,after:&Cwd<K>,
+spec fn native_alias<K:CwdKernel,I:PathIo>(rules:Rules,before:&K,after:&K,
     prior:&NativeFollow<I>,status:&NativeFollow<I>,answer:Option<Vec<u8>>) -> bool {
     &&& prior.extends(status)
-    &&& after.calls@.len()==before.calls@.len()+1
-    &&& cwd_effect(*before,*after)
-    &&& K::captured(&before.kernel,&after.kernel,after.calls@.last())
-    &&& alias(rules,after.calls@.last(),prior,status,answer)
+    &&& before.live()==after.live()
+    &&& exists|sample:CwdReport| #[trigger] K::captured(before,after,sample)
+        && after.captures()==before.captures().push(sample)
+        && cwd_report(sample) && alias(rules,sample,prior,status,answer)
 }
 
 fn mapped_native<K:CwdKernel,I:PathIo>(
-    paths: &PathPrefixMap, cwd_source: &mut Cwd<K>, status: &mut NativeFollow<I>,
+    paths: &PathPrefixMap, cwd_source: &mut K, status: &mut NativeFollow<I>,
 ) -> (result: Option<Vec<u8>>)
     requires old(status).connected(),
     ensures native_alias(paths.0.deep_view(),old(cwd_source),final(cwd_source),old(status),final(status),result),
 {
-    let result = match cwd_source.current_dir() {
+    let sample = cwd_source.capture();
+    let result = match sample {
         Ok(cwd) => remap::working_directory(&paths.0,&cwd,status),
         Err(_) => None,
     };
-    proof { old(status).extend(status); }
+    proof {
+        old(status).extend(status);
+        assert(K::captured(old(cwd_source),cwd_source,cwd_reply(sample)));
+    }
     result
 }
 
 // A client may ask for the alias immediately after reading configuration.
 // Invalid configuration has no cwd or metadata observations.
 fn configured_alias<K:CwdKernel,I:PathIo>(
-    environment:&mut impl Environment, cwd:&mut Cwd<K>, io:I,
+    environment:&mut impl Environment, cwd:&mut K, io:I,
 ) -> (r:(Result<Option<Vec<u8>>,public_values::Error>,NativeFollow<I>))
     requires K::libc().abi() == crate::installed_open::abi(),
     ensures final(environment).reads() == old(environment).reads().push(
                 (b"BUILD_PATH_PREFIX_MAP"@,final(environment).reads().last().1)),
         r.1.origin()==(K::libc().abi(),io),
-        old(cwd).covers(&io) ==> final(cwd).covers(&r.1.io),
+        covers(old(cwd),&io) ==> covers(final(cwd),&r.1.io),
         match public_values::decoded(lookup(final(environment).reads().last().1,
             b"BUILD_PATH_PREFIX_MAP"@).unwrap_or(Seq::empty())) {
             Err(e) => r.0==Err(e) && *old(cwd)==*final(cwd) && r.1.io==io && r.1.samples().len()==0,
@@ -497,18 +433,12 @@ fn configured_alias<K:CwdKernel,I:PathIo>(
                 &NativeFollow::start(io,K::libc().abi()),&r.1,path),
         },
 {
-    let mut status = NativeFollow::new(io,cwd.kernel.target().architecture());
+    let mut status = NativeFollow::new(io,cwd.target().architecture());
     let result = match PathPrefixMap::from_environment(environment) {
         Err(e) => Err(e),
         Ok(paths) => Ok(mapped_native(&paths,cwd,&mut status)),
     };
     (result,status)
-}
-
-fn same_file(a: &Stat, b: &Stat) -> (same: bool)
-    ensures same == (a.dev == b.dev && a.ino == b.ino),
-{
-    same_identity(file_identity(a),file_identity(b))
 }
 
 fn special_file<I:PathIo>(path: &[u8], status: &mut NativeFollow<I>) -> (special: bool)

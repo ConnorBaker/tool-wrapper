@@ -1,7 +1,6 @@
 //! Unix component coordinates for commands, response files and output adapters.
 
 use crate::{
-    public_files::{Cwd, CwdKernel, cwd_effect},
     reservation::directory_spelling,
     unix_path::{entry_spelling, prefix},
 };
@@ -430,48 +429,27 @@ pub(super) proof fn reserved_child(parent:Seq<u8>,path:Seq<u8>,child:Seq<u8>)
     last_name(path,path,at);
 }
 
-pub(super) fn resolve_output<K:CwdKernel>(io:&mut Cwd<K>,input:&[u8])
-    -> (r:Result<Vec<u8>,ResolveError<i32>>)
-    requires old(io).observations().len() == 0, !directory_spelling(input@),
-    ensures resolution(input@,final(io).observations(),r), cwd_effect(*old(io),*final(io)),
-        resolved_bytes(input@,final(io).observations()) == Some(match r {
-            Ok(path) => Ok(path@), Err(e) => Err(e),
-        }),
-        r matches Ok(path) ==> same_name(input@,path@),
+pub(crate) proof fn scratch_name(path:Seq<u8>,at:int)
+    requires 0<=at<path.len(),at==0 || path[at-1]==b'/',crate::prepare::component(path.skip(at)),
+    ensures terminal(path,at) && bare_name(path.skip(at)),
 {
-    proof { terminal_exists(input@); }
-    let ghost at = choose|i:int| #[trigger] terminal(input@,i);
-    proof { if input.len() > 0 { directory_or_name(input@,at); } }
-    let result = io.absolute(input);
-    proof {
-        if let Ok(path) = &result {
-            assert(input.len() > 0);
-            assert(same_name(input@,path@));
-        }
+    let name=path.skip(at);
+    assert forall|i:int| at<=i<path.len() implies #[trigger] path[i]!=b'/' by {
+        assert(name[i-at]==path[i]); if name[i-at]==b'/' {assert(name.contains(b'/'));}
     }
-    result
 }
 
+// The same std observation used by the production resolver determines
+// the final component. Empty input and cwd failure have distinct replies.
+pub(super) proof fn output_name(input:Seq<u8>,cwd:crate::public_files::Samples,result:std::io::Result<Seq<u8>>)
+    requires !directory_spelling(input), crate::unix_path::absolute_reply(input,cwd,result),
+    ensures crate::public_files::sampled(cwd),
+        result matches Ok(path) ==> same_name(input,path),
+{
+    terminal_exists(input);
+    let at = choose|i:int| #[trigger] terminal(input,i);
+    if input.len() > 0 { directory_or_name(input,at); }
+    resolution_samples(input,cwd,resolved_bytes(input,cwd)->Some_0);
 }
 
-// Scratch admits only a nonempty final ordinary component. That makes the
-// standard library's empty-path error unreachable and preserves the cwd error.
-verus! {
-    pub(crate) fn absolute_entry<K:CwdKernel>(io:&mut Cwd<K>,path:&[u8],Ghost(at):Ghost<int>)->(r:Result<Vec<u8>,i32>)
-        requires old(io).observations().len()==0,0<=at<path.len(),at==0 || path@[at-1]==b'/',
-            crate::prepare::component(path@.skip(at)),
-        ensures resolution(path@,final(io).observations(),match r {Ok(p)=>Ok(p),Err(e)=>Err(ResolveError::CurrentDirectory(e))}),
-            cwd_effect(*old(io),*final(io)),
-            r matches Ok(p) ==> final_name(p@,path@.skip(at)),
-    {
-        let ghost name=path@.skip(at);
-        assert forall|i:int| at<=i<path.len() implies #[trigger] path@[i]!=b'/' by {
-            assert(name[i-at]==path@[i]); if name[i-at]==b'/' {assert(name.contains(b'/'));}
-        }
-        assert(terminal(path@,at) && bare_name(name));
-        match io.absolute(path) {
-            Ok(resolved)=>Ok(resolved), Err(ResolveError::CurrentDirectory(e))=>Err(e),
-            Err(ResolveError::EmptyPath)=>unreachable!(),
-        }
-    }
 }

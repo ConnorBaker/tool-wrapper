@@ -121,16 +121,19 @@ def expect(pipe, marker):
     assert received == marker, (received, marker)
 
 
+def traced(command, calls, *faults, options=(), check=True):
+    injections = [arg for rule in faults for arg in ("-e", f"inject={rule}")]
+    return subprocess.run(
+        ["strace", "--kill-on-exit", "-qq", *options, "-e", f"trace={calls}", *injections, *command],
+        check=check, capture_output=True, text=True, timeout=TIMEOUT,
+    )
+
+
 def watched_mask(probe):
     # Keep one receipt observable even if the child is already waitable.
-    run = subprocess.run(
-        ["strace", "--kill-on-exit", "-qq", "-X", "raw", "-e",
-         "trace=getpid,rt_sigprocmask,rt_sigtimedwait,wait4",
-         "-e", "inject=wait4:retval=0:when=1",
-         probe, "supervise-child", sys.executable, "-IS", "-c",
-         "import os; print(os.getppid(), flush=True)"],
-        check=True, capture_output=True, text=True, timeout=TIMEOUT,
-    )
+    run = traced([probe, "supervise-child", sys.executable, "-IS", "-c",
+                  "import os; print(os.getppid(), flush=True)"],
+                 "getpid,rt_sigprocmask,rt_sigtimedwait,wait4", "wait4:retval=0:when=1", options=("-X", "raw"))
     parent = int(run.stdout)
     expected = "[1 2 3 10 12 15 17 18 20 21 22]"
     trace = run.stderr.splitlines()
@@ -146,12 +149,9 @@ def watched_mask(probe):
 
 
 def interrupted_receive(probe, *, musl):
-    run = subprocess.run(
-        ["strace", "--kill-on-exit", "-qq", "-X", "raw", "-e", "trace=wait4,rt_sigtimedwait",
-         "-e", "inject=wait4:retval=0:when=1", "-e", "inject=rt_sigtimedwait:error=EINTR:when=1",
-         probe, "supervise-child", sys.executable, "-IS", "-c", "pass"],
-        check=True, capture_output=True, text=True, timeout=TIMEOUT,
-    )
+    run = traced([probe, "supervise-child", sys.executable, "-IS", "-c", "pass"],
+                 "wait4,rt_sigtimedwait", "wait4:retval=0:when=1", "rt_sigtimedwait:error=EINTR:when=1",
+                 options=("-X", "raw"))
     trace = run.stderr.splitlines()
     interrupted, = [i for i, call in enumerate(trace)
                     if call.startswith("rt_sigtimedwait(") and "EINTR" in call and "(INJECTED)" in call]
@@ -171,12 +171,9 @@ assert select.select([0], [], [], 2)[0] and os.read(0, 1) == b""
 print(os.getpid(), flush=True)
 os._exit(43)
 """
-    run = subprocess.run(
-        ["strace", "--kill-on-exit", "-qq", "-X", "raw",
-         "-e", "trace=pipe2,socketpair,clone,clone3,fork,vfork,recvfrom,close,wait4",
-         "-e", "inject=wait4:error=EINTR:when=1", probe, "stdin", sys.executable, "-IS", "-c", vendor],
-        capture_output=True, text=True, timeout=TIMEOUT,
-    )
+    run = traced([probe, "stdin", sys.executable, "-IS", "-c", vendor],
+                 "pipe2,socketpair,clone,clone3,fork,vfork,recvfrom,close,wait4",
+                 "wait4:error=EINTR:when=1", options=("-X", "raw"), check=False)
     trace = run.stderr.splitlines()
     pipe, writer = next((i, m[1]) for i, line in enumerate(trace) if (m := re.fullmatch(
         rf"pipe2\(\[\d+, (\d+)\], {os.O_CLOEXEC:#x}\)\s+= 0", line)))
@@ -205,11 +202,8 @@ def pipe_admission(probe):
     # Normal supervision polls for stops and continues. Cleanup waits only for exit.
     flags = os.WNOHANG | os.WUNTRACED | os.WCONTINUED
     for mode in ("report", "stdout", "stderr", "both"):
-        run = subprocess.run(
-            ["strace", "--kill-on-exit", "-qq", "-X", "raw", "-e", "trace=wait4,waitid",
-             probe, mode, sys.executable, "-IS", "-c", "raise SystemExit(43)"],
-            check=True, capture_output=True, text=True, timeout=TIMEOUT,
-        )
+        run = traced([probe, mode, sys.executable, "-IS", "-c", "raise SystemExit(43)"],
+                     "wait4,waitid", options=("-X", "raw"))
         normal_wait = any(
             line.startswith("wait4(") and f", {flags:#x}, NULL)" in line
             for line in run.stderr.splitlines()
@@ -219,11 +213,8 @@ def pipe_admission(probe):
             assert run.stdout.splitlines() == ["restored 0 0", f"wait {43 << 8}"], run
 
     # A later allocation failure must retire the first pipe before returning.
-    run = subprocess.run(
-        ["strace", "--kill-on-exit", "-qq", "-e", "trace=pipe2,close,clone,clone3,fork,vfork",
-         "-e", "inject=pipe2:error=EMFILE:when=2", probe, "pipe-setup-failure", sys.executable],
-        check=True, capture_output=True, text=True, timeout=TIMEOUT,
-    )
+    run = traced([probe, "pipe-setup-failure", sys.executable], "pipe2,close,clone,clone3,fork,vfork",
+                 "pipe2:error=EMFILE:when=2")
     trace = run.stderr.splitlines()
     (opened, success), (failed, rejection) = [
         (i, line) for i, line in enumerate(trace) if line.startswith("pipe2(")
@@ -248,10 +239,8 @@ def scratch_release(probe):
         outside.write_bytes(b"untouched")
         root = Path(directory) / "scratch"
         command = [probe, "scratch-release", root]
-        trace = ["strace", "--kill-on-exit", "-qq", "-s", "256",
-                 "-e", "trace=statx,newfstatat,?lstat,unlink,unlinkat"]
-        success = subprocess.run([*trace, *command], check=True, capture_output=True,
-                                 text=True, timeout=TIMEOUT)
+        calls = "statx,newfstatat,?lstat,unlink,unlinkat"
+        success = traced(command, calls, options=("-s", "256"))
         assert success.stdout == "removed\n" and not root.exists(), success
 
         ordinals = {}
@@ -259,27 +248,28 @@ def scratch_release(probe):
         for line in success.stderr.splitlines():
             syscall = line.split("(", 1)[0]
             ordinals[syscall] = ordinals.get(syscall, 0) + 1
-            if nofollow_sample(line, root):
+            if nofollow_sample(line, root) and line.endswith("= 0"):
                 samples.append((syscall, ordinals[syscall]))
-        assert len(samples) >= 2, success.stderr
-        for report, (syscall, ordinal) in zip(("unexamined", "removal failed"), samples[-2:], strict=True):
+
+        # Acquisition, independent release and std's removal each sample the same name.
+        reports = ("prepare failed", "unexamined", "removal failed")
+        assert len(samples) == len(reports), success.stderr
+        for report, (syscall, ordinal) in zip(reports, samples, strict=True):
             attempt = root.with_name(report.replace(" ", "-"))
-            failed_status = subprocess.run(
-                [*trace, "-e", f"inject={syscall}:error=EACCES:when={ordinal}", *command[:-1], attempt],
-                check=True, capture_output=True, text=True, timeout=TIMEOUT,
-            )
-            assert failed_status.stdout == f"{report} {errno.EACCES}\n", failed_status
-            assert "(INJECTED)" in failed_status.stderr, failed_status
-            assert not any(line.startswith(("unlink(", "unlinkat("))
-                           for line in failed_status.stderr.splitlines()), failed_status
-            assert (attempt / "marker").is_file() and (attempt / "middle/leaf/link").is_symlink(), failed_status
+            mode = "scratch-prepare-failure" if report == "prepare failed" else "scratch-release"
+            fault = f"{syscall}:error=EACCES:when={ordinal}"
+            run = traced([probe, mode, attempt], calls, fault, options=("-s", "256"))
+            assert run.stdout == f"{report} {errno.EACCES}\n", run
+            trace = run.stderr.splitlines()
+            assert any(nofollow_sample(line, attempt) and "(INJECTED)" in line for line in trace), run
+            assert not any(line.startswith(("unlink(", "unlinkat(")) for line in trace), run
+            if report == "prepare failed":
+                assert not list(attempt.iterdir()), run
+            else:
+                assert (attempt / "marker").is_file() and (attempt / "middle/leaf/link").is_symlink(), run
 
         # The first unlink removes either the marker or the nested symlink.
-        failed = subprocess.run(
-            ["strace", "--kill-on-exit", "-qq", "-e", "trace=unlinkat",
-             "-e", "inject=unlinkat:error=EACCES:when=2", *command],
-            check=True, capture_output=True, text=True, timeout=TIMEOUT,
-        )
+        failed = traced(command, "unlinkat", "unlinkat:error=EACCES:when=2")
         assert failed.stdout == f"removal failed {errno.EACCES}\n", failed
         assert any("EACCES" in line and "(INJECTED)" in line for line in failed.stderr.splitlines()), failed
         leaf = root / "middle" / "leaf"
@@ -300,12 +290,9 @@ def scratch_preparation_failure(probe):
         (stale / "link").symlink_to(outside)
         (stale / "file").touch()
 
-        run = subprocess.run(
-            ["strace", "--kill-on-exit", "-qq", "-yy", "-s", "256",
-             "-e", "trace=open,openat,flock,close,getdents64,statx,newfstatat,?lstat,unlink,unlinkat",
-             "-e", "inject=unlinkat:error=EACCES:when=2", probe, "scratch-prepare-failure", root],
-            check=True, capture_output=True, text=True, timeout=TIMEOUT,
-        )
+        run = traced([probe, "scratch-prepare-failure", root],
+                     "open,openat,flock,close,getdents64,statx,newfstatat,?lstat,unlink,unlinkat",
+                     "unlinkat:error=EACCES:when=2", options=("-yy", "-s", "256"))
         assert run.stdout == f"prepare failed {errno.EACCES}\n", run
         trace = run.stderr.splitlines()
         opened = next(i for i, line in enumerate(trace)
@@ -368,14 +355,11 @@ def failure_packet(code):
 
 
 def launch_channel(probe):
-    trace = ["strace", "--kill-on-exit", "-qq", "-xx", "-e",
-             "trace=socketpair,close,clone,clone3,fork,vfork,recvfrom,wait4"]
+    calls = "socketpair,close,clone,clone3,fork,vfork,recvfrom,wait4"
     command = [probe, "spawn-closed-stdio", probe, "reject"]
 
     def run(injections, expected):
-        checks = [item for value in injections for item in ("-e", "inject=" + value)]
-        trial = subprocess.run(trace + checks + command, capture_output=True,
-                               text=True, timeout=TIMEOUT)
+        trial = traced(command, calls, *injections, options=("-xx",), check=False)
         if expected is None:
             assert trial.returncode == 101 and trial.stdout == "", trial
         else:
@@ -424,12 +408,8 @@ def fork_masks(probe, *, musl):
     calls = f"{mask},clone,fork"
     birth_call = "fork(" if musl and os.uname().machine == "x86_64" else "clone("
     for rejected in (False, True):
-        faults = ["-e", "inject=clone,fork:error=EAGAIN:when=1"] if rejected else []
-        run = subprocess.run(
-            ["strace", "--kill-on-exit", "-qq", "-e", f"trace={calls}", *faults,
-             probe, "spawn-closed-stdio", probe, "reject"],
-            check=True, capture_output=True, text=True, timeout=TIMEOUT,
-        )
+        faults = ("clone,fork:error=EAGAIN:when=1",) if rejected else ()
+        run = traced([probe, "spawn-closed-stdio", probe, "reject"], calls, *faults)
         expected = errno.EAGAIN if rejected else errno.EACCES
         assert run.stdout.splitlines() == [f"launch {expected}"], run
         lines = run.stderr.splitlines()
@@ -471,12 +451,9 @@ def closed_stdio_spawn(probe):
     command = [probe, "spawn-closed-stdio", probe, "reject"]
 
     def trace(expected, fault=None):
-        inject = ["-e", f"inject={fault}"] if fault else []
-        run = subprocess.run(
-            ["strace", "--kill-on-exit", "-qq", "-e", "raw=fcntl", "-e",
-             "trace=fcntl,open,openat,close,socketpair,clone,clone3,fork,vfork", *inject, *command],
-            check=True, capture_output=True, text=True, timeout=TIMEOUT,
-        )
+        faults = (fault,) if fault else ()
+        run = traced(command, "fcntl,open,openat,close,socketpair,clone,clone3,fork,vfork",
+                     *faults, options=("-e", "raw=fcntl"))
         assert run.stdout.strip() == f"launch {expected}", run
         return run.stderr.splitlines()
 
@@ -548,11 +525,8 @@ def cleanup_report(probe):
 
 def restoration(probe):
     def trace(mode, command, injections=()):
-        flags = [item for rule in injections for item in ("-e", f"inject={rule}")]
-        return subprocess.run(
-            ["strace", "--kill-on-exit", "-qq", "-e", "trace=rt_sigaction,rt_sigprocmask,getpid,gettid,tgkill,wait4", *flags, probe, mode, *command],
-            capture_output=True, text=True, timeout=TIMEOUT,
-        )
+        return traced([probe, mode, *command], "rt_sigaction,rt_sigprocmask,getpid,gettid,tgkill,wait4",
+                      *injections, check=False)
 
     def ordinals(run, call, prefix):
         calls = [line for line in run.stderr.splitlines() if line.startswith(call + "(")]

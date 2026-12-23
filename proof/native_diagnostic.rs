@@ -55,7 +55,7 @@ pub(super) trait PipeState {
 pub(super) trait Linux: Invocation<Auxiliary=Seq<Call>> + PipeState + Sized {}
 
 pub(super) trait Actor: Observations + Running + Sized {
-    type Stderr: WriteLine<IoError>;
+    type Stderr: WriteLine<IoError> + WriteLine<std::io::Error>;
     type Context;
     spec fn stderr(&self) -> Self::Stderr;
     spec fn stderr_context(&self) -> Self::Context;

@@ -10,8 +10,6 @@ verus! {
 pub(super) struct Slot {
     pub descriptor: Descriptor,
     pub directory: Option<nat>,
-    // Only an exclusively held marker has a stable metadata view.
-    pub stable_marker: Option<crate::prepare::MarkerFile>,
 }
 
 #[verus::trusted]
@@ -57,11 +55,7 @@ pub(super) trait Physical: crate::native_commit::Observations {
     type Frame;
     spec fn frame(&self) -> Self::Frame;
     spec fn returning_context(&self) -> bool;
-    spec fn slots(&self) -> Slots;
     spec fn allocations(&self) -> Allocations;
-
-    proof fn slots_at_current_cut(&self)
-        ensures self.slots() == crate::native_commit::current_slots(self);
 }
 
 pub(super) proof fn project_close(slots: Slots, fd: i32)

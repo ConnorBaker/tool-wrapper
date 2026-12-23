@@ -80,7 +80,7 @@ pub(super) open spec fn returned<K:History+?Sized>(
 ) -> bool {
     &&& -4095 <= raw <= 0
     &&& native_commit::unchanged_history(before,after)
-    &&& before.slots() == after.slots() && before.allocations() == after.allocations()
+    &&& before.allocations() == after.allocations()
     &&& before.returning_context() == after.returning_context()
     &&& after.mkdirs() == before.mkdirs().push(Observation {
         request,path,raw,selected:addressed(Map::empty(),None,path,after.frame().scope.root(path)),

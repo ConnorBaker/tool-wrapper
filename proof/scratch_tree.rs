@@ -130,31 +130,32 @@ verus! {
         io:&B,path:Seq<u8>,slot:u32,
     )->bool {
         &&& named_admitted(io,path)
-        &&& io.slots().contains_key(slot)
-        &&& io.slots()[slot].directory == Some(io.frame().entries[io.frame().scope.root.1])
+        &&& native_commit::current_slots(io).contains_key(slot)
+        &&& native_commit::current_slots(io)[slot].directory == Some(io.frame().entries[io.frame().scope.root.1])
     }
 
-    pub(crate) open spec fn removal<K:status::History>(before:&K,after:&K,path:Seq<u8>,r:Result<(),i32>) -> bool {
+    pub(crate) open spec fn removal<K:status::History>(before:&K,after:&K,path:Seq<u8>,r:std::io::Result<()>) -> bool {
         let n = before.status_history().len();
         let sample = after.status_history()[n as int];
         &&& before.status_history().is_prefix_of(after.status_history())
         &&& after.status_history().len() > n && sample.subject == NoFollowPath(path)
+        &&& r matches Err(e) ==> crate::std_wait::io_errno(&e) is Some
         &&& match sample.report {
-            Err(errno) => r == Err(errno) && status::preserved(before,after) && after.status_history().len()==n+1,
+            Err(errno) => r matches Err(e) && crate::std_wait::io_errno(&e)==Some(errno) && status::preserved(before,after) && after.status_history().len()==n+1,
             Ok(_) => after.history()==before.history().push((
-                native_commit::Call::RemoveTree(path),native_commit::unit_reply(r))),
+                native_commit::Call::RemoveTree(path),native_commit::unit_reply(super::io_reply(r)))),
         }
     }
 
     pub(crate) trait Branch: native_unlink::Namespace<Scope=CoordinateScope> + status::History + Sized {
         // One returning std::fs::remove_dir_all call, including its initial no-follow sample.
-        fn remove_dir_all(&mut self,slot:Ghost<u32>,path:&[u8])->(r:Result<(),i32>)
-            requires !path@.contains(0u8), named_directory(old(self),path@,slot@),
+        fn remove_dir_all(&mut self,slot:Ghost<u32>,path:&std::path::Path)->(r:std::io::Result<()>)
+            requires !crate::std_path::spelling(path).contains(0u8), named_directory(old(self),crate::std_path::spelling(path),slot@),
             ensures native_commit::retains(old(self),final(self)),
-                final(self).slots()==old(self).slots(), final(self).allocations()==old(self).allocations(),
+                native_commit::current_slots(final(self))==native_commit::current_slots(old(self)), final(self).allocations()==old(self).allocations(),
                 final(self).frame().stable==old(self).frame().stable,
                 final(self).returning_context()==old(self).returning_context(),
-                removal(old(self),final(self),path@,r),
+                removal(old(self),final(self),crate::std_path::spelling(path),r),
                 pruned(old(self),final(self),r);
     }
 }
