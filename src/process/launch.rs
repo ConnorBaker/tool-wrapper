@@ -654,18 +654,6 @@ verus! {
         })
     }
 
-    proof fn frame_route<K:crate::native_stdio_guard::Linux,M>(
-        before:&K, start:&K, spawned:&K, after:&K, stage:Stage<M,K::Error>,
-    )
-        requires crate::native_stdio_guard::same_launches(before,start),
-            crate::native_stdio_guard::same_launches(spawned,after),
-            if spawn_reply(stage) is Some { channel_result(start,spawned,stage) }
-            else { crate::native_stdio_guard::same_launches(start,spawned) },
-        ensures channel_result(before,after,stage),
-    {
-        reveal(crate::native_stdio_guard::routed);
-    }
-
     // Group and lease operations precede spawn. Supervision can later
     // consume the remaining peers without changing the launch observation.
     #[verifier::opaque]
@@ -738,7 +726,7 @@ pub(super) fn run<P: Parent>(
                 reveal(signal_history);
                 reveal(signal_reported);
                 reveal(stream_report);
-                frame_route(&io.actor(),&io.actor(),&io.actor(),&io.actor(),io.stage());
+                reveal(crate::native_stdio_guard::routed);
             }
             return Report {
                 outcome: CommandResult::SetupFailed(e),
@@ -789,7 +777,6 @@ impl<S: SignalIo> Drop for RestoreOnUnwind<'_, S> {
     ensures session(old(io),final(io),old(command),final(command),lease,&prior@,final(signals),setup.saved().0,*watched,r),
 ))]
 #[inline]
-#[cfg_attr(verus_keep_ghost, verifier::rlimit(60))]
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 fn run_blocked<P: Parent>(
     io: &mut P,
@@ -840,16 +827,11 @@ fn run_blocked<P: Parent>(
         crate::native_commit::retain(&selected,&attached_actor,&io.actor());
         crate::native_commit::retain(&old(io).actor(),&selected,&attached_actor);
         if started is Ok {
-            assert(!old(command).rejects_input());
             inheritance::preserve_captures(command.captures(),attached_actor.table(),last_origin(&io.actor())->Some_0.2);
         }
     }
     proof_decl! {
         let ghost started_actor = io.actor();
-        let ghost started_stage = io.stage();
-    }
-    proof! {
-        assert(spawn_reply(started_stage) is Some ==> channel_result(&attached_actor,&started_actor,started_stage));
     }
     let outcome = match started {
         Err(error) => CommandResult::LaunchFailed(error),
@@ -877,21 +859,10 @@ fn run_blocked<P: Parent>(
             reveal(signal_reported);
             assert(notifications(signals,io.stage()));
         }
-    }
-    proof! {
         crate::native_commit::retain(&old(io).actor(),&selected,&io.actor());
-        if let Some(reply) = spawn_reply(io.stage()) {
-            assert(crate::native_pipes::stream_setup(&attached_actor,&started_actor,P::streams(old(command)),old(command).rejects_input(),reply));
-            assert(crate::native_commit::retains(&old(io).actor(),&attached_actor));
-            assert(crate::native_commit::retains(&started_actor,&io.actor()));
-            assert(crate::native_stdio_guard::same_launches(&old(io).actor(),&attached_actor));
-            assert(crate::native_stdio_guard::same_launches(&started_actor,&io.actor()));
-        }
-        frame_route(&old(io).actor(),&attached_actor,&started_actor,&io.actor(),io.stage());
+        reveal(crate::native_stdio_guard::routed);
         assert(stream_report(&old(io).actor(),&io.actor(),P::streams(old(command)),old(command).rejects_input(),io.stage()))
             by { reveal(stream_report); }
-        assert(group_report(&old(io).actor(),&io.actor(),io.stage(),command.invocation().1));
-        assert(signals::restoration(signals.phase(), setup.saved().1, setup.saved().2) == Some(restoration));
     }
     Report {
         outcome,

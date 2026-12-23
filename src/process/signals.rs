@@ -586,11 +586,13 @@ verus! {
     pub(super) proof fn stop_events(prior: Seq<Observation>, log: Seq<Observation>,
         signal: i32, phase: StopReport)
         requires stop_history(prior,log,signal,phase),
-        ensures forall|i:int| prior.len() <= i < log.len() ==>
-            !(#[trigger] log[i] is Wait || log[i] is Receive || log[i] is Kill),
-            forall|i:int| prior.len()<i<log.len() ==> (#[trigger] log[i] matches Observation::Action(c,_,_) ==> !c.collect),
-            forall|i:int| prior.len() <= i < log.len() ==> (#[trigger] log[i] matches Observation::ReadErrno(e)
-                ==> prior.len()<i && 0<e<=4095 && (log[i-1] matches Observation::StopSyscall(c) && c.raw == -e)),
+        ensures forall|i:int| prior.len() <= i < log.len() ==> match #[trigger] log[i] {
+            Observation::StopSyscall(_) | Observation::Mask(..) => true,
+            Observation::Action(c,_,_) => c.signal == signal && c.collect == (i == prior.len()),
+            Observation::ReadErrno(e) => prior.len() < i && 0 < e <= 4095
+                && (log[i-1] matches Observation::StopSyscall(c) && c.raw == -e),
+            _ => false,
+        },
     {}
 }
 

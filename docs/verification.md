@@ -199,6 +199,14 @@ Checking the result against the [first error law](../proof/native_stop.rs)
 in `stop_result` gives a failing postcondition. The [ABI harness](../proof/signal_stop.rs)
 independently checks the production adapter with combined failures.
 
+A single [interval property](../src/process/signals.rs) classifies every
+stop event. Only the initial disposition change collects the old action.
+Every disposition change names the requested signal. Each recorded errno
+follows its failing stop syscall. Only stop syscalls, those errno reads,
+mask operations and disposition changes are allowed. Substituting a
+successful exit at release still fails the precondition. Discarding an
+unrestored disposition from the reported outcome fails the launch contract.
+
 #### Channel observations
 
 [`installed_command`](../proof/launch_channel.rs) starts from the
@@ -630,26 +638,35 @@ The verifiers consume the original source.
 
 #### Response, artifact, lease and supervision changes
 
-The first row includes the direct length and write checks. The physical
+The first row predates the ownership and API changes. The second row
+includes the direct length and write checks. The physical
 columns count every tracked file in each directory, including tests,
 contracts and manifests. Filtered counts use the pinned expansion above.
 The two measures overlap.
 
 | Tree | Filtered `wrapper` | Filtered `publish` | `src/` | `proof/` | `verification/` |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| `a99117f` | 7,133 | 7,735 | 32,336 | 37,390 | 6,307 |
 | `721355b` | 6,233 | 6,795 | 30,066 | 33,869 | 6,815 |
 | `289ccb8` | 6,190 | 6,752 | 29,785 | 33,546 | 6,811 |
 | `2d0298f` | 6,125 | 6,687 | 29,430 | 33,204 | 6,811 |
 | `b302067` | 6,106 | 6,668 | 29,285 | 33,059 | 6,811 |
 | `2e0fabc` | 6,106 | 6,668 | 29,075 | 33,132 | 6,811 |
-| Editor dispatch | 6,099 | 6,661 | 29,072 | 33,030 | 6,812 |
+| `81e918c` | 6,099 | 6,661 | 29,072 | 33,030 | 6,812 |
+| Launch proof | 6,099 | 6,661 | 29,045 | 33,030 | 6,812 |
 
-Verus discharged 51 lemmas with their original contracts and empty bodies.
+Across the entire comparison the filtered wrapper shrank by 1,034 lines.
+The three physical columns went from 76,033 to 68,887 lines, including
+505 more lines of checks under `verification/`. Most of that reduction
+predates `721355b`.
+
+Since `721355b`, Verus discharged 51 lemmas with their original contracts
+and empty bodies.
 The response traversal now composes one interval law and artifact ranges
 use the public storage directly. The [lease change](#lease-observations)
 removed two parallel protocols. [Child release](#child-release) and
 suspension now use the ordered observations directly. Combined, the three
-directories shrank by 1,836 lines and the filtered library by 134.
+directories shrank by 1,863 lines and the filtered library by 134.
 Whole-crate solver work with four threads on AArch64 Linux went from
 422,777,459 through 427,072,273 at `2d0298f` to 454,524,090 resource
 units at `b302067`. In particular, `run_blocked` rose from 15.0 to 47.9 million
@@ -668,6 +685,15 @@ under `src/`. The compiled checks grew by one line. Using just the
 individual receipt laws when composing the publication journal brought
 whole-crate work to 422,922,155 units. Solver counts vary with proof
 context and include the cost of checking the receipt laws themselves.
+
+The [launch proof](../src/process/launch.rs) now exposes the existing
+channel relation at both returns. Removing nine intermediate assertions
+took `run_blocked` from 47.9 to 22.2 million units. Using the relation
+directly brought it to 7.0 million with the default limit. Dropping the
+descriptor-history composition steps as well took the launch module from
+7.4 back to 29.1 million, so those steps remain. Together with the
+[stop interval](#child-release) this brings the full proof to 375,007,138
+units. Neither compiler expansion changed in this step.
 
 The [consumer fixtures](consumer-runtime.md#what-real-calls-require) used
 the same CUDA and tujob source including the baseline API adaptations.
