@@ -10,7 +10,7 @@ use crate::native_wait as wait;
 use crate::primary;
 use crate::raw_sigaction::Kernel as SignalKernel;
 use crate::reap::{self, ChildCleanup};
-use crate::signals::{self, SignalIo, UnrestoredStop};
+use crate::signals::{self, UnrestoredStop};
 use crate::supervision::{self as child_io, Admission, Delivery, JobControl, Target};
 use crate::wake::{self, Observation};
 use vstd::prelude::*;
@@ -259,15 +259,7 @@ pub(super) proof fn sent<E:WaitError>(a:Admission,r:reap::Completed<E>,log:Log,e
     } else { forwarded(a,log,log,j); }
 }
 
-proof fn two<S:SignalIo>(a:S::Event,b:S::Event,prior:Log,log:Log,j:int)
-    requires signals::pair::<S>(a,b,prior,log),
-    ensures prior.len()<=j<log.len() ==> log[j] is Mask || log[j] is Action,
-{
-    let mid=log.take(S::start(b) as int);
-    if prior.len()<=j<mid.len() { assert(log[j]==mid[j]); }
-}
-
-pub(super) proof fn supervised<S:SignalIo<Mask=signals::Mask,Error=wait::Error>>(prior:&S,after:&S,
+pub(super) proof fn supervised<S:crate::raw_sigaction::Kernel,const MUSL:bool>(prior:&LinuxSignalIo<S,MUSL>,after:&LinuxSignalIo<S,MUSL>,
     stage:Stage<signals::Mask,wait::Error>,j:int)
     requires launch::signal_history(prior,after,stage),
     ensures
@@ -278,25 +270,6 @@ pub(super) proof fn supervised<S:SignalIo<Mask=signals::Mask,Error=wait::Error>>
             (stage matches Stage::Spawned(a,_) && a.first <= j < signals::restore_start(after)),
 {
     reveal(launch::signal_history);
-    let calls=after.observations();
-    let i=prior.observations().len() as int;
-    let start=prior.chronology();
-    let log=after.chronology();
-    let inside=start.len()<=j<log.len() && !(log[j] is Mask || log[j] is Action);
-    if stage is Initial {
-        if calls.len()==i+2 { two::<S>(calls[i],calls[i+1],start,log,j); }
-        if calls.len()==i+3 {
-            let mid=log.take(S::start(calls[i+2]) as int);
-            two::<S>(calls[i],calls[i+1],start,mid,j);
-            if inside { assert(j<mid.len() && log[j]==mid[j]); }
-        }
-    } else {
-        let end=signals::restore_start(after);
-        let ready=match stage { Stage::Spawned(child,_)=>child.first as int, _=>end };
-        two::<S>(calls[i],calls[i+1],start,log.take(ready),j);
-        two::<S>(calls[i+2],calls[i+3],log.take(end),log,j);
-        if inside && j<ready { assert(log[j]==log.take(ready)[j]); }
-    }
 }
 
 // Consume just the public session postcondition, including the actual
@@ -317,7 +290,6 @@ pub(super) proof fn caller<S:SignalKernel,K:crate::native_pipes::native_parent::
                 && cleanup_send(a,log,j,error)))
     }),
 {
-    reveal(launch::signal_reported);
     supervised(prior,&release.restored,release.stage,j);
     let a=release.stage->Spawned_0;
     let log=release.restored.chronology();

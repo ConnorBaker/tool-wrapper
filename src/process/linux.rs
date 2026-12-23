@@ -53,16 +53,8 @@ pub(super) fn watched_signals() -> libc::sigset_t {
     }
 }
 
+pub(super) use child_hook::install;
 pub(super) use group::configure;
-
-pub(super) fn install(
-    command: &mut Command,
-    setup: launch::ChildSetup<libc::sigset_t, libc::sigaction>,
-) {
-    // SAFETY: the hook owns its copies of the saved signal state and uses
-    // only the parent-death prctl, getppid, signal-state syscalls and _exit.
-    unsafe { child_hook::install(command, setup, || LinuxSignalIo) }
-}
 
 pub(super) fn spawn(command: &mut Command, watched: &libc::sigset_t) -> io::Result<LinuxChild> {
     Ok(stdio::admit(stdio::spawn(command)?, watched))
@@ -80,53 +72,44 @@ pub(super) fn release(child: LinuxChild) -> Option<UnrestoredStop<io::Error>> {
     child.unrestored_stop
 }
 
-pub(super) struct LinuxSignalIo;
-
 /// Exercise both verified drivers with the native signal adapter.
 #[cfg(kani)]
 #[doc(hidden)]
 pub fn check_signal_setup_and_restoration(
     watched: &libc::sigset_t,
 ) -> (io::Result<()>, super::SignalRestoration<io::Error>) {
-    let mut io = LinuxSignalIo;
-    match signals::block(&mut io, watched) {
+    match signals::block(watched) {
         Err((e, restoration)) => (Err(e), restoration),
-        Ok((mask, action)) => (Ok(()), signals::restore(&mut io, &mask, &action)),
+        Ok((mask, action)) => (Ok(()), signals::restore(&mask, &action)),
     }
 }
 
-impl signals::SignalIo for LinuxSignalIo {
-    type Mask = libc::sigset_t;
-    type Child = libc::sigaction;
-    type Error = io::Error;
-
-    fn block(&mut self, watched: &Self::Mask) -> io::Result<Self::Mask> {
-        // SAFETY: Both pointers name initialized, disjoint storage. Zero the saved
-        // mask before libc writes its possibly smaller kernel representation.
-        unsafe {
-            let mut original = zeroed_mask();
-            check(libc::sigprocmask(
-                libc::SIG_BLOCK,
-                watched,
-                &raw mut original,
-            ))?;
-            Ok(original)
-        }
+pub(super) fn block(watched: &libc::sigset_t) -> io::Result<libc::sigset_t> {
+    // SAFETY: Both pointers name initialized, disjoint storage. Zero the saved
+    // mask before libc writes its possibly smaller kernel representation.
+    unsafe {
+        let mut original = zeroed_mask();
+        check(libc::sigprocmask(
+            libc::SIG_BLOCK,
+            watched,
+            &raw mut original,
+        ))?;
+        Ok(original)
     }
+}
 
-    fn default_child(&mut self) -> io::Result<Self::Child> {
-        // SIG_IGN or SA_NOCLDWAIT inherited by the supervisor would
-        // cause the kernel to reap the vendor before we can wait for it.
-        save_and_default(SIGCHLD).map_err(io::Error::from_raw_os_error)
-    }
+pub(super) fn default_child() -> io::Result<libc::sigaction> {
+    // SIG_IGN or SA_NOCLDWAIT inherited by the supervisor would
+    // cause the kernel to reap the vendor before we can wait for it.
+    save_and_default(SIGCHLD).map_err(io::Error::from_raw_os_error)
+}
 
-    fn restore_child(&mut self, child: &Self::Child) -> io::Result<()> {
-        check(install_action(SIGCHLD, child))
-    }
+pub(super) fn restore_child(child: &libc::sigaction) -> io::Result<()> {
+    check(install_action(SIGCHLD, child))
+}
 
-    fn restore_mask(&mut self, mask: &Self::Mask) -> io::Result<()> {
-        check(change_mask(libc::SIG_SETMASK, mask))
-    }
+pub(super) fn restore_mask(mask: &libc::sigset_t) -> io::Result<()> {
+    check(change_mask(libc::SIG_SETMASK, mask))
 }
 
 pub(super) fn save_and_default(signal: i32) -> Result<libc::sigaction, i32> {

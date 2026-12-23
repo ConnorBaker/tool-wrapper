@@ -896,6 +896,16 @@ checks admission of the signal number and discards the mask syscall's status.
 [Shared signal drivers](../src/process/signals.rs) [Linux adapter](../src/process/linux.rs)
 [Mask contract](../proof/raw_signals.rs) [Action contract](../proof/raw_sigaction.rs)
 
+The [signal model](../proof/native_signals.rs) uses the calling thread's
+ordered kernel observations for the request, status and pending sample.
+It retains the state at the call boundaries and the userspace operands.
+Two distinct operands can give the same filtered kernel mask. The mask
+just before restoration can also differ from the one just before the
+final mask call, due to musl's private unblock. The
+[hook ABI](../proof/linux_hook_abi.rs) assumes constructing an OS error
+from a Linux errno preserves that code. The [Kani signal harness](../proof/signal_restore.rs)
+checks this on the compiled helpers for every error from 1 through 4095.
+
 Libc encloses each returning parent birth in a raw mask save and restore.
 GNU has one scope. Musl adds an outer scope blocking its application set.
 Successful saves preserve an entry `SIGCHLD` block throughout birth or

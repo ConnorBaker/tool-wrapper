@@ -205,8 +205,6 @@ fn cleanup_treats_a_traced_stop_as_outstanding() -> io::Result<()> {
 
 #[test]
 fn sigwait_receipt_preserves_a_thread_directed_signal() -> io::Result<()> {
-    use signals::SignalIo;
-
     // The thread owns the signal and its mask until it exits.
     let received = std::thread::spawn(|| -> io::Result<_> {
         // SAFETY: The set is writable and SIGUSR1 is a valid signal number.
@@ -216,7 +214,7 @@ fn sigwait_receipt_preserves_a_thread_directed_signal() -> io::Result<()> {
             check(libc::sigaddset(&raw mut set, libc::SIGUSR1))?;
             set
         };
-        LinuxSignalIo.block(&watched)?;
+        block(&watched)?;
         // SAFETY: SIGUSR1 is blocked on this thread. raise targets this thread.
         assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
         receive_signal(&watched)

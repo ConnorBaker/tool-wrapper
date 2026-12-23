@@ -231,16 +231,19 @@ The [launch driver](../src/process/launch.rs) chooses the process group and
 attaches the lease directly. The [Linux parent proof](../proof/native_parent.rs)
 uses the same session law through command retirement. The
 [installed callback](../src/process/linux/child_hook.rs) and the
-[forked hook sequence](../proof/launch_channel.rs) call the same Rustix
-registration and parent query. The [compiled check](../verification/tests/editor-unwind.py)
-places the query on the success edge of registration, checks the saved
-pair at installation, and follows the unwind guard through child release.
+[forked hook sequence](../proof/launch_channel.rs) use the same child
+decision law. The [compiled check](../verification/tests/editor-unwind.py)
+places the query on the success edge of registration, follows the saved
+pair into the closure and checks the actual parent argument. It rejected
+replacing that sample with a constant PID. Verus rejected reversing the
+parent comparison, including on the path where restoration must be absent.
 
-[Signal replies](../proof/native_signals.rs) are read from the native
-receipts. Setup must save the actual mask and disposition. Failure to
-install the default disposition permits only a mask rollback. The child
-and the returning parent both restore the saved disposition before the
-mask. The [exit driver](../src/process/completion.rs) supplies the cuts
+[Signal replies](../proof/native_signals.rs) come from the thread's
+kernel history. The [driver](../src/process/signals.rs) establishes the
+exact saved operands, the mask rollback on installation failure and both
+results in disposition-then-mask order on normal return. The
+[signal harness](../proof/signal_restore.rs) rejected hiding a failed mask
+change on both rollback and ordinary return. The [exit driver](../src/process/completion.rs) supplies the cuts
 used in the [native termination law](../proof/native_exit_signal.rs).
 Delivery during reset or unblock can end the history before a send.
 Verus rejected forcing a separate process group, restoring the mask first
@@ -743,21 +746,32 @@ The two measures overlap.
 | `d3aaa3d` | 5,874 | 6,436 | 28,885 | 31,921 | 6,829 |
 | `001f281` | 5,832 | 6,394 | 28,639 | 31,636 | 6,785 |
 | `028cedd` | 5,832 | 6,358 | 28,463 | 31,144 | 6,797 |
+| Signal boundaries | 5,801 | 6,327 | 28,233 | 31,065 | 6,808 |
 
-Since `a99117f` the filtered wrapper shrank by 1,301 lines. The three
-physical columns went from 76,033 to 66,404 lines, including 490 more
+Since `a99117f` the filtered wrapper shrank by 1,332 lines. The three
+physical columns went from 76,033 to 66,106 lines, including 501 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
 
-Since `ce9d036` the three directories shrank by 4,231 of 70,635 lines
-(6.0%). Source fell by 1,596 lines and separate proofs by 2,660. Checks
-grew by 25. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 106,707 lines (3.8% smaller). The caller
+Since `ce9d036` the three directories shrank by 4,529 of 70,635 lines
+(6.4%). Source fell by 1,826 lines and separate proofs by 2,739. Checks
+grew by 36. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
+in both rows gives 110,938 and 106,409 lines (4.1% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With just the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 17,230 (2.3%).
+and the filtered wrapper, the total fell from 17,631 to 17,199 (2.5%).
 The savings in staged publication do not contribute to that last measure.
+
+In the signal pass the first concrete adapter retained a second sequence
+of libc receipts and saved 32 physical lines. Keeping the original operands
+and the kernel state at each boundary removed the need to align two
+sequences across fork and supervision. This saved 298 physical lines in all.
+The filtered process module went from 1,818 to 1,787 lines. The caller
+interfaces stayed the same. Whole-crate Verus work on AArch64 with
+four threads rose from 397,764,663 to 398,466,998 solver units. The
+earlier version that re-opened all the signal postconditions to reason
+about routing and timing used 405,723,692 units.
 
 Between `721355b` and `0c38e00`, Verus discharged 51 lemmas with their
 original contracts and empty bodies.

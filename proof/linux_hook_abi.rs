@@ -33,6 +33,11 @@ pub assume_specification[set_parent_process_death_signal](signal: Option<Signal>
     -> (reply: rustix::io::Result<()>)
     ensures pdeathsig_reply(match signal { Some(sig) => signal_number(sig), None => 0 },reply);
 
+// The post-fork callback returns errors to std by raw Linux errno.
+#[verus::trusted]
+pub assume_specification[io::Error::from_raw_os_error](code:i32) -> (e:io::Error)
+    ensures io_errno(&e) == Some(code);
+
 pub(super) open spec fn reported(raw: rustix::io::Result<()>, reply: io::Result<()>) -> bool {
     match raw {
         Ok(()) => reply == Ok(()),

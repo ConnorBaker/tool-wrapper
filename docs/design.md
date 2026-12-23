@@ -467,6 +467,14 @@ mask. Failed setup can require mask rollback. Record each result separately.
 Restoration can discard or deliver a pending notification. See the
 [libc-specific rules](./io-model.md#process-effects).
 
+The child registers for parent death before querying the visible parent.
+A registration error returns unchanged. An absent or different parent
+ends the child with status 127. Neither case attempts signal restoration.
+Only a matching parent permits both calls, using the pair saved before
+launch. A failed disposition change still requires the mask attempt.
+The child returns the first error to the launcher. The supervising parent
+keeps both replies in its report.
+
 ### Selecting the launch group
 
 Share the caller's group exactly when the controlling terminal opens,

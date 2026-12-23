@@ -13,10 +13,10 @@ use crate::native_pipes::{
 use crate::native_stdio_guard::{self as low, Bounds, Channel};
 use crate::native_task::Current;
 use crate::pre_exec::{packet, packet_errno, packet_roundtrip, valid_packet_footer};
-use crate::signals::{self, SignalIo};
 use crate::staged::OpenFile;
 use crate::supervised_command::{Child, Effect, ImageState};
 use crate::{fork_mask, native_invocation, native_pipes, supervised_command};
+use crate::{native_signals::LinuxSignalIo, raw_sigaction::Kernel as SignalKernel, signals};
 use vstd::prelude::*;
 
 pub(super) const EINTR: i32 = 4;
@@ -154,18 +154,18 @@ spec fn waited(trace:Seq<Event>, start:Seq<Event>, pid:i32, status:i32) -> bool 
 // only the wrapper-owned callback prefix and the saved-state supervisor.
 #[verifier::spinoff_prover]
 fn run_child_hooks<C:CallerHooks,
-    S:crate::signals::SignalIo<Error=i32,Mask=crate::native_delivery::Mask,Child=crate::native_signals::Action>,
+    S:SignalKernel,const MUSL:bool,
 >(
     command:native_pipes::Command, child:C, writer:u32,
-    setup:&crate::launch::ChildSetup<crate::native_delivery::Mask,crate::native_signals::Action>,
-    sampled:&mut Ghost<Option<std::io::Result<Option<i32>>>>, signals:&mut S,
+    setup:&crate::launch::ChildSetup,
+    sampled:&mut Ghost<Option<std::io::Result<Option<i32>>>>, signals:&mut LinuxSignalIo<S,MUSL>,
 ) -> (r:(native_pipes::Command,C,Ghost<Seq<Effect>>,Option<Result<crate::launch::ChildStep,i32>>))
     requires writer >= 3, child.table().contains_key(writer),
         !(child.errno_state() is Pending), command.hooks@.len() > 0,
         command.hooks@.last() == native_pipes::CommandHook::Supervisor(*setup),
         native_parent::owns_prefix(&command,child.table().remove(writer)),
         old(sampled)@ is None,
-        old(signals).signal_schedule() is Some,
+        old(signals).native is Some,
     ensures r.0.fork_fields() == command.fork_fields(), r.1.pid() == child.pid(),
         hook_frame(&child,&r.1,r.2@,writer),
         native_parent::restore_history(command.fork_fields().1,r.2@,r.1.image()),
@@ -176,10 +176,9 @@ fn run_child_hooks<C:CallerHooks,
                 supervised_command::hook_run(r.2@,(command.hooks@.len()-1) as usize,Err(e))
                 && final(sampled)@ is None && *final(signals) == *old(signals),
             Some(step) => supervised_command::hook_run(r.2@,(command.hooks@.len()-1) as usize,Ok(()))
-                && (final(sampled)@ matches Some(parent) && crate::linux_hook_abi::registered_parent(parent)
-                && crate::launch::child_reply(setup,match parent {
-                    Ok(pid) => Ok(pid), Err(error) => Err(crate::std_command::errno(&error)->Some_0),
-                },final(signals)) == Some(step)),
+                && (final(sampled)@ matches Some(parent) && exists|result:std::io::Result<ChildStep>|
+                    #[trigger] crate::launch::child_decision(setup,parent,old(signals),final(signals),result)
+                    && step == match result { Ok(s) => Ok(s), Err(e) => Err(crate::std_command::errno(&e)->Some_0) }),
         },
 {
     proof { native_parent::outside_prefix(&command,child.table().remove(writer),writer); }
@@ -188,8 +187,9 @@ fn run_child_hooks<C:CallerHooks,
     let step = if prefix.is_ok() {
         let parent = crate::child_hook::registered_parent();
         *sampled = Ghost(Some(parent));
-        let observed = match parent { Ok(pid) => Ok(pid), Err(error) => Err(error.raw_os_error().unwrap()) };
-        Some(crate::launch::before_exec(observed,signals,setup))
+        Some(match crate::launch::before_exec(parent,signals,setup) {
+            Ok(step) => Ok(step), Err(error) => Err(error.raw_os_error().unwrap()),
+        })
     } else { None };
     (command,child,hooks,step)
 }
@@ -586,8 +586,8 @@ spec fn exit_observed(a:crate::supervision::Admission, history:Seq<crate::wake::
 }
 // Apply the packet law to the one child branch paired with this public report.
 #[verifier::opaque]
-pub(super) closed spec fn child_report<K:native_parent::ForkTimeline,S:SignalIo<Mask=signals::Mask,Error=crate::native_wait::Error>>(
-    before:&K, release:&native_parent::ParentRelease<S,K>, report:crate::launch::Report<crate::native_wait::Error>,
+pub(super) closed spec fn child_report<K:native_parent::ForkTimeline,S:SignalKernel,const MUSL:bool>(
+    before:&K, release:&native_parent::ParentRelease<LinuxSignalIo<S,MUSL>,K>, report:crate::launch::Report<crate::native_wait::Error>,
 ) -> bool {
     let channel = crate::native_stdio_guard::last_channel(&release.supervised);
     if crate::native_stdio_guard::born(before,&release.supervised) && channel.child is Some {
@@ -618,8 +618,8 @@ pub(super) closed spec fn child_report<K:native_parent::ForkTimeline,S:SignalIo<
     } else { true }
 }
 
-pub(super) proof fn reported_child<K:native_parent::ForkTimeline,S:SignalIo<Mask=signals::Mask,Error=crate::native_wait::Error>>(
-    before:&K, release:&native_parent::ParentRelease<S,K>, report:crate::launch::Report<crate::native_wait::Error>,
+pub(super) proof fn reported_child<K:native_parent::ForkTimeline,S:SignalKernel,const MUSL:bool>(
+    before:&K, release:&native_parent::ParentRelease<LinuxSignalIo<S,MUSL>,K>, report:crate::launch::Report<crate::native_wait::Error>,
 )
     requires crate::launch::channel_result(before,&release.supervised,release.stage),
         crate::launch::reported(release.stage,crate::native_delivery::watched_mask(),
@@ -663,13 +663,13 @@ pub(super) proof fn reported_child<K:native_parent::ForkTimeline,S:SignalIo<Mask
 // returned no Child. Identify its native reply before the child drops
 // stream owners. Only the private channel is observed through delivery.
 #[verifier::spinoff_prover]
-pub(crate) proof fn failed_preparation<K,S,C>(
+pub(crate) proof fn failed_preparation<K,S,C,const MUSL:bool>(
     before:&K, command:&native_pipes::Command, lease:Option<native_pipes::Lease>,
-    release:&native_parent::ParentRelease<S,K>, prior:&S, report:crate::launch::Report<crate::native_wait::Error>, after:&K,
+    release:&native_parent::ParentRelease<LinuxSignalIo<S,MUSL>,K>, prior:&LinuxSignalIo<S,MUSL>, report:crate::launch::Report<crate::native_wait::Error>, after:&K,
     channel:Channel, origin:ForkOrigin, input:i32, output:i32, start:&C, stopped:&C, failure:crate::child_setup::Failure,
 )
     where K:native_parent::ForkTimeline + crate::command_drop::Runtime,
-        S:SignalIo<Mask=signals::Mask,Child=crate::native_signals::Action,Error=crate::native_wait::Error>,
+        S:SignalKernel,
         C:CallerHooks<Task=K::Task> + crate::command_setup::Linux + crate::native_group::Child,
     requires release.returned(before,command,lease,prior,report,after),
         low::born(before,&release.supervised), channel == low::last_channel(&release.supervised),
@@ -874,14 +874,14 @@ pub(crate) proof fn installed_inputs<C:CallerHooks>(
 // As for every pass, SetFd relies on the borrowed binding at F_SETFD.
 // The scratch hook is last, so it has no further caller effects to check.
 // For an earlier lease, only later callbacks on its own slot matter.
-pub(crate) proof fn installed_command<K,S,C>(
+pub(crate) proof fn installed_command<K,S,C,const MUSL:bool>(
     before:&K,command:&native_pipes::Command,lease:Option<native_pipes::Lease>,
-    release:&native_parent::ParentRelease<S,K>,prior:&S,report:crate::launch::Report<crate::native_wait::Error>,after:&K,
+    release:&native_parent::ParentRelease<LinuxSignalIo<S,MUSL>,K>,prior:&LinuxSignalIo<S,MUSL>,report:crate::launch::Report<crate::native_wait::Error>,after:&K,
     channel:Channel, origin:ForkOrigin, input:i32, output:i32, start:&C, ready:&C,
     state:(C,native_pipes::Command,Seq<Effect>),index:int,
 )
     where K:native_parent::ForkTimeline + crate::command_drop::Runtime,
-        S:SignalIo<Mask=signals::Mask,Child=crate::native_signals::Action,Error=crate::native_wait::Error>,
+        S:SignalKernel,
         C:CallerHooks<Task=K::Task> + crate::command_setup::Linux + crate::native_group::Child,
     requires release.returned(before,command,lease,prior,report,after),
         low::born(before,&release.supervised), channel == low::last_channel(&release.supervised),

@@ -12,7 +12,7 @@ use crate::native_invocation::{self, Linux as Invocation};
 use crate::native_stdio_guard::{last_channel, last_origin};
 use crate::native_task::Current;
 use crate::native_wait::Error;
-use crate::signals::{self, SignalIo, SignalState};
+use crate::signals::{self, SignalState};
 use crate::supervision::{self, DirectChild};
 use crate::wake::{self, Schedule, Scheduled, Timeline, pending_after_spawn};
 use crate::{
@@ -71,7 +71,7 @@ pub(crate) open spec fn same_thread<N:native_child::Kernel>(prior:&N, after:&N) 
 pub(crate) open spec fn before_supervisor(fields:ForkFields) -> LaunchImage {
     (fields.1.drop_last(),fields.2,fields.3)
 }
-pub(crate) open spec fn forked_image<K:ForkTimeline>(actor:&K) -> Option<(LaunchImage,ChildSetup<Mask,Action>)> {
+pub(crate) open spec fn forked_image<K:ForkTimeline>(actor:&K) -> Option<(LaunchImage,ChildSetup)> {
     match low::last_origin(actor) {
         Some(origin) => {
             let fields = origin.1;
@@ -118,7 +118,7 @@ pub(crate) struct LinuxLaunch<K:ForkTimeline> {
     pub(crate) stage: Ghost<Stage<Mask,Error>>,
 }
 
-pub(crate) open spec fn supervisor(command:&Command) -> Option<ChildSetup<Mask,Action>> {
+pub(crate) open spec fn supervisor(command:&Command) -> Option<ChildSetup> {
     let hooks = command.hooks@;
     if hooks.len() > 0 && hooks.last() is Supervisor { Some(hooks.last()->Supervisor_0) } else { None }
 }
@@ -132,7 +132,7 @@ pub(crate) fn configure(command:&mut Command,group:Group)
     command.line.configure(group);
 }
 
-pub(crate) fn install(command:&mut Command,setup:ChildSetup<Mask,Action>)
+pub(crate) fn install(command:&mut Command,setup:ChildSetup)
     ensures final(command).invocation() == old(command).invocation(),
         final(command).stdio() == old(command).stdio(), final(command).rejects_input() == old(command).rejects_input(),
         final(command).captures() == old(command).captures(), supervisor(final(command)) == Some(setup),
@@ -154,8 +154,8 @@ pub(crate) fn spawn<K:ForkTimeline,const MUSL:bool>(
 ) -> (r:Result<native_child::LinuxChild<K::Child>,Error>)
     requires old(command).invocation().1 == Some(group.configured()),
         supervisor(old(command)) matches Some(setup)
-            && signals::saved_pair(old(signals),old(signals).observations().len() as int,setup.saved().1,setup.saved().2),
-        old(signals).signal_schedule() is Some,
+            && signals::saved_pair(old(signals),setup.saved().1,setup.saved().2),
+        old(signals).native is Some,
         watched.members() == delivery::watched(), signals::can_wait(old(signals).child_observation()),
     ensures crate::native_pipes::stream_setup(&old(io).pipes.kernel,&final(io).pipes.kernel,
             old(command).stdio(),old(command).rejects_input(),match r {
@@ -178,10 +178,10 @@ pub(crate) fn spawn<K:ForkTimeline,const MUSL:bool>(
             Ok(child) => Stage::Spawned(child.state().admission, *watched),
             Err(e) => Stage::Failed(e),
         },
-        old(signals).signal_schedule() matches Some(prior) && match r {
-            Ok(child) => crate::wake::pending_after_spawn(prior,child.state().admission.start,true),
-            Err(_) => final(signals).signal_schedule() matches Some(next)
-                && crate::wake::pending_after_spawn(prior,next,false),
+        match r {
+            Ok(child) => pending_after_spawn(old(signals).current().schedule(),child.state().admission.start,true),
+            Err(_) => final(signals).native is Some &&
+                pending_after_spawn(old(signals).current().schedule(),final(signals).current().schedule(),false),
         },
         r matches Ok(child) ==> child.state().admission.pid > 0
             && child.state().admission.group == group
@@ -200,8 +200,8 @@ pub(crate) fn spawn<K:ForkTimeline,const MUSL:bool>(
             && child.consistent() && supervision::ready(child.state(),child.chronology())
             && child.state().admission.start == child.schedule()
             && child.chronology() == old(signals).chronology()
-            && final(signals).signal_schedule() is None
-            && signals::extended(old(signals),final(signals),0),
+            && final(signals).native is None
+            && old(signals).same_boundaries(final(signals)),
         r matches Err(error) ==> final(io).pipes.kernel.table() == old(io).pipes.kernel.table()
             && signals::can_wait(final(signals).child_observation())
             && final(signals).child_observation().1 == old(signals).child_observation().1
@@ -210,11 +210,11 @@ pub(crate) fn spawn<K:ForkTimeline,const MUSL:bool>(
                 error,old(command).rejects_input() && final(command).saw_nul)
             && low::handoff(&old(io).pipes.kernel,&final(io).pipes.kernel,Err(error),
                 old(signals).child_observation().0.members(),final(signals).child_observation().0.members())
-            && signals::extended(old(signals),final(signals),0),
+            && old(signals).same_boundaries(final(signals)),
 {
     proof { reveal(low::routed); }
-    let prior = signals.lend();
-    let ghost before = old(signals).signal_schedule()->Some_0;
+    let prior = signals.native.take().unwrap();
+    let ghost before = old(signals).current().schedule();
     let reply = launch_adapter(&mut io.pipes,command,watched,Ghost(prior.blocked()));
     let mut observed = Tracked(None);
     proof { vstd::modes::tracked_swap(io.pipes.issued.borrow_mut(),observed.borrow_mut()); }
@@ -244,8 +244,8 @@ pub(crate) fn spawn<K:ForkTimeline,const MUSL:bool>(
     assert(pending_after_spawn(before,native.schedule(),reply is Ok));
     match reply {
         Err(error) => {
-            signals.resume(native);
-            proof { assert(pending_after_spawn(before,signals.signal_schedule()->Some_0,false)); }
+            signals.native = Some(native);
+            proof { assert(pending_after_spawn(before,signals.current().schedule(),false)); }
             io.stage = Ghost(Stage::Failed(error));
             Err(error)
         }
@@ -263,7 +263,7 @@ pub(crate) fn release<K:ForkTimeline,const MUSL:bool>(
     child:native_child::LinuxChild<K::Child>,
 ) -> (r:Option<UnrestoredStop<Error>>)
     requires old(io).stage@ matches Stage::Spawned(admission, _) && admission == child.state().admission,
-        old(signals).signal_schedule() is None,
+        old(signals).native is None,
         has_output_peers(old(io).pipes.kernel.table(),child.state().admission.peers), child.consistent(),
         supervision::accounted(child.state().admission,completed@,
             child.chronology(),child.schedule(),child.state().unrestored_stop),
@@ -271,10 +271,10 @@ pub(crate) fn release<K:ForkTimeline,const MUSL:bool>(
         low::same_launches(&old(io).pipes.kernel,&final(io).pipes.kernel),
         r == child.state().unrestored_stop,
         forked_image(&final(io).pipes.kernel) == forked_image(&old(io).pipes.kernel),
-        signals::extended(old(signals),final(signals),0),
+        old(signals).same_boundaries(final(signals)),
         final(signals).child_observation().0.members() == child.calling_mask(),
         final(signals).chronology() == child.chronology(),
-        final(signals).signal_schedule() == Some(child.schedule()),
+        final(signals).native is Some, final(signals).current().schedule() == child.schedule(),
         crate::wake::may_drain(child.state().admission.first,child.chronology())
             || crate::wake::undrained(child.state().admission.start,child.schedule()),
         signals::can_wait(final(signals).child_observation()),
@@ -284,7 +284,7 @@ pub(crate) fn release<K:ForkTimeline,const MUSL:bool>(
 {
     let (handle,native) = child.into_handle();
     let stop = native_child::stop_error(release_child(&mut io.pipes.kernel,handle));
-    signals.resume(native);
+    signals.native = Some(native);
     stop
 }
 
@@ -918,10 +918,10 @@ impl<S,K: ForkTimeline> ParentRelease<S,K> {
         }
     }
 }
-impl<S:SignalIo<Mask=Mask,Child=Action,Error=Error>,K:ForkTimeline> ParentRelease<S,K> {
+impl<S:crate::raw_sigaction::Kernel,K:ForkTimeline,const MUSL:bool> ParentRelease<Restored<S,MUSL>,K> {
     // One return law for a public command and its producer adapters.
     pub(crate) open spec fn returned(&self,before:&K,original:&Command,lease:Option<Lease>,
-        prior:&S,report:Report<Error>,after:&K) -> bool
+        prior:&Restored<S,MUSL>,report:Report<Error>,after:&K) -> bool
         where K:command_drop::Runtime,
     {
         &&& self.session(before,original,lease is Some,prior,report)
@@ -948,7 +948,7 @@ impl<S:SignalIo<Mask=Mask,Child=Action,Error=Error>,K:ForkTimeline> ParentReleas
     }
 
     // Direct, staged and scratch producers all use this same launch law.
-    pub(crate) open spec fn session(&self, before:&K, original:&Command, leased:bool, prior:&S, report:Report<Error>) -> bool {
+    pub(crate) open spec fn session(&self, before:&K, original:&Command, leased:bool, prior:&Restored<S,MUSL>, report:Report<Error>) -> bool {
         &&& launch::session(before,&self.supervised,self.stage,original,&self.command,leased,
             prior,&self.restored,self.supervised.caller(),delivery::watched_mask(),report)
         &&& self.stage matches Stage::Failed(error) ==> low::same_launches(before,&self.supervised) ==> {
@@ -964,7 +964,7 @@ impl<S:SignalIo<Mask=Mask,Child=Action,Error=Error>,K:ForkTimeline> ParentReleas
         // Diagnostics can follow the supervised return. The same fork and
         // launch group must still be present when the command is retired.
         &&& self.stage is Spawned ==> (low::last_channel(&self.retiring).mask() matches Some(mask)
-            && signals::ready_mask(&self.restored,(self.restored.observations().len()-2) as int) == Some(mask.entry.members()))
+            && signals::SignalState::blocked(&self.restored.ready()).members() == mask.entry.members())
         &&& launch::group_report(before,&self.retiring,self.stage,self.command.invocation().1)
     }
 }
@@ -978,10 +978,10 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
         P: ProcessId<Task=K::Task>, D:LaunchWriter<K>,
     requires diagnostic_name is Some ==> diagnostic.enabled(),
         crate::native_task::matches_target::<K>(target,MUSL),
-        old(signals).signal_schedule() is Some,
+        old(signals).native is Some,
         files::captured_bindings(command.captures(),pipes.table()),
     ensures r.1@.returned(&pipes,&command,borrowed(lease),old(signals),r.0,&r.2),
-        *final(signals) == r.1@.restored, final(signals).signal_schedule() is Some,
+        *final(signals) == r.1@.restored, final(signals).native is Some,
         final(process).queries() == old(process).queries().push(delivery::getpid_opcode(target.abi())),
         r.1@.diagnosed::<D>(launch_message(diagnostic_name,r.1@.command.line.program(),r.0)),
 {
@@ -1003,11 +1003,6 @@ pub(crate) fn run_command<K,S,P,D,const MUSL:bool>(
     let ghost owned = command;
     let actor = parent.pipes.kernel;
     let ghost supervised = actor;
-    proof {
-        assert(launch::reported(stage,delivery::watched_mask(),Error::ImplicitPipes,report,&restored));
-        assert(launch::signal_reported(stage,old(signals),&restored,report,delivery::watched_mask()));
-        assert(restored.signal_schedule() is Some) by { reveal(launch::signal_reported); }
-    }
     let write = move |actor:K, command:&Command, name:&[u8], error:&Error| -> (r:(K,WriteResult))
         requires diagnostic.enabled(),
         ensures stderr_frame(&actor,&r.0),
@@ -1056,7 +1051,7 @@ pub(crate) fn run_public<K,S,P,const MUSL:bool>(
     signals:&mut Restored<S,MUSL>,process:&mut P,target:crate::native_fcntl::Target,
 ) -> (r:(Report<Error>,Ghost<ParentRelease<Restored<S,MUSL>,K>>,K))
     where K:ForkTimeline<Child=S>+command_drop::Runtime, S:native_child::Kernel, P:ProcessId<Task=K::Task>,
-    requires old(signals).signal_schedule() is Some,
+    requires old(signals).native is Some,
         files::captured_bindings(command.captures(),pipes.table()), crate::native_task::matches_target::<K>(target,MUSL),
     ensures r.1@.returned(&pipes,&command,borrowed(lease),old(signals),r.0,&r.2),
         *final(signals) == r.1@.restored,
@@ -1072,12 +1067,12 @@ pub(crate) fn run_public<K,S,P,const MUSL:bool>(
 type StagedRun<K,V,C,S> = (Report<Error>,ParentRelease<S,K>,
     public_publication::EnteredStage<K,V,C>,public_publication::CompletedStage<K,C>);
 #[verifier::prophetic]
-spec fn publication_entry<K,V,C,S>(
-    before:&K, prior:&S, built:(Reserved<V,TempDir>,Command), editor:C, target:crate::native_fcntl::Target,
-    stage:&public_publication::EnteredStage<K,V,C>, report:Report<Error>, release:ParentRelease<S,K>,
+spec fn publication_entry<K,V,C,S,const MUSL:bool>(
+    before:&K, prior:&Restored<S,MUSL>, built:(Reserved<V,TempDir>,Command), editor:C, target:crate::native_fcntl::Target,
+    stage:&public_publication::EnteredStage<K,V,C>, report:Report<Error>, release:ParentRelease<Restored<S,MUSL>,K>,
 ) -> bool
     where K:ForkTimeline+command_drop::Runtime+crate::native_direct_output::PathIo, V:crate::publication::PublicationPath,
-        C:crate::native_publication_io::Editor<Io=K>, S:SignalIo<Mask=Mask,Child=Action,Error=Error>,
+        C:crate::native_publication_io::Editor<Io=K>, S:crate::raw_sigaction::Kernel,
 {
     let (reserved,edit,native,libc) = *stage;
     &&& reserved==built.0 && edit==editor && libc==target && target.abi()==crate::installed_open::abi()
@@ -1088,12 +1083,12 @@ spec fn publication_entry<K,V,C,S>(
     &&& !(release.stage is LeaseFailed)
 }
 #[verifier::prophetic]
-spec fn completed_release<K,V,C,S>(before:&K,prior:&S,signals:&S,built:(Reserved<V,TempDir>,Command), editor:C,
+spec fn completed_release<K,V,C,S,const MUSL:bool>(before:&K,prior:&Restored<S,MUSL>,signals:&Restored<S,MUSL>,built:(Reserved<V,TempDir>,Command), editor:C,
     target:crate::native_fcntl::Target, result:public_publication::RunResult<crate::native_artifact::Error,Error>,
-    after:&K, receipt:StagedRun<K,V,C,S>,) -> bool
+    after:&K, receipt:StagedRun<K,V,C,Restored<S,MUSL>>,) -> bool
     where K:ForkTimeline+command_drop::Runtime+crate::native_direct_output::PathIo+crate::native_reservation::CleanupScope,
         V:crate::publication::PublicationPath, C:crate::native_publication_io::Editor<Io=K>,
-        S:SignalIo<Mask=Mask,Child=Action,Error=Error>,
+        S:crate::raw_sigaction::Kernel,
 {
     let (report,release,entry,finished) = receipt;
     &&& publication_entry(before,prior,built,editor,target,&entry,report,release) && *signals == release.restored
@@ -1109,7 +1104,7 @@ fn release_to_publication<K,S,P,V,C,const MUSL:bool>(
     where K:ForkTimeline<Child=S>+command_drop::Runtime+crate::native_direct_output::PathIo,
         S:native_child::Kernel, P:ProcessId<Task=K::Task>,
         V:crate::publication::PublicationPath, C:crate::native_publication_io::Editor<Io=K>,
-    requires target.abi() == crate::installed_open::abi(), old(signals).signal_schedule() is Some,
+    requires target.abi() == crate::installed_open::abi(), old(signals).native is Some,
         files::captured_bindings(built.1.captures(),actor.table()),
         crate::native_task::matches_target::<K>(target,MUSL),
     ensures publication_entry(&actor,old(signals),built,editor,target,&r.1,r.0,r.2@), *final(signals) == r.2@.restored,
@@ -1133,7 +1128,7 @@ fn run_built_stage<K,S,P,V,C,const MUSL:bool>(
         +public_publication::CleanupView,
         S:native_child::Kernel, P:ProcessId<Task=K::Task>,
         V:crate::publication::PublicationPath, C:crate::native_publication_io::Editor<Io=K>,
-    requires target.abi() == crate::installed_open::abi(), old(signals).signal_schedule() is Some,
+    requires target.abi() == crate::installed_open::abi(), old(signals).native is Some,
         files::captured_bindings(built.1.captures(),actor.table()), crate::native_task::matches_target::<K>(target,MUSL),
         crate::installed_tempdir::cleanup_enabled(&built.0._directory),
         !crate::installed_tempdir::owner_path(&built.0._directory).contains(0u8),
@@ -1169,7 +1164,7 @@ fn publish_output<K,D,F,S,P,B,C,const MUSL:bool>(
         B:FnOnce(&Vec<u8>)->Result<Command,crate::native_artifact::Error>,
     requires target.abi() == crate::installed_open::abi(), cwd.unused(), cwd.observations().len() == 0, stat.history().len() == 0,
         actor.mkdirs().len() == 0, target == D::libc(), target == actor.native_target(),
-        old(signals).signal_schedule() is Some, crate::native_task::matches_target::<K>(target,MUSL),
+        old(signals).native is Some, crate::native_task::matches_target::<K>(target,MUSL),
         public_publication::builder_domain::<D,F,K,B>(input@,target,build),
     ensures ({
         let (prepared_at,prepared,ran) = r.2@;

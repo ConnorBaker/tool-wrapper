@@ -6,9 +6,9 @@ use super::child::{Outcome, WaitError};
 use super::entry::LAUNCH_FAILED;
 use super::group;
 #[cfg(not(verus_keep_ghost))]
-use super::linux::{self as parent, LinuxSignalIo, pipe_error};
+use super::linux::{self as parent, pipe_error};
 use super::reap::{self, ChildCleanup};
-use super::signals::{self, SignalIo, SignalRestoration, UnrestoredStop};
+use super::signals::{self, SignalRestoration, UnrestoredStop};
 use super::supervision;
 use crate::inheritance;
 #[cfg(verus_keep_ghost)]
@@ -24,7 +24,9 @@ use crate::{
     },
     native_signals::{Action, LinuxSignalIo},
     native_wait::Error,
-    signals::Mask,
+    raw_sigaction::Kernel as SignalKernel,
+    signals::{Mask, SignalState},
+    wake::{Scheduled, Timeline},
 };
 #[cfg(not(verus_keep_ghost))]
 use libc::{sigaction as Action, sigset_t as Mask};
@@ -51,29 +53,33 @@ pub(crate) unsafe fn register_hook<F: FnMut() -> io::Result<()> + Send + Sync + 
 // The installed closure takes ownership of the saved state. Only this module
 // constructs or interprets the child's copy.
 #[derive(Clone, Copy)]
-pub(super) struct ChildSetup<M, A> {
+pub(super) struct ChildSetup {
     parent: i32,
-    mask: M,
-    action: A,
+    mask: Mask,
+    action: Action,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<M, A> ChildSetup<M, A> {
+impl ChildSetup {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires old(signals).signal_schedule() is Some,
-        ensures signals::restored(old(signals),final(signals),self.saved().1,self.saved().2,r),
+        requires old(signals).native is Some,
+        ensures signals::restored(old(signals),final(signals),self.mask,self.action,r),
+            r.first() matches Err(e) ==> e is Os,
     ))]
-    pub(super) fn restore<S: SignalIo<Mask = M, Child = A>>(
+    fn restore<
+        #[cfg(verus_keep_ghost)] S: SignalKernel,
+        #[cfg(verus_keep_ghost)] const MUSL: bool,
+    >(
         &self,
-        signals: &mut S,
-    ) -> SignalRestoration<S::Error> {
-        signals::restore(signals, &self.mask, &self.action)
+        #[cfg(verus_keep_ghost)] signals: &mut LinuxSignalIo<S, MUSL>,
+    ) -> SignalRestoration<Error> {
+        with_actor!(signals, signals::restore(&self.mask, &self.action))
     }
 }
 
 verus! {
-    impl<M,A> ChildSetup<M,A> {
-        pub(super) closed spec fn saved(&self) -> (i32,M,A) {
+    impl ChildSetup {
+        pub(super) closed spec fn saved(&self) -> (i32,Mask,Action) {
             (self.parent,self.mask,self.action)
         }
     }
@@ -85,40 +91,55 @@ pub(super) enum ChildStep {
 }
 
 verus! {
-    pub(super) open spec fn child_reply<S:SignalIo>(
-        setup:&ChildSetup<S::Mask,S::Child>, parent:Result<Option<i32>,S::Error>, io:&S,
-    ) -> Option<Result<ChildStep,S::Error>> {
-        match parent {
-            Err(error) => Some(Err(error)),
-            Ok(pid) if pid != Some(setup.saved().0) => Some(Ok(ChildStep::Exit(LAUNCH_FAILED))),
-            Ok(_) => match signals::restoration(io,setup.saved().1,setup.saved().2) {
-                Some(report) => Some(match report.first() {
-                    Ok(()) => Ok(ChildStep::Exec),
-                    Err(error) => Err(error),
-                }),
-                None => None,
+    // Registration errors retain their identity. A different parent exits
+    // without touching signals. Only a match admits the two restore calls.
+    pub(super) open spec fn child_decision<S:SignalKernel,const MUSL:bool>(
+        setup:&ChildSetup, parent:io::Result<Option<i32>>, before:&LinuxSignalIo<S,MUSL>,
+        after:&LinuxSignalIo<S,MUSL>, result:io::Result<ChildStep>,
+    ) -> bool {
+        &&& crate::linux_hook_abi::registered_parent(parent)
+        &&& result matches Err(e) ==> crate::std_command::errno(&e) is Some
+        &&& match parent {
+            Err(e) => result == Err(e) && before == after,
+            Ok(pid) if pid != Some(setup.saved().0) => result == Ok(ChildStep::Exit(LAUNCH_FAILED)) && before == after,
+            Ok(_) => {
+                let (_,mask,action) = setup.saved();
+                let report = signals::restoration(after,mask,action)->Some_0;
+                &&& signals::restored(before,after,mask,action,report)
+                &&& match report.first() {
+                    Ok(()) => result == Ok(ChildStep::Exec),
+                    Err(Error::Os(n)) => result matches Err(e) && crate::std_command::errno(&e) == Some(n),
+                    _ => false,
+                }
             },
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(signals).signal_schedule() is Some,
-    ensures child_reply(setup,parent,final(signals)) == Some(r),
-        if parent == Ok(Some(setup.saved().0)) {
-            signals::restored(old(signals),final(signals),setup.saved().1,setup.saved().2,
-                signals::restoration(final(signals),setup.saved().1,setup.saved().2)->Some_0)
-        } else { *final(signals) == *old(signals) },
+    requires old(signals).native is Some, crate::linux_hook_abi::registered_parent(parent),
+    ensures child_decision(setup,parent,old(signals),final(signals),r),
 ))]
-pub(super) fn before_exec<S: SignalIo>(
-    parent: Result<Option<i32>, S::Error>,
-    signals: &mut S,
-    setup: &ChildSetup<S::Mask, S::Child>,
-) -> Result<ChildStep, S::Error> {
+pub(super) fn before_exec<
+    #[cfg(verus_keep_ghost)] S: SignalKernel,
+    #[cfg(verus_keep_ghost)] const MUSL: bool,
+>(
+    parent: io::Result<Option<i32>>,
+    #[cfg(verus_keep_ghost)] signals: &mut LinuxSignalIo<S, MUSL>,
+    setup: &ChildSetup,
+) -> io::Result<ChildStep> {
     if parent? != Some(setup.parent) {
         return Ok(ChildStep::Exit(LAUNCH_FAILED));
     }
-    setup.restore(signals).into_result()?;
+    let restored = setup
+        .restore(
+            #[cfg(verus_keep_ghost)]
+            signals,
+        )
+        .into_result();
+    #[cfg(verus_keep_ghost)]
+    let restored = crate::native_signals::callback_result(restored);
+    restored?;
     Ok(ChildStep::Exec)
 }
 
@@ -197,8 +218,8 @@ verus! {
 
     }
 
-    pub(super) open spec fn reported<S:SignalIo<Error=E>,E:super::child::WaitError>(
-        stage: Stage<S::Mask,E>, watched:S::Mask, pipe_error:E, report:Report<E>, io:&S,
+    pub(super) open spec fn reported<S:SignalKernel,const MUSL:bool,E:super::child::WaitError>(
+        stage: Stage<Mask,E>, watched:Mask, pipe_error:E, report:Report<E>, io:&LinuxSignalIo<S,MUSL>,
     ) -> bool {
         match stage {
             Stage::Initial => report.outcome is SetupFailed,
@@ -242,13 +263,13 @@ verus! {
         }
     }
 
-    pub(super) open spec fn rejection_mask<K:crate::native_stdio_guard::Linux, S:SignalIo<Error=K::Error>>(
-        before:&K, after:&K, stage:Stage<S::Mask,K::Error>, io:&S,
+    pub(super) open spec fn rejection_mask<K:crate::native_stdio_guard::Linux, S:SignalKernel,const MUSL:bool>(
+        before:&K, after:&K, stage:Stage<Mask,K::Error>, io:&LinuxSignalIo<S,MUSL>,
     ) -> bool {
-        let cut = (io.observations().len() - 2) as int;
-        let start = S::mask_cut(io.observations()[cut]).0.members();
+        let start = io.reinstall@.0.blocked().members();
+        let entry = io.ready().blocked().members();
         stage is Failed || stage is LeaseFailed ==> {
-            &&& signals::ready_mask(io,cut) matches Some(entry) && match stage {
+            match stage {
                 Stage::Failed(error) => crate::native_stdio_guard::handoff(before,after,Err(error),entry,start),
                 _ => start == entry && crate::native_stdio_guard::same_launches(before,after),
             }
@@ -257,10 +278,9 @@ verus! {
 
     // Setup and restoration are two calls each. The fork may replace
     // the scheduled child, but cannot consume a blocked notification.
-    pub(super) open spec fn notifications<S:SignalIo>(io:&S,stage:Stage<S::Mask,S::Error>) -> bool {
-        let calls = io.observations();
-        stage is Initial || (calls.len() >= 4 && {
-            let ready = S::schedule_cut(calls[calls.len()-3]).1;
+    pub(super) open spec fn notifications<S:SignalKernel,const MUSL:bool>(io:&LinuxSignalIo<S,MUSL>,stage:Stage<Mask,Error>) -> bool {
+        stage is Initial || {
+            let ready = io.ready().schedule();
             let restore = signals::restore_schedule(io);
             signals::restoring(io) && match stage {
                 Stage::Spawned(a,_) => crate::wake::pending_after_spawn(ready,a.start,true),
@@ -268,31 +288,21 @@ verus! {
                 Stage::LeaseFailed(_,_) => restore == ready,
                 _ => false,
             }
-        })
+        }
     }
 
     #[verifier::opaque]
-    pub(super) open spec fn signal_reported<S: SignalIo>(
-        stage: Stage<S::Mask,S::Error>, prior:&S, io: &S, r: Report<S::Error>, watched:S::Mask,
+    pub(super) open spec fn signal_reported<S:SignalKernel,const MUSL:bool>(
+        stage: Stage<Mask,Error>, prior:&LinuxSignalIo<S,MUSL>, io: &LinuxSignalIo<S,MUSL>, r: Report<Error>, watched:Mask,
     ) -> bool {
-        let steps:nat = match r.restoration {
-            SignalRestoration::Unchanged => 1,
-            SignalRestoration::Rollback { .. } => 3,
-            SignalRestoration::Attempted { .. } => 4,
-        };
-        &&& io.signal_schedule() is Some
-        &&& signals::extended(prior,io,steps)
-        &&& signals::entry_mask(io,steps) == prior.child_observation().0
-        &&& signal_history(prior,io,stage)
         &&& signals::returned_child(prior,io,r.restoration)
         &&& if stage is Initial {
             r.outcome matches CommandResult::SetupFailed(e) && signals::setup_failed(prior,io,watched,e,r.restoration)
         } else {
-            &&& notifications(io,stage)
-            &&& signals::restored_from(io,signals::entry_mask(io,2).members())
-            &&& exists|mask:S::Mask, action:S::Child| #[trigger] signals::restoration(io, mask, action) == Some(r.restoration)
-                && signals::mask_boundary(io, mask) && signals::saved_from(io,mask,watched,4)
-                && signals::saved_pair(io,(io.observations().len()-2) as int,mask,action)
+            &&& io.block@ == (prior.current(),watched)
+            &&& signals::saved_pair(io,io.reset@.1,io.reinstall@.1)
+            &&& signals::restoration(io,io.reset@.1,io.reinstall@.1) == Some(r.restoration)
+            &&& signals::mask_boundary(io)
         }
     }
 }
@@ -366,62 +376,33 @@ verus! {
     // The finished child's wait log includes the actual signal setup.
     // Rejection leaves no supervision gap between setup and restoration.
     #[verifier::opaque]
-    pub(super) open spec fn signal_history<S:SignalIo>(
-        before:&S,after:&S,stage:Stage<S::Mask,S::Error>,
+    pub(super) open spec fn signal_history<S:SignalKernel,const MUSL:bool>(
+        before:&LinuxSignalIo<S,MUSL>,after:&LinuxSignalIo<S,MUSL>,stage:Stage<Mask,Error>,
     ) -> bool {
-        let calls=after.observations();
-        let i=before.observations().len() as int;
-        let log=after.chronology();
-        if stage is Initial { signals::contiguous(before,after) }
-        else {
-            let end = signals::restore_start(after);
-            let ready = match stage { Stage::Spawned(child,_) => child.first as int, _ => end };
-            &&& calls.len() == i+4 && before.chronology().len() <= ready <= end < log.len()
-            &&& stage is Spawned ==> ready < end
-            &&& signals::pair::<S>(calls[i],calls[i+1],before.chronology(),log.take(ready))
-            &&& signals::pair::<S>(calls[i+2],calls[i+3],log.take(end),log)
+        let log = after.chronology();
+        let start = before.chronology().len();
+        let end = signals::restore_start(after);
+        &&& crate::wake::prefix(before.chronology(),log)
+        &&& !(stage is Initial) ==> {
+            let ready = after.ready().chronology();
+            &&& start <= ready.len() <= end < log.len()
+            &&& log.take(ready.len() as int) == ready
+            &&& log.take(end) == after.reinstall@.0.chronology()
+            &&& match stage {
+                Stage::Spawned(a,_) => ready.len() == a.first && a.first < end,
+                _ => ready.len() == end,
+            }
         }
-    }
-
-    // Spawn and supervision leave the signal setup trace unchanged.
-    proof fn setup_prefix<S:SignalIo>(prior:&S,blocked:&S,before_restore:&S,restored:&S,mask:S::Mask,watched:S::Mask,
-        stage:Stage<S::Mask,S::Error>)
-        requires signals::extended(prior,blocked,2), signals::extended(blocked,before_restore,0),
-            signals::extended(before_restore,restored,2),
-            signals::contiguous(prior,blocked), signals::contiguous(before_restore,restored),
-            !(stage is Initial), crate::wake::prefix(blocked.chronology(),before_restore.chronology()),
-            if let Stage::Spawned(child,_) = stage { child.first == blocked.chronology().len()
-                && blocked.chronology().len() < before_restore.chronology().len() }
-            else { before_restore.chronology() == blocked.chronology() },
-            signals::saved_from(blocked,mask,watched,2),
-            signals::entry_mask(blocked,2) == prior.child_observation().0,
-        ensures signal_history(prior,restored,stage), signals::extended(prior,restored,4), signals::saved_from(restored,mask,watched,4),
-            signals::entry_mask(restored,4) == prior.child_observation().0,
-            restored.observations()[restored.observations().len()-3] == blocked.observations().last(),
-            signals::ready_mask(restored,(restored.observations().len()-2) as int)
-                == signals::ready_mask(blocked,blocked.observations().len() as int),
-            signals::restore_start(restored) == before_restore.chronology().len(),
-            restored.chronology().take(signals::restore_start(restored)) == before_restore.chronology(),
-    {
-        reveal(signal_history);
-        signals::chain(blocked,before_restore,restored,0,2);
-        signals::chain(prior,blocked,restored,2,2);
-        let ready = blocked.observations().len() as int;
-        assert(restored.observations()[ready-2] == blocked.observations()[ready-2]);
-        assert(restored.observations()[ready-1] == blocked.observations()[ready-1]);
-        assert(signals::pair::<S>(restored.observations()[ready-2],restored.observations()[ready-1],
-            prior.chronology(),blocked.chronology()));
-        let end = signals::restore_start(restored);
-        assert(restored.chronology().take(end) =~= before_restore.chronology());
-        assert(restored.chronology().take(blocked.chronology().len() as int) =~= blocked.chronology());
+        &&& forall|j:int| start <= j < log.len() && !(#[trigger] log[j] is Mask || log[j] is Action)
+            ==> (stage matches Stage::Spawned(a,_) && a.first <= j < end)
     }
 
     // The final hook must capture the process ID observed before launch
     // and the exact values saved by the caller's signal setup.
-    pub(super) open spec fn captured<S:SignalIo>(setup:ChildSetup<S::Mask,S::Child>, parent:i32, io:&S) -> bool {
+    pub(super) open spec fn captured<S:SignalKernel,const MUSL:bool>(setup:ChildSetup, parent:i32, io:&LinuxSignalIo<S,MUSL>) -> bool {
         let (pid,mask,action) = setup.saved();
         &&& pid == parent
-        &&& signals::saved_pair(io,(io.observations().len()-2) as int,mask,action)
+        &&& signals::saved_pair(io,mask,action)
     }
 
     pub(super) open spec fn admitted_streams(admission:supervision::Admission) -> crate::native_pipes::Admitted {
@@ -462,9 +443,9 @@ verus! {
 
     // One contract from the caller's command to its final report. The
     // pinned entry adapters supply these same operands at each boundary.
-    pub(super) open spec fn session<K:ForkTimeline,S:SignalIo<Mask=Mask,Child=Action,Error=Error>>(
+    pub(super) open spec fn session<K:ForkTimeline,S:SignalKernel,const MUSL:bool>(
         before:&K, after:&K, stage:Stage<Mask,Error>, original:&Program, command:&Program,
-        leased:bool, prior:&S, signals:&S, parent:i32, watched:Mask, report:Report<Error>,
+        leased:bool, prior:&LinuxSignalIo<S,MUSL>, signals:&LinuxSignalIo<S,MUSL>, parent:i32, watched:Mask, report:Report<Error>,
     ) -> bool {
         &&& registrations(original,command,leased,stage)
         &&& reported(stage,watched,Error::ImplicitPipes,report,signals)
@@ -479,6 +460,8 @@ verus! {
         &&& stage is Spawned ==> !original.rejects_input()
         &&& stage matches Stage::Spawned(admission,_) ==> admission.target == crate::native_task::Current::target(after)
         &&& crate::native_commit::retains(before,after)
+        &&& signals.native is Some
+        &&& signal_history(prior,signals,stage) && notifications(signals,stage)
         &&& signal_reported(stage,prior,signals,report,watched)
         &&& stage matches Stage::Failed(error) ==>
             crate::native_stdio_guard::setup_error(before,after,error,original.rejects_input() && command.saw_nul)
@@ -489,14 +472,14 @@ verus! {
                 && last_origin(after)->Some_0.1.0 == command.invocation()
                 && image == inheritance::supplied_image(original,command,leased) && captured(setup,parent,signals))
         &&& stage is Spawned ==> (last_channel(after).mask() matches Some(mask)
-            && signals::ready_mask(signals,(signals.observations().len()-2) as int) == Some(mask.entry.members()))
+            && signals.ready().blocked().members() == mask.entry.members())
         &&& group_report(before,after,stage,command.invocation().1)
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(io).stage@ is Initial,
-        old(signals).signal_schedule() is Some, watched.members() == crate::native_delivery::watched(),
+        old(signals).native is Some, watched.members() == crate::native_delivery::watched(),
         LinuxSignalIo::<K::Child,MUSL>::members(*watched).contains(17),
         inheritance::captured_bindings(old(command).captures(),old(io).pipes.kernel.table()),
     ensures lease_report(old(io),final(io),old(command),final(command),lease,r),
@@ -514,9 +497,7 @@ pub(super) fn run<
     parent: i32,
     watched: &Mask,
 ) -> Report<Error> {
-    #[cfg(not(verus_keep_ghost))]
-    let signals = &mut LinuxSignalIo;
-    let (mask, action) = match signals::block(signals, watched) {
+    let (mask, action) = match with_actor!(signals, signals::block(watched)) {
         Ok(saved) => saved,
         Err((e, restoration)) => {
             proof! {
@@ -553,12 +534,12 @@ pub(super) fn run<
 // An escaping unwind retries the saved pair after retiring any local child.
 // Returning supervision uses the same saved pair and keeps both replies.
 #[cfg(not(verus_keep_ghost))]
-struct RestoreOnUnwind<'a>(&'a ChildSetup<Mask, Action>);
+struct RestoreOnUnwind<'a>(&'a ChildSetup);
 
 #[cfg(not(verus_keep_ghost))]
 impl Drop for RestoreOnUnwind<'_> {
     fn drop(&mut self) {
-        let _ = self.0.restore(&mut LinuxSignalIo);
+        let _ = self.0.restore();
     }
 }
 
@@ -581,15 +562,13 @@ fn run_blocked<
     command: &mut Program,
     lease: Option<&Lease>,
     #[cfg(verus_keep_ghost)] signals: &mut LinuxSignalIo<K::Child, MUSL>,
-    setup: ChildSetup<Mask, Action>,
+    setup: ChildSetup,
     watched: &Mask,
     #[cfg(verus_keep_ghost)] prior: Ghost<LinuxSignalIo<K::Child, MUSL>>,
 ) -> Report<Error> {
     proof_decl! { let ghost blocked = *signals; }
     #[cfg(not(verus_keep_ghost))]
     let guard = RestoreOnUnwind(&setup);
-    #[cfg(not(verus_keep_ghost))]
-    let signals = &mut LinuxSignalIo;
     #[cfg(all(test, not(verus_keep_ghost)))]
     super::linux::tests::unwind_after_protect();
     let group = with_actor!((&mut io.pipes.kernel), group::choose());
@@ -653,12 +632,23 @@ fn run_blocked<
         }
     };
     proof_decl! { let ghost before_restoring = *signals; }
-    let restoration = setup.restore(signals);
+    let restoration = setup.restore(
+        #[cfg(verus_keep_ghost)]
+        signals,
+    );
     #[cfg(not(verus_keep_ghost))]
     std::mem::forget(guard);
     proof! {
         crate::native_commit::retain(&selected,&started_actor,&io.pipes.kernel);
-        setup_prefix(&prior@,&blocked,&before_restoring,signals,setup.saved().1,*watched,io.stage@);
+        reveal(signals::restoration);
+        reveal(LinuxSignalIo::reinstalled);
+        reveal(signal_history);
+        assert(signal_history(&prior@,signals,io.stage@)) by {
+            let log = signals.chronology();
+            let end = before_restoring.chronology().len() as int;
+            assert(log.take(end) =~= before_restoring.chronology());
+            assert(log.take(blocked.chronology().len() as int) =~= blocked.chronology());
+        }
         assert(signal_reported(io.stage@,&prior@,signals,Report {outcome,restoration},*watched)) by {
             reveal(signal_reported);
             assert(notifications(signals,io.stage@));

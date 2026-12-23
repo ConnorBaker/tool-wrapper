@@ -295,8 +295,8 @@ verified_modules! {
 use vstd::prelude::*;
 
 verus! {
-    spec fn owned_wait_status<S:signals::SignalIo<Error=E>,E:child::WaitError>(
-        stage:launch::Stage<S::Mask,E>, io:&S, report:launch::Report<E>, status:child::WaitStatus,
+    spec fn owned_wait_status<S:raw_sigaction::Kernel,const MUSL:bool,E:child::WaitError>(
+        stage:launch::Stage<signals::Mask,E>, io:&native_signals::LinuxSignalIo<S,MUSL>, report:launch::Report<E>, status:child::WaitStatus,
     ) -> bool {
         let end = signals::restore_start(io);
         let history = io.chronology().take(end);
@@ -306,8 +306,8 @@ verus! {
             && supervision::returned_wait::<E>(admitted,history,signals::restore_schedule(io),native_wait::FLAGS,Ok(child::Child::Exited(status)))
     }
 
-    spec fn reaped_status<S:signals::SignalIo<Error=E>,E:child::WaitError>(
-        stage:launch::Stage<S::Mask,E>, io:&S, report:launch::Report<E>, status:child::WaitStatus,
+    spec fn reaped_status<S:raw_sigaction::Kernel,const MUSL:bool,E:child::WaitError>(
+        stage:launch::Stage<signals::Mask,E>, io:&native_signals::LinuxSignalIo<S,MUSL>, report:launch::Report<E>, status:child::WaitStatus,
     ) -> bool {
         &&& owned_wait_status(stage,io,report,status)
         &&& status.0 == 0 ==> (report.restoration matches signals::SignalRestoration::Attempted { disposition, mask } && disposition is Ok && mask is Ok)
@@ -315,8 +315,8 @@ verus! {
 
     /// A returning application that passes through run_then's result. The inputs
     /// are the postconditions of the actual launch, completion and entry drivers.
-    proof fn supervised_process<P:signals::SignalIo<Error=E>,L,T,C,K,E:child::WaitError>(
-        stage: launch::Stage<P::Mask,E>, watched: P::Mask, io:&P, pipe_error:E,
+    proof fn supervised_process<P:raw_sigaction::Kernel,const MUSL:bool,L,T,C,K,E:child::WaitError>(
+        stage: launch::Stage<signals::Mask,E>, watched: signals::Mask, io:&native_signals::LinuxSignalIo<P,MUSL>, pipe_error:E,
         report: launch::Report<E>, outcome: Result<child::Outcome<E>,E>,
         entry: Seq<entry::Event<L,T,C,E>>, callback: C, byte: u8,
         state: completion::CompletionState<K,E>, completed_callback: K, directive:Result<completion::ExitDirective,E>, forwarded: Result<i32,E>,
@@ -353,9 +353,9 @@ verus! {
 
     /// Even when opening fails locally without issuing a syscall, entering
     /// publication requires successful supervision of the precise command.
-    proof fn published_producer<L:signals::SignalIo<Error=W>,P:publication::PublicationPath,D,Cmd,
+    proof fn published_producer<L:raw_sigaction::Kernel,const MUSL:bool,P:publication::PublicationPath,D,Cmd,
         C:native_publication_io::Editor,W:child::WaitError,B:FnOnce(&P)->Result<Cmd,native_artifact::Error>>(
-        stage:launch::Stage<L::Mask,W>,watched:L::Mask,io:&L,pipe_error:W,report:launch::Report<W>,
+        stage:launch::Stage<signals::Mask,W>,watched:signals::Mask,io:&native_signals::LinuxSignalIo<L,MUSL>,pipe_error:W,report:launch::Report<W>,
         target:reservation::ReservationResult<P,D,native_artifact::Error>,build:B,editor:C,
         run:Option<(Cmd,producer::Report<W>)>,start:&C::Io,end:&C::Io,
         result:Result<publication::PublishOutcome<producer::Report<W>>,publication::PublicationError<native_artifact::Error>>,

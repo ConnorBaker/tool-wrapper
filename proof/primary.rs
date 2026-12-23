@@ -9,7 +9,6 @@ use crate::native_signals::LinuxSignalIo;
 use crate::native_wait as wait;
 use crate::raw_sigaction::Kernel as SignalKernel;
 use crate::reap::{self, ChildCleanup};
-use crate::signals::SignalIo;
 use crate::signals::UnrestoredStop;
 use crate::supervision::{self, Admission, owned_poll};
 use crate::wake::{self, Observation};
@@ -446,8 +445,7 @@ pub(super) proof fn caller<S:SignalKernel,K:crate::native_pipes::native_parent::
         let schedule=crate::signals::restore_schedule(&release.restored);
         &&& crate::launch::notifications(&release.restored,release.stage)
         &&& !(release.stage is Initial) ==> {
-            let calls=release.restored.observations();
-            let pending=calls[calls.len()-3].schedules().1.pending;
+            let pending=wake::Scheduled::schedule(&release.restored.ready()).pending;
             let sample=log[log.len()-2]->Action_2;
             match release.stage {
                 Stage::Spawned(a,_) => pending || a.start.notify_at() <= sample.at ==>
@@ -470,7 +468,6 @@ pub(super) proof fn caller<S:SignalKernel,K:crate::native_pipes::native_parent::
             && (terminal(log[j],word) ==> (log[j]->Wait_0.flags==11)==(report.outcome==CommandResult::Exited(word))))
     }),
 {
-    reveal(crate::launch::signal_reported);
     crate::routing::supervised(prior,&release.restored,release.stage,j);
     let log=release.restored.chronology();
     if let Stage::Spawned(a,_)=release.stage {

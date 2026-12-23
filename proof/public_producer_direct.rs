@@ -25,7 +25,6 @@ use crate::native_publication_io::{
     key, os, os_result,
 };
 use crate::native_wait::Error as WaitError;
-use crate::signals::SignalIo as _;
 use crate::{
     artifact_admission as admission, native_artifact,
     rewrite::{self, RetireEditor as _},
@@ -552,7 +551,7 @@ fn edit_output_native<K,S,P,F,const MUSL:bool>(
 ) -> (r:Receipt<K,Signals<S,MUSL>>)
     where K:EditIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId<Task=K::Task>,
         F:FnOnce(&mut Input<'_,K>)->Result<(),FileError>,
-    requires old(signals).signal_schedule() is Some,
+    requires old(signals).native is Some,
         crate::native_task::matches_target::<K>(target,MUSL),captured_bindings(command.captures(),actor.table()),
         accepts::<K,F>(f,claim@),
     ensures observed(&actor,command,User(f,claim),coordinate(command.cwd_bytes(),output@),old(signals),final(signals),target,r),

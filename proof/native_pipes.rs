@@ -123,14 +123,14 @@ pub(super) enum CommandHook {
     Caller(Ghost<int>),
     Restore(crate::caller::CallerState),
     Lease(Hook<Lease>),
-    Supervisor(ChildSetup<Mask,Action>),
+    Supervisor(ChildSetup),
 }
 
 pub(super) enum Capture {
     Caller(int),
     Restore(crate::caller::CallerState),
     Lease(Seq<Lease>),
-    Supervisor(ChildSetup<Mask,Action>),
+    Supervisor(ChildSetup),
 }
 
 pub(super) open spec fn captured_lease(hooks: Seq<Capture>, trailing: int) -> Option<Seq<Lease>> {

@@ -28,7 +28,7 @@ use crate::{
             release_spelling,
         },
     },
-    signals::{self, SignalIo},
+    signals,
     staged::OpenFile,
     supervision::Admission,
 };
@@ -44,9 +44,9 @@ verus! {
     pub(crate) open spec fn selected_lease(scratch:Scratch) -> Option<Lease> {
         match scratch { Some(dir) => dir.held_file(), None => None }
     }
-    pub(crate) closed spec fn supervised<K:StderrActor,S:signals::SignalIo<Mask=delivery::Mask,Child=native_signals::Action,Error=Error>>(
-        before:&K, prior:&S, command:NativeCommand, scratch:Scratch, name:Option<&[u8]>,
-        report:launch::Report<Error>, release:ParentRelease<S,K>, after:&K,
+    pub(crate) closed spec fn supervised<K:StderrActor,S:crate::raw_sigaction::Kernel,const MUSL:bool>(
+        before:&K, prior:&Signals<S,MUSL>, command:NativeCommand, scratch:Scratch, name:Option<&[u8]>,
+        report:launch::Report<Error>, release:ParentRelease<Signals<S,MUSL>,K>, after:&K,
     ) -> bool {
         &&& release.returned(before,&command,selected_lease(scratch),prior,report,after)
         &&& release.diagnosed::<StderrWriter>(native_parent::launch_message(name,release.command.line.program(),report))
@@ -70,7 +70,7 @@ verus! {
             && native_exit_signal::resolved(directive,&release.restored,signals,exit,r.0)
         &&& report.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(release.stage,&release.restored,report,status)
         &&& r.0 == Ok(None) ==> (report.result() matches Ok(Outcome::Exited(status))
-            && status.cause() is Signal && signals.signal_actor() is None)
+            && status.cause() is Signal && signals.native is None)
         &&& report.result() matches Ok(Outcome::Exited(status))
             ==> crate::reaped_status(release.stage,&release.restored,report,status)
     }
@@ -134,7 +134,7 @@ verus! {
         where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+Boundary,
         requires callback.callable(), holds_owner(&original@.0,scratch), separate::<K>(&original@.1,scratch), release_spelling(scratch),
             supervised(&original@.0,&original@.2,original@.1,scratch,Some(name),report,release@,&actor),
-            *old(signals)==release@.restored, old(signals).signal_schedule() is Some, old(exit)@ is None,
+            *old(signals)==release@.restored, old(signals).native is Some, old(exit)@ is None,
         ensures settled(&original@.0,&original@.2,original@.1,scratch,name,callback,final(signals),final(exit)@,r),
     {
         proof {
@@ -156,7 +156,7 @@ verus! {
         name:&[u8], exit:&mut Ghost<ExitReceipt<S>>, command:NativeCommand, scratch:Scratch, complete:C,
     ) -> (r:NativeRun<K,Signals<S,MUSL>,C>)
         where K:StderrActor<Child=S>+CallbackEffects<C>, S:native_child::Kernel+Boundary, P:ProcessId<Task=K::Task>,
-        requires old(signals).signal_schedule() is Some,
+        requires old(signals).native is Some,
             crate::native_task::matches_target::<K>(target,MUSL),
             files::captured_bindings(command.captures(),pipes.table()), holds_owner(&pipes,scratch), old(exit)@ is None,
             separate::<K>(&command,scratch), release_spelling(scratch), complete.callable(),
@@ -293,7 +293,7 @@ verus! {
         ) -> (r:(NativeRun<K,Signals<S,MUSL>,EmptyCompletion>,Ghost<NativeCommand>))
             where K:StderrActor<Child=S>+CallbackEffects<EmptyCompletion>, S:native_child::Kernel+Boundary,
                 P:ProcessId<Task=K::Task>,
-            requires old(signals).signal_schedule() is Some,
+            requires old(signals).native is Some,
                 crate::native_task::matches_target::<K>(target,MUSL), old(exit)@ is None,
                 word.id() == old(permission)@.id(),
 

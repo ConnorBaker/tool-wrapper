@@ -6,7 +6,7 @@ use crate::native_commit::Abi;
 use crate::native_delivery::{self as abi, Libc, Mask};
 use crate::native_task::Current;
 use crate::raw_sigaction::{self, Action, Restorer, default_ignores, immutable};
-use crate::signals::{self, SignalIo};
+use crate::signals;
 use crate::wake::{self, Observation as NativeEvent, PendingSample};
 use crate::{native_signals, native_stop, raw_signals};
 use vstd::prelude::*;
@@ -537,15 +537,15 @@ pub(super) type CliResult<E> = Result<Option<i32>,E>;
 pub(super) open spec fn propagated<K:Boundary,const MUSL:bool>(
     status:WaitStatus, restored:&Frame<K,MUSL>, live:&Frame<K,MUSL>, receipt:Receipt<K>, r:Option<i32>,
 ) -> bool {
-    &&& signals::extended(restored,live,0)
-    &&& restored.signal_actor() matches Some(prior)
+    &&& restored.same_boundaries(live)
+    &&& restored.native matches Some(prior)
     &&& receipt matches Some((before,after))
     &&& returning_cut(&prior,&before,status)
     &&& projection(&before,&after,status,r)
     &&& if r is Some {
-        live.signal_actor() == Some(after)
+        live.native == Some(after)
     } else {
-        live.signal_actor() is None
+        live.native is None
     }
 }
 
@@ -564,7 +564,7 @@ pub(super) open spec fn resolved<K:Boundary,E,const MUSL:bool>(
 pub(super) fn apply<K:Boundary,E,const MUSL:bool>(
     directive:Result<completion::ExitDirective,E>, signals:&mut Frame<K,MUSL>, receipt:&mut Ghost<Receipt<K>>,
 ) -> (r:CliResult<E>)
-    requires old(signals).signal_schedule() is Some, old(receipt)@ is None,
+    requires old(signals).native is Some, old(receipt)@ is None,
     ensures resolved(directive,old(signals),final(signals),final(receipt)@,r),
 {
     let directive = directive?;
@@ -572,8 +572,7 @@ pub(super) fn apply<K:Boundary,E,const MUSL:bool>(
         completion::ExitDirective::Wait(status) => Some(*status),
         completion::ExitDirective::Code(_) => None,
     };
-    let mut native = signals.lend();
-    let ghost lent = *signals;
+    let mut native = signals.native.take().unwrap();
     if let Some(status) = status {
         native.observe_return(status);
     }
@@ -581,12 +580,7 @@ pub(super) fn apply<K:Boundary,E,const MUSL:bool>(
     let result = completion::apply(&mut native,directive);
     if status.is_some() { *receipt = Ghost(Some((before,native))); }
     if result.is_ok() {
-        let ghost returned = native;
-        signals.resume(native);
-        proof {
-            signals::chain(old(signals),&lent,signals,0,0);
-            if status is None { Frame::actor_round_trip(old(signals),&lent,signals,returned); }
-        }
+        signals.native = Some(native);
     }
     Ok(result.ok())
 }

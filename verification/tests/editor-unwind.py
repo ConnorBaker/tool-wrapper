@@ -273,6 +273,20 @@ def supervised_parent(mir, abort):
     assert not list(parent.at(query, entry=(cut, {call[1]: 1})))
     assert list(parent.at(parent.call(r"^return;$"), before=("getppid()",), entry=(cut, {call[1]: 0})))
 
+    Body(mir, r"^child_hook::install\(_1: &mut Command, _2: ChildSetup\)").returning(
+        r"(_\d+) = (\{closure@[^}]+\}) \{ setup: copy _2 \}; _\d+ = register_hook::<\2>\(copy _1, copy \1\)",
+        abort=abort,
+    )
+    hook = Body(mir, r"^child_hook::install::\{closure#0\}")
+    initial, _, sample = hook.site(r"registered_parent\(", r"^(_\d+) = registered_parent\(\)")
+    decision, operands, call = hook.site(r"launch::before_exec\(", rf"launch::before_exec\(copy {sample[1]}, {PLACE}\)")
+    assert initial == "bb0" and re.search(RETURN, sample.string)[1] == decision
+    assert operands == [f"{call[1]} = &((*_1).0: process::launch::ChildSetup);"]
+    Body(mir, r"::restore\(_1: &ChildSetup\)").returning(
+        r"(_\d+) = &\(\(\*_1\)\.1: libc::sigset_t\); (_\d+) = &\(\(\*_1\)\.2: libc::sigaction\); "
+        r"_0 = signals::restore\(copy \1, copy \2\)", abort=abort,
+    )
+
     scope = Body(mir, r"^process::linux::supervise\(_1: &mut Command,")
     launch = scope.call(r"launch::run\(copy _1, copy _2,")
     scope.check_unwind(launch, abort, ())
@@ -356,16 +370,16 @@ def supervised_parent(mir, abort):
     assert list(driver.at(driver.call(r"^return;$"), before=(retire_effect,)))
 
     preparation = Body(mir, r"^launch::run\(_1: &mut Command,")
-    block_signal = "block::<LinuxSignalIo>("
+    block_signal = "signals::block("
     block_call = re.escape(block_signal)
-    block, _, observed = preparation.site(block_call, rf"^(_\d+) = {block_call}copy _\d+, copy _4\) ->")
+    block, _, observed = preparation.site(block_call, rf"^(_\d+) = {block_call}copy _4\) ->")
     bridge, lines, setup = preparation.site(
         r"run_blocked\(", r"^_0 = run_blocked\(copy _1, copy _2, copy (_\d+), copy _4\) ->"
     )
     saved = unique((line for line in lines if f"({observed[1]} as Ok)" in line), observed.string)
     values = re.match(r"(_\d+) = ", saved)[1]
     fields = re.fullmatch(
-        rf"{setup[1]} = ChildSetup::.* \{{ parent: copy _3, mask: copy (_\d+), action: copy (_\d+) \}};", lines[-1]
+        rf"{setup[1]} = ChildSetup \{{ parent: copy _3, mask: copy (_\d+), action: copy (_\d+) \}};", lines[-1]
     )
     for index, local in enumerate(fields.groups()):
         assert any(line.startswith(f"{local} = copy ({values}.{index}:") for line in lines), lines
@@ -381,7 +395,7 @@ def supervised_parent(mir, abort):
     # The group and the hook receive the original command and saved pair.
     choose, _, selection = driver.site(r" = choose\(", r"(_\d+) = choose\(\)")
     configure = driver.call(rf" = configure\(copy _1, copy {selection[1]}\)")
-    install = driver.call(r"process::linux::install\(copy _1, copy _3\)")
+    install = driver.call(r"child_hook::install\(copy _1, copy _3\)")
     spawn = driver.call(r"process::linux::spawn\(copy _1, copy _4\)")
     for block in (choose, configure, install, spawn):
         driver.check_unwind(block, abort, (guard,))
@@ -393,21 +407,18 @@ def supervised_parent(mir, abort):
     for block in (group, account):
         driver.check_unwind(block, abort, (child, guard))
 
-    restore, lines, ordinary = driver.site(
-        r"ChildSetup::<.*>::restore::<LinuxSignalIo>\(",
-        rf"::restore::<LinuxSignalIo>\({PLACE}, copy _\d+\)",
-    )
+    restore, lines, ordinary = driver.site(r"ChildSetup::restore\(", rf"ChildSetup::restore\({PLACE}\)")
     assert f"{ordinary[1]} = &_3;" in lines, ordinary.string
     outcome = unique(re.findall(r"debug outcome => (_\d+);", driver.body), "primary outcome owner")
     driver.check_unwind(restore, abort, (outcome, guard))
     normal, lines, disarm = driver.site(r"forget::<RestoreOnUnwind", rf"forget::<RestoreOnUnwind<'_>>\({PLACE}\)")
     assert re.search(RETURN, ordinary.string)[1] == normal and forwarded(lines, disarm[1], guard)
-    assert list(driver.at(normal, before=("::restore::<LinuxSignalIo>(",)))
+    assert list(driver.at(normal, before=("ChildSetup::restore(",)))
     assert not any(not cleanup and re.match(rf"drop\({guard}\)", lines[-1])
                    for cleanup, lines in driver.blocks.values())
 
     guard_drop = Body(mir, r"::drop\(_1: &mut RestoreOnUnwind<'_>\)")
-    restoring, lines, call = guard_drop.site(r"::restore::<LinuxSignalIo>\(", rf"::restore::<LinuxSignalIo>\({PLACE}, {PLACE}\)")
+    restoring, lines, call = guard_drop.site(r"ChildSetup::restore\(", rf"ChildSetup::restore\({PLACE}\)")
     assert restoring == "bb0"
     assert any(line.startswith(f"{call[1]} = no_retag copy ((*_1).0: &") for line in lines)
     guard_drop.check_unwind_edge(call.string, {}, abort, ())

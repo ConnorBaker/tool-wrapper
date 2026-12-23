@@ -136,293 +136,100 @@ verus! {
         change.pending.difference(change.after).difference(change.pending.difference(change.before))
     }
 
-    // A view of a single native receipt. An unrelated operation cannot
-    // establish that a watched mask or the saved disposition was used.
-    pub(super) enum Reply<M,A,E> {
-        Block(M,Result<M,E>),
-        Default(Result<A,E>),
-        Reinstall(A,Result<(),E>),
-        SetMask(M,Result<(),E>),
-        Other,
-    }
 }
 
-// Each signal operation contributes one semantic call. Sharing this
-// clause avoids a circular dependency on the trait being specified.
 #[cfg(verus_keep_ghost)]
-#[allow(unused_macros)] // Erased on the second Verus pass.
-macro_rules! one_call {
-    ($io:ident) => {
-        verus_proof_expr!({
-            let before = old($io);
-            let after = &*final($io);
-            let event = after.observations().last();
-            &&& before.observations().is_prefix_of(after.observations())
-            &&& after.observations().len() == before.observations().len()+1
-            &&& Self::mask_cut(event) == (before.child_observation().0,after.child_observation().0)
-            &&& before.signal_schedule() == Some(Self::schedule_cut(event).0)
-            &&& after.signal_schedule() == Some(Self::schedule_cut(event).1)
-            &&& placed(Self::start(event),before.chronology(),after.chronology())
-            &&& Self::recorded(event,before.chronology(),after.chronology())
-        })
-    };
-}
-
-proof_trait! {
-    trait SignalIo {
-        spec {
-            type Event;
-            spec fn chronology(&self) -> Seq<Observation>;
-            spec fn start(event:Self::Event) -> nat;
-            spec fn recorded(event:Self::Event,prior:Seq<Observation>,log:Seq<Observation>) -> bool;
-            spec fn observations(&self) -> Seq<Self::Event>;
-            spec fn reply(event:Self::Event) -> Reply<Self::Mask,Self::Child,Self::Error>;
-            // Effective mask bits, as interpreted by the calling thread's ABI.
-            spec fn members(mask: Self::Mask) -> ISet<i32>;
-            spec fn restorable(entry:Mask) -> ISet<i32>;
-            spec fn saved_child(prior:KernelAction) -> Self::Child;
-            spec fn installed_child(action:Self::Child) -> KernelAction;
-            spec fn default_disposition() -> KernelAction;
-            spec fn mask_effect(event:Self::Event) -> Option<MaskChange>;
-            spec fn mask_cut(event:Self::Event) -> (Mask,Mask);
-            spec fn signal_schedule(&self) -> Option<Schedule>;
-            spec fn schedule_cut(event:Self::Event) -> (Schedule,Schedule);
-            spec fn child_observation(&self) -> (Mask, KernelAction);
-        }
-
-        type Mask;
-        type Child;
-        type Error;
-
-        fn block(&mut self, watched: &Self::Mask) -> (result: Result<Self::Mask, Self::Error>) {
-            requires old(self).signal_schedule() is Some,
-            ensures one_call!(self),
-                Self::reply(final(self).observations().last()) == Reply::Block(*watched,result),
-                final(self).child_observation().1 == old(self).child_observation().1,
-                result is Err ==> final(self).child_observation().0 == old(self).child_observation().0,
-                result matches Ok(saved) ==> Self::members(saved) == Self::restorable(old(self).child_observation().0),
-                result is Ok ==> final(self).child_observation().0.members() =~=
-                    old(self).child_observation().0.members().union(Self::members(*watched)),
-                result is Ok ==> (Self::mask_effect(final(self).observations().last()) matches Some(change)
-                    && change.after == final(self).child_observation().0.members()),
-        }
-
-        fn default_child(&mut self) -> (result: Result<Self::Child, Self::Error>) {
-            requires old(self).signal_schedule() is Some,
-            ensures one_call!(self),
-                Self::reply(final(self).observations().last()) == Reply::Default(result),
-                final(self).child_observation().0 == old(self).child_observation().0,
-                match result {
-                    Ok(saved) => saved == Self::saved_child(old(self).child_observation().1)
-                        && final(self).child_observation().1 == Self::default_disposition(),
-                    Err(_) => final(self).child_observation().1 == old(self).child_observation().1,
-                },
-                result is Ok ==> final(self).child_observation().1.handler == 0
-                    && final(self).child_observation().1.flags & 3u64 == 0,
-        }
-
-        fn restore_child(&mut self, child: &Self::Child) -> (result: Result<(), Self::Error>) {
-            requires old(self).signal_schedule() is Some,
-            ensures one_call!(self),
-                Self::reply(final(self).observations().last()) == Reply::Reinstall(*child,result),
-                can_wait(old(self).child_observation()) ==> final(self).chronology().len() >= 1
-                    && wake::at_action(old(self).signal_schedule()->Some_0,final(self).chronology().last()),
-                final(self).child_observation().1 == if result is Ok {
-                    Self::installed_child(*child)
-                } else { old(self).child_observation().1 },
-        }
-
-        fn restore_mask(&mut self, mask: &Self::Mask) -> (result: Result<(), Self::Error>) {
-            requires old(self).signal_schedule() is Some,
-            ensures one_call!(self),
-                Self::reply(final(self).observations().last()) == Reply::SetMask(*mask,result),
-                final(self).chronology() == old(self).chronology().push(final(self).chronology().last()),
-                Self::mask_effect(final(self).observations().last()) matches Some(change) ==>
-                    change.after == Self::members(*mask) && change.after == final(self).child_observation().0.members(),
-                Self::mask_effect(final(self).observations().last()) is Some <==> result is Ok,
-                final(self).child_observation().1 == old(self).child_observation().1,
-                result is Err ==> final(self).child_observation().0 == old(self).child_observation().0,
-        }
-    }
-}
+use crate::native_signals::LinuxSignalIo as native;
+#[cfg(verus_keep_ghost)]
+use crate::{
+    native_signals::{Action, LinuxSignalIo, status},
+    native_wait::Error,
+    raw_sigaction::Kernel as SignalKernel,
+};
+#[cfg(not(verus_keep_ghost))]
+use {
+    super::linux as native,
+    libc::{sigaction as Action, sigset_t as Mask},
+    std::io::Error,
+};
 
 verus! {
-    // The receipt starts where the calling task entered libc. A disposition
-    // change can contribute an extra raw mask operation before its own reply.
-    pub(super) open spec fn placed(start:nat,prior:Seq<Observation>,log:Seq<Observation>) -> bool {
-        &&& start == prior.len() < log.len() && prior == log.take(start as int)
-        &&& forall|j:int| start<=j<log.len() ==> (#[trigger] log[j] is Mask || log[j] is Action)
+    pub(super) open spec fn restore_schedule<S:SignalKernel,const MUSL:bool>(io:&LinuxSignalIo<S,MUSL>) -> Schedule {
+        io.reinstall@.0.schedule()
     }
 
-    pub(super) open spec fn call_at<S:SignalIo>(event:S::Event,prior:Seq<Observation>,log:Seq<Observation>) -> bool {
-        placed(S::start(event),prior,log) && S::recorded(event,prior,log)
+    pub(super) open spec fn restore_start<S:SignalKernel,const MUSL:bool>(io:&LinuxSignalIo<S,MUSL>) -> int {
+        io.reinstall@.0.chronology().len() as int
     }
 
-    pub(super) open spec fn pair<S:SignalIo>(
-        a:S::Event, b:S::Event, prior:Seq<Observation>, log:Seq<Observation>,
-    ) -> bool {
-        let mid = log.take(S::start(b) as int);
-        call_at::<S>(a,prior,mid) && call_at::<S>(b,mid,log)
-    }
-
-    pub(super) open spec fn contiguous<S:SignalIo>(before:&S,after:&S) -> bool {
-        let i=before.observations().len() as int;
-        let calls=after.observations();
-        let prior=before.chronology();
-        let log=after.chronology();
-        if calls.len() == i+1 { call_at::<S>(calls[i],prior,log) }
-        else if calls.len() == i+2 { pair::<S>(calls[i],calls[i+1],prior,log) }
-        else {
-            let mid = log.take(S::start(calls[i+2]) as int);
-            calls.len() == i+3 && pair::<S>(calls[i],calls[i+1],prior,mid) && call_at::<S>(calls[i+2],mid,log)
-        }
-    }
-
-    pub(super) open spec fn extended<S: SignalIo>(before:&S, after:&S, count:nat) -> bool {
-        &&& before.observations().is_prefix_of(after.observations())
-        &&& after.observations().len() == before.observations().len() + count
-    }
-
-    pub(super) proof fn chain<S: SignalIo>(before:&S, cut:&S, after:&S, left:nat, right:nat)
-        requires extended(before,cut,left), extended(cut,after,right),
-        ensures extended(before,after,left+right),
-    {}
-
-    // Index relative to the start of this setup, even when the log has a prefix.
-    pub(super) open spec fn entry_mask<S:SignalIo>(io:&S, count:nat) -> Mask {
-        S::mask_cut(io.observations()[(io.observations().len()-count) as int]).0
-    }
-
-    pub(super) open spec fn saved_from<S:SignalIo>(io:&S, saved:S::Mask, watched:S::Mask, count:nat) -> bool {
-        let at = (io.observations().len()-count) as int;
-        let block = S::mask_cut(io.observations()[at]);
-        let install = S::mask_cut(io.observations()[at+1]);
-        &&& 2 <= count <= io.observations().len()
-        &&& S::reply(io.observations()[at]) == Reply::Block(watched,Ok(saved))
-        &&& S::members(saved) == S::restorable(block.0)
-        &&& block.1.members() == block.0.members().union(S::members(watched))
-        &&& block.1 == install.0 && install.1 == install.0
-        &&& ready_mask(io,at+2) == Some(block.1.members())
-    }
-
-    pub(super) open spec fn ready_mask<S: SignalIo>(io:&S, cut:int) -> Option<ISet<i32>> {
-        if 2 <= cut <= io.observations().len() {
-            match S::mask_effect(io.observations()[cut-2]) {
-                Some(effect) => Some(effect.after),
-                None => None,
-            }
-        } else { None }
-    }
-
-    pub(super) open spec fn restore_schedule<S:SignalIo>(io:&S) -> Schedule {
-        S::schedule_cut(io.observations()[io.observations().len()-2]).0
-    }
-
-    pub(super) open spec fn restore_start<S:SignalIo>(io:&S) -> int {
-        S::start(io.observations()[io.observations().len()-2]) as int
-    }
-
-    pub(super) open spec fn restoring<S:SignalIo>(io:&S) -> bool {
+    pub(super) open spec fn restoring<S:SignalKernel,const MUSL:bool>(io:&LinuxSignalIo<S,MUSL>) -> bool {
         let log = io.chronology();
         log.len() >= 2 && wake::at_action(restore_schedule(io),log[log.len()-2])
     }
 
-    pub(super) open spec fn restored_from<S:SignalIo>(io:&S, start:ISet<i32>) -> bool {
-        let end = io.observations().len() as int;
-        let action = S::mask_cut(io.observations()[end-2]);
-        let mask = S::mask_cut(io.observations()[end-1]);
-        &&& end >= 2
-        &&& action.0.members() == start
-        &&& action.1 == mask.0
-        &&& mask.1 == io.child_observation().0
+    pub(super) open spec fn saved_pair<S:SignalKernel,const MUSL:bool>(io:&LinuxSignalIo<S,MUSL>, mask:Mask, action:Action) -> bool {
+        let entry = io.block@.0;
+        &&& LinuxSignalIo::<S,MUSL>::blocked(entry,io.install@.0,io.block@.1,Ok(mask))
+        &&& io.defaulted(Ok(action))
     }
 
-    pub(super) open spec fn saved_pair<S:SignalIo>(io:&S, cut:int, mask:S::Mask, action:S::Child) -> bool {
-        let calls = io.observations();
-        &&& 2 <= cut <= calls.len()
-        &&& S::reply(calls[cut-2]) matches Reply::Block(_, Ok(saved)) && saved == mask
-        &&& S::reply(calls[cut-1]) == Reply::Default(Ok(action))
-    }
-
-    pub(super) open spec fn restoration<S:SignalIo>(io:&S, mask:S::Mask, action:S::Child) -> Option<SignalRestoration<S::Error>> {
-        let calls = io.observations();
-        match (S::reply(calls[calls.len()-2]), S::reply(calls.last())) {
-            (Reply::Reinstall(a, disposition), Reply::SetMask(m, result)) if calls.len() >= 2 && m == mask && a == action =>
-                Some(SignalRestoration::Attempted { disposition, mask:result }),
-            _ => None,
-        }
-    }
-
-    pub(super) open spec fn restore_action<S:SignalIo>(
-        before:KernelAction, after:KernelAction, saved:S::Child, result:SignalRestoration<S::Error>,
-    ) -> bool {
-        result matches SignalRestoration::Attempted { disposition, .. }
-            && after == if disposition is Ok { S::installed_child(saved) } else { before }
+    #[verifier::opaque]
+    pub(super) open spec fn restoration<S:SignalKernel,const MUSL:bool>(io:&LinuxSignalIo<S,MUSL>, mask:Mask, action:Action) -> Option<SignalRestoration<Error>> {
+        let disposition = status(io.reset@.0.chronology().last()->Action_1);
+        let result = status(io.chronology().last()->Mask_1);
+        if io.reinstall@.1 == action && io.reset@.1 == mask
+            && io.reinstalled(io.reset@.0,disposition) && io.unmasked(result) {
+            Some(SignalRestoration::Attempted { disposition, mask:result })
+        } else { None }
     }
 
     // Only the disposition call can replace SIGCHLD. The later mask result
     // cannot undo its effect. Libc may normalize both the saved and installed forms.
-    pub(super) open spec fn returned_child<S:SignalIo>(prior:&S, io:&S, result:SignalRestoration<S::Error>) -> bool {
+    pub(super) open spec fn returned_child<S:SignalKernel,const MUSL:bool>(prior:&LinuxSignalIo<S,MUSL>, io:&LinuxSignalIo<S,MUSL>, result:SignalRestoration<Error>) -> bool {
         let original = prior.child_observation().1;
         let final_action = io.child_observation().1;
         match result {
             SignalRestoration::Unchanged | SignalRestoration::Rollback { .. } => final_action == original,
-            SignalRestoration::Attempted { .. } => {
-                let saved = S::saved_child(original);
-                &&& S::reply(io.observations()[io.observations().len()-2]) matches Reply::Reinstall(action,_) && action == saved
-                &&& restore_action::<S>(S::default_disposition(),final_action,saved,result)
+            SignalRestoration::Attempted { disposition, .. } => {
+                let saved = LinuxSignalIo::<S,MUSL>::saved_child(original);
+                &&& io.reinstall@.1 == saved
+                &&& final_action == if disposition is Ok { LinuxSignalIo::<S,MUSL>::installed_child(saved) }
+                    else { LinuxSignalIo::<S,MUSL>::default_disposition() }
             },
         }
     }
 
-    pub(super) open spec fn mask_boundary<S: SignalIo>(io: &S, saved: S::Mask) -> bool {
-        let set = S::members(saved);
-        let cut = S::mask_cut(io.observations().last());
-        let reply = S::reply(io.observations().last());
-        let result = reply->SetMask_1;
-        &&& reply is SetMask && reply->SetMask_0 == saved
-        &&& cut.1 == io.child_observation().0
-        &&& match S::mask_effect(io.observations().last()) {
-            None => result is Err && cut.1 == cut.0,
-            Some(change) => result is Ok && change.after == set && cut.1.members() == set &&
-                forall|signal: i32| #[trigger] newly_eligible(change).contains(signal) ==
-                    (change.pending.contains(signal) && change.before.contains(signal) && !set.contains(signal)),
-        }
+    pub(super) open spec fn mask_boundary<S:SignalKernel,const MUSL:bool>(io:&LinuxSignalIo<S,MUSL>) -> bool {
+        let set = LinuxSignalIo::<S,MUSL>::members(io.reset@.1);
+        let step = io.chronology().last();
+        let change = MaskChange {
+            pending:step->Mask_2.signals,before:io.reset@.0.blocked().members(),after:io.child_observation().0.members(),
+        };
+        step matches Observation::Mask(_,0,_) ==> change.after == set &&
+            forall|signal: i32| #[trigger] newly_eligible(change).contains(signal) ==
+                (change.pending.contains(signal) && change.before.contains(signal) && !set.contains(signal))
     }
 }
 
-type SetupResult<M, A, E> = Result<(M, A), (E, SignalRestoration<E>)>;
+type SetupResult = Result<(Mask, Action), (Error, SignalRestoration<Error>)>;
 
 verus! {
-    pub(super) open spec fn prepared<S:SignalIo>(before:&S,after:&S,watched:S::Mask,mask:S::Mask,child:S::Child)->bool {
-        &&& contiguous(before,after)
-        &&& entry_mask(after,2) == before.child_observation().0
-        &&& extended(before,after,2) && saved_pair(after,after.observations().len() as int,mask,child)
-        &&& after.child_observation().0.members() =~= before.child_observation().0.members().union(S::members(watched))
-        &&& child == S::saved_child(before.child_observation().1)
-        &&& after.child_observation().1 == S::default_disposition()
-        &&& after.child_observation().1.handler == 0 && after.child_observation().1.flags & 3u64 == 0
-        &&& saved_from(after,mask,watched,2)
-        &&& after.signal_schedule() == Some(S::schedule_cut(after.observations().last()).1)
-        &&& ready_mask(after,after.observations().len() as int) == Some(after.child_observation().0.members())
+    pub(super) open spec fn prepared<S:SignalKernel,const MUSL:bool>(before:&LinuxSignalIo<S,MUSL>,after:&LinuxSignalIo<S,MUSL>,watched:Mask,mask:Mask,child:Action)->bool {
+        &&& after.block@ == (before.current(),watched)
+        &&& saved_pair(after,mask,child)
+        &&& after.ready() == after.current() && after.native is Some
     }
 
-    pub(super) open spec fn setup_failed<S:SignalIo>(
-        before:&S, after:&S, watched:S::Mask, error:S::Error, r:SignalRestoration<S::Error>,
+    pub(super) open spec fn setup_failed<S:SignalKernel,const MUSL:bool>(
+        before:&LinuxSignalIo<S,MUSL>, after:&LinuxSignalIo<S,MUSL>, watched:Mask, error:Error, r:SignalRestoration<Error>,
     ) -> bool {
-        let calls = after.observations();
-        let i = before.observations().len() as int;
-        &&& after.child_observation().1 == before.child_observation().1
+        &&& after.block@ == (before.current(),watched)
         &&& match r {
-            SignalRestoration::Unchanged => extended(before,after,1)
-                && S::reply(calls[i]) == Reply::Block(watched,Err(error))
-                && after.child_observation().0 == before.child_observation().0,
+            SignalRestoration::Unchanged => LinuxSignalIo::<S,MUSL>::blocked(before.current(),after.current(),watched,Err(error)),
             SignalRestoration::Rollback { mask } => {
-                let saved = S::reply(calls.last())->SetMask_0;
-                &&& extended(before,after,3) && saved_from(after,saved,watched,3)
-                &&& S::reply(calls[i+1]) == Reply::Default(Err(error))
-                &&& S::reply(calls[i+2]) == Reply::SetMask(saved,mask)
-                &&& mask_boundary(after,saved) && restored_from(after,S::mask_cut(calls[i]).1.members())
+                &&& LinuxSignalIo::<S,MUSL>::blocked(before.current(),after.install@.0,watched,Ok(after.reset@.1))
+                &&& after.defaulted(Err(error)) && after.reset@.0 == after.ready()
+                &&& after.unmasked(mask) && mask_boundary(after)
             },
             _ => false,
         }
@@ -430,77 +237,60 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).signal_schedule() is Some,
-    ensures contiguous(old(io),final(io)), final(io).signal_schedule() is Some,
-        entry_mask(final(io),(final(io).observations().len()-old(io).observations().len()) as nat) == old(io).child_observation().0,
+    requires old(io).native is Some,
+    ensures final(io).native is Some,
         match result {
             Ok((mask, child)) => prepared(old(io),final(io),*watched,mask,child),
             Err((error, r)) => setup_failed(old(io),final(io),*watched,error,r),
         },
 ))]
-pub(super) fn block<S: SignalIo>(
-    io: &mut S,
-    watched: &S::Mask,
-) -> SetupResult<S::Mask, S::Child, S::Error> {
-    let mask = match io.block(watched) {
+pub(super) fn block<
+    #[cfg(verus_keep_ghost)] S: SignalKernel,
+    #[cfg(verus_keep_ghost)] const MUSL: bool,
+>(
+    #[cfg(verus_keep_ghost)] io: &mut LinuxSignalIo<S, MUSL>,
+    watched: &Mask,
+) -> SetupResult {
+    let mask = match with_actor!(io, native::block(watched)) {
         Ok(mask) => mask,
         Err(error) => return Err((error, SignalRestoration::Unchanged)),
     };
-    proof_decl! { let ghost blocked = *io; }
-    let installed = io.default_child();
-    proof! {
-        chain(old(io),&blocked,io,1,1);
-        let end = io.observations().len() as int;
-        assert(io.observations()[end-2] == blocked.observations().last());
-        assert(pair::<S>(io.observations()[end-2],io.observations()[end-1],old(io).chronology(),io.chronology()));
-    }
-    match installed {
+    match with_actor!(io, native::default_child()) {
         Ok(child) => Ok((mask, child)),
         Err(error) => {
-            proof_decl! { let ghost failed = *io; }
-            let mask = io.restore_mask(&mask);
-            proof! {
-                chain(old(io),&failed,io,2,1);
-                let end = io.observations().len() as int;
-                assert(io.observations()[end-3] == blocked.observations().last());
-                assert(io.observations()[end-2] == failed.observations().last());
-            }
+            let mask = with_actor!(io, native::restore_mask(&mask));
             Err((error, SignalRestoration::Rollback { mask }))
         }
     }
 }
 
 verus! {
-    pub(super) open spec fn restored<S:SignalIo>(
-        before:&S, after:&S, mask:S::Mask, child:S::Child, report:SignalRestoration<S::Error>,
+    pub(super) open spec fn restored<S:SignalKernel,const MUSL:bool>(
+        before:&LinuxSignalIo<S,MUSL>, after:&LinuxSignalIo<S,MUSL>, mask:Mask, child:Action, report:SignalRestoration<Error>,
     ) -> bool {
-        &&& contiguous(before,after) && extended(before,after,2)
-        &&& restored_from(after,before.child_observation().0.members())
-        &&& before.signal_schedule() == Some(restore_schedule(after))
+        &&& before.same_setup(after) && after.reinstall@.0 == before.current()
         &&& can_wait(before.child_observation()) ==> restoring(after)
-        &&& restore_action::<S>(before.child_observation().1,after.child_observation().1,child,report)
-        &&& mask_boundary(after,mask) && restoration(after,mask,child) == Some(report)
-        &&& after.signal_schedule() is Some
+        &&& restoration(after,mask,child) == Some(report) && mask_boundary(after)
+        &&& after.native is Some
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).signal_schedule() is Some,
+    requires old(io).native is Some,
     ensures restored(old(io),final(io),*mask,*child,result),
+        result.first() matches Err(e) ==> e is Os,
 ))]
-pub(super) fn restore<S: SignalIo>(
-    io: &mut S,
-    mask: &S::Mask,
-    child: &S::Child,
-) -> SignalRestoration<S::Error> {
-    let disposition = io.restore_child(child);
-    proof_decl! { let ghost restored = *io; }
-    let mask = io.restore_mask(mask);
-    proof! {
-        chain(old(io),&restored,io,1,1);
-        let action = restored.observations().len() - 1;
-        assert(io.observations()[action as int] == restored.observations()[action as int]);
-    }
+pub(super) fn restore<
+    #[cfg(verus_keep_ghost)] S: SignalKernel,
+    #[cfg(verus_keep_ghost)] const MUSL: bool,
+>(
+    #[cfg(verus_keep_ghost)] io: &mut LinuxSignalIo<S, MUSL>,
+    mask: &Mask,
+    child: &Action,
+) -> SignalRestoration<Error> {
+    proof! { reveal(restoration); reveal(LinuxSignalIo::reinstalled); }
+    let disposition = with_actor!(io, native::restore_child(child));
+    let mask = with_actor!(io, native::restore_mask(mask));
     SignalRestoration::Attempted { disposition, mask }
 }
 
@@ -590,7 +380,7 @@ verus! {
 #[cfg(not(verus_keep_ghost))]
 use super::linux::{self as calls, singleton};
 #[cfg(verus_keep_ghost)]
-use super::wake::{self, Observation, Schedule, Timeline};
+use super::wake::{self, Observation, Schedule, Scheduled, Timeline};
 #[cfg(verus_keep_ghost)]
 use crate::native_stop::{self, Kernel as calls, singleton};
 
