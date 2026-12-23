@@ -234,8 +234,9 @@ error assertion the first fault exhausted the solver budget.
 The [Linux adapter](../src/process/linux.rs) passes the owned handle
 directly to [waiting](../src/process/waiting.rs) and its Rustix PID to
 [forwarding](../src/process/forwarding.rs). [MIR](../verification/tests/editor-unwind.py)
-checks all three wait entry points and the PID, target and signal sent to
-the forwarding driver. Forcing a process target here fails the compiled
+checks the handle and request passed to the common wait driver for all
+three modes, and the PID, target and signal number sent to the forwarding
+driver. Forcing a process target here fails the compiled
 check. Inside the driver, Verus rejects a process send for a group and
 a group send for PID 1. The [timing and delivery assumptions](io-model.md#wait-and-delivery-effects)
 still apply.
@@ -264,7 +265,7 @@ separates redundant statements from necessary connections between observations.
 | Save and restore state on the launching thread. Preserve a pending child notification until a receive or disposition change can consume it. | [Signal drivers](../src/process/signals.rs), [effect receipts placed in the raw calling-thread history](../proof/native_signals.rs), [fork mask](../proof/fork_mask.rs) and [caller proof](../proof/primary.rs). | Verus rejects omitting the optional musl unmask and restoring with `SIG_BLOCK`. [GNU and musl birth traces](../verification/tests/process_lifecycle.py) check continuous fork protection. [Kani](../proof/signal_restore.rs) checks save and restore order. |
 | Classify received signals, select the recipient, and suspend or resume in order. Keep the first stop error and report restoration separately. | The [driver's stop decision](../src/process/supervision.rs) uses the owned poll and the delivered request. Routing and the [job law](../proof/job.rs) project the current stop from the same wait history. The [installed stop driver](../src/process/signals.rs) satisfies the [ordered stop and reporting law](../proof/native_stop.rs). | Verus rejects retaining a stale stop after a continued wait, suspending for mismatched signals and promoting a restoration error ahead of an earlier stop error. [Kani](../proof/signal_restore.rs) checks ABI operands and combined failures. [Terminal jobs](../verification/tests/supervision.py) distinguish recipients and poll-before-continue. |
 | Wait on the owned PID and consume at most one terminal word. Preserve the supervision error through cleanup. | The [installed wait driver](../src/process/waiting.rs) checks the Rustix PID, flags, retry policy, status bits and errno. The [Rustix contract](../proof/std_wait.rs) records each attempt. The [wait observer](../proof/native_wait.rs) places those replies on the child timeline. [Cleanup](../src/process/reap.rs) composes these results under the [progress contract](io-model.md#wait-and-delivery-effects). The [launch law](../src/process/launch.rs) checks that cleanup against the interval from child admission to the first signal restoration call. | Verus rejects changing the wait PID or request, clearing the core-dump bit, or substituting a different cleanup result at release. [Native faults](../verification/tests/process_lifecycle.py) distinguish interrupted probes from blocking retries and check the kill and wait targets. |
-| Keep the primary result and restoration report. A launch error and child exit 127 have distinct reports. Editing requires a zero terminal word and successful restoration. | The [launch law](../src/process/launch.rs) checks the wait result, cleanup and unrestored stop from the returned report against that interval. Its final schedule and signal mask come from the first restoration receipt. The [producer driver](../src/process/producer.rs) and [exit interpreter](../src/process/completion.rs) use that same report. A returning [signal operation](../src/process/linux.rs) has `Infallible` as its termination type. The [signal proof](../proof/native_exit_signal.rs) also allows termination at reset, unblock or raise. [Public composition](../proof/public_producer.rs) · [CLI proof](../proof/report_cli.rs) | [Native reports](../src/process/tests.rs) distinguish the two 127 cases. [Kani](../proof/completion_kani.rs) rejects retiring the callback before releasing scratch when restoration fails after exit zero. [Exit harnesses](../proof/exit_status.rs) check re-raise and fallback. Verus rejects raising the signal after a failed unblock. |
+| Keep the primary result and restoration report. A launch error and child exit 127 have distinct reports. Editing requires a zero terminal word and successful restoration. | The [launch law](../src/process/launch.rs) checks the wait result, cleanup and unrestored stop from the returned report against that interval. Its final schedule and signal mask come from the first restoration receipt. The [producer driver](../src/process/producer.rs) and [exit interpreter](../src/process/completion.rs) use that same report. A returning [signal operation](../src/process/linux.rs) has `Infallible` as its termination type. The [signal proof](../proof/native_exit_signal.rs) also allows termination at reset, unblock or raise. [Public composition](../proof/public_producer.rs) · [CLI proof](../proof/report_cli.rs) | [Native reports](../src/process/tests.rs) distinguish the two 127 cases. [Kani](../proof/completion_kani.rs) rejects retiring the callback before releasing scratch when restoration fails after exit zero. [Exit harnesses](../proof/exit_status.rs) check re-raise and fallback. Verus rejects raising the signal when it could not be added to the singleton mask. |
 
 #### Launch and signal returns
 
@@ -284,11 +285,18 @@ kernel history. The [driver](../src/process/signals.rs) establishes the
 exact saved operands, the mask rollback on installation failure and both
 results in disposition-then-mask order on normal return. The
 [signal harness](../proof/signal_restore.rs) rejected hiding a failed mask
-change on both rollback and ordinary return. The [exit driver](../src/process/completion.rs) supplies the cuts
-used in the [native termination law](../proof/native_exit_signal.rs).
+change on both rollback and ordinary return.
+
+The [exit driver](../src/process/completion.rs) checks the returning code
+and the [allowed termination prefixes](../proof/native_exit_signal.rs).
 Delivery during reset or unblock can end the history before a send.
-Verus rejected forcing a separate process group, restoring the mask first
-and omitting the send after admission. The [signal ABI](io-model.md#signal-abi-and-fork) and the
+Failure to add the signal to the set precludes both unblock and raise.
+A returning mask change, even a failed one, still leads to a raise.
+Verus rejected reversing the admission test, forcing a separate process
+group and restoring the mask first. At [wrapper entry](../proof/completion_kani.rs)
+Kani checks that every resource and diagnostic event precedes the first
+call in the [Linux signal model](../proof/exit_status.c). Moving propagation
+before scratch release failed the counter check. The [signal ABI](io-model.md#signal-abi-and-fork) and the
 live child state at callback dispatch remain premises. The
 [unwind check](io-model.md#parent-signal-restoration-during-unwinding)
 covers Rust cleanup separately.
@@ -303,6 +311,16 @@ phase record is unnecessary. [Routing](../proof/routing.rs) uses the
 receipt and any required fresh poll. [Cleanup](../src/process/reap.rs)
 uses the failed operation, probe and signal reply. An implicit pipe
 refusal cannot establish loss of child ownership.
+
+The [job law](../proof/job.rs) reads the child's stop and the outstanding
+request from the same wait and receipt history. A local comparison proved
+both projections equal to the previous history queries, including for
+mismatched requests. Keeping such a request failed the comparison and
+the production polling proof. The [receipt check](../proof/sigwaitinfo.rs)
+uses libc constants to check how each delivery changes an arbitrary
+pending request and which kernel signals address the group. The [send
+proof](../proof/native_forward.rs) uses the original number through Rustix
+conversion. Replacing it with a fixed signal failed Verus.
 
 Verus rejected substituting a successful exit at release, inverting the
 `ECHILD` test, omitting the shared-group continue poll, and unblocking
@@ -371,9 +389,18 @@ placeholder drop under both panic strategies.
 decide whether to edit. Verus checks that the raw wait word is zero and both
 restorations succeeded exactly when the decision permits editing. Removing
 the restoration check allows an invalid edit after a successful child exit.
-[Kani](../proof/producer_runner.rs) checks the original report across that
-decision, including two restoration failures, a boxed primary error and an
-unrestored stop.
+[Kani](../proof/producer_runner.rs) supplies a typed report at the launch
+boundary and checks the entire returned report, the diagnostic and the
+decision. Setup may have a rollback. Later outcomes require both restoration
+attempts. Error tags are independent of their numbers, so even `Err(0)`
+blocks an edit after a zero wait word. A boxed primary must retain its
+allocation. This harness substitutes the launch reply. The [launch
+proof](../src/process/launch.rs) checks how that reply arises. Kani rejected
+swapping the restoration results, turning a failed kill into lost ownership
+and replacing the boxed primary with a fresh error of the same kind.
+One AArch64 run took 56.5 seconds for 20 reachable cases versus 44.5
+for the previous 16. Both used the default solver on CPUs 0–19 at
+one-minute loads below one. Other checks ran concurrently.
 
 The [direct driver](../src/files/edit.rs) and [staged driver](../src/output/reservation.rs)
 hold no scratch lease. Both drop the admitted report before editing and
@@ -881,20 +908,30 @@ The two measures overlap.
 | `037a83d` | 5,624 | 6,127 | 27,536 | 29,087 | 6,805 |
 | `f06b4b5` | 5,602 | 6,105 | 27,499 | 29,098 | 6,805 |
 | `bdc7da6` | 5,502 | 6,005 | 27,238 | 28,772 | 6,813 |
+| `f5c35f8` | 5,425 | 5,928 | 27,036 | 28,686 | 6,813 |
 
-Since `a99117f` the filtered wrapper shrank by 1,631 lines. The three
-physical columns went from 76,033 to 62,823 lines, including 506 more
+Since `a99117f` the filtered wrapper shrank by 1,708 lines. The three
+physical columns went from 76,033 to 62,535 lines, including 506 more
 lines of checks under `verification/`.
 
-Since `ce9d036` the three directories shrank by 7,812 of 70,635 lines
-(11.1%). Source fell by 2,821 lines and separate proofs by 5,032. Checks
+Since `ce9d036` the three directories shrank by 8,100 of 70,635 lines
+(11.5%). Source fell by 3,023 lines and separate proofs by 5,118. Checks
 grew by 41. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 103,126 lines (7.04% smaller). The caller
+in both rows gives 110,938 and 102,838 lines (7.3% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 16,900 (4.1%).
+and the filtered wrapper, the total fell from 17,631 to 16,823 (4.6%).
 The savings in staged publication do not contribute to that last measure.
+
+The signal and report changes from `a20e858` to `f5c35f8` account for 77
+filtered lines and 288 physical lines. Of the 202 fewer source lines,
+about 131 are inline Verus, one is a test and six new lines derive
+traits only in Kani. Separate Verus proofs fell by 61 lines and Kani
+by 25. The compiled check follows the numeric operand at the same cost
+in lines. Four-thread AArch64 Verus work went from 380,441,295 to
+378,555,938 solver units. Both caller exports passed the same 37 selected
+tests, 37 predicted outcomes and workflow checks without source changes.
 
 The [file-only API](#file-only-artifact-editing) removes a second
 backing with different allocation, lifetime, resize and error rules.
