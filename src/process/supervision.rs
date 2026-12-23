@@ -109,36 +109,6 @@ pub(super) enum Target {
 }
 
 verus! {
-    pub(super) enum Phase {
-        Initial,
-        Polled,
-        Forwarded,
-        Failed,
-        Lost,
-        Reaped,
-        Terminate,
-        FinalWait,
-        Cleaned,
-    }
-
-    impl Phase {
-        pub(super) open spec fn supervising(self) -> bool {
-            self is Initial || self is Polled || self is Forwarded
-        }
-
-        pub(super) open spec fn releasable(self) -> bool {
-            self is Reaped || self is Lost || self is Cleaned
-        }
-
-        pub(super) open spec fn failed<E: WaitError>(error:E) -> Self {
-            if error == E::os(10) { Self::Lost } else { Self::Failed }
-        }
-
-        pub(super) open spec fn outcome<E: WaitError>(self, result: Result<WaitStatus,E>) -> bool {
-            match result { Ok(_) => self is Reaped, Err(error) => self == Self::failed(error) }
-        }
-    }
-
     // A peer owns an open description at a slot. The descriptor table owns its flags.
     pub(super) type Peer = Option<(i32, int)>;
 
@@ -162,18 +132,12 @@ verus! {
         }
     }
 
-    pub(super) struct Observations<S, E> {
+    // The phase of supervision and the delivery being acted on follow
+    // from the ordered observations. Only the independent restoration
+    // report can outlive a failed suspension.
+    pub(super) struct Observations<E> {
         pub admission: Admission,
-        pub phase: Phase,
-        // Whether a nonterminal poll followed this receipt.
-        pub pending: Option<(Delivery<S>, bool)>,
-        pub unrestored_stop: Option<super::signals::UnrestoredStop<E>>,
-    }
-
-    impl<S,E> Observations<S,E> {
-        pub(super) open spec fn permits_probe(self) -> bool {
-            self.phase is Failed || (self.phase is Initial && self.admission.pipes() != (false,false))
-        }
+        pub unrestored_stop: Option<UnrestoredStop<E>>,
     }
 
     pub(super) open spec fn from_os<T,E: WaitError>(result: Result<T,i32>) -> Result<T,E> {
@@ -211,7 +175,7 @@ verus! {
         signal: i32, result: Result<(),E>, stop: Option<UnrestoredStop<E>>,
     ) -> bool {
         &&& job::due(admission,prior,signal)
-        &&& exists|phase: super::signals::StopPhase<crate::native_stop::Action,i32>, raw: Result<(),i32>,
+        &&& exists|phase: super::signals::StopReport, raw: Result<(),i32>,
             restore: Option<UnrestoredStop<i32>>| {
             &&& super::signals::stop_history(prior,log,signal,phase)
             &&& #[trigger] crate::native_stop::reports(phase,signal,None,restore,raw)
@@ -379,31 +343,6 @@ verus! {
         if shared { Target::Process } else { Target::Group }
     }
 
-    pub(super) open spec fn after_poll<S,E: WaitError>(old: Observations<S,E>, result: Result<Child,E>) -> Observations<S,E> {
-        Observations {
-            phase: match result {
-                Ok(Child::Exited(_)) => Phase::Reaped,
-                Err(error) => Phase::failed(error),
-                _ => Phase::Polled,
-            },
-            pending: match old.pending { Some((d,_)) => Some((d,true)), None => None },
-            ..old
-        }
-    }
-
-    pub(super) open spec fn polled<S,E: WaitError>(old: Observations<S,E>, new: Observations<S,E>, before: wake::Schedule,
-        after: wake::Schedule, result: Result<Child,E>) -> bool {
-        new == after_poll(old,result) && wait_timing(before, after, result)
-    }
-
-    pub(super) open spec fn after_receive<S,E: WaitError>(old: Observations<S,E>, result: Result<Notice<Delivery<S>>,E>)
-        -> Observations<S,E> {
-        Observations {
-            pending: match result { Ok(Notice::Signal(d)) => Some((d,false)), _ => None },
-            phase: match result { Err(e) => Phase::failed(e), _ => Phase::Polled }, ..old
-        }
-    }
-
     pub(super) open spec fn wait_timing<E>(before: wake::Schedule, after: wake::Schedule, result: Result<Child,E>) -> bool {
         &&& wake::undrained(before, after)
         &&& match result {
@@ -413,16 +352,16 @@ verus! {
         }
     }
 
-    pub(super) open spec fn ready<S,E>(state: Observations<S,E>, log: Seq<Observation>) -> bool {
-        state.phase is Initial && state.admission.pid>0 && state.admission.first == log.len()
-            && state.unrestored_stop is None && state.pending is None
+    pub(super) open spec fn ready<E>(state: Observations<E>, log: Seq<Observation>) -> bool {
+        state.admission.pid>0 && state.admission.first == log.len()
+            && state.unrestored_stop is None
     }
 }
 
 proof_trait! {
     trait DirectChild {
         spec {
-            spec fn state(&self) -> Observations<Self::Signal, Self::Error>;
+            spec fn state(&self) -> Observations<Self::Error>;
             spec fn consistent(&self) -> bool;
             spec fn schedule(&self) -> wake::Schedule;
             spec fn chronology(&self) -> Seq<wake::Observation>;
@@ -439,7 +378,9 @@ proof_trait! {
         fn has_output_pipes(&self) -> (r: bool) { requires self.consistent(), ensures r == (self.state().admission.pipes() != (false,false)), }
 
         fn wait(&mut self) -> (r: Result<Child, Self::Error>) {
-            requires old(self).consistent(), old(self).state().phase.supervising(),
+            requires old(self).consistent(), old(self).state().unrestored_stop is None,
+                primary::live(old(self).state().admission,old(self).chronology()),
+                primary::poll_due(old(self).state().admission,old(self).chronology()),
             ensures final(self).consistent(), wake::prefix(old(self).chronology(),final(self).chronology()),
                 old(self).chronology().len() < final(self).chronology().len(), final(self).chronology().last() is Wait,
                 crate::native_wait::complete(old(self).chronology(),final(self).chronology(),
@@ -449,11 +390,11 @@ proof_trait! {
                 outside_stop(old(self).chronology(),final(self).chronology()),
                 returned_wait(old(self).state().admission,final(self).chronology(),final(self).schedule(),
                     crate::native_wait::FLAGS,r),
-                polled(old(self).state(),final(self).state(),old(self).schedule(),final(self).schedule(),r),
+                final(self).state()==old(self).state(), wait_timing(old(self).schedule(),final(self).schedule(),r),
         }
 
         fn suspend(&mut self, signal: i32) -> (result: Result<(), Self::Error>) {
-            requires old(self).consistent(), old(self).state().phase is Polled,
+            requires old(self).consistent(), old(self).state().unrestored_stop is None,
                 job::due(old(self).state().admission,old(self).chronology(),signal),
             ensures final(self).consistent(),
                 wake::prefix(old(self).chronology(),final(self).chronology()),
@@ -461,13 +402,14 @@ proof_trait! {
                 observed_suspend(old(self).state().admission,old(self).chronology(),final(self).chronology(),
                     signal,result,final(self).state().unrestored_stop),
                 final(self).state().unrestored_stop matches Some(stop) ==> result is Err && stop.signal == signal,
-                final(self).state() == (Observations { unrestored_stop: final(self).state().unrestored_stop,
-                    phase: match result { Err(e) => Phase::failed(e), _ => Phase::Polled }, ..old(self).state() }),
+                final(self).state().admission==old(self).state().admission,
                 wake::undrained(old(self).schedule(), final(self).schedule()),
         }
 
         fn receive(&mut self) -> (result: Result<Notice<Delivery<Self::Signal>>, Self::Error>) {
-            requires old(self).consistent(), old(self).state().phase is Polled, wake::offered(old(self).schedule()),
+            requires old(self).consistent(), old(self).state().unrestored_stop is None, wake::offered(old(self).schedule()),
+                primary::live(old(self).state().admission,old(self).chronology()),
+                old(self).chronology().last() is Wait || old(self).chronology().last() is Action,
             ensures final(self).consistent(), wake::prefix(old(self).chronology(),final(self).chronology()),
                 outside_stop(old(self).chronology(),final(self).chronology()),
                 old(self).chronology().len() < final(self).chronology().len(),
@@ -487,7 +429,7 @@ proof_trait! {
                 }),
                 result matches Ok(Notice::Signal(_)) ==> final(self).chronology().len() > old(self).chronology().len()
                     && final(self).chronology().last() is Receive,
-                final(self).state() == after_receive(old(self).state(),result),
+                final(self).state()==old(self).state(),
                 match result {
                     Ok(Notice::ChildChanged) => wake::consumed(old(self).schedule(), final(self).schedule()),
                     Ok(_) => wake::undrained(old(self).schedule(), final(self).schedule()),
@@ -496,16 +438,18 @@ proof_trait! {
         }
 
         fn forward(&mut self, target: Target, delivery: Delivery<Self::Signal>) -> (_result: ()) {
-            requires old(self).consistent(), old(self).state().phase is Polled, target == address(old(self).state().admission.group is Shared),
-                old(self).state().pending matches Some((seen, repolled)) && seen == delivery
-                    && (target is Process ==> !delivery.tty_group_signal() && (delivery.kind is Continue ==> repolled)),
+            requires old(self).consistent(), old(self).state().unrestored_stop is None, target == address(old(self).state().admission.group is Shared),
+                exists|got| #[trigger] routing::checked(old(self).state().admission,got,old(self).chronology())
+                    && routing::seen(got.last(),Delivery {signal:Self::signal_number(delivery.signal),
+                        kind:delivery.kind,from_kernel:delivery.from_kernel}),
+                target is Process ==> !delivery.tty_group_signal(),
             ensures final(self).consistent(), wake::prefix(old(self).chronology(),final(self).chronology()),
                 match crate::native_forward::address(old(self).state().admission.pid,target) {
                     Some(pid) => crate::native_forward::attempted(final(self).chronology(),old(self).chronology(),
                         pid, Self::signal_number(delivery.signal)),
                     None => final(self).chronology() == old(self).chronology(),
                 },
-                final(self).state() == (Observations { pending: None, phase: Phase::Forwarded, ..old(self).state() }),
+                final(self).state()==old(self).state(),
                 wake::undrained(old(self).schedule(), final(self).schedule()),
         }
 
@@ -516,7 +460,8 @@ proof_trait! {
             ensures gone == (*error == Self::Error::os(3)),
         }
         fn poll(&mut self) -> (r: Result<Option<WaitStatus>, Self::Error>) {
-            requires old(self).consistent(), old(self).state().permits_probe(),
+            requires old(self).consistent(), exists|e| #[trigger] primary::failed(old(self).state().admission,old(self).chronology(),e,old(self).state().unrestored_stop)
+                && e!=Self::Error::os(10),
             ensures final(self).consistent(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 wake::prefix(old(self).chronology(),final(self).chronology()),
                 final(self).chronology() == old(self).chronology().push(final(self).chronology().last()),
@@ -524,25 +469,20 @@ proof_trait! {
                 r matches Err(e) ==> crate::native_wait::failed_at(final(self).chronology(),final(self).schedule(),e),
                 r matches Ok(Some(status)) ==> crate::native_wait::reaped_at(
                     final(self).chronology(),final(self).schedule(),status),
-                final(self).state() == (Observations {
-                phase: if r == Ok(None) { Phase::Terminate } else { Phase::Cleaned }, ..old(self).state()
-            }),
+                final(self).state()==old(self).state(),
         }
         fn terminate(&mut self) -> (r: Result<(), Self::Error>) {
-            requires old(self).consistent(), old(self).state().phase is Terminate,
+            requires old(self).consistent(), reap::probe_result::<Self::Error>(old(self).state().admission,old(self).chronology(),Ok(None)),
             ensures final(self).consistent(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 wake::prefix(old(self).chronology(),final(self).chronology()),
                 crate::native_forward::attempted(final(self).chronology(),old(self).chronology(),old(self).state().admission.pid,9),
                 r == from_os(crate::native_forward::reply(final(self).chronology().last()->Kill_0.raw)),
-                final(self).state() == (Observations {
-                phase: match r {
-                    Err(e) if e != Self::Error::os(3) => Phase::Cleaned,
-                    _ => Phase::FinalWait,
-                }, ..old(self).state()
-            }),
+                r==Err(Self::Error::os(3)) ==> final(self).chronology().last()->Kill_0.raw == -3,
+                final(self).state()==old(self).state(),
         }
         fn reap(&mut self) -> (r: Result<WaitStatus,Self::Error>) {
-            requires old(self).consistent(), old(self).state().phase is FinalWait,
+            requires old(self).consistent(), old(self).chronology().last() matches Observation::Kill(k)
+                && k.address==old(self).state().admission.pid && k.signal==9 && (k.raw==0 || k.raw == -3),
             ensures final(self).consistent(), wake::undrained(old(self).schedule(),final(self).schedule()),
                 wake::prefix(old(self).chronology(),final(self).chronology()),
                 final(self).chronology().len() > old(self).chronology().len(),
@@ -553,9 +493,7 @@ proof_trait! {
                 r matches Err(e) ==> crate::native_wait::failed_at(final(self).chronology(),final(self).schedule(),e),
                 r matches Ok(status) ==> crate::native_wait::reaped_at(
                     final(self).chronology(),final(self).schedule(),status),
-                final(self).state() == (Observations {
-                phase: Phase::Cleaned, ..old(self).state()
-            }),
+                final(self).state()==old(self).state(),
         }
     }
 }
@@ -637,8 +575,7 @@ impl JobControl {
 // A shared CONT needs one fresh child observation. In particular a
 // kernel CONT may target the session leader alone, even for a running job.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(effects).consistent(), old(effects).state().phase is Polled,
-        old(effects).state().pending==Some((delivery,false)),
+    requires old(effects).consistent(), old(effects).state().unrestored_stop is None,
         primary::live(old(effects).state().admission,old(effects).chronology()),
         old(effects).state().admission.pid>0,
         (old(effects).state().admission.group is Shared)==shared_group,
@@ -661,12 +598,10 @@ impl JobControl {
             let state=final(effects).state();
             let log=final(effects).chronology();
             match r {
-                Ok(None) => state.phase.supervising() && routing::records_stop(state.admission,log,final(job).stopped_by),
-                Ok(Some(status)) => state.phase is Reaped
-                    && returned_wait::<S::Error>(state.admission,log,final(effects).schedule(),
+                Ok(None) => routing::records_stop(state.admission,log,final(job).stopped_by),
+                Ok(Some(status)) => returned_wait::<S::Error>(state.admission,log,final(effects).schedule(),
                         crate::native_wait::FLAGS,Ok(Child::Exited(status))),
-                Err(e) => state.phase==Phase::failed(e)
-                    && observed_wait(state.admission,log,crate::native_wait::FLAGS,Err(e)),
+                Err(e) => observed_wait(state.admission,log,crate::native_wait::FLAGS,Err(e)),
             }
         }),
 ))]
@@ -709,6 +644,7 @@ fn relay<S: DirectChild>(
         } else {
             Target::Group
         };
+        proof! { assert(routing::checked(owner,received,checked)); }
         effects.forward(target, delivery);
         proof! {
             wake::prefix_transitive(received,checked,effects.chronology());
@@ -725,7 +661,7 @@ fn relay<S: DirectChild>(
     requires old(effects).consistent(), ready(old(effects).state(),old(effects).chronology()),
         (old(effects).state().admission.group is Shared) == shared_group,
         old(effects).state().admission.pipes() == (false,false),
-    ensures final(effects).consistent(), final(effects).state().phase.outcome(result),
+    ensures final(effects).consistent(),
         final(effects).state().admission == old(effects).state().admission,
         wake::prefix(old(effects).chronology(),final(effects).chronology()),
         old(effects).chronology().len() < final(effects).chronology().len(),
@@ -765,7 +701,7 @@ pub(super) fn supervise<S: DirectChild>(
             wake::prefix(old(effects).chronology(),effects.chronology()),
             wake::advances(old(effects).schedule(), effects.schedule()),
             (effects.state().admission.group is Shared) == shared_group,
-            effects.state().phase.supervising(), effects.state().unrestored_stop is None,
+            effects.state().unrestored_stop is None,
         decreases effects.schedule().to_exit(),
     ))]
     loop {
@@ -850,7 +786,7 @@ pub(super) fn supervise<S: DirectChild>(
         (old(child).state().admission.group is Shared) == shared,
         pipe_error.requires(()),
         forall|e: S::Error| #[trigger] pipe_error.ensures((),e) ==> e != S::Error::os(10),
-    ensures final(child).consistent(), final(child).state().phase.releasable(),
+    ensures final(child).consistent(),
         wake::advances(old(child).schedule(), final(child).schedule()),
         accounted(final(child).state().admission,r,final(child).chronology(),
             final(child).schedule(),final(child).state().unrestored_stop),

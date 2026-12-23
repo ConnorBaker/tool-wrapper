@@ -5,7 +5,7 @@ use super::child::WaitStatus;
 use super::child::{self, Child, WaitError};
 use super::supervision::DirectChild;
 #[cfg(verus_keep_ghost)]
-use super::supervision::{self, Admission, Observations, Phase};
+use super::supervision::{self, Admission};
 #[cfg(verus_keep_ghost)]
 use super::wake;
 #[cfg(verus_keep_ghost)]
@@ -86,15 +86,14 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires old(child).consistent(),
-        if *error == C::Error::os(10) { old(child).state().phase is Lost } else { old(child).state().permits_probe() },
+        crate::primary::failed(old(child).state().admission,old(child).chronology(),*error,old(child).state().unrestored_stop),
     ensures final(child).consistent(), wake::undrained(old(child).schedule(),final(child).schedule()),
         wake::prefix(old(child).chronology(),final(child).chronology()),
         *error == C::Error::os(10) ==> final(child).chronology() == old(child).chronology(),
         *error != C::Error::os(10) ==> final(child).chronology().len() > old(child).chronology().len(),
         reported_wait(final(child).chronology(),final(child).schedule(),r),
         cleanup(old(child).state().admission,old(child).chronology(),final(child).chronology(),*error,r),
-        final(child).state().phase == if *error == C::Error::os(10) { Phase::Lost } else { Phase::Cleaned },
-        final(child).state() == (Observations { phase: final(child).state().phase, ..old(child).state() }),
+        final(child).state() == old(child).state(),
 ))]
 pub(super) fn finish<C: DirectChild>(child: &mut C, error: &C::Error) -> ChildCleanup<C::Error> {
     if C::lost_child(error) {

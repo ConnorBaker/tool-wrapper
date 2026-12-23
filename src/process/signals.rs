@@ -515,25 +515,19 @@ pub(super) fn restore<S: SignalIo>(
 
 // One suspension uses a single signal and its singleton mask throughout.
 verus! {
-    pub(super) enum StopPhase<Action, Error> {
-        Ready,
-        InstallFailed(Error),
-        Installed(Action),
-        Raised(Action, Result<(), Error>),
-        Unblocked(Action, Result<(), Error>),
-        Reblocked(Action, Result<(), Error>, Result<(), Error>),
-        Restored(Result<(), Error>, Result<(), Error>, Result<(), Error>),
+    pub(super) enum StopReport {
+        InstallFailed(i32),
+        Restored(Result<(),i32>,Result<(),i32>,Result<(),i32>),
     }
 
-    pub(super) open spec fn stop_mask<A,E>(
-        phase: StopPhase<A,E>, signal: i32, before: Mask, after: Mask,
+    pub(super) open spec fn stop_mask(
+        phase: StopReport, signal: i32, before: Mask, after: Mask,
     ) -> bool {
         match phase {
-            StopPhase::InstallFailed(_) => after == before,
-            StopPhase::Restored(stopped, reblocked, _) =>
+            StopReport::InstallFailed(_) => after == before,
+            StopReport::Restored(stopped, reblocked, _) =>
                 after.members().contains(signal) ==
                     (reblocked is Ok || (stopped is Err && before.members().contains(signal))),
-            _ => false,
         }
     }
 
@@ -562,8 +556,8 @@ verus! {
         })
     }
 
-    pub(super) open spec fn stop_tail<A>(installed: Seq<Observation>, queued: Seq<Observation>, eligible: Seq<Observation>,
-        reblocked: Seq<Observation>, log: Seq<Observation>, signal: i32, phase: StopPhase<A,i32>) -> bool {
+    pub(super) open spec fn stop_tail(installed: Seq<Observation>, queued: Seq<Observation>, eligible: Seq<Observation>,
+        reblocked: Seq<Observation>, log: Seq<Observation>, signal: i32, phase: StopReport) -> bool {
         let stopped = phase->Restored_0;
         &&& phase is Restored
         &&& ((crate::native_stop::stop_queue(installed,queued,signal,Ok(())) && stop_mask_call(queued,eligible,1,signal)
@@ -575,22 +569,22 @@ verus! {
         &&& phase->Restored_2 == crate::native_stop::unit(log.last()->Action_1)
     }
 
-    pub(super) open spec fn stop_history<A>(prior: Seq<Observation>, log: Seq<Observation>, signal: i32,
-        phase: StopPhase<A,i32>) -> bool {
+    pub(super) open spec fn stop_history(prior: Seq<Observation>, log: Seq<Observation>, signal: i32,
+        phase: StopReport) -> bool {
         let first = log[prior.len() as int];
         let installed = prior.push(first);
         &&& wake::prefix(prior,log)
         &&& prior.len() < log.len()
         &&& stop_action(first,signal,true)
-        &&& if first->Action_1 < 0 { log == installed && phase == StopPhase::InstallFailed((-first->Action_1) as i32) }
+        &&& if first->Action_1 < 0 { log == installed && phase == StopReport::InstallFailed((-first->Action_1) as i32) }
         else { exists|queued:Seq<Observation>,eligible:Seq<Observation>,reblocked:Seq<Observation>|
             #[trigger] stop_tail(installed,queued,eligible,reblocked,log,signal,phase) }
     }
 
     // Queueing a stop to this thread contributes no child poll,
     // synchronous signal receipt or forwarding attempt to the caller's log.
-    pub(super) proof fn stop_events<A>(prior: Seq<Observation>, log: Seq<Observation>,
-        signal: i32, phase: StopPhase<A,i32>)
+    pub(super) proof fn stop_events(prior: Seq<Observation>, log: Seq<Observation>,
+        signal: i32, phase: StopReport)
         requires stop_history(prior,log,signal,phase),
         ensures forall|i:int| prior.len() <= i < log.len() ==>
             !(#[trigger] log[i] is Wait || log[i] is Receive || log[i] is Kill),
@@ -600,149 +594,82 @@ verus! {
     {}
 }
 
+#[cfg(not(verus_keep_ghost))]
+use super::linux::{self as calls, singleton};
 #[cfg(verus_keep_ghost)]
-use super::wake::{self, Observation, Schedule};
-
-proof_trait! {
-    trait StopIo {
-        spec {
-            spec fn phase(&self) -> StopPhase<Self::Action, i32>;
-            spec fn schedule(&self) -> Schedule;
-            spec fn chronology(&self) -> Seq<Observation>;
-            spec fn owner(&self) -> (int,i32);
-            spec fn connected(&self) -> bool;
-            spec fn child_signal(&self) -> (bool,KernelAction);
-            spec fn stop_signal(&self) -> i32;
-            spec fn mask(&self) -> Mask;
-        }
-
-        type Action;
-
-        fn install_default(&mut self) -> (result: Result<Self::Action, i32>) {
-            requires old(self).connected(), old(self).phase() is Ready,
-            ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
-                wake::prefix(old(self).chronology(),final(self).chronology()),
-                final(self).chronology() == old(self).chronology().push(final(self).chronology().last()),
-                stop_action(final(self).chronology().last(),old(self).stop_signal(),true),
-                result is Err <==> final(self).chronology().last()->Action_1 < 0,
-                result matches Err(errno) ==> crate::native_stop::unit(final(self).chronology().last()->Action_1) == Err(errno),
-                final(self).stop_signal() == old(self).stop_signal(),
-                final(self).mask() == old(self).mask(),
-                final(self).phase() == match result {
-                Ok(saved) => StopPhase::Installed(saved),
-                Err(error) => StopPhase::InstallFailed(error),
-            },
-        }
-
-        fn raise(&mut self) -> (result: Result<(), i32>) {
-            requires old(self).connected(), old(self).phase() is Installed,
-            ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
-                wake::prefix(old(self).chronology(),final(self).chronology()),
-                crate::native_stop::stop_queue(old(self).chronology(),final(self).chronology(),old(self).stop_signal(),result),
-                final(self).stop_signal() == old(self).stop_signal(),
-                final(self).mask() == old(self).mask(),
-                final(self).phase() == StopPhase::Raised(old(self).phase()->Installed_0, result),
-        }
-
-        fn unblock(&mut self) -> (result: Result<(), i32>) {
-            requires old(self).connected(), old(self).phase() matches StopPhase::Raised(_, Ok(())),
-            ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
-                wake::prefix(old(self).chronology(),final(self).chronology()),
-                stop_mask_call(old(self).chronology(),final(self).chronology(),1,old(self).stop_signal()),
-                result == crate::native_stop::unit(final(self).chronology().last()->Mask_1),
-                final(self).stop_signal() == old(self).stop_signal(),
-                result is Ok ==> final(self).mask().members() =~=
-                    old(self).mask().members().remove(old(self).stop_signal()),
-                result is Err ==> final(self).mask() == old(self).mask(),
-                final(self).phase() == StopPhase::Unblocked(old(self).phase()->Raised_0, result),
-        }
-
-        fn reblock(&mut self) -> (result: Result<(), i32>) {
-            requires old(self).connected(), old(self).phase() matches StopPhase::Raised(_, Err(_)) || old(self).phase() is Unblocked,
-            ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
-                wake::prefix(old(self).chronology(),final(self).chronology()),
-                stop_mask_call(old(self).chronology(),final(self).chronology(),0,old(self).stop_signal()),
-                result == crate::native_stop::unit(final(self).chronology().last()->Mask_1),
-                final(self).stop_signal() == old(self).stop_signal(),
-                result is Ok ==> final(self).mask().members() =~=
-                    old(self).mask().members().insert(old(self).stop_signal()),
-                result is Err ==> final(self).mask() == old(self).mask(),
-                match old(self).phase() {
-                StopPhase::Raised(saved, stopped) | StopPhase::Unblocked(saved, stopped) =>
-                    final(self).phase() == StopPhase::Reblocked(saved, stopped, result),
-                _ => false,
-            },
-        }
-
-        fn restore(&mut self, action: &Self::Action) -> (result: Result<(), i32>) {
-            requires old(self).connected(), old(self).phase() matches StopPhase::Reblocked(saved, _, _) && saved == *action,
-            ensures final(self).connected(), wake::undrained(old(self).schedule(),final(self).schedule()),
-                final(self).owner() == old(self).owner(), final(self).child_signal() == old(self).child_signal(),
-                wake::prefix(old(self).chronology(),final(self).chronology()),
-                stop_restore(old(self).chronology(),final(self).chronology(),old(self).stop_signal()),
-                result == crate::native_stop::unit(final(self).chronology().last()->Action_1),
-                final(self).stop_signal() == old(self).stop_signal(),
-                final(self).mask().members().contains(final(self).stop_signal()) ==
-                    old(self).mask().members().contains(old(self).stop_signal()),
-                final(self).phase() == StopPhase::Restored(old(self).phase()->Reblocked_1,
-                old(self).phase()->Reblocked_2, result),
-        }
-    }
-}
+use super::wake::{self, Observation, Schedule, Timeline};
+#[cfg(verus_keep_ghost)]
+use crate::native_stop::{self, Kernel as calls, singleton};
 
 verus! {
-    proof fn stop_prefix<S: StopIo>(a: &S, b: &S, c: &S)
-        requires wake::undrained(a.schedule(),b.schedule()),wake::undrained(b.schedule(),c.schedule()),
+    proof fn stop_prefix<K:calls>(a:&K,b:&K,c:&K)
+        requires wake::undisturbed(a,b),wake::undisturbed(b,c),
             wake::prefix(a.chronology(),b.chronology()),wake::prefix(b.chronology(),c.chronology()),
-        ensures wake::undrained(a.schedule(),c.schedule()),wake::prefix(a.chronology(),c.chronology()),
+        ensures wake::undisturbed(a,c),wake::prefix(a.chronology(),c.chronology()),
     {}
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires old(io).connected(), old(io).phase() is Ready, old(io).stop_signal() == signal,
-    ensures final(io).connected(), wake::undrained(old(io).schedule(),final(io).schedule()),
-        final(io).owner() == old(io).owner(), final(io).child_signal() == old(io).child_signal(),
-        stop_history(old(io).chronology(),final(io).chronology(),signal,final(io).phase()),
-        final(io).stop_signal() == signal,
-        stop_mask(final(io).phase(), signal, old(io).mask(), final(io).mask()),
-        crate::native_stop::reports(final(io).phase(),signal,*old(unrestored),*final(unrestored),result),
+    ensures result == native_stop::first(native_stop::first(stopped,blocked),restored),
 ))]
-pub(super) fn suspend<S: StopIo>(
-    io: &mut S,
+fn stop_result(
+    stopped: Result<(), i32>,
+    blocked: Result<(), i32>,
+    restored: Result<(), i32>,
+) -> Result<(), i32> {
+    stopped.and(blocked).and(restored)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires native_stop::catchable_stop(signal), wake::guarded(old(io)),
+    ensures wake::undisturbed(old(io),final(io)),
+        exists|report| #[trigger] stop_history(old(io).chronology(),final(io).chronology(),signal,report)
+            && stop_mask(report,signal,old(io).blocked(),final(io).blocked())
+            && native_stop::reports(report,signal,*old(unrestored),*final(unrestored),result),
+        forall|i:int| old(io).chronology().len() <= i < final(io).chronology().len() ==>
+            !(#[trigger] final(io).chronology()[i] is Wait),
+        *old(unrestored) is None ==> (*final(unrestored) matches Some(stop) ==> result is Err && stop.signal==signal),
+))]
+pub(super) fn suspend<#[cfg(verus_keep_ghost)] K: calls>(
+    #[cfg(verus_keep_ghost)] io: &mut K,
     signal: i32,
     unrestored: &mut Option<UnrestoredStop<i32>>,
 ) -> Result<(), i32> {
-    let saved = io.install_default()?;
+    let only = singleton(signal);
+    let installation = with_actor!(io, calls::save_and_default(signal));
+    proof! {
+        wake::prefix_push(old(io).chronology(),io.chronology().last());
+        if let Err(e)=installation {
+            assert(stop_history(old(io).chronology(),io.chronology(),signal,StopReport::InstallFailed(e)));
+        }
+    }
+    let saved = installation?;
     proof_decl! { let ghost installed = *io; }
-    let raised = io.raise();
+    let raised = with_actor!(io, calls::queue_stop_on_thread(signal));
     proof_decl! { let ghost queued = *io; }
     let stopped = match raised {
-        Ok(()) => {
-            let result = io.unblock();
-            proof! { stop_prefix(&installed,&queued,io); }
-            result
-        }
-        Err(error) => Err(error),
+        Ok(()) => with_actor!(io, calls::set_stop_mask(&only, false)),
+        Err(e) => Err(e),
     };
-    proof_decl! { let ghost before_reblock = *io; }
-    let operation = stopped.and(io.reblock());
-    proof! { stop_prefix(&installed,&before_reblock,io); }
-    proof_decl! { let ghost before_restore = *io; }
-    let restored = io.restore(&saved);
+    proof! { stop_prefix(&installed,&queued,io); }
+    proof_decl! { let ghost eligible = *io; }
+    let blocked = with_actor!(io, calls::set_stop_mask(&only, true));
+    proof! { stop_prefix(&installed,&eligible,io); }
+    proof_decl! { let ghost reblocked = *io; }
+    let restored = with_actor!(io, calls::restore_stop_action(signal, &saved));
     proof! {
-        stop_prefix(&installed,&before_restore,io);
+        stop_prefix(&installed,&reblocked,io);
         stop_prefix(old(io),&installed,io);
         let first = old(io).chronology().len() as int;
+        let report=StopReport::Restored(stopped,blocked,restored);
         assert(io.chronology()[first] == installed.chronology()[first]);
-        assert(stop_tail(installed.chronology(),queued.chronology(),before_reblock.chronology(),
-            before_restore.chronology(),io.chronology(),old(io).stop_signal(),io.phase()));
+        assert(stop_tail(installed.chronology(),queued.chronology(),eligible.chronology(),
+            reblocked.chronology(),io.chronology(),signal,report));
+        assert(stop_history(old(io).chronology(),io.chronology(),signal,report));
+        stop_events(old(io).chronology(),io.chronology(),signal,report);
     }
     if let Err(error) = restored {
         *unrestored = Some(UnrestoredStop { signal, error });
     }
-    operation.and(restored)
+    stop_result(stopped, blocked, restored)
 }

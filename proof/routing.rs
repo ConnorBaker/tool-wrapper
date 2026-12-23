@@ -51,6 +51,15 @@ pub(super) open spec fn records_stop(a:Admission,log:Log,signal:Option<i32>) -> 
     child_io::last_stop(log,a) == signal
 }
 
+// A shared CONT consumes one fresh wait on this child. Every other
+// delivery is decided directly at the receive observation.
+pub(super) open spec fn checked(a:Admission,got:Log,after:Log)->bool {
+    &&& a.first<got.len() && delivered(got.last())
+    &&& if a.group is Shared && got.last()->Receive_0.raw==18 {
+        wait::complete(got,after,(a.handle,a.pid),wait::FLAGS)
+    } else {after==got}
+}
+
 // A terminal or failed repoll ends the interval without a send. On
 // return to a live shared child, terminal broadcasts already reached
 // the group. A user CONT requires a still-current stopped wait.
@@ -62,8 +71,7 @@ pub(super) open spec fn interval(a:Admission, got:Log, checked:Log, end:Log) -> 
     let tty=shared && kernel && matches!(r.raw,2|3|20|21|22);
     let live=child_io::owned_poll(checked,checked.len()-1,a);
     let target=if shared { Target::Process } else { Target::Group };
-    &&& a.first<got.len() && delivered(got.last())
-    &&& if cont { wait::complete(got,checked,(a.handle,a.pid),wait::FLAGS) } else { checked==got }
+    &&& self::checked(a,got,checked)
     &&& match send::address(a.pid,target) {
         Some(pid) if !tty && (!cont || (live && (kernel || resting(a,checked)))) =>
             send::attempted(end,checked,pid,r.raw as i32),
@@ -176,7 +184,7 @@ pub(super) proof fn suspension<E:WaitError>(a:Admission,prior:Log,log:Log,signal
     ensures routed(a,log), primary::live(a,log), log.last() is Action,
         forall|i:int| prior.len()<=i<log.len() ==> !(#[trigger] log[i] is Wait || log[i] is Receive),
 {
-    let phase=choose|phase:crate::signals::StopPhase<crate::native_stop::Action,i32>|
+    let phase=choose|phase:crate::signals::StopReport|
         crate::signals::stop_history(prior,log,signal,phase);
     crate::signals::stop_events(prior,log,signal,phase);
     primary::between(a,prior,log);

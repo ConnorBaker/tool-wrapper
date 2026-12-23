@@ -238,7 +238,8 @@ impl<K: ForkTimeline,const MUSL:bool> Parent for LinuxLaunch<K,MUSL> {
 
     fn pipe_error() -> Error { native_child::pipe_error() }
 
-    fn release_child(&mut self, child: Self::Child, signals: &mut Self::Signals)
+    fn release_child(&mut self, child: Self::Child, signals: &mut Self::Signals,
+        completed:Ghost<crate::reap::Completed<Error>>)
         -> Option<UnrestoredStop<Error>> {
         let (handle,native) = child.into_handle();
         let stop = native_child::stop_error(release_child(&mut self.pipes.kernel,handle));

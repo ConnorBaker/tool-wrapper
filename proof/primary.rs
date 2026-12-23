@@ -80,7 +80,7 @@ pub(super) open spec fn history(a:Admission,log:Log)->bool {
 
 // The only error before the first poll is refusal of implicit output pipes.
 pub(super) open spec fn failed<E:WaitError>(a:Admission,log:Log,error:E,stop:Option<UnrestoredStop<E>>)->bool {
-    if a.pipes()!=(false,false) { log.len()==a.first }
+    if a.pipes()!=(false,false) { log.len()==a.first && error!=E::os(10) && stop is None }
     else { supervision::primary(a,log,error,stop) && history(a,log) }
 }
 
@@ -317,7 +317,7 @@ pub(super) open spec fn no_fault(first:nat,log:Log)->bool {
 }
 
 proof fn tail_fault(installed:Log,queued:Log,eligible:Log,blocked:Log,log:Log,s:i32,
-    phase:crate::signals::StopPhase<crate::native_stop::Action,i32>)
+    phase:crate::signals::StopReport)
     requires crate::signals::stop_tail(installed,queued,eligible,blocked,log,s,phase),
     ensures log.last() is Action, phase is Restored,
         no_fault(installed.len(),log) <==> phase->Restored_0 is Ok && phase->Restored_1 is Ok && phase->Restored_2 is Ok,
@@ -339,7 +339,7 @@ proof fn stop_result<E:WaitError>(a:Admission,prior:Log,log:Log,s:i32,
     ensures log.last() is Action, r is Ok <==> no_fault(prior.len(),log),
 {
     hide(crate::signals::stop_tail);
-    let (phase,raw,restore)=choose|phase:crate::signals::StopPhase<crate::native_stop::Action,i32>,
+    let (phase,raw,restore)=choose|phase:crate::signals::StopReport,
         raw:Result<(),i32>,restore:Option<UnrestoredStop<i32>>|
         crate::signals::stop_history(prior,log,s,phase)
         && #[trigger] crate::native_stop::reports(phase,s,None,restore,raw)

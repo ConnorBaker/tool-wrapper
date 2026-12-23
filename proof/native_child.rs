@@ -6,13 +6,11 @@ use crate::native_delivery::{self as delivery, Mask, receive_signal};
 use crate::native_forward::{self as forward, kill_process};
 use crate::native_pipes;
 use crate::native_stdio_guard::LaunchError;
-use crate::native_stop::{self as stop, run_stop};
+use crate::native_stop as stop;
 use crate::native_task::Current;
 use crate::native_wait::{self as wait, Error};
-use crate::signals::{SignalState, StopIo, UnrestoredStop};
-use crate::supervision::{
-    self, Admission, Delivery, DirectChild, Observations, Phase, SignalKind, Target,
-};
+use crate::signals::{SignalState, UnrestoredStop};
+use crate::supervision::{self, Admission, Delivery, DirectChild, Observations, Target};
 use crate::wake::{self, Notice, Observation, Schedule, Scheduled, Timeline};
 use vstd::prelude::*;
 
@@ -28,30 +26,20 @@ impl<K: wait::Kernel + delivery::Receiver + forward::Kernel + stop::Kernel> Kern
 
 pub(super) struct LinuxChild<K: Kernel> {
     child: native_pipes::LinuxChild<Mask>,
-    // The local stop adapter briefly takes ownership during its five calls.
-    native: Option<K>,
+    native: K,
     group: Ghost<Group>,
     first: Ghost<nat>,
     start: Ghost<Schedule>,
-    phase: Ghost<Phase>,
-    pending: Ghost<Option<(Delivery<i32>,bool)>>,
 }
 
 impl<K: Kernel> LinuxChild<K> {
     spec fn connected(&self) -> bool {
-        &&& self.native is Some
         &&& wait::timed(self.first@,self.chronology(),self.start@,self.schedule())
         &&& wake::may_drain(self.first@,self.chronology()) || wake::undrained(self.start@,self.schedule())
         &&& self.child.closed_input() && self.child.owns_handle() && self.child.pid() > 0
-        &&& (self.child.identity(),self.child.pid()) == self.native->Some_0.owner()
-        &&& wake::guarded(&self.native->Some_0)
+        &&& (self.child.identity(),self.child.pid()) == self.native.owner()
+        &&& wake::guarded(&self.native)
         &&& self.child.watched.members() == delivery::watched()
-    }
-
-    spec fn admitted(&self) -> bool {
-        &&& self.connected()
-        &&& self.child.unrestored_stop is Some ==> self.phase@ is Failed || self.phase@ is Lost || self.phase@ is Terminate
-            || self.phase@ is FinalWait || self.phase@ is Cleaned
     }
 
     pub(super) closed spec fn handle(&self) -> native_pipes::Process { self.child.process() }
@@ -67,34 +55,14 @@ impl<K: Kernel> LinuxChild<K> {
             r.1.disposition(17) == self.state().admission.sigchld, wake::guarded(&r.1),
             wake::may_drain(self.state().admission.first,self.chronology())
                 || wake::undrained(self.state().admission.start,self.schedule()),
-            observed_stop(r.0.unrestored_stop) == self.state().unrestored_stop,
+            supervision::stop_error(r.0.unrestored_stop) == self.state().unrestored_stop,
     {
-        (self.child,self.native.unwrap())
+        (self.child,self.native)
     }
-
-    spec fn stop_report(&self) -> Option<UnrestoredStop<Error>> {
-        observed_stop(self.child.unrestored_stop)
-    }
-
-    fn observe(&mut self, Ghost(next): Ghost<Observations<i32,Error>>)
-        requires old(self).connected(), next.admission == old(self).state().admission,
-            next.unrestored_stop == old(self).state().unrestored_stop,
-            next.unrestored_stop is Some ==> next.phase is Failed || next.phase is Lost || next.phase is Terminate
-                || next.phase is FinalWait || next.phase is Cleaned,
-        ensures final(self).consistent(), final(self).state() == next,
-            final(self).child == old(self).child, final(self).native == old(self).native,
-    {
-        self.phase = Ghost(next.phase);
-        self.pending = Ghost(next.pending);
-    }
-}
-
-pub(super) open spec fn observed_stop(stop: Option<UnrestoredStop<i32>>) -> Option<UnrestoredStop<Error>> {
-    supervision::stop_error(stop)
 }
 
 pub(super) fn stop_error(stop: Option<UnrestoredStop<i32>>) -> (r: Option<UnrestoredStop<Error>>)
-    ensures r == observed_stop(stop),
+    ensures r == supervision::stop_error(stop),
 {
     match stop {
         Some(stop) => Some(UnrestoredStop { signal: stop.signal, error: Error::Os(stop.error) }),
@@ -118,22 +86,21 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     type Signal = i32;
     type Error = Error;
 
-    closed spec fn state(&self) -> Observations<i32,Error> {
+    closed spec fn state(&self) -> Observations<Error> {
         Observations {
             admission: Admission {
                 handle: self.child.identity(), first: self.first@, start: self.start@, pid: self.child.pid(),
-                group: self.group@, target: self.native->Some_0.target(), peers: self.child.peers(),
-                sigchld: self.native->Some_0.disposition(17),
+                group: self.group@, target: self.native.target(), peers: self.child.peers(),
+                sigchld: self.native.disposition(17),
             },
-            phase: self.phase@, pending: self.pending@,
-            unrestored_stop: self.stop_report(),
+            unrestored_stop: supervision::stop_error(self.child.unrestored_stop),
         }
     }
 
-    closed spec fn consistent(&self) -> bool { self.admitted() }
-    closed spec fn schedule(&self) -> Schedule { self.native->Some_0.schedule() }
-    closed spec fn chronology(&self) -> Seq<Observation> { self.native->Some_0.chronology() }
-    closed spec fn calling_mask(&self) -> ISet<i32> { self.native->Some_0.blocked().members() }
+    closed spec fn consistent(&self) -> bool { self.connected() }
+    closed spec fn schedule(&self) -> Schedule { self.native.schedule() }
+    closed spec fn chronology(&self) -> Seq<Observation> { self.native.chronology() }
+    closed spec fn calling_mask(&self) -> ISet<i32> { self.native.blocked().members() }
     open spec fn signal_number(signal: i32) -> i32 { signal }
     proof fn timed(&self) {}
 
@@ -142,7 +109,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     fn wait(&mut self) -> Result<child::Child,Error> {
         let ghost start = self.state();
         proof { self.child.waiting_on(); }
-        let result = crate::waiting::poll(self.native.as_mut().unwrap(),&self.child.handle);
+        let result = crate::waiting::poll(&mut self.native,&self.child.handle);
         let ghost receipt = result;
         proof {
             wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology());
@@ -153,44 +120,35 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
                 assert(supervision::owned_poll(log,at,start.admission));
             }
         }
-        self.observe(Ghost(supervision::after_poll(start,result)));
         result
     }
 
     fn suspend(&mut self, signal: i32) -> Result<(),Error> {
+        hide(crate::signals::stop_tail);
         proof { crate::job::catchable(old(self).state().admission,old(self).chronology(),signal); }
-        let native = self.native.take().unwrap();
-        let (result, stopped) = run_stop(native, signal, &mut self.child.unrestored_stop);
-        proof { crate::signals::stop_events(old(self).chronology(),stopped.native.chronology(),signal,stopped.phase()); }
-        self.native = Some(stopped.native);
+        let result = crate::signals::suspend(&mut self.native, signal, &mut self.child.unrestored_stop);
         proof { self.child.same_handle(&old(self).child); }
         let result = os_result(result);
-        self.phase = Ghost(match result { Err(error) => Phase::failed(error), _ => Phase::Polled });
         proof { wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology()); }
         result
     }
 
     fn receive(&mut self) -> Result<Notice<Delivery<i32>>,Error> {
-        let ghost start = self.state();
         let ghost prior = self.chronology();
-        let native = self.native.as_mut().unwrap();
+        let native = &mut self.native;
         let ghost target = native.target();
         let receipt = receive_signal(native, &self.child.watched);
         proof {
             delivery::arrivals(prior,native.chronology(),delivery::request(target.abi(),self.child.watched),target,receipt);
             wake::retain_dequeue(self.first@,prior,native.chronology());
         }
-        let result = os_result(receipt);
-        self.observe(Ghost(supervision::after_receive(start,result)));
-        result
+        os_result(receipt)
     }
 
     fn forward(&mut self, target: Target, delivery: Delivery<i32>) {
-        let native = self.native.as_mut().unwrap();
+        let native = &mut self.native;
         let ghost prior = native.chronology();
         crate::forwarding::send(native,self.child.child_id(),target,delivery.signal);
-        self.pending = Ghost(None);
-        self.phase = Ghost(Phase::Forwarded);
         proof {
             wait::extend(self.first@,prior,self.chronology(),self.start@,old(self).schedule(),self.schedule());
             wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology());
@@ -203,8 +161,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     fn poll(&mut self) -> Result<Option<WaitStatus>,Error> {
         proof { self.child.waiting_on(); }
-        let result = crate::waiting::probe(self.native.as_mut().unwrap(),&self.child.handle);
-        self.phase = Ghost(if result == Ok(None) { Phase::Terminate } else { Phase::Cleaned });
+        let result = crate::waiting::probe(&mut self.native,&self.child.handle);
         proof {
             wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology());
         }
@@ -212,13 +169,9 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     }
 
     fn terminate(&mut self) -> Result<(),Error> {
-        let native = self.native.as_mut().unwrap();
+        let native = &mut self.native;
         let ghost prior = native.chronology();
         let result = os_result(kill_process(native,self.child.child_id(),SIGKILL));
-        self.phase = Ghost(match result {
-            Err(error) if error != Error::Os(ESRCH) => Phase::Cleaned,
-            _ => Phase::FinalWait,
-        });
         proof {
             wait::extend(self.first@,prior,self.chronology(),self.start@,old(self).schedule(),self.schedule());
             wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology());
@@ -228,8 +181,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     fn reap(&mut self) -> Result<WaitStatus,Error> {
         proof { self.child.waiting_on(); }
-        let result = crate::waiting::reap(self.native.as_mut().unwrap(),&self.child.handle);
-        self.phase = Ghost(Phase::Cleaned);
+        let result = crate::waiting::reap(&mut self.native,&self.child.handle);
         proof {
             wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology());
         }
@@ -251,10 +203,8 @@ pub(super) fn admit<K: Kernel>(child: native_pipes::LinuxChild<Mask>, native: K,
         child,
         first: Ghost(native.chronology().len()),
         start: Ghost(native.schedule()),
-        native: Some(native),
+        native,
         group: Ghost(group),
-        phase: Ghost(Phase::Initial),
-        pending: Ghost(None),
     }
 }
 

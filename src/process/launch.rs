@@ -477,12 +477,14 @@ proof_trait! {
         fn pipe_error() -> (r: Self::Error) {
             ensures r == Self::pipe_diagnostic(), r != Self::Error::os(10),
         }
-        fn release_child(&mut self, child: Self::Child, signals: &mut Self::Signals)
+        fn release_child(&mut self, child: Self::Child, signals: &mut Self::Signals,
+            #[cfg(verus_keep_ghost)] completed: Ghost<reap::Completed<Self::Error>>)
             -> (r: Option<UnrestoredStop<Self::Error>>) {
             requires old(self).stage() matches Stage::Spawned(admission, _) && admission == child.state().admission,
                 old(signals).phase() is Supervising,
                 old(self).holds(child.state().admission), child.consistent(),
-                child.state().phase.releasable(),
+                supervision::accounted(child.state().admission,completed@,
+                    child.chronology(),child.schedule(),child.state().unrestored_stop),
             ensures crate::native_commit::retains(&old(self).actor(),&final(self).actor()),
                 crate::native_stdio_guard::same_launches(&old(self).actor(),&final(self).actor()),
                 r == child.state().unrestored_stop,
@@ -853,7 +855,12 @@ fn run_blocked<P: Parent>(
         Err(error) => CommandResult::LaunchFailed(error),
         Ok(mut child) => {
             let completed = supervision::account(&mut child, group.shared(), P::pipe_error);
-            let stop = io.release_child(child, signals);
+            let stop = io.release_child(
+                child,
+                signals,
+                #[cfg(verus_keep_ghost)]
+                verus_exec_expr!(Ghost(completed)),
+            );
             after_supervision(completed, stop)
         }
     };

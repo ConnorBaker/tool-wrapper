@@ -22,7 +22,7 @@ verus! {
 
     pub(super) open spec fn valid_reply(raw: i64) -> bool { -4095 <= raw <= 0 }
 
-    pub(super) closed spec fn reply(raw: i64) -> Result<(), i32> {
+    pub(super) open spec fn reply(raw: i64) -> Result<(), i32> {
         if raw == 0 { Ok(()) } else { Err((-raw) as i32) }
     }
 

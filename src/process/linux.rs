@@ -162,7 +162,7 @@ impl signals::SignalIo for LinuxSignalIo {
     }
 }
 
-fn save_and_default(signal: i32) -> Result<libc::sigaction, i32> {
+pub(super) fn save_and_default(signal: i32) -> Result<libc::sigaction, i32> {
     // SAFETY: The input and output actions are initialized and disjoint.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
@@ -296,7 +296,7 @@ pub(super) fn suspend_linux(
     unrestored_stop: &mut Option<UnrestoredStop<io::Error>>,
 ) -> io::Result<()> {
     let mut failed = None;
-    let result = signals::suspend(&mut LinuxStop::new(signal), signal, &mut failed);
+    let result = signals::suspend(signal, &mut failed);
     if let Some(UnrestoredStop { signal, error }) = failed {
         *unrestored_stop = Some(UnrestoredStop {
             signal,
@@ -331,44 +331,30 @@ fn stop_syscall(number: libc::c_long, args: [libc::c_long; 3]) -> Result<libc::c
     Ok(raw)
 }
 
-struct LinuxStop {
-    signal: i32,
-    only: libc::sigset_t,
+pub(super) fn singleton(signal: i32) -> libc::sigset_t {
+    let mut only = zeroed_mask();
+    fill_singleton(&mut only, signal);
+    only
 }
 
-impl LinuxStop {
-    fn new(signal: i32) -> Self {
-        let mut only = zeroed_mask();
-        fill_singleton(&mut only, signal);
-        Self { signal, only }
-    }
+pub(super) fn queue_stop_on_thread(signal: i32) -> Result<(), i32> {
+    let pid = stop_syscall(libc::SYS_getpid, [0; 3])?;
+    let tid = stop_syscall(libc::SYS_gettid, [0; 3])?;
+    stop_syscall(libc::SYS_tgkill, [pid, tid, signal as libc::c_long])?;
+    Ok(())
 }
 
-impl signals::StopIo for LinuxStop {
-    type Action = libc::sigaction;
+pub(super) fn set_stop_mask(only: &libc::sigset_t, block: bool) -> Result<(), i32> {
+    let how = if block {
+        libc::SIG_BLOCK
+    } else {
+        libc::SIG_UNBLOCK
+    };
+    check_errno(change_mask(how, only))
+}
 
-    fn install_default(&mut self) -> Result<Self::Action, i32> {
-        save_and_default(self.signal)
-    }
-
-    fn raise(&mut self) -> Result<(), i32> {
-        let pid = stop_syscall(libc::SYS_getpid, [0; 3])?;
-        let tid = stop_syscall(libc::SYS_gettid, [0; 3])?;
-        stop_syscall(libc::SYS_tgkill, [pid, tid, self.signal as libc::c_long])?;
-        Ok(())
-    }
-
-    fn unblock(&mut self) -> Result<(), i32> {
-        check_errno(change_mask(libc::SIG_UNBLOCK, &self.only))
-    }
-
-    fn reblock(&mut self) -> Result<(), i32> {
-        check_errno(change_mask(libc::SIG_BLOCK, &self.only))
-    }
-
-    fn restore(&mut self, action: &Self::Action) -> Result<(), i32> {
-        check_errno(install_action(self.signal, action))
-    }
+pub(super) fn restore_stop_action(signal: i32, action: &libc::sigaction) -> Result<(), i32> {
+    check_errno(install_action(signal, action))
 }
 
 pub(super) struct LinuxExit;

@@ -166,6 +166,27 @@ separates redundant statements from necessary connections between observations.
 | Wait on the owned PID and consume at most one terminal word. Preserve the supervision error through cleanup. | The [installed wait driver](../src/process/waiting.rs) checks the Rustix PID, flags, retry policy, status bits and errno. The [Rustix contract](../proof/std_wait.rs) records each attempt. The [wait observer](../proof/native_wait.rs) places those replies on the child timeline. [Cleanup](../src/process/reap.rs) composes these results under the [progress contract](io-model.md#wait-and-delivery-effects). The [launch law](../src/process/launch.rs) checks that cleanup against the interval from child admission to the first signal restoration call. | Verus rejects changing the wait PID or request, clearing the core-dump bit, or substituting a different cleanup result at release. [Native faults](../verification/tests/process_lifecycle.py) distinguish interrupted probes from blocking retries and check the kill and wait targets. |
 | Keep the primary result and restoration report. A launch error and child exit 127 have distinct reports. Editing requires a zero terminal word and successful restoration. | The [launch law](../src/process/launch.rs) checks the wait result, cleanup and unrestored stop from the returned report against that interval. Its final schedule and signal mask come from the first restoration receipt. The [producer driver](../src/process/producer.rs) and [exit interpreter](../src/process/completion.rs) use that same report. A returning [signal operation](../src/process/linux.rs) has `Infallible` as its termination type. The [signal proof](../proof/native_exit_signal.rs) also allows termination at reset, unblock or raise. [Public composition](../proof/public_producer.rs) · [CLI proof](../proof/report_cli.rs) | [Native reports](../src/process/tests.rs) distinguish the two 127 cases. [Kani](../proof/completion_kani.rs) rejects retiring the callback before releasing scratch when restoration fails after exit zero. [Exit harnesses](../proof/exit_status.rs) check re-raise and fallback. Verus rejects raising the signal after a failed unblock. |
 
+#### Child release
+
+[Release](../src/process/launch.rs) requires the actual result of
+[accounting for the child](../src/process/supervision.rs) on its wait,
+delivery and cleanup history. The [Linux observer](../proof/native_child.rs)
+retains the admission and the independent stop restoration error. A second
+phase record is unnecessary. [Routing](../proof/routing.rs) uses the
+receipt and any required fresh poll. [Cleanup](../src/process/reap.rs)
+uses the failed operation, probe and signal reply. An implicit pipe
+refusal cannot establish loss of child ownership.
+
+Verus rejected substituting a successful exit at release, inverting the
+`ECHILD` test, omitting the shared-group continue poll, and unblocking
+again instead of reblocking. Reversing the error priorities in
+[suspension](../src/process/signals.rs) initially exhausted the solver.
+Checking the result against the [first error law](../proof/native_stop.rs)
+in `stop_result` gives a failing postcondition. The [ABI harness](../proof/signal_stop.rs)
+independently checks the production adapter with combined failures.
+
+#### Channel observations
+
 [`installed_command`](../proof/launch_channel.rs) starts from the
 returned parent report and a child observation on its last channel.
 For successful replacement it needs the same birth and endpoints, the
@@ -580,7 +601,7 @@ Count nonempty expansion lines whose trimmed text starts with neither
 delimiter. Expansion is a source size estimate sensitive to rustc's printer.
 The verifiers consume the original source.
 
-#### Response, artifact and lease changes
+#### Response, artifact, lease and supervision changes
 
 The first row includes the direct length and write checks. The physical
 columns count every tracked file in each directory, including tests,
@@ -591,15 +612,21 @@ The two measures overlap.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `721355b` | 6,233 | 6,795 | 30,066 | 33,869 | 6,815 |
 | `289ccb8` | 6,190 | 6,752 | 29,785 | 33,546 | 6,811 |
-| Shared lease operations | 6,125 | 6,687 | 29,430 | 33,204 | 6,811 |
+| `2d0298f` | 6,125 | 6,687 | 29,430 | 33,204 | 6,811 |
+| Child release | 6,106 | 6,668 | 29,285 | 33,059 | 6,811 |
 
 Verus discharged 51 lemmas with their original contracts and empty bodies.
 The response traversal now composes one interval law and artifact ranges
 use the public storage directly. The [lease change](#lease-observations)
-removed two parallel protocols. Combined, the three directories shrank by
-1,305 lines and the filtered library by 108. Whole-crate solver work with
-four threads on AArch64 Linux went from 422,777,459 to 427,072,273 resource
-units. Removing source did little for solver cost.
+removed two parallel protocols. [Child release](#child-release) and
+suspension now use the ordered observations directly. Combined, the three
+directories shrank by 1,595 lines and the filtered library by 127.
+Whole-crate solver work with four threads on AArch64 Linux went from
+422,777,459 through 427,072,273 at `2d0298f` to 454,524,090 resource
+units. In particular, `run_blocked` rose from 15.0 to 47.9 million
+in the last change. Hiding `accounted` throughout the crate broke the
+links to the producer, wait status and launch channel. Hiding the
+internal stop steps only at the native child saved work there.
 
 The [consumer fixtures](consumer-runtime.md#what-real-calls-require) used
 the same CUDA and tujob source including the baseline API adaptations.
