@@ -952,20 +952,31 @@ The two measures overlap.
 | `f06b4b5` | 5,602 | 6,105 | 27,499 | 29,098 | 6,805 |
 | `bdc7da6` | 5,502 | 6,005 | 27,238 | 28,772 | 6,813 |
 | `f5c35f8` | 5,425 | 5,928 | 27,036 | 28,686 | 6,813 |
+| `acae098` | 5,369 | 5,872 | 26,953 | 28,338 | 6,787 |
 
-Since `a99117f` the filtered wrapper shrank by 1,708 lines. The three
-physical columns went from 76,033 to 62,535 lines, including 506 more
+Since `a99117f` the filtered wrapper shrank by 1,764 lines. The three
+physical columns went from 76,033 to 62,078 lines, including 480 more
 lines of checks under `verification/`.
 
-Since `ce9d036` the three directories shrank by 8,100 of 70,635 lines
-(11.5%). Source fell by 3,023 lines and separate proofs by 5,118. Checks
-grew by 41. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 102,838 lines (7.3% smaller). The caller
+Since `ce9d036` the three directories shrank by 8,557 of 70,635 lines
+(12.1%). Source fell by 3,106 lines and separate proofs by 5,466. Checks
+grew by 15. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
+in both rows gives 110,938 and 102,381 lines (7.7% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 16,823 (4.6%).
+and the filtered wrapper, the total fell from 17,631 to 16,767 (4.9%).
 The savings in staged publication do not contribute to that last measure.
+
+The scratch changes from `f374faf` to `acae098` saved 56 filtered lines
+and 457 physical lines. Source fell by 83 lines, including about six
+fewer inline Verus lines and four more test lines. Separate proofs
+fell by 348 and the native checks by 26. The deleted `DirEntry::metadata`
+declaration had no callers. [Traversal](../src/scratch/cursor.rs) uses
+`DirEntry::file_type`. Four-thread AArch64 Verus work went from
+378,555,938 to 381,273,701 solver units. Both pinned caller exports passed
+the 37 selected tests, 37 predictions and workflow checks without
+further source changes.
 
 The signal and report changes from `a20e858` to `f5c35f8` account for 77
 filtered lines and 288 physical lines. Of the 202 fewer source lines,
