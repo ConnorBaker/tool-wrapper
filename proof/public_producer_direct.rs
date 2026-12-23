@@ -20,7 +20,7 @@ use crate::native_directory::has_slot;
 use crate::native_fcntl::Target;
 use crate::native_metadata::describes;
 use crate::native_pipes::Command as NativeCommand;
-use crate::native_pipes::native_parent::{self, ParentRelease, StderrActor};
+use crate::native_pipes::native_parent::{self, ForkTimeline, ParentRelease};
 use crate::native_publication_io::{
     self, Editor, admitted, checked_edit, edit_observed,
     installed_files::{close_installed, retire_installed, unlink_installed},
@@ -453,7 +453,7 @@ spec fn retained_launch<K,S,C,const MUSL:bool>(
     command:NativeCommand,editor:C,preflight:&K,caller:&Signals<S,MUSL>,signals:&Signals<S,MUSL>,
     run:Run<K,Signals<S,MUSL>>, scope:&K,after:&K,
 ) -> bool
-    where K:PathIo+StderrActor<Child=S>,S:native_child::Kernel,C:Editor<Io=K>,
+    where K:PathIo+ForkTimeline<Child=S>+command_drop::Runtime,S:native_child::Kernel,C:Editor<Io=K>,
 {
     &&& retains(preflight,scope) && retains(scope,after)
     &&& match run {
@@ -528,7 +528,7 @@ closed spec fn observed<K,S,C,const MUSL:bool>(
     initial:&K,command:NativeCommand,editor:C,path:Seq<u8>,caller:&Signals<S,MUSL>,signals:&Signals<S,MUSL>,
     target:Target,out:Receipt<K,Signals<S,MUSL>>,
 ) -> bool
-    where K:PathIo+StderrActor<Child=S>,S:native_child::Kernel,C:Editor<Io=K>,
+    where K:PathIo+ForkTimeline<Child=S>+command_drop::Runtime,S:native_child::Kernel,C:Editor<Io=K>,
 {
     let (result,end,cuts) = out;
     let (seen,preflight,run,scope) = cuts@;
@@ -568,7 +568,7 @@ fn edit_output_native<K,S,P,F,const MUSL:bool>(
     mut actor:K,signals:&mut Signals<S,MUSL>,process:&mut P,target:Target,command:NativeCommand,
     output:Vec<u8>,f:F,claim:Ghost<Claim<K>>,
 ) -> (r:Receipt<K,Signals<S,MUSL>>)
-    where K:EditIo+StderrActor<Child=S>,S:native_child::Kernel,P:ProcessId<Task=K::Task>,
+    where K:EditIo+ForkTimeline<Child=S>+command_drop::Runtime,S:native_child::Kernel,P:ProcessId<Task=K::Task>,
         F:FnOnce(&mut Input<K>)->Result<(),FileError>,
     requires old(signals).native is Some,
         crate::native_task::matches_target::<K>(target,MUSL),captured_bindings(command.hooks@,actor.table()),
@@ -576,14 +576,13 @@ fn edit_output_native<K,S,P,F,const MUSL:bool>(
     ensures observed(&actor,command,User(f,claim),coordinate(command.cwd_bytes(),output@),old(signals),final(signals),target,r),
         promised(&r.1,claim@,produced_reply(r.0)),
 {
+    hide(ParentRelease::returned);
     let ghost initial = actor;
-    proof { initial.stderr_parent_context(); }
     let path = crate::unix_path::output_path(command.get_cwd(), output);
     let saved = GeneratedFile::capture(&mut actor,target,path);
     let ghost preflight = actor;
     let ghost seen = choose|seen:Sample| sampled(target,&initial,&preflight,path@,seen)
         && captured(path,seen,saved);
-    proof { actor.stderr_parent_context(); }
     let file = match saved {
         Ok(file) => file,
         Err(error) => {

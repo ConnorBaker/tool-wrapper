@@ -135,10 +135,6 @@ verus! {
             *old(signals)==release@.restored, old(signals).native is Some, old(exit)@ is None,
         ensures settled(&original@.0,&original@.2,original@.1,scratch,name,callback,final(signals),final(exit)@,r),
     {
-        proof {
-            original@.0.stderr_parent_context();
-            actor.stderr_parent_context();
-        }
         let ((after,observed), directive) = physical::finish(actor,target,report,scratch,callback);
         let result = native_exit_signal::apply(directive,signals,exit);
         proof {

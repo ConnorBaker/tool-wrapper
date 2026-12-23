@@ -914,6 +914,7 @@ pub(crate) fn run_public<K,S,P,const MUSL:bool>(
     ensures r.1@.returned(&pipes,&command,borrowed(lease),old(signals),r.0,&r.2),
         *final(signals) == r.1@.restored,
         r.0.outcome matches launch::CommandResult::Exited(status) ==> crate::owned_wait_status(r.1@.stage,&r.1@.restored,r.0,status),
+        r.0.authorized() ==> crate::reaped_status(r.1@.stage,&r.1@.restored,r.0,crate::child::WaitStatus(0)),
         r.1@.diagnostic is None, r.1@.supervised == r.1@.retiring,
         crate::native_commit::retains(&pipes,&r.2),
 {
