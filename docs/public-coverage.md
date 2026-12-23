@@ -44,7 +44,7 @@ connects public behavior to production paths, evidence and open obligations.
 | `set_descriptor_flags` (hidden export) | [Shared descriptor operand](../src/process/caller.rs), [libc result contract](../proof/native_fcntl.rs) and [native descriptor traces](../verification/tests/descriptor_effects.py) |
 | `Invocation`, `wrapper_main`, [standalone shim](../src/bin/tool-wrapper.rs) | [Launch arguments](../proof/library_entry.rs), [static forwarding](../proof/exec_runtime.rs) and [exit](../proof/static_exit.rs) |
 | `Tool` name, launcher options, installed path, argv0 and vendor accessors | [Byte-preserving values and overrides](../proof/tool_values.rs) |
-| `Argument`, `Arguments`, `PreparedArgs::new`, `Tool::{command_prepared,command,command_from}` | [Captured inputs](../proof/command_materialization.rs) and [owner release](../proof/command_drop.rs) |
+| `Argument`, `Arguments`, `PreparedArgs::new`, `Tool::{command_prepared,command,command_from}` | [Captured inputs](../proof/command_runtime.rs) and [owner release](../proof/command_drop.rs) |
 | `Tool::{forward,exec}` | [Image transfer or returning failure](../proof/public_exec.rs), [installed failure driver](../src/process/exec.rs) and [compiled caller](../verification/tests/editor-unwind.py) |
 | `process::run_command`, `Tool::{supervise,run_then}` | [Launch and restoration](../proof/native_parent.rs), [conditional child and report correspondence](../proof/launch_channel.rs), [wait and cleanup](../proof/primary.rs), [completion gate](../proof/public_producer.rs) |
 | `RunReport::{restoration_error,into_cli_status}`, `RunOutcome`, `ChildCleanup` | [Launch result](../src/process/launch.rs) and [CLI projection](../proof/report_cli.rs) |

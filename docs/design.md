@@ -438,6 +438,12 @@ source or the private writer. An inherited stream keeps the caller's
 exec view. These are the bindings at hook entry. Subsequent hooks can
 change them, including the restoration below.
 
+Command construction observes the saved caller state before converting
+a caller-supplied argument iterator. A conversion may itself change the
+saved state. Register any required restoration first, then the staged
+files in argument preparation order. An empty batch adds no hook.
+Rejection of a word containing NUL persists across later additions.
+
 The pre-main hook records standard slots whose flag probes failed and
 whether `SIGPIPE` was observed ignored. Interrupted probes retry. Other
 probe failures count as absent slots or default `SIGPIPE`. Before exec, mark

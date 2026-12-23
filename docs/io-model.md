@@ -202,7 +202,7 @@ armed drop tries to set the bit for every capture even after partial setup.
 A fork has its own table. Failed in-place exec can leave changed flags until
 command drop, and raw `CommandExt::exec` leaves the command with its caller
 on failure.
-[Inheritance law](design.md#deriving-command-descriptor-inheritance) · [Hook](../src/files/hook.rs)
+[Inheritance law](design.md#deriving-command-descriptor-inheritance) · [Hook](../src/files/inheritance.rs)
 
 ### Retiring a batch
 
@@ -221,9 +221,14 @@ still live. A returning caller receives the report after retirement.
 
 Later caller-supplied capture destructors can observe that the staged slots
 are already closed. Other owners can keep an open file description live after
-its staged slot closes. A one-element slice lets the same flag walk borrow a
-scratch lease. The ordered close suffix assumes exclusive control of the slots.
-[std slice view](https://doc.rust-lang.org/std/slice/fn.from_ref.html) · [Pinned Vec destruction](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/vec/mod.rs#L4350-L4362) · [Command destruction](../proof/command_drop.rs)
+its staged slot closes. The scratch directory retains its own
+file. A command borrowing that lease gets one new descriptor from the
+[same duplication operation](../src/files/open.rs) used in staging. The
+parent allocates a single-element vector for this case before launch.
+Both hooks borrow a slice of their own files in the child and need no
+allocation there. This assumes successful parent allocation and exclusive
+control of the slots for the ordered close suffix.
+[Pinned Vec destruction](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/vec/mod.rs#L4350-L4362) · [Command destruction](../proof/command_drop.rs)
 
 Only a replacement transfers owners to the response walker. It appends
 the supplied files before validation and retains them until the walk ends.

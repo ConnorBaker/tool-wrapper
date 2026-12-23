@@ -173,7 +173,7 @@ survives a crash.
 | --- | --- | --- |
 | Preserve original Unix argument bytes and select the adjacent executable. A launcher error attempts one diagnostic and returns 1. | Both proofs call the installed [argument cursor](../src/process/arguments.rs) and [Tool constructor](../src/process/tool.rs). The [shared resolver](../src/process/command_words.rs) keeps the actual standalone lookup reply. The [entry proof](../proof/library_entry.rs) recovers the read-link history from that reply and requires an empty history for launcher mode. | Verus rejects a skipped argument, a relative launcher or an executable lookup in launcher mode. [Traced invocations](../verification/tests/supervision.py) reject a procfs executable lookup for either a valid or an invalid launcher operand. [Compiled launcher](../verification/tests/launcher-entry.rs) exercises a supplied argument zero, non-UTF-8 operands, adapter errors and absent descriptors. |
 | The static shim uses the captured caller state. Lookup failure returns 1, overlay failure returns 127, and success replaces the image. | The [static proof](../proof/exec_runtime.rs) composes the [startup dispatcher](../src/process/entry.rs), the [public forward proof](../proof/public_exec.rs), the [musl literal-path law](../proof/execvp.rs) and [shutdown](../proof/static_exit.rs). The startup cut supplies the original active environment pointer and inherited process frame. The [capture proof](../proof/native_invocation.rs) computes a byte from the query suffix. The startup contract identifies the later load’s source. | [Linked images](../verification/tests/linked-startup.rs) check capture and the AArch64 call to `Tool::forward`. [Kani](../proof/caller_state.rs) checks the restoration mask under symbolic replies and replacement after repeated saves. [Verus](../src/process/caller_hook.rs) rejects swallowing a non-EBADF flag error. [Native traces](../verification/tests/startup_hooks.py) distinguish a lost argument zero and a restore failure that incorrectly reaches the vendor. |
-| Direct exec preserves command settings and hook order. On returning failure it copies the program name before releasing the command and attempts to restore descriptor flags. | [Command construction](../src/process/tool.rs), [installed Unix command assembly](../src/process/command_words.rs) and its [byte and hook law](../proof/command_materialization.rs), [installed exec return](../src/process/entry.rs), [public exec](../proof/public_exec.rs), [libc lookup](../proof/execvp.rs) and [stderr](../proof/native_diagnostic.rs). | Verus rejects changing argument zero or dropping the captured environment before lookup. [GNU and musl fixtures](../verification/tests/exec-lookup.py) distinguish inherited rows during the hook, the override during lookup, and restoration of the original environment pointer on return. [Direct descriptor faults](../verification/tests/descriptor_effects.py) distinguish the slot left enabled after a failed restoration. |
+| Direct exec preserves command settings and hook order. On returning failure it copies the program name before releasing the command and attempts to restore descriptor flags. | [Command construction](../src/process/tool.rs), [installed Unix command assembly](../src/process/command_words.rs) and its [byte and hook law](../proof/command_runtime.rs), [installed exec return](../src/process/entry.rs), [public exec](../proof/public_exec.rs), [libc lookup](../proof/execvp.rs) and [stderr](../proof/native_diagnostic.rs). | Verus rejects changing argument zero or dropping the captured environment before lookup. [GNU and musl fixtures](../verification/tests/exec-lookup.py) distinguish inherited rows during the hook, the override during lookup, and restoration of the original environment pointer on return. [Direct descriptor faults](../verification/tests/descriptor_effects.py) distinguish the slot left enabled after a failed restoration. |
 
 The [installed return path](../src/process/exec.rs) uses the original
 error and the program copied from the returned command. [MIR](../verification/tests/editor-unwind.py)
@@ -343,7 +343,7 @@ actual `run_command` function, original command and no lease.
 ### Staged command lifetime
 
 A prepared command takes sole ownership of its staged files. Its
-[destructor](../src/files/hook.rs) restores flags before releasing the files.
+[destructor](../src/files/inheritance.rs) restores flags before releasing the files.
 The [retirement proof](../proof/command_drop.rs) derives the restored table
 from the [checked flag pass](../src/files/inheritance.rs) and uses one ordered
 owner law for the batch and a private copy under the [Rust drop contract](io-model.md#retiring-a-batch).
@@ -358,7 +358,23 @@ keeps the original inode alive and checks device and inode after drop, so
 immediate slot reuse cannot mimic a leaked owner. The
 [descriptor fault trace](../verification/tests/descriptor_effects.py)
 distinguishes skipped restoration and lost closes after partial enable.
-[Kani](../proof/kani.rs) checks the actual restoration callback.
+The [bounded closure check](../proof/command_hook.rs) constructs three
+real Rust file owners from modeled slots. It runs the production callback
+and destructor with stubs at rustix flag setting and the owned descriptor
+drop. It distinguishes the three failure positions and exact errno, an
+uncalled closure, and restoration after partial setup or failed restoration.
+Leaving the hook unarmed fails at the first close.
+
+[Command assembly](../proof/command_runtime.rs) hands the Unix builder's
+command, sticky NUL flag and captured owners to both launch paths. The
+[iterator proof](../proof/tool_values.rs) allows conversion to change the
+saved caller byte after sampling. [MIR](../verification/tests/editor-unwind.py)
+checks registration on the same command, after caller restoration and before
+argument iteration, for both panic strategies. Moving the registration
+before restoration or to a different command fails this check. Verus rejects
+discarding the new lease during registration. The [duplication contract](../src/files/open.rs)
+and [descriptor history](../proof/response_stage.rs) apply to the same
+file type across scratch acquisition, input preparation and launch.
 
 ### Inputs and response files
 
@@ -391,7 +407,11 @@ postcondition.
 The [public walk](../src/response/walker.rs) constructs the root, calls
 the [recursive traversal](../src/response/include.rs) and delivers the
 result. Verus checks this body against `walked` in the [native
-proof](../proof/response_walker.rs). The public and verified paths use
+proof](../proof/response_walker.rs). The walker records the original
+arguments, storage, budget and editor. Each step uses the preceding
+observation on that walk. [Replay](../src/response/replay.rs) reads the
+ordered replies directly. Initializing the remaining budget to zero
+fails the entry check even with an empty history. The public and verified paths use
 the same classifier suffix, input bytes, cursor, editor call and load.
 The [GNU methods](../src/response/gnu.rs) include the default field
 operations. Other grammars must satisfy the [syntax laws](../src/response.rs).
@@ -750,21 +770,23 @@ The two measures overlap.
 | `d3aaa3d` | 5,874 | 6,436 | 28,885 | 31,921 | 6,829 |
 | `001f281` | 5,832 | 6,394 | 28,639 | 31,636 | 6,785 |
 | `028cedd` | 5,832 | 6,358 | 28,463 | 31,144 | 6,797 |
-| Signal boundaries | 5,801 | 6,327 | 28,233 | 31,065 | 6,808 |
+| `2497550` | 5,801 | 6,327 | 28,233 | 31,065 | 6,808 |
+| `dd7575b` | 5,792 | 6,318 | 28,240 | 30,905 | 6,808 |
+| Response and command owners | 5,715 | 6,241 | 27,930 | 30,490 | 6,833 |
 
-Since `a99117f` the filtered wrapper shrank by 1,332 lines. The three
-physical columns went from 76,033 to 66,106 lines, including 501 more
+Since `a99117f` the filtered wrapper shrank by 1,418 lines. The three
+physical columns went from 76,033 to 65,253 lines, including 526 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
 
-Since `ce9d036` the three directories shrank by 4,529 of 70,635 lines
-(6.4%). Source fell by 1,826 lines and separate proofs by 2,739. Checks
-grew by 36. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 106,409 lines (4.1% smaller). The caller
+Since `ce9d036` the three directories shrank by 5,382 of 70,635 lines
+(7.6%). Source fell by 2,129 lines and separate proofs by 3,314. Checks
+grew by 61. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
+in both rows gives 110,938 and 105,556 lines (4.9% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
-lines respectively. With just the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 17,199 (2.5%).
+lines respectively. With the three [filtered caller libraries](#producer-and-editor)
+and the filtered wrapper, the total fell from 17,631 to 17,113 (2.9%).
 The savings in staged publication do not contribute to that last measure.
 
 In the signal pass the first concrete adapter retained a second sequence
@@ -912,6 +934,21 @@ by 160 and the checks are unchanged. The reduction is 153 physical lines.
 On AArch64 with four Verus threads, whole-root SMT work fell from
 398,466,998 to 392,822,653 units. The reader and open proof together fell
 from 6,967,859 to 3,771,575. The two caller migrations are unchanged.
+
+The [response walk](#inputs-and-response-files) and
+[command owner](#staged-command-lifetime) changes save 700 physical
+lines against `dd7575b`. Source shrinks by 310, including about 197 in
+inline verification. Separate proofs shrink by 415. The compiled checks
+grow by 25. No additional client migration is needed. A borrowed scratch
+lease now costs a one-element vector in the parent.
+
+Across the same AArch64 four-thread root, solver work fell from
+392,822,653 to 380,130,480 units. An earlier version used 420,695,546.
+Instantiating just the adjacent callback steps in the binding induction
+and removing repeated root equalities in the traversal loops account
+for much of that difference. Hiding occurrence lookup throughout the
+crate broke both the original GNU operand and finite file domain proofs.
+Revealing it only there left the field traversal more expensive.
 
 #### Process interfaces
 

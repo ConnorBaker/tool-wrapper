@@ -144,8 +144,13 @@ proof fn preserved_binding(hooks:Seq<CommandHook>,trace:Seq<Receipt>,start:Descr
         i>0 && caller_preserves(trace,slot) ==> binding(trace[i-1].2,slot)==binding(start,slot),
     decreases i,
 {
+    // Instantiate only the two neighboring steps. Unfolding every callback
+    // would also instantiate its predecessor at every earlier index.
+    hide(complete);
     hide(callback);
+    assert(i<trace.len() ==> trace[i].0 == (if i==0 { start } else { trace[i-1].2 })) by { reveal(complete); }
     if i>0 {
+        assert(i<=hooks.len() && callback(hooks[i-1],trace[i-1])) by { reveal(complete); }
         preserved_binding(hooks,trace,start,finish,slot,i-1);
         uncaptured(hooks[i-1],trace[i-1],slot);
     }

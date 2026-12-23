@@ -95,7 +95,6 @@ impl<
                 Frame::words(frame).skip(index as int) == original.skip(index as int),
                 !S::FILE_RELATIVE && !did_edit ==> Frame::words(frame)==original,
                 render::missed(self.log(),at,base) == invalid_rebase,
-                self.origin().root == old(self).origin().root,
                 obs::source(self.log(),self.origin().root,at) == Some(original),
                 Frame::path(frame) == obs::origin(self.log(),at),
             decreases len-index,
@@ -307,7 +306,6 @@ impl<
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant self.origin() == initial.origin(),
                 self.left() <= initial.left(), self.ready(),
-                self.origin().root == initial.origin().root,
                 order::segment(self.log().skip(base),here,work,End::Scan(cursor as int,paths::pending(&edits,changed))),
                 obs::keys(self.log()).no_duplicates(),
                 obs::grows(initial.log(),self.log(),lane),
