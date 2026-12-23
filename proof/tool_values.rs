@@ -1,8 +1,7 @@
 //! Public command assembly and ownership updates on the Tool passed to the wrapper.
 use super::{Tool, caller, native_invocation};
-use crate::command_runtime::materialization::{self, Physical};
 use crate::command_words;
-use crate::native_pipes::{Command as NativeCommand, Lease};
+use crate::native_pipes::Command as NativeCommand;
 use crate::public_producer::tool_image;
 use crate::staged::InputFiles;
 use crate::tool::{PreparedArgs, prepared_selection};
@@ -12,7 +11,6 @@ use vstd::{
     std_specs::iter::IteratorSpec,
 };
 
-use std::os::unix::ffi::OsStrExt;
 verus! {
 // Conversion is a caller operation. Its result may depend on outside state;
 // it may even change the saved byte before the iterator yields any words.
@@ -60,45 +58,43 @@ impl Tool {
                 #[trigger] prepared_selection(self.args@,prepared,words,files)
                     && tool_image(self,files.0@,words.map_values(|w:Vec<u8>| w@),capture@,identity@,&command),
     {
-        let vendor = self.vendor().as_os_str().as_bytes();
-        let argv0 = self.argv0().as_bytes();
         self.prepared_command(prepared, |args:&[Vec<u8>], files:InputFiles| -> (r:NativeCommand)
             ensures tool_image(self,files.0@,args@.map_values(|w:Vec<u8>| w@),capture@,identity@,&r),
                 crate::supervised_command::admissible_native(&r),
         {
-            let ghost owners = files.0@;
-            let image = materialization::assemble_slice(vendor,argv0,state,files,args);
-            self.finish_command(identity,capture,Ghost(owners),args,image)
+            self.assemble_slice(state,capture,identity,files,args)
         })
     }
 
     fn command_from<'a, S: Incoming<'a>>(&self, word: &PAtomicU8,
-        permission: &mut Tracked<PermissionU8>, args: S, received: &mut Ghost<Option<S::Iter>>) -> (image: Physical)
+        permission: &mut Tracked<PermissionU8>, args: S, received: &mut Ghost<Option<S::Iter>>, identity:Ghost<int>) -> (image: NativeCommand)
         requires args.usable(), word.id() == old(permission)@.id(),
         ensures word.id() == final(permission)@.id(),
             final(received)@ matches Some(iter) && {
                 &&& args.yields(iter)
                 &&& iter.produces().all(|p| p)
+                &&& tool_image(self,Seq::empty(),iter.remaining().map_values(|w:&[u8]| w@),
+                    old(permission)@.value(),identity@,&image)
                 &&& exists|state:caller::CallerState| #[trigger] caller::decodes(old(permission)@.value(),state)
-                    && image.matches(self.vendor_bytes(),self.argv0_bytes(),state,Seq::empty(),
-                        iter.remaining().map_values(|w:&[u8]| w@))
+                    && image.line.restores(state)
             },
     {
         let state = native_invocation::load(word,Tracked(permission.borrow()));
         let words = observe(args,word,permission,received);
-        materialization::assemble(self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,InputFiles::default(),words)
+        self.assemble(state,Ghost(old(permission)@.value()),identity,InputFiles::default(),words)
     }
 
     pub(crate) fn command(&self, word: &PAtomicU8, permission: &mut Tracked<PermissionU8>,
-        args: &[Vec<u8>]) -> (image: Physical)
+        args: &[Vec<u8>],identity:Ghost<int>) -> (image: NativeCommand)
         requires word.id() == old(permission)@.id(),
         ensures word.id() == final(permission)@.id(),
+            tool_image(self,Seq::empty(),args@.map_values(|w:Vec<u8>| w@),old(permission)@.value(),identity@,&image),
             exists|state:caller::CallerState| #[trigger] caller::decodes(old(permission)@.value(),state)
-                && image.matches(self.vendor_bytes(),self.argv0_bytes(),state,Seq::empty(),args@.map_values(|w:Vec<u8>| w@)),
+                && image.line.restores(state),
     {
         let words = command_words::borrowed(args);
         let mut received = Ghost(None);
-        let image = self.command_from(word,permission,Already(words),&mut received);
+        let image = self.command_from(word,permission,Already(words),&mut received,identity);
         proof {
             assert(words.remaining().map_values(|w:&[u8]| w@) =~= args@.map_values(|w:Vec<u8>| w@));
         }

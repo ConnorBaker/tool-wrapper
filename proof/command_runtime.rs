@@ -100,6 +100,45 @@ impl CommandLine {
 }
 }
 
-#[verus_verify]
-#[path = "command_materialization.rs"]
-pub(crate) mod materialization;
+use crate::{
+    caller, command_words, native_pipes::Command, public_producer::tool_image, staged::InputFiles,
+    tool::Tool,
+};
+use vstd::std_specs::iter::IteratorSpec;
+
+verus! {
+impl Tool {
+    // The Unix builder's output goes straight to the fork or overlay model.
+    pub(crate) fn assemble<'a>(&self, state:CallerState, capture:Ghost<u8>, identity:Ghost<int>,
+        inputs:InputFiles, args:impl Iterator<Item=&'a [u8]>) -> (r:Command)
+        requires caller::decodes(capture@,state), args.obeys_prophetic_iter_laws(), args.decrease() is Some,
+        ensures args.produces().all(|p|p), r.line.restores(state),
+            tool_image(self,inputs.0@,args.remaining().map_values(|w:&[u8]| w@),capture@,identity@,&r),
+            crate::supervised_command::admissible_native(&r),
+    {
+        let vendor = self.vendor().as_os_str().as_bytes();
+        let first = self.argv0().as_bytes();
+        let mut captured = (None,false);
+        let command = command_words::command(vendor,first,args,state,inputs.0,&mut captured);
+        let restore = if caller::needs_restore(state) { Some(state) } else { None };
+        let built = Command::from_tool(CommandLine { command },captured.1,restore,captured.0,identity);
+        proof {
+            crate::supervised_command::tool_admissible(&built,vendor@,first@,
+                args.remaining().map_values(|w:&[u8]| w@),state);
+        }
+        built
+    }
+
+    pub(crate) fn assemble_slice(&self, state:CallerState, capture:Ghost<u8>, identity:Ghost<int>,
+        inputs:InputFiles, args:&[Vec<u8>]) -> (r:Command)
+        requires caller::decodes(capture@,state),
+        ensures r.line.restores(state), crate::supervised_command::admissible_native(&r),
+            tool_image(self,inputs.0@,args@.map_values(|w:Vec<u8>| w@),capture@,identity@,&r),
+    {
+        let words = command_words::borrowed(args);
+        let r = self.assemble(state,capture,identity,inputs,words);
+        proof { assert(words.remaining().map_values(|w:&[u8]| w@) =~= args@.map_values(|w:Vec<u8>| w@)); }
+        r
+    }
+}
+}

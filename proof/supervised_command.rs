@@ -402,7 +402,7 @@ pub(super) closed spec fn admissible_native(command:&Command) -> bool {
 
 pub(crate) proof fn tool_admissible(command:&Command,file:Seq<u8>,first:Seq<u8>,words:Seq<Seq<u8>>,state:crate::caller::CallerState)
     requires command.line.readable(), command.cwd is None, command.line.rejects() == command.saw_nul,
-        command.saw_nul == crate::command_runtime::materialization::rejected(file,first,words),
+        command.saw_nul == crate::command_words::rejected(file,first,words),
         command.line.program() == crate::command_runtime::native_word(file),
         command.line.argv() == seq![crate::command_runtime::native_word(first)]
             + words.map_values(|w:Seq<u8>|crate::command_runtime::native_word(w)),

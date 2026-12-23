@@ -2,7 +2,7 @@
 
 use crate::caller;
 use crate::command_drop::{self, Receipt};
-use crate::command_runtime::{materialization, native_word};
+use crate::command_runtime::native_word;
 use crate::diagnostic::Line;
 use crate::diagnostic_exit::WriteResult;
 use crate::execvp::Observed;
@@ -273,10 +273,7 @@ impl Tool {
             tool_image(self,Seq::empty(),word_bytes(self.args@),capture@,identity@,&r.2@),
             r.2@.line.restores(state), r.2@.line.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
     {
-        let image = materialization::assemble_slice(
-            self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),state,InputFiles::default(),&self.args,
-        );
-        self.exec(kernel,self.finish_command(identity,capture,Ghost(Seq::empty()),&self.args,image))
+        self.exec(kernel,self.assemble_slice(state,capture,identity,InputFiles::default(),&self.args))
     }
 
     pub(crate) fn execute_prepared<'a,K:Kernel>(&'a self,kernel:K,state:caller::CallerState,
@@ -302,7 +299,7 @@ pub(crate) proof fn prepared_forward<K:Kernel>(
         io.diagnostic_name() == tool.name_bytes(), outcome(io,cmd,result),
     ensures ({
         let all = owners.0@;
-        let invalid = materialization::rejected(tool.vendor_bytes(),tool.argv0_bytes(),word_bytes(args@));
+        let invalid = crate::command_words::rejected(tool.vendor_bytes(),tool.argv0_bytes(),word_bytes(args@));
         &&& cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) }
         &&& match result {
             Ok(code) => {

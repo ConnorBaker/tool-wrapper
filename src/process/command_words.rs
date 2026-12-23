@@ -15,7 +15,7 @@ use crate::unix_path::file_name;
 #[cfg(verus_keep_ghost)]
 use crate::unix_path::prefix;
 #[cfg(verus_keep_ghost)]
-use crate::{std_command as unix, std_os_str};
+use crate::{std_command as unix, std_os_str, supervised_command::safe_string};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::{
     ffi::{OsStrExt, OsStringExt},
@@ -199,11 +199,12 @@ fn borrowed_word(word: &[u8]) -> &OsStr {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires words.obeys_prophetic_iter_laws(), words.decrease() is Some,
-        *old(captured) is None,
+        old(captured).0 is None,
     ensures words_of(&r, vendor@, argv0@, words.remaining().map_values(|w: &[u8]| w@)),
         words.produces().all(|p| p),
         unix::process_group(&r) is None, crate::caller_hook::installed(&r,state),
-        match *final(captured) {
+        final(captured).1 == unix::rejected(&r),
+        match final(captured).0 {
             None => files.len()==0,
             Some(hook) => files.len()>0 && hook.owners()==files@ && !hook.armed(),
         },
@@ -214,7 +215,7 @@ pub(super) fn command<'a>(
     words: impl Iterator<Item = &'a [u8]>,
     state: CallerState,
     files: Vec<std::fs::File>,
-    #[cfg(verus_keep_ghost)] captured: &mut Option<Hook>,
+    #[cfg(verus_keep_ghost)] captured: &mut (Option<Hook>, bool),
 ) -> Command {
     proof! {
         let input = words.remaining();
@@ -234,13 +235,17 @@ pub(super) fn command<'a>(
         // The native proof runs the retained hook against the child descriptor table.
         #[cfg(verus_keep_ghost)]
         {
-            *captured = Some(hook);
+            captured.0 = Some(hook);
         }
         #[cfg(not(verus_keep_ghost))]
         hook.install(&mut command);
     }
+    // Mirror the Unix builder's sticky NUL flag as each word is stored.
+    #[cfg(verus_keep_ghost)]
+    let mut invalid = !safe_string(vendor) || !safe_string(argv0);
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
         invariant iter.iter.obeys_prophetic_iter_laws(), iter.iter.decrease() is Some,
+            invalid == unix::rejected(&command),
             words_of(&command, vendor@, argv0@, iter.seq().take(iter.index()).map_values(|w: &[u8]| w@)),
             crate::caller_hook::installed(&command,state),
             unix::process_group(&command) is None,
@@ -248,11 +253,19 @@ pub(super) fn command<'a>(
     for word in words {
         proof_decl! { let ghost prior = iter.seq().take(iter.index()).map_values(|w: &[u8]| w@); }
         command.arg(borrowed_word(word));
+        #[cfg(verus_keep_ghost)]
+        {
+            invalid = invalid || !safe_string(word);
+        }
         proof! {
             broadcast use Seq::lemma_push_map_commute;
             iter.seq().lemma_map_take_succ(|w: &[u8]| w@,iter.index());
             rejected_push(vendor@, argv0@, prior, word@);
         }
+    }
+    #[cfg(verus_keep_ghost)]
+    {
+        captured.1 = invalid;
     }
     command
 }

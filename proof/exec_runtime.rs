@@ -490,9 +490,8 @@ verus! {
             public_exec::Kernel::observe_process(&origin);
             let restore = if caller::restore_needed(input) { Some(input) } else { None };
             assert(native::plain(&command@,restore)) by {
-                let image = crate::command_runtime::materialization::expected(plan.vendor_bytes(),plan.argv0_bytes(),
-                    byte_words(plan.args@));
-                assert(image.arguments =~= byte_words(plan.args@));
+                let words = byte_words(plan.args@);
+                assert(words.map_values(|w:Seq<u8>|crate::command_runtime::native_word(w)) =~= words);
                 let state = choose|state:CallerState| #[trigger] caller::decodes(capture.record().1,state)
                     && command@.tool_caller(if caller::restore_needed(state) {Some(state)} else {None});
                 assert(state.closed_stdio =~= input.closed_stdio);

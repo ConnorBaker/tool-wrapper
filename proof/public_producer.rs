@@ -7,7 +7,7 @@ use crate::{
     caller,
     child::{Outcome, WaitStatus},
     command_drop,
-    command_runtime::materialization::{self, Physical},
+    command_runtime::native_word,
     entry::LAUNCH_FAILED,
     inheritance::{self as files},
     launch::{self, Stage},
@@ -177,10 +177,9 @@ verus! {
     pub(crate) open spec fn tool_image(
         tool:&Tool, owners:Seq<Lease>, args:Seq<Seq<u8>>, capture:u8, identity:int, command:&NativeCommand,
     ) -> bool {
-        let image = materialization::expected(tool.vendor_bytes(),tool.argv0_bytes(),args);
-        &&& command.line.readable() && command.line.program()==image.program
-        &&& command.line.argv()==seq![image.argv0]+image.arguments
-        &&& command.saw_nul==(image.error is Some)
+        &&& command.line.readable() && command.line.program()==native_word(tool.vendor_bytes())
+        &&& command.line.argv()==seq![native_word(tool.argv0_bytes())]+args.map_values(|w:Seq<u8>|native_word(w))
+        &&& command.saw_nul == crate::command_words::rejected(tool.vendor_bytes(),tool.argv0_bytes(),args)
         &&& command.line.rejects() == command.saw_nul
         &&& command.identity@==identity && command.captures()==tool_captures(owners)
         &&& crate::supervised_command::environment(&command.env,None)
@@ -228,7 +227,7 @@ verus! {
         crate::supervised_command::accepted_input(cmd.saw_nul,&cmd.env);
         let origin = crate::native_stdio_guard::last_origin(&release.retiring)->Some_0;
         crate::supervised_command::inherited_only(&cmd.env,origin.4);
-        assert(materialization::expected(tool.vendor_bytes(),tool.argv0_bytes(),words).arguments =~= words);
+        assert(words.map_values(|w:Seq<u8>|native_word(w)) =~= words);
         let state = choose|s:caller::CallerState| #[trigger] caller::decodes(capture,s)
             && cmd.tool_caller(if caller::restore_needed(s) {Some(s)} else {None});
         assert(cmd.captures().map_values(|files:Seq<Lease>| Capture::Lease(files)) =~=
@@ -254,38 +253,6 @@ verus! {
         }
     }
     impl Tool {
-        pub(crate) fn build_for_supervise(&self,word:&PAtomicU8,permission:&mut Tracked<PermissionU8>,
-            args:&[Vec<u8>],identity:Ghost<int>,
-        ) -> (command:NativeCommand)
-            requires word.id() == old(permission)@.id(),
-            ensures word.id() == final(permission)@.id(),
-                tool_image(self,Seq::empty(),args@.map_values(|w:Vec<u8>| w@),old(permission)@.value(),identity@,&command),
-        {
-            let image:Physical = self.command(word,permission,args);
-            self.finish_command(identity,Ghost(old(permission)@.value()),Ghost(Seq::empty()),args,image)
-        }
-
-        // Both the in-place and the supervised paths consume the same Unix command.
-        pub(crate) fn finish_command(&self, identity:Ghost<int>, capture:Ghost<u8>, owners:Ghost<Seq<Lease>>, args:&[Vec<u8>],
-            image:Physical) -> (command:NativeCommand)
-            requires exists|s:caller::CallerState| #[trigger] caller::decodes(capture@,s)
-                && image.matches(self.vendor_bytes(),self.argv0_bytes(),s,owners@,args@.map_values(|w:Vec<u8>| w@)),
-            ensures tool_image(self,owners@,args@.map_values(|w:Vec<u8>| w@),capture@,identity@,&command),
-                crate::supervised_command::admissible_native(&command),
-                command.line.restores(image.caller_snapshot()),
-        {
-            let ghost words = args@.map_values(|w:Vec<u8>| w@);
-            let ghost state = choose|state:caller::CallerState| #[trigger] caller::decodes(capture@,state)
-                && image.matches(self.vendor_bytes(),self.argv0_bytes(),state,owners@,words);
-            let rejected = materialization::contains_nul(self.vendor().as_os_str().as_bytes(),self.argv0().as_bytes(),args);
-            let command = image.into_native(identity,rejected);
-            proof {
-                assert(tool_image(self,owners@,words,capture@,identity@,&command));
-                crate::supervised_command::tool_admissible(&command,self.vendor_bytes(),self.argv0_bytes(),words,state);
-            }
-            command
-        }
-
         pub(crate) fn supervise_entry<K,S,P,const MUSL:bool>(
             &self, pipes:K, signals:&mut Signals<S,MUSL>, process:&mut P, target:Target,
             exit:&mut Ghost<ExitReceipt<S>>, word:&PAtomicU8,permission:&mut Tracked<PermissionU8>,
@@ -316,7 +283,7 @@ verus! {
         {
             proof { no_scratch(&pipes); }
             let name = self.name().as_bytes();
-            let command = self.build_for_supervise(word, permission, &self.args, identity);
+            let command = self.command(word, permission, &self.args, identity);
             let ghost built = command;
             let run = native_run_then(pipes, signals, process, target, name, exit, command, None, EmptyCompletion);
             let result = (run, Ghost(built));
