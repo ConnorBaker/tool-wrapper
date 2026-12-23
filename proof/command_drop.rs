@@ -257,9 +257,7 @@ pub(super) proof fn kept_on_close<K:Observations>(before:&K,after:&K,slot:u32,de
     ensures retains(before,after), current_slots(after)==current_slots(before).remove(slot),
         after.history()==before.history().push(after.history().last()),
         attempted(after,before.history().len(),0,slot), close_attempt(before,after,slot),
-{
-    assert(before.slots_at(before.history().len() as int)==after.slots_at(before.history().len() as int));
-}
+{}
 
 pub(super) open spec fn respected<K:Runtime>(trace:Seq<Receipt>) -> bool {
     forall|slot:u32| #[trigger] K::borrowed(slot) ==> caller_preserves(trace,slot)
@@ -275,28 +273,12 @@ pub(super) open spec fn batch_close<K:Observations + ?Sized,F:OpenFile>(io:&K,fi
 proof fn carried_batch_close<K:Observations,F:OpenFile>(before:&K,after:&K,files:Seq<F>,start:int,end:int)
     requires retains(before,after), batch_close(before,files,start,end),
     ensures batch_close(after,files,start,end),
-{
-    assert forall|i:int| 0<=i<files.len() implies close_at(after,start+i,(#[trigger] files[i]).slot()) by {
-        let j=start+i;
-        assert(close_at(before,j,files[i].slot()));
-        assert(after.history()[j]==before.history()[j]);
-        assert(after.slots_at(j)==before.slots_at(j));
-        assert(after.slots_at(j+1)==before.slots_at(j+1));
-    }
-}
+{}
 
 pub(super) proof fn append_close<K:Observations,F:OpenFile>(before:&K,after:&K,files:Seq<F>,file:F,start:int)
     requires batch_close(before,files,start,before.history().len() as int), close_attempt(before,after,file.slot()),
     ensures batch_close(after,files.push(file),start,after.history().len() as int), retains(before,after),
-{
-    let cut=before.history().len() as int;
-    carried_batch_close(before,after,files,start,cut);
-    assert forall|i:int| 0<=i<files.push(file).len() implies
-        close_at(after,start+i,(#[trigger] files.push(file)[i]).slot()) by {
-        if i<files.len() { assert(files.push(file)[i]==files[i]); }
-        else { assert(files.push(file)[i]==file); }
-    }
-}
+{}
 
 pub(super) trait Runtime: SetFd<Lease,FlagFrame=Seq<u32>> + crate::native_stdio_guard::Bounds {
     // Rust destroys the stored File, or the initialized Vec slice in order.
@@ -406,22 +388,7 @@ proof fn append_receipt<K:Runtime>(hooks:Seq<CommandHook>, trace:Seq<Receipt>, r
             ==> binding(receipt.0,slot)==binding(receipt.2,slot)),
     ensures complete(hooks.take(index+1),trace.push(receipt),initial,receipt.2),
         respected::<K>(trace.push(receipt)),
-{
-    let next = trace.push(receipt);
-    assert forall|j:int| 0 <= j < next.len() implies {
-        let step = #[trigger] next[j];
-        &&& callback(hooks.take(index+1)[j],step)
-        &&& step.1 is Caller ==> forall|slot:u32| #[trigger] K::borrowed(slot)
-            ==> binding(step.0,slot)==binding(step.2,slot)
-        &&& stopped(step) is None
-        &&& step.0 == if j == 0 { initial } else { next[j-1].2 }
-    } by {
-        if j < index {
-            assert(next[j] == trace[j]);
-            assert(hooks.take(index+1)[j] == hooks.take(index)[j]);
-        } else { assert(next[j] == receipt); }
-    }
-}
+{}
 
 // Only the inert supervisor follows the private lease. Earlier callbacks
 // may retire staged files or perform caller effects.
@@ -447,17 +414,7 @@ proof fn append_private_retirement<K:Runtime>(before:&K,after:&K,hooks:Seq<Comma
         hooks[i] matches CommandHook::Lease(hook) ==> hook.owned() && !hook.armed() ==>
             closed_copy(after,before.history().len(),0,hook.owners()[0].slot(),step),
     ensures i+2>=hooks.len() ==> private_retired(hooks,trace.push(step),after,start,0),
-{
-    let k=hooks.len()-2;
-    if 0<=k<=i && hooks.last() is Supervisor {
-        if k==i {
-            assert(trace.push(step)[k]==step);
-        } else {
-            assert(hooks[i]==hooks.last());
-            assert(trace.push(step)[k]==trace[k]);
-        }
-    }
-}
+{}
 
 proof fn empty_retirement<K:Runtime>(hooks:Seq<CommandHook>,initial:&K)
     ensures complete(hooks.take(0),Seq::empty(),initial.table(),initial.table()),

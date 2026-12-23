@@ -757,18 +757,7 @@ verus! {
     proof fn explain_entry<K:PackagedProcess>(initial:K,arch:static_exit::Arch,sp:usize,entry:Entry<K>)
         requires loaded(initial,arch,sp,entry),
         ensures caller_result(initial,sp,entry),
-    {
-        let (_,_,snapshot,_) = entry;
-        let seen = snapshot@.1;
-        let marks = seen.before.marks().skip(seen.runtime.marks().len() as int);
-        if ordinary(initial,seen) {
-            if marks.len() > 0 {
-                assert(marks.last() == seen.before.marks().last());
-                assert(native_invocation::accepted(marks.last().1));
-            }
-            assert(setup_errno(&seen.runtime,&seen.before) is None);
-        }
-    }
+    {}
 
     // At the constructor boundary the inherited state is still intact.
     // The linked-image check identifies one capture before the Rust entry.

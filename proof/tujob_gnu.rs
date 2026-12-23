@@ -65,11 +65,7 @@ verus! {
     proof fn step(v: Lexer, s: words::State, b: u8)
         requires agrees(v, s),
         ensures words::step(s, b) matches Some(next) ==> agrees(read(v, b), next),
-    {
-        assert(words::GNU_SEPARATORS@ =~= seq![32u8, 9, 10, 11, 12, 13]);
-        assert(words::GNU_SEPARATORS@.contains(b) == (b == 32 || 9 <= b <= 13));
-        assert(seq![b'\'', b'"'].contains(b) == (b == b'\'' || b == b'"'));
-    }
+    {}
 
     proof fn prefixes(input: Seq<u8>)
         ensures words::parse(words::initial(Seq::empty()), input) matches Some(s) ==> agrees(scan(input), s),

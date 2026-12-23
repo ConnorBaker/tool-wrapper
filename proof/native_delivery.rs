@@ -180,11 +180,7 @@ verus! {
         requires call == request(crate::native_task::HOST,call.mask), call.mask.members() == watched(),
             returned(prior,signal_calls(log),call,target), trailing_errno(log),
         ensures receive_events(prior,log,call,target),
-    {
-        let calls = signal_calls(log);
-        assert(wake::prefix(calls,log));
-        wake::prefix_transitive(prior,calls,log);
-    }
+    {}
 
     // Only the final successful signal wait can contribute a delivery.
     pub(super) proof fn arrivals(prior:Seq<ChildObservation>, log:Seq<ChildObservation>, call:Request,

@@ -34,9 +34,7 @@ verus! {
     // GNU includes form feed and vertical tab among its unquoted separators.
     proof fn gnu_separator_bytes(b: u8)
         ensures GNU_SEPARATORS@.contains(b) == (b == 32 || 9 <= b <= 13),
-    {
-        assert(GNU_SEPARATORS@ =~= seq![32u8, 9, 10, 11, 12, 13]);
-    }
+    {}
 
     pub open spec fn step(s: State, b: u8) -> Option<State> {
         custom_step(s,b,GNU_SEPARATORS@,seq![b'\'', b'"'],gnu_escape(s.quote,b))

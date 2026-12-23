@@ -57,10 +57,7 @@ pub(super) open spec fn read_only<K:Linux>(before:&K, after:&K) -> bool {
 pub(super) broadcast proof fn join_queries<K:Linux>(a:&K, b:&K, c:&K)
     requires #[trigger] read_only(a,b), #[trigger] read_only(b,c),
     ensures read_only(a,c),
-{
-    native_commit::retain(a,b,c);
-    native_commit::frame_slots(a,b,c);
-}
+{}
 
 pub(super) open spec fn foreground_read<K:Linux>(before:&K, after:&K, fd:i32, result:Option<i32>) -> bool {
     let event = after.history().last();

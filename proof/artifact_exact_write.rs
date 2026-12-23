@@ -105,10 +105,6 @@ pub(crate) proof fn fill<K: Kernel>(before:&K, after:&K, bytes:Seq<u8>, r:Result
     ensures same_descriptor(before,after), r matches Err(e) ==> !(e is Other),
         r is Ok ==> after.bytes()==bytes,
         r is Err ==> after.bytes()==bytes.take(after.bytes().len() as int),
-{
-    let done=stop(before,after,0,bytes,r)->Some_0;
-    assert(after.bytes() =~= bytes.take(done));
-    if r is Ok { assert(bytes.take(done) =~= bytes); }
-}
+{}
 
 }

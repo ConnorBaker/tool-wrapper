@@ -115,9 +115,6 @@ pub(super) proof fn observes_environment<M: Memory>(mem: &M, base: usize, words:
 pub(super) proof fn no_nul<M: Memory>(mem: &M, base: usize, words: Seq<Seq<u8>>, i: int)
     requires entries(mem,base,words), 0 <= i < words.len(),
     ensures crate::command_runtime::nul_free(words[i]),
-{
-    let bytes = mem.region(slot(mem,base,i));
-    assert forall|j:int| 0 <= j < words[i].len() implies #[trigger] words[i][j] != 0 by { assert(bytes[j] != 0); }
-}
+{}
 
 } // verus!

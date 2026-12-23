@@ -75,9 +75,7 @@ verus! {
     pub(super) proof fn fixed_dots(stem: Seq<u8>, child: Seq<u8>)
         requires begins(child, stem), stem.len() >= 2,
         ensures one_dot(stem) == one_dot(child),
-    {
-        assert(stem[0] == child[0] && stem[1] == child[1]);
-    }
+    {}
 
     pub(super) open spec fn child_named(directory: Seq<u8>, parent: Seq<u8>, stem: Seq<u8>) -> bool {
         let base = prefix(parent);

@@ -391,9 +391,7 @@ pub(crate) broadcast proof fn read_progress<K:Kernel>(a:K,b:K,at:u64,bytes:Seq<u
 pub(crate) broadcast proof fn mode_progress<K:Kernel>(a:K,b:K,r:Result<(),Error>)
     requires #[trigger] flag_event(a,b,r), writable(a,b),
     ensures r is Ok,
-{
-    assert(b.control().last() == b.control()[a.control().len() as int]);
-}
+{}
 
 pub(crate) broadcast proof fn write_progress<K:Kernel>(a:K,b:K,at:u64,bytes:Seq<u8>,r:Result<(),Error>)
     requires #[trigger] write_attempt(a,b,at,bytes,r), writable(a,b),
@@ -414,15 +412,7 @@ pub(crate) proof fn snapshot_progress<K:Kernel,A:read::Allocator>(
 )
     requires read::exact_effect(a,b,request,r), readable(a.0,b.0), reserved(a.1,b.1),
     ensures r matches Err(e) ==> request.1 > usize::MAX && e == read::Error::AddressRange,
-{
-    if let Err(e) = r {
-        if request.1 <= usize::MAX {
-            assert(b.1.reservations().last() == b.1.reservations()[a.1.reservations().len() as int]);
-            read::progress(read::Reader::calls(&a.0).len(),read::Reader::calls(&b.0),
-                request.0 as int,request.0+request.1,Err(e));
-        }
-    }
-}
+{}
 
 spec fn retries(calls:Seq<Control>, from:int, fd:u32, size:i64) -> bool {
     forall|i:int| from <= i < calls.len() ==>

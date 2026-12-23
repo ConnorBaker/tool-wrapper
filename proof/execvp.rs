@@ -358,9 +358,7 @@ impl Source {
         ensures calls.len() == 1, calls[0].origin is Command, calls[0].path == file,
             calls[0].args == argv, calls[0].context == context,
             calls[0].image_agrees(), calls[0].reply() == result,
-    {
-        assert(trial(self.abi,file,argv,context,calls,result));
-    }
+    {}
 }
 
 } // verus!

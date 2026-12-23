@@ -24,9 +24,7 @@ verus! {
     /// Later rules win, even when an earlier matching source is longer.
     pub(super) proof fn mapped_join(a: Rules, b: Rules, path: Seq<u8>)
         ensures mapped(a+b,path) == match mapped(b,path) { None => mapped(a,path), hit => hit },
-    {
-        Seq::filter_distributes_over_add(a, b, |rule: Rule| applies(path, rule.1));
-    }
+    {}
 
 }
 

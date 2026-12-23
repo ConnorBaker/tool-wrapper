@@ -127,17 +127,7 @@ pub(super) proof fn retain_loan<I:Observations>(before:&I, during:&I, after:&I, 
         unchanged_slots(during,after) || retains(during,after,fd),
         before.history().len() <= during.history().len() <= after.history().len(),
     ensures retains(before,after,fd),
-{
-    carry_slots(before,during,after);
-    if has_slot(current_slots(before),fd) {
-        let description = current_slots(before)[fd as u32].descriptor.description;
-        assert(borrowed(current_slots(during),fd,description));
-        assert forall|i:int| before.history().len() <= i <= after.history().len()
-            implies borrowed(#[trigger] after.slots_at(i),fd,description) by {
-            if i <= during.history().len() { assert(after.slots_at(i) == during.slots_at(i)); }
-        }
-    }
-}
+{}
 
 pub(super) open spec fn admitted<K:PathIo>(before:&K,after:&K,abi:Abi,file:File,size:u64,r:Result<u64,admission::Rejection<Error>>) -> bool {
     &&& crate::native_commit::retains(before,after) && unchanged_slots(before,after)
@@ -181,11 +171,7 @@ pub(super) proof fn report_invocation<C:Editor>(
     requires edit_observed(abi,before,slots,end,file,version.size,editor,Ok(r)),
         crate::native_commit::retains(end,archive), describes(slots,file.descriptor,version.identity),
     ensures invocation(archive,editor,file,version,r),
-{
-    let at = choose|at:C::Io| #[trigger] edit_at(abi,before,end,file,version.size,editor,&at,Ok(r))
-        && current_slots(&at)==slots;
-    crate::native_commit::retain(&at,end,archive);
-}
+{}
 
 spec fn metadata(reply:Reply) -> Result<(bool,u64),Error> {
     match reply {
@@ -229,14 +215,7 @@ pub(super) proof fn regular_input<I:PathIo>(abi:Abi,before:&I,after:&I,file:File
         &&& raw.last().0==flag_call(abi,file.descriptor)
         &&& raw.last().1 matches Reply::Flags(bits) && bits & APPEND==0
     }),
-{
-    let raw=after.history();
-    let i=before.history().len() as int;
-    let log=preparation(abi,before.history(),raw);
-    assert(log.len()==2);
-    assert(log[0]==inspection(abi,raw[i]));
-    assert(log[1]==inspection(abi,raw[i+1]));
-}
+{}
 
 
 impl<I:PathIo> admission::Inspection<StdFile,Error> for I {
@@ -471,12 +450,7 @@ pub(crate) mod installed_files {
         requires trace_agrees(before,first), trace_agrees(after,last), native::preserves(first,last)
         ensures crate::native_commit::retains(before,after),
             first.1.last()==current_slots(before), last.1.last()==current_slots(after),
-    {
-        assert forall|i:int| 0 <= i <= before.history().len()
-            implies #[trigger] after.slots_at(i) == before.slots_at(i) by {
-            assert(first.1[i] == last.1[i]);
-        }
-    }
+    {}
 
     // Failed attempts and interruptions cannot allocate a slot. Only
     // the last reply can change the descriptor map.
@@ -487,24 +461,12 @@ pub(crate) mod installed_files {
             first.1.last()==current_slots(before), last.1.last()==current_slots(after),
             forall|i:int| before.history().len() <= i < after.history().len() ==>
                 #[trigger] after.slots_at(i)==current_slots(before),
-    {
-        follows(before,after,first,last);
-        assert forall|i:int| before.history().len() <= i < after.history().len()
-            implies #[trigger] after.slots_at(i)==current_slots(before) by {
-            assert(last.1[i]==first.1.last());
-        }
-    }
+    {}
 
     pub(crate) proof fn stable<K:Observations>(before:&K,after:&K,first:native::State,last:native::State)
         requires trace_agrees(before,first), trace_agrees(after,last), native::stable_slots(first,last)
         ensures unchanged_slots(before,after)
-    {
-        follows(before,after,first,last);
-        assert forall|i:int| before.history().len() <= i <= after.history().len()
-            implies #[trigger] after.slots_at(i) == current_slots(before) by {
-            assert(last.1[i] == first.1.last());
-        }
-    }
+    {}
 
     pub(crate) fn sync_installed<K:PathIo>(actor:&mut K,file:&StdFile) -> (r:io::Result<()>)
         ensures r matches Err(error) ==> crate::std_wait::io_errno(&error) is Some,
@@ -935,10 +897,7 @@ impl<I:PathIo,P:PublicationPath,C:Editor<Io=I>> Native<I,P,C> {
             let at = self.end()+index;
             released(raw.slots_at(at),raw.slots_at(at+1),installed::slot(&file),raw.history()[at].1)
         }),
-    {
-        let suffix = self.io.history().skip(self.end());
-        assert(suffix[index] == self.io.history()[self.end()+index]);
-    }
+    {}
 
     #[verifier::spinoff_prover]
     pub(super) proof fn prove_publication_descriptors(&self)

@@ -83,21 +83,7 @@ verus! {
             super::staged::duplicate_of(file,&owners[0]),
             duplicated_table::<F,E>(before,after,file,Ok(owners[0])),
         ensures captured_bindings(prior.push(owners),after),
-    {
-        assert(retains(before,after));
-        preserve_captures(prior,before,after);
-        assert forall|i:int,j:int| 0 <= i < prior.push(owners).len() && 0 <= j < prior.push(owners)[i].len()
-            implies {
-                let owner = #[trigger] prior.push(owners)[i][j];
-                owner.slot() >= 3 && after.contains_key(owner.slot()) && after[owner.slot()].description == owner.description()
-            } by {
-                if i == prior.len() {
-                    assert(prior.push(owners)[i] == owners);
-                } else {
-                    assert(prior.push(owners)[i] == prior[i]);
-                }
-            }
-    }
+    {}
 
     pub(super) type Calls<E> = Seq<(u32, Result<(), E>)>;
 
@@ -171,16 +157,7 @@ verus! {
         ensures forall|s:u32| #[trigger] closed.contains(s) ==> after_exec(s,after) is None,
             forall|j:int| 0 <= j < owners.len() ==>
                 after_exec((#[trigger] owners[j].slot()),after) == Some(owners[j].description()),
-    {
-        let marked = after_flags(initial,|s:u32| closed.contains(s),true);
-        assert forall|s:u32| #[trigger] closed.contains(s) && marked.contains_key(s)
-            implies after[s] == marked[s] by {
-            if captured(owners,s) {
-                let j = choose|j:int| 0 <= j < owners.len() && owners[j].slot() == s;
-                assert(owners[j].slot() >= 3);
-            }
-        }
-    }
+    {}
 
     pub(super) open spec fn flag_pass<F: OpenFile,E>(owners: Seq<F>, before: DescriptorTable,
         after: DescriptorTable, calls: Calls<E>, close: bool) -> bool {
@@ -234,9 +211,7 @@ verus! {
             hook_effect(owners,enabled,restored,true,true),
             forall|s:u32| entry.contains_key(s) && captured(owners,s) ==> (#[trigger] entry[s]).close_on_exec,
         ensures restored == entry,
-    {
-        assert(restored =~= entry);
-    }
+    {}
 }
 
 proof_trait! {

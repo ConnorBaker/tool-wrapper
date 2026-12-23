@@ -210,14 +210,7 @@ verus! {
             ensures !(self.state() is Failed),
                 self.state() matches ReadState::AtEnd(n) ==> n==image.len(),
                 self.state() matches ReadState::Observed(n,_) ==> n==image.len(),
-        {
-            let seeks=self.seeks();
-            if seeks.len()>0 { assert(seeks[0].2==Ok(image.len() as u64)); }
-            if seeks.len()>1 { assert(seeks[1].2==Ok(0)); }
-            let reads=self.reads();
-            if reads.len()>0 { assert(reads[reads.len()-1].reply matches Err(e) ==> io_errno(&e)==Some(crate::transfers::libc::EINTR)); }
-            assert(terminal_read_error(reads) is None);
-        }
+        {}
 
         pub(super) open spec fn accepted(&self) -> Seq<u8> { collected(self.reads()) }
 

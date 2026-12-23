@@ -359,12 +359,7 @@ proof fn check_run<E>(start: Seq<ExecStep<E>>, end: Seq<ExecStep<E>>, input: &En
         end.skip(start.len() as int)
             == seq![ExecStep::Prepare(Ok((parent,child)),Ghost(prepared)),ExecStep::Lock(guard),
                 ExecStep::Run(child,env,guard,Ghost(effects),out)] + cleanup(out,guard,parent),
-{
-    let phases = seq![ExecStep::Prepare(Ok((parent,child)),Ghost(prepared)),ExecStep::Lock(guard),
-        ExecStep::Run(child,env,guard,Ghost(effects),out)];
-    assert(end =~= start + phases + cleanup(out,guard,parent));
-    assert(end.skip(start.len() as int) =~= phases + cleanup(out,guard,parent));
-}
+{}
 
 pub(super) fn in_place_exec<L: InPlace>(command: Command,io: &mut L)
     -> (r: (End<L::Error>,Command))

@@ -333,21 +333,7 @@ pub(crate) proof fn direct_tool(command:&Command,restore:Option<crate::caller::C
 pub(crate) proof fn outside_prefix(command: &Command, table: DescriptorTable, private: u32)
     requires owns_prefix(command,table), !table.contains_key(private),
     ensures ignores_channel(command,private),
-{
-    assert forall|i:int| 0 <= i < command.hooks@.len() - 1 implies
-        match #[trigger] command.hooks@[i].capture() {
-            Capture::Caller(_) | Capture::Restore(_) => true,
-            Capture::Lease(owners) => forall|j:int| 0 <= j < owners.len() ==> (#[trigger] owners[j].slot()) != private,
-            Capture::Supervisor(_) => false,
-        }
-    by {
-        if let Capture::Lease(owners) = command.hooks@[i].capture() {
-            assert forall|j:int| 0 <= j < owners.len() implies (#[trigger] owners[j].slot()) != private by {
-                assert(table.contains_key(owners[j].slot()));
-            }
-        }
-    }
-}
+{}
 spec fn hook_events(log:Seq<Effect>) -> Seq<Effect> {
     log.filter(|event:Effect| event is Hook)
 }

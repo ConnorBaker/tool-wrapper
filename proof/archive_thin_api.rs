@@ -188,9 +188,7 @@ pub(super) proof fn stop<E,R:FnMut(u64,&mut[u8])->Result<(),E>,V:FnMut(u64,Name<
 pub(super) proof fn pop(prefix:Seq<Action>,full:Seq<Action>,a:Action,tail:Seq<Action>)
     requires full == prefix+(seq![a]+tail),
     ensures prefix.push(a).is_prefix_of(full),full == prefix.push(a)+tail,
-{
-    assert(prefix.push(a)+tail =~= full);
-}
+{}
 
 pub(super) proof fn start<E,R:FnMut(u64,&mut[u8])->Result<(),E>,V:FnMut(u64,Name<'_>)->Reply<E>,A:Fn(usize)->Result<Vec<u8>,E>>(
     image:Seq<u8>,alloc:A,init:State<R,V>,

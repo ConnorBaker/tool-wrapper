@@ -198,11 +198,7 @@ verus! {
         pub(super) proof fn admitted_coordinates(&self)
             requires self.valid(), !self.path_value().bytes().contains(0u8),
             ensures !self.destination().0.contains(0u8), !self.destination().1.contains(0u8),
-        {
-            let path = self.path.bytes();
-            vstd::seq_lib::lemma_seq_subrange_elements(path,0,self.parent_end as int,0u8);
-            vstd::seq_lib::lemma_seq_subrange_elements(path,self.name_start as int,path.len() as int,0u8);
-        }
+        {}
     }
 
     pub(super) open spec fn component(name: Seq<u8>) -> bool {

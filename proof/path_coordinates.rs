@@ -251,10 +251,7 @@ verus! {
     proof fn terminal_unique(path: Seq<u8>, i: int, j: int)
         requires terminal(path,i), terminal(path,j),
         ensures i == j,
-    {
-        if i < j { assert(path[j-1] != b'/'); }
-        if j < i { assert(path[i-1] != b'/'); }
-    }
+    {}
 
     // Unix keeps an initial slash or a leading "." as a separate
     // component until the body has been exhausted.

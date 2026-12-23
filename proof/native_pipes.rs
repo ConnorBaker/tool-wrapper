@@ -804,16 +804,7 @@ proof fn stream_slots(owners: Seq<Option<FileDesc>>,
     requires owners == seq![stdin,stdout,stderr],
     ensures forall|fd:u32| #[trigger] slots(owners).contains(fd) <==>
         leaf_set(stdin).contains(fd) || leaf_set(stdout).contains(fd) || leaf_set(stderr).contains(fd),
-{
-    assert forall|fd:u32| #[trigger] slots(owners).contains(fd) <==>
-        leaf_set(stdin).contains(fd) || leaf_set(stdout).contains(fd) || leaf_set(stderr).contains(fd) by {
-        assert(owners[0] == stdin && owners[1] == stdout && owners[2] == stderr);
-        if slots(owners).contains(fd) {
-            let i = choose|i:int| 0 <= i < owners.len() && #[trigger] leaf_set(owners[i]).contains(fd);
-            assert(i == 0 || i == 1 || i == 2);
-        }
-    }
-}
+{}
 
 spec fn without<V>(table: Map<u32,V>, slots: ISet<u32>) -> Map<u32,V> {
     Map::new(table.dom().filter(|slot:u32| !slots.contains(slot)), |slot:u32| table[slot])
@@ -832,14 +823,7 @@ spec fn bindings(table: DescriptorTable, owners: Seq<Option<FileDesc>>) -> Descr
 proof fn binding_slots(table: DescriptorTable, owners: Seq<Option<FileDesc>>)
     requires exclusive(table,owners),
     ensures forall|fd:u32| #[trigger] bindings(table,owners).contains_key(fd) <==> slots(owners).contains(fd),
-{
-    assert forall|fd:u32| #[trigger] bindings(table,owners).contains_key(fd) <==> slots(owners).contains(fd) by {
-        if slots(owners).contains(fd) {
-            let i = choose|i:int| 0 <= i < owners.len() && #[trigger] leaf_set(owners[i]).contains(fd);
-            assert(bound_owner(table,owners[i]));
-        }
-    }
-}
+{}
 
 proof fn each_suffix_owner(table:DescriptorTable, preceding:Seq<Option<FileDesc>>, owners:Seq<Option<FileDesc>>)
     requires exclusive(table,preceding+owners),
@@ -1483,9 +1467,7 @@ pub(super) proof fn in_place_self_dup<C:ChildState>(child:&ChildPipes,before:&C,
         routes(child.sources(),recorded(before),recorded(after),Ok(())),
         before.table().contains_key(slot), before.table()[slot].close_on_exec,
     ensures after_exec(slot,after.table()) is None,
-{
-    assert(slot == 0 || slot == 1 || slot == 2);
-}
+{}
 
 // An inherited stream keeps its pre-guard exec view. A redirection must
 // identify a live binding, even though map lookup alone is a total function.
@@ -1520,14 +1502,5 @@ pub(super) proof fn routed_streams<C:ChildState>(
         r is Err ==> after.moves().len() > before.moves().len() && after.moves().last().result == r,
         r is Ok && peers_above_stdio(child) ==> forall|fd:u32| fd < 3 ==> assigned(child.sources(),fd,before.table(),
             before.table(),#[trigger] after_exec(fd,after.table())),
-{
-    let sources = child.sources();
-    if r is Ok && peers_above_stdio(child) {
-        assert forall|fd:u32| fd < 3 implies assigned(sources,fd,before.table(),
-            before.table(),#[trigger] after_exec(fd,after.table())) by {
-            assert(fd == 0 || fd == 1 || fd == 2);
-            if let Some(source) = sources[fd as int] { assert(source >= 3); }
-        }
-    }
-}
+{}
 }

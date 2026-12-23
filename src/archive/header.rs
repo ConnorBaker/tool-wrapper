@@ -74,10 +74,7 @@ verus! {
     proof fn trim_unique(bytes: Seq<u8>, a:int, b:int)
         requires trimmed(bytes,a), trimmed(bytes,b),
         ensures a == b,
-    {
-        if a < b { assert(space(bytes[b-1])); }
-        if b < a { assert(space(bytes[a-1])); }
-    }
+    {}
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

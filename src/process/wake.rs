@@ -125,11 +125,7 @@ verus! {
     pub(super) proof fn prefix_transitive(a: Seq<Observation>, b: Seq<Observation>, c: Seq<Observation>)
         requires prefix(a,b), prefix(b,c),
         ensures prefix(a,c),
-    {
-        assert forall|i: int| 0 <= i < a.len() implies #[trigger] c[i] == a[i] by {
-            assert(c[i] == b[i]);
-        }
-    }
+    {}
 
     pub(super) open spec fn guarded<T:Timeline+?Sized>(state:&T) -> bool {
         signals::can_wait(signals::child_observation(state))
@@ -227,11 +223,7 @@ verus! {
         requires pending_effect(before,after,sample,remaining,true,true),
             sample.signals.contains(17) == remaining.contains(17),
         ensures undrained(before,after),
-    {
-        let at = at_effect(before,sample.at,sample.signals);
-        assert(at == at_effect(after,sample.at,remaining));
-        undrained_chain(before,at,after);
-    }
+    {}
 
     pub(super) proof fn undrained_chain(a: Schedule, b: Schedule, c: Schedule)
         requires undrained(a,b), undrained(b,c),

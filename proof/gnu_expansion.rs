@@ -54,10 +54,7 @@ pub(crate) open spec fn callback_word(word:super::Observation,installed:bool) ->
 
 proof fn observed_join(a:History,b:History,installed:Option<nat>)
     ensures reported(a+b,installed is Some)==reported(a,installed is Some)+reported(b,installed is Some),
-{
-    History::filter_distributes_over_add(a,b,|reply:Reply| reply is Word);
-    assert(reported(a+b,installed is Some)=~=reported(a,installed is Some)+reported(b,installed is Some));
-}
+{}
 
 pub(crate) proof fn observed_single(reply:Reply,installed:Option<nat>)
     ensures reported(seq![reply],installed is Some) ==
@@ -71,12 +68,7 @@ pub(crate) proof fn observed_single(reply:Reply,installed:Option<nat>)
 proof fn combined(a:Words,left:Words,b:Words,right:Words)
     requires prefix(a,left), prefix(b,right), a == left || b.len() == 0,
     ensures prefix(a+b,left+right),
-{
-    assert forall|i:int| 0 <= i < (a+b).len() implies #[trigger] (a+b)[i] == (left+right)[i] by {
-        if i < a.len() { assert(a[i] == left[i]); }
-        else { assert(a == left); }
-    }
-}
+{}
 
 pub(crate) open spec fn vendor_group(files:Files,at:Address,word:Bytes,depth:nat,index:int) -> Option<Words>
     decreases depth, 1int,

@@ -65,10 +65,7 @@ pub(super) proof fn edited_reply(reply:Reply)
 pub(super) proof fn edited_suffix(log:History,start:int)
     requires 0 <= start <= log.len(), edited(log.skip(start)),
     ensures edited(log),
-{
-    edited_join(log.take(start),log.skip(start));
-    assert(log.take(start)+log.skip(start) =~= log);
-}
+{}
 
 pub(super) proof fn edited_join(left:History,right:History)
     ensures edited(left+right) == (edited(left) || edited(right)),
@@ -315,23 +312,14 @@ pub(super) proof fn fresh_subset(log:History,region:Region,smaller:Region)
 pub(super) proof fn combine(a:History,b:History,c:History,r:Region,step:Region)
     requires grows(a,b,r), grows(b,c,step), forall|key:Key| #[trigger] step(key) ==> r(key),
     ensures grows(a,c,r),
-{
-    assert forall|i:int| 0 <= i < a.len() implies #[trigger] c[i] == a[i] by { assert(b[i] == a[i]); }
-    assert forall|i:int| a.len() <= i < c.len() implies r(#[trigger] c[i].key()) by {
-        if i < b.len() { assert(c[i] == b[i]); }
-    }
-}
+{}
 
 pub(super) proof fn preserve_fresh(a:History,b:History,changed:Region,unvisited:Region,untouched:Region)
     requires grows(a,b,changed), fresh(a,unvisited),
         forall|key:Key| #[trigger] untouched(key) ==> unvisited(key),
         forall|key:Key| #[trigger] changed(key) ==> !untouched(key),
     ensures fresh(b,untouched),
-{
-    assert forall|i:int| 0 <= i < b.len() implies !untouched(#[trigger] b[i].key()) by {
-        if i < a.len() { assert(b[i] == a[i]); }
-    }
-}
+{}
 
 // Replies at a settled occurrence survive unrelated later effects, including absence.
 pub(super) proof fn settles(a:History,b:History,region:Region,key:Key)

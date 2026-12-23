@@ -155,12 +155,7 @@ verus! {
     proof fn unique(path: Seq<u8>, start: int, end: int, other_start: int, other_end: int)
         requires cuts(path,start,end), cuts(path,other_start,other_end),
         ensures (start,end) == (other_start,other_end),
-    {
-        if end > other_end { assert(path[end-1] == b'/'); }
-        if other_end > end { assert(path[other_end-1] == b'/'); }
-        if start > other_start { assert(path[start-1] != b'/'); }
-        if other_start > start { assert(path[other_start-1] != b'/'); }
-    }
+    {}
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures match result {

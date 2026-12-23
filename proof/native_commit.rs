@@ -186,9 +186,7 @@ pub(super) proof fn new_open_is_distinct(
 )
     requires allocated(before,after,call,Reply::Opened(new_fd)), borrowed(before,live_fd,description),
     ensures new_fd != live_fd, after[new_fd as u32].descriptor.description != description,
-{
-    assert(before.contains_key(live_fd as u32));
-}
+{}
 
 pub(super) open spec fn duplicate_slots(
     before:Slots, after:Slots, source:i32, minimum:i32, cloexec:bool, raw:i64,
@@ -233,10 +231,7 @@ pub(super) open spec fn unchanged_history<I:Observations + ?Sized>(before:&I, af
 pub(super) proof fn retain<I:Observations>(before:&I, step:&I, after:&I)
     requires retains(before,step), retains(step,after),
     ensures retains(before,after),
-{
-    carry_slots(before,step,after);
-    assert(after.history().take(before.history().len() as int) =~= before.history());
-}
+{}
 
 pub(super) proof fn carry_slots<I:Observations>(before:&I, during:&I, after:&I)
     requires carries_slots(before,during), carries_slots(during,after),
@@ -248,17 +243,7 @@ pub(super) proof fn frame_slots<I:Observations>(before:&I, during:&I, after:&I)
     requires unchanged_slots(before,during), unchanged_slots(during,after),
         before.history().len() <= during.history().len() <= after.history().len(),
     ensures unchanged_slots(before,after),
-{
-    carry_slots(before,during,after);
-    assert forall|i:int| before.history().len() <= i <= after.history().len()
-        implies #[trigger] after.slots_at(i) == current_slots(before) by {
-        if i <= during.history().len() {
-            assert(after.slots_at(i) == during.slots_at(i));
-        } else {
-            assert(after.slots_at(i) == current_slots(during));
-        }
-    }
-}
+{}
 
 pub(super) open spec fn interrupted(call: Call, start: Seq<(Call,Reply)>, seen: Seq<(Call,Reply)>) -> bool {
     &&& start.is_prefix_of(seen)

@@ -312,9 +312,7 @@ verus! {
     pub(super) proof fn chain<S: SignalIo>(before:&S, cut:&S, after:&S, left:nat, right:nat)
         requires extended(before,cut,left), extended(cut,after,right),
         ensures extended(before,after,left+right),
-    {
-        assert(after.observations().take(before.observations().len() as int) =~= before.observations());
-    }
+    {}
 
     // Index relative to the start of this setup, even when the log has a prefix.
     pub(super) open spec fn entry_mask<S:SignalIo>(io:&S, count:nat) -> Mask {
@@ -701,10 +699,7 @@ verus! {
         requires wake::undrained(a.schedule(),b.schedule()),wake::undrained(b.schedule(),c.schedule()),
             wake::prefix(a.chronology(),b.chronology()),wake::prefix(b.chronology(),c.chronology()),
         ensures wake::undrained(a.schedule(),c.schedule()),wake::prefix(a.chronology(),c.chronology()),
-    {
-        wake::undrained_chain(a.schedule(),b.schedule(),c.schedule());
-        wake::prefix_transitive(a.chronology(),b.chronology(),c.chronology());
-    }
+    {}
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
