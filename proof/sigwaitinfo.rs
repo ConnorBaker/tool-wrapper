@@ -1,7 +1,7 @@
 //! Assertions for a single synchronous Linux signal receipt.
 use super::{
     linux::{receive_signal, watched_signals},
-    supervision::SignalKind,
+    supervision::JobControl,
     wake::Notice,
 };
 
@@ -48,27 +48,29 @@ pub fn check() {
             kani::cover!(true, "child change wakes the waiter");
         }
         Ok(Notice::Signal(delivery)) => {
-            assert_eq!(delivery.signal.as_raw(), number);
+            assert_eq!(delivery.signal, number);
             assert_eq!(delivery.from_kernel, code == libc::SI_KERNEL);
-            match delivery.kind {
-                SignalKind::Stop(sig) => {
-                    assert_eq!(sig, number);
-                    assert!(matches!(
-                        number,
-                        libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU
-                    ));
+            let previous = kani::any::<Option<i32>>();
+            let job = JobControl {
+                stopped_by: None,
+                requested: previous,
+            };
+            let stop = matches!(number, libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU);
+            assert_eq!(
+                job.request(delivery.signal).requested,
+                if stop {
+                    Some(number)
+                } else if number == libc::SIGCONT {
+                    None
+                } else {
+                    previous
                 }
-                SignalKind::InterruptOrQuit => {
-                    assert!(matches!(number, libc::SIGINT | libc::SIGQUIT));
-                }
-                SignalKind::Continue => assert_eq!(number, libc::SIGCONT),
-                SignalKind::Other => {
-                    assert!(matches!(
-                        number,
-                        libc::SIGHUP | libc::SIGUSR1 | libc::SIGUSR2 | libc::SIGTERM
-                    ));
-                }
-            }
+            );
+            assert_eq!(
+                delivery.kernel_tty_group_signal(),
+                code == libc::SI_KERNEL && (stop || matches!(number, libc::SIGINT | libc::SIGQUIT))
+            );
+            assert_ne!(number, libc::SIGCHLD);
             kani::cover!(
                 number == libc::SIGTSTP && delivery.from_kernel,
                 "SI_KERNEL job-control stop"

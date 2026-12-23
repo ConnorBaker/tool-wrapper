@@ -6,14 +6,11 @@ use crate::{
     native_forward::{Kernel, attempted, kill_process, kill_process_group},
     std_child, wake,
 };
-use rustix::process::Pid;
+use rustix::process::{Pid, Signal};
 #[cfg(not(verus_keep_ghost))]
-use rustix::process::{Signal, kill_process, kill_process_group};
+use rustix::process::{kill_process, kill_process_group};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-
-#[cfg(verus_keep_ghost)]
-type Signal = i32;
 
 verus! {
     // Linux reserves 0 and -1 for sets other than the requested process group.
@@ -27,7 +24,7 @@ verus! {
 
 /// A failed attempt leaves supervision running. Never turn group 1 into a broadcast.
 #[cfg_attr(verus_keep_ghost, verus_spec(
-    requires std_child::number(child) > 0,
+    requires std_child::number(child) > 0, crate::native_delivery::watched().contains(signal),
     ensures wake::undisturbed(old(io),final(io)), wake::same_configuration(old(io),final(io)),
         match address(std_child::number(child),target) {
             Some(to) => attempted(final(io).chronology(),old(io).chronology(),to,signal),
@@ -38,8 +35,11 @@ pub(super) fn send<#[cfg(verus_keep_ghost)] K: Kernel>(
     #[cfg(verus_keep_ghost)] io: &mut K,
     child: Pid,
     target: Target,
-    signal: Signal,
+    signal: i32,
 ) {
+    let Some(signal) = Signal::from_named_raw(signal) else {
+        return;
+    };
     let _ = match target {
         Target::Process => with_actor!(io, kill_process(child, signal)),
         Target::Group if child.as_raw_pid() > 1 => {

@@ -4,12 +4,12 @@ use crate::native_commit::Abi;
 use crate::native_fcntl::Target;
 use crate::native_task::Current;
 pub(super) use crate::signals::Mask;
-use crate::supervision::{Delivery, SignalKind};
+use crate::supervision::Delivery;
 use crate::wake::{self, Notice, Observation as ChildObservation, Schedule, Scheduled, Timeline};
 use vstd::prelude::*;
 
-pub(super) type Receipt = Result<Notice<Delivery<i32>>, i32>;
-type NativeSample = Result<Option<(i32, i32, bool)>, i32>;
+pub(super) type Receipt = Result<Notice, i32>;
+type NativeSample = Result<(i32, bool), i32>;
 
 verus! {
     pub(super) const SIG_BLOCK: i32 = 0;
@@ -56,15 +56,6 @@ verus! {
         ensures watched_mask().members() == watched(),
     { complete_mask(seq![1,15,10,12,2,3,20,21,22,18,17]); }
 
-    pub(super) open spec fn kind(n: i32) -> SignalKind {
-        match n {
-            20 | 21 | 22 => SignalKind::Stop(n),
-            18 => SignalKind::Continue,
-            2 | 3 => SignalKind::InterruptOrQuit,
-            _ => SignalKind::Other,
-        }
-    }
-
     pub(super) struct Request {
         pub(super) number: u32,
         pub(super) mask: Mask,
@@ -93,7 +84,7 @@ verus! {
             Ok(Notice::ChildChanged)
         } else {
             let n = o.raw as i32;
-            Ok(Notice::Signal(Delivery { signal: n, kind: kind(n), from_kernel: o.code == Some(128) }))
+            Ok(Notice::Signal(Delivery { signal: n, from_kernel: o.code == Some(128) }))
         }
     }
 
@@ -117,13 +108,13 @@ verus! {
 
     pub(super) open spec fn native_sample(o: Attempt) -> NativeSample {
         if o.raw < 0 { Err((-o.raw) as i32) }
-        else { Ok(Some((o.raw as i32,o.raw as i32,o.code == Some(128)))) }
+        else { Ok((o.raw as i32,o.code == Some(128))) }
     }
 
     pub(super) trait Receiver: crate::native_stop::Kernel {
         // A returning sigwaitinfo and its errno or initialized siginfo read.
         // GNU exposes one attempt. Musl can consume a finite prefix of EINTR
-        // attempts internally. Rustix names every signal in this watched set.
+        // attempts internally.
         fn wait_with_errno(&mut self, set:&Mask) -> (r:NativeSample)
             requires set.members() == watched(), wake::serviceable(old(self).schedule()),
             ensures final(self).owner() == old(self).owner(),
@@ -261,7 +252,7 @@ verus! {
         ensures r == watched_mask(), r.members() == watched(),
     {
         let mut set = Mask { word: 0 };
-        let members = wake::WATCHED.members();
+        let members = wake::WATCHED;
         let mut i = 0;
         while i < members.len()
             invariant i <= members.len(), members@ == seq![1,15,10,12,2,3,20,21,22,18,17],
@@ -298,7 +289,6 @@ verus! {
             && (final(io).chronology().last() matches ChildObservation::Receive(attempt)
                 && attempt.raw == d.signal && attempt.raw<=64 && watched().contains(d.signal)
                 && attempt.code is Some && r == notice(attempt)),
-        r matches Ok(Notice::Signal(d)) ==> d.kind == kind(d.signal),
         match r {
             Ok(Notice::ChildChanged) => wake::consumed(old(io).schedule(),final(io).schedule()),
             Ok(_) => wake::undrained(old(io).schedule(),final(io).schedule()),

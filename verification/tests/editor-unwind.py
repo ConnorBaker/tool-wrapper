@@ -237,7 +237,7 @@ def supervised_parent(mir, abort):
         rf"(_\d+) = {handle} _0 = waiting::wait\(copy \1, copy _2\)", abort=abort)
     Body(mir, child.format("forward")).returning(
         rf"(_\d+) = {handle} _5 = child_pid\(copy \1\)",
-        r"(_\d+) = copy \(_3\.0: rustix::process::Signal\); _\d+ = forwarding::send\(move _5, copy _2, move \1\)",
+        r"(_\d+) = copy \(_3\.0: i32\); _\d+ = forwarding::send\(move _5, copy _2, move \1\)",
         abort=abort,
     )
 

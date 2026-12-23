@@ -17,7 +17,6 @@ use vstd::prelude::*;
 
 const ECHILD: i32 = 10;
 const ESRCH: i32 = 3;
-const SIGKILL: i32 = 9;
 
 verus! {
 
@@ -84,7 +83,6 @@ fn os_result<T>(r: Result<T,i32>) -> (result: Result<T,Error>)
 }
 
 impl<K: Kernel> DirectChild for LinuxChild<K> {
-    type Signal = i32;
     type Error = Error;
 
     closed spec fn state(&self) -> Observations<Error> {
@@ -102,7 +100,6 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     closed spec fn schedule(&self) -> Schedule { self.native.schedule() }
     closed spec fn chronology(&self) -> Seq<Observation> { self.native.chronology() }
     closed spec fn calling_mask(&self) -> ISet<i32> { self.native.blocked().members() }
-    open spec fn signal_number(signal: i32) -> i32 { signal }
     proof fn timed(&self) {}
 
     fn has_output_pipes(&self) -> bool { self.child.has_output_pipes() }
@@ -120,7 +117,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
 
     fn suspend(&mut self, signal: i32) -> Result<(),Error> {
         hide(crate::signals::stop_tail);
-        proof { crate::job::catchable(old(self).state().admission,old(self).chronology(),signal); }
+        proof { crate::job::catchable(old(self).state().admission,old(self).chronology().drop_last(),signal); }
         let result = crate::signals::suspend(&mut self.native, signal, &mut self.child.unrestored_stop);
         proof { self.child.same_handle(&old(self).child); }
         let result = os_result(result);
@@ -128,7 +125,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         result
     }
 
-    fn receive(&mut self) -> Result<Notice<Delivery<i32>>,Error> {
+    fn receive(&mut self) -> Result<Notice,Error> {
         let ghost prior = self.chronology();
         let native = &mut self.native;
         let ghost target = native.target();
@@ -140,7 +137,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
         os_result(receipt)
     }
 
-    fn forward(&mut self, target: Target, delivery: Delivery<i32>) {
+    fn forward(&mut self, target: Target, delivery: Delivery) {
         let native = &mut self.native;
         let ghost prior = native.chronology();
         crate::forwarding::send(native,self.child.child_id(),target,delivery.signal);
@@ -157,7 +154,7 @@ impl<K: Kernel> DirectChild for LinuxChild<K> {
     fn terminate(&mut self) -> Result<(),Error> {
         let native = &mut self.native;
         let ghost prior = native.chronology();
-        let result = os_result(kill_process(native,self.child.child_id(),SIGKILL));
+        let result = os_result(kill_process(native,self.child.child_id(),rustix::process::Signal::KILL));
         proof {
             wait::extend(self.first@,prior,self.chronology(),self.start@,old(self).schedule(),self.schedule());
             wake::retain_dequeue(self.first@,old(self).chronology(),self.chronology());

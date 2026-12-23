@@ -106,7 +106,7 @@ fn armed_supervision_restores_signals_on_unwind() -> io::Result<()> {
     let armed = panic
         .downcast::<SignalState>()
         .expect("panic at the armed guard");
-    let mut expected_blocked = Vec::from(wake::WATCHED.members());
+    let mut expected_blocked = Vec::from(wake::WATCHED);
     expected_blocked.push(libc::SIGALRM);
     expected_blocked.sort_unstable();
     assert_eq!(armed.blocked, expected_blocked);
@@ -223,9 +223,8 @@ fn sigwait_receipt_preserves_a_thread_directed_signal() -> io::Result<()> {
     .unwrap()?;
     assert!(matches!(
         received,
-        wake::Notice::Signal(Delivery {
-            signal: Signal::USR1,
-            kind: supervision::SignalKind::Other,
+        wake::Notice::Signal(supervision::Delivery {
+            signal: libc::SIGUSR1,
             from_kernel: false,
         })
     ));

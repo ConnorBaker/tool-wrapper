@@ -19,86 +19,19 @@ use super::wake::{self, Observation};
 #[cfg(verus_keep_ghost)]
 use crate::{job, primary, routing};
 
-pub(super) enum SignalKind {
-    Stop(i32),
-    Continue,
-    InterruptOrQuit,
-    Other,
-}
-
-pub(super) struct Delivery<Signal> {
-    pub(super) signal: Signal,
-    pub(super) kind: SignalKind,
+pub(super) struct Delivery {
+    pub(super) signal: i32,
     pub(super) from_kernel: bool,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<S> Delivery<S> {
+impl Delivery {
     /// Linux sends terminal key signals and background-I/O stops to the job
     /// group. A tty hangup can send HUP and CONT to the session leader alone.
     #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(tty_group_signal), open))]
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.tty_group_signal(),))]
     pub(super) fn kernel_tty_group_signal(&self) -> bool {
-        self.from_kernel && matches!(self.kind, SignalKind::Stop(_) | SignalKind::InterruptOrQuit)
-    }
-}
-
-/// The same Linux ABI numbers drive the blocked set and the receive policy.
-pub(super) struct WatchedSignals {
-    pub(super) child: i32,
-    pub(super) cont: i32,
-    pub(super) stop: [i32; 3],
-    pub(super) interrupt_quit: [i32; 2],
-    pub(super) ordinary: [i32; 4],
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl WatchedSignals {
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        ensures r@ == self.ordinary@ + self.interrupt_quit@ + self.stop@ + seq![self.cont, self.child],
-    ))]
-    pub(super) fn members(&self) -> [i32; 11] {
-        let [hup, term, usr1, usr2] = self.ordinary;
-        let [interrupt, quit] = self.interrupt_quit;
-        let [tstp, ttin, ttou] = self.stop;
-        [
-            hup, term, usr1, usr2, interrupt, quit, tstp, ttin, ttou, self.cont, self.child,
-        ]
-    }
-
-    #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(classified), open))]
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        ensures r == self.classified(raw, signal, from_kernel),
-    ))]
-    pub(super) fn classify<S>(
-        &self,
-        raw: i32,
-        signal: S,
-        from_kernel: bool,
-    ) -> Notice<Delivery<S>> {
-        if raw == self.child {
-            Notice::ChildChanged
-        } else {
-            let kind = if self.stop.contains(&raw) {
-                Some(SignalKind::Stop(raw))
-            } else if raw == self.cont {
-                Some(SignalKind::Continue)
-            } else if self.interrupt_quit.contains(&raw) {
-                Some(SignalKind::InterruptOrQuit)
-            } else if self.ordinary.contains(&raw) {
-                Some(SignalKind::Other)
-            } else {
-                None
-            };
-            match kind {
-                Some(kind) => Notice::Signal(Delivery {
-                    signal,
-                    kind,
-                    from_kernel,
-                }),
-                None => Notice::Retry,
-            }
-        }
+        self.from_kernel && matches!(self.signal, 2 | 3 | 20..=22)
     }
 }
 
@@ -240,7 +173,7 @@ verus! {
     }
 
     pub(super) open spec fn received<E: WaitError>(log: Seq<Observation>,
-        result: Result<Notice<Delivery<i32>>,E>,
+        result: Result<Notice,E>,
     ) -> bool {
         let calls = crate::native_delivery::signal_calls(log);
         &&& calls.len() > 0
@@ -302,44 +235,6 @@ verus! {
         forall|i:int| at < i < log.len() ==> !replaces_stop(#[trigger] log[i])
     }
 
-    // A decisive wait replaces the remembered stop. Other observations leave it alone.
-    #[verifier::opaque]
-    pub(super) open spec fn last_stop(log: Seq<Observation>, owner: Admission) -> Option<i32>
-        decreases log.len(),
-    {
-        if log.len() <= owner.first { None }
-        else if replaces_stop(log.last()) {
-            match log.last() {
-                Observation::Wait(w) if owned_poll(log,log.len()-1,owner) && w.raw == owner.pid =>
-                    match w.status {
-                        Some(word) => match child::decoded(word) {
-                            Some(Child::Stopped(signal)) => Some(signal),
-                            _ => None,
-                        },
-                        None => None,
-                    },
-                _ => None,
-            }
-        } else { last_stop(log.drop_last(),owner) }
-    }
-
-    pub(super) proof fn retain_stop(owner: Admission, before: Seq<Observation>, after: Seq<Observation>)
-        requires owner.first <= before.len(), wake::prefix(before,after), current_stop(after,before.len()-1),
-        ensures last_stop(after,owner)==last_stop(before,owner),
-        decreases after.len() - before.len(),
-    {
-        if before.len() < after.len() {
-            let prior=after.drop_last();
-            assert(after.last()==after[after.len()-1]);
-            assert(wake::prefix(before,prior));
-            assert forall|i:int| before.len()-1<i<prior.len() implies !replaces_stop(#[trigger] prior[i]) by {
-                assert(prior[i]==after[i]);
-            }
-            retain_stop(owner,before,prior);
-            reveal(last_stop);
-        } else { assert(before =~= after); }
-    }
-
     pub(super) open spec fn address(shared: bool) -> Target {
         if shared { Target::Process } else { Target::Group }
     }
@@ -367,13 +262,11 @@ proof_trait! {
             spec fn schedule(&self) -> wake::Schedule;
             spec fn chronology(&self) -> Seq<wake::Observation>;
             spec fn calling_mask(&self) -> ISet<i32>;
-            spec fn signal_number(signal: Self::Signal) -> i32;
             proof fn timed(&self)
                 requires self.consistent(),
                 ensures crate::native_wait::timed(self.state().admission.first,self.chronology(),self.state().admission.start,self.schedule());
         }
 
-        type Signal;
         type Error: WaitError;
 
         fn has_output_pipes(&self) -> (r: bool) { requires self.consistent(), ensures r == (self.state().admission.pipes() != (false,false)), }
@@ -421,7 +314,7 @@ proof_trait! {
                 wake::undrained(old(self).schedule(), final(self).schedule()),
         }
 
-        fn receive(&mut self) -> (result: Result<Notice<Delivery<Self::Signal>>, Self::Error>) {
+        fn receive(&mut self) -> (result: Result<Notice, Self::Error>) {
             requires old(self).consistent(), old(self).state().unrestored_stop is None, wake::offered(old(self).schedule()),
                 primary::live(old(self).state().admission,old(self).chronology()),
                 old(self).chronology().last() is Wait || old(self).chronology().last() is Action,
@@ -429,19 +322,9 @@ proof_trait! {
                 outside_stop(old(self).chronology(),final(self).chronology()),
                 old(self).chronology().len() < final(self).chronology().len(),
                 final(self).chronology()[old(self).chronology().len() as int] is Receive,
-                ({
-                    let notice=match result {
-                        Err(error) => Err(error),
-                        Ok(Notice::Signal(d)) => Ok(Notice::Signal(Delivery {
-                            signal: Self::signal_number(d.signal), kind: d.kind, from_kernel: d.from_kernel,
-                        })),
-                        Ok(Notice::ChildChanged) => Ok(Notice::ChildChanged),
-                        Ok(Notice::Retry) => Ok(Notice::Retry),
-                    };
-                    &&& received(final(self).chronology(),notice)
-                    &&& routing::arrival(old(self).chronology(),final(self).chronology(),old(self).state().admission.target,
-                        match notice { Ok(Notice::Signal(d))=>Some(d), _=>None })
-                }),
+                received(final(self).chronology(),result),
+                routing::arrival(old(self).chronology(),final(self).chronology(),old(self).state().admission.target,
+                    match result { Ok(Notice::Signal(d))=>Some(d), _=>None }),
                 result matches Ok(Notice::Signal(_)) ==> final(self).chronology().len() > old(self).chronology().len()
                     && final(self).chronology().last() is Receive,
                 final(self).state()==old(self).state(),
@@ -452,16 +335,15 @@ proof_trait! {
                 },
         }
 
-        fn forward(&mut self, target: Target, delivery: Delivery<Self::Signal>) -> (_result: ()) {
+        fn forward(&mut self, target: Target, delivery: Delivery) -> (_result: ()) {
             requires old(self).consistent(), old(self).state().unrestored_stop is None, target == address(old(self).state().admission.group is Shared),
                 exists|got| #[trigger] routing::checked(old(self).state().admission,got,old(self).chronology())
-                    && routing::seen(got.last(),Delivery {signal:Self::signal_number(delivery.signal),
-                        kind:delivery.kind,from_kernel:delivery.from_kernel}),
+                    && routing::seen(got.last(),delivery),
                 target is Process ==> !delivery.tty_group_signal(),
             ensures final(self).consistent(), wake::prefix(old(self).chronology(),final(self).chronology()),
                 match crate::native_forward::address(old(self).state().admission.pid,target) {
                     Some(pid) => crate::native_forward::attempted(final(self).chronology(),old(self).chronology(),
-                        pid, Self::signal_number(delivery.signal)),
+                        pid, delivery.signal),
                     None => final(self).chronology() == old(self).chronology(),
                 },
                 final(self).state()==old(self).state(),
@@ -546,14 +428,12 @@ impl JobControl {
 
     #[cfg_attr(verus_keep_ghost, verus_verify(dual_spec(requested_by), open))]
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        ensures r == self.requested_by(kind),
-            *kind matches SignalKind::Stop(signal) ==> r.requested == Some(signal),
-            *kind is Continue ==> r.requested is None,
+        ensures r == self.requested_by(signal),
     ))]
-    pub(super) fn request(self, kind: &SignalKind) -> Self {
-        let requested = match kind {
-            SignalKind::Stop(signal) => Some(*signal),
-            SignalKind::Continue => None,
+    pub(super) fn request(self, signal: i32) -> Self {
+        let requested = match signal {
+            20..=22 => Some(signal),
+            18 => None,
             _ => self.requested,
         };
         Self { requested, ..self }
@@ -568,11 +448,9 @@ impl JobControl {
         old(effects).state().admission.pid>0,
         (old(effects).state().admission.group is Shared)==shared_group,
         old(effects).state().admission.first<old(effects).chronology().len(),
-        delivery.kind is Continue ==> old(job).requested is None,
-        routing::records_stop(old(effects).state().admission,old(effects).chronology(),old(job).stopped_by),
-        routing::seen(old(effects).chronology().last(),Delivery {
-            signal:S::signal_number(delivery.signal),kind:delivery.kind,from_kernel:delivery.from_kernel,
-        }),
+        delivery.signal == 18 ==> old(job).requested is None,
+        job::facts(old(effects).state().admission,old(effects).chronology())==*old(job),
+        routing::seen(old(effects).chronology().last(),delivery),
     ensures final(effects).consistent(), wake::advances(old(effects).schedule(),final(effects).schedule()),
         final(effects).state().admission==old(effects).state().admission,
         final(effects).state().unrestored_stop==old(effects).state().unrestored_stop,
@@ -586,7 +464,7 @@ impl JobControl {
             let state=final(effects).state();
             let log=final(effects).chronology();
             match r {
-                Ok(None) => routing::records_stop(state.admission,log,final(job).stopped_by),
+                Ok(None) => job::facts(state.admission,log)==*final(job),
                 Ok(Some(status)) => returned_wait::<S::Error>(state.admission,log,final(effects).schedule(),
                         crate::native_wait::FLAGS,Ok(Child::Exited(status))),
                 Err(e) => observed_wait(state.admission,log,crate::native_wait::FLAGS,Err(e)),
@@ -596,14 +474,14 @@ impl JobControl {
 fn relay<S: DirectChild>(
     effects: &mut S,
     shared_group: bool,
-    delivery: Delivery<S::Signal>,
+    delivery: Delivery,
     job: &mut JobControl,
 ) -> Result<Option<WaitStatus>, S::Error> {
     proof_decl! {
         let ghost owner = effects.state().admission;
         let ghost received = effects.chronology();
     }
-    if shared_group && matches!(delivery.kind, SignalKind::Continue) {
+    if shared_group && delivery.signal == 18 {
         let polled = effects.wait(Request::Events);
         proof! {
             let checked=effects.chronology();
@@ -636,7 +514,7 @@ fn relay<S: DirectChild>(
         effects.forward(target, delivery);
         proof! {
             wake::prefix_transitive(received,checked,effects.chronology());
-            routing::unchanged(owner,checked,effects.chronology(),job.stopped_by);
+            job::unchanged(owner,checked,effects.chronology());
             if received!=checked { job::repoll(owner,received,checked); }
             primary::between(owner,checked,effects.chronology());
         }
@@ -674,7 +552,7 @@ pub(super) fn supervise<S: DirectChild>(
     proof! {
         routing::empty(owner,effects.chronology());
         primary::begin(owner,effects.chronology());
-        job::initial(owner,effects.chronology());
+        reveal(job::facts);
         reveal(returned_stops);
         assert(returned_stops::<S::Error>(effects.state().admission,effects.chronology()));
     }
@@ -682,8 +560,7 @@ pub(super) fn supervise<S: DirectChild>(
         invariant effects.consistent(), owner==effects.state().admission, owner.pid>0,
             routing::routed(owner,effects.chronology()), primary::live(owner,effects.chronology()),
             primary::poll_due(owner,effects.chronology()),
-            job::reflects(owner,effects.chronology(),job.requested),
-            routing::records_stop(owner,effects.chronology(),job.stopped_by),
+            job::facts(owner,effects.chronology())==job,
             returned_stops::<S::Error>(effects.state().admission,effects.chronology()),
             effects.state().admission == old(effects).state().admission,
             wake::prefix(old(effects).chronology(),effects.chronology()),
@@ -700,22 +577,18 @@ pub(super) fn supervise<S: DirectChild>(
             wake::prefix_transitive(old(effects).chronology(),before_wait,effects.chronology());
             extend_stops::<S::Error>(effects.state().admission,before_wait,before_wait,effects.chronology(),None);
         }
-        proof_decl! { let ghost at_poll = job; }
         let stop = match job.poll(polled?) {
             ControlFlow::Break(status) => return Ok(status),
             ControlFlow::Continue(stop) => stop,
         };
         proof_decl! { let ghost after_poll = effects.schedule(); }
-        proof! {
-            job::decision::<S::Error>(owner,before_wait,effects.chronology(),at_poll,polled->Ok_0);
-        }
         // A stop signal and the child's wait status can arrive in either order.
         proof_decl! { let ghost before_stop = effects.chronology(); }
         if let Some(signal) = stop {
             let suspended = effects.suspend(signal);
             proof! {
                 routing::suspension(owner,before_stop,effects.chronology(),signal,suspended,effects.state().unrestored_stop);
-                routing::unchanged(owner,before_stop,effects.chronology(),job.stopped_by);
+                job::unchanged(owner,before_stop,effects.chronology());
                 let log=effects.chronology();
                 let at=before_stop.len()-1;
                 assert(log[at]==before_stop[at]);
@@ -733,7 +606,8 @@ pub(super) fn supervise<S: DirectChild>(
         proof_decl! { let ghost before_receive = effects.chronology(); }
         let receipt = effects.receive();
         proof! {
-            routing::unchanged(owner,before_receive,effects.chronology(),job.stopped_by);
+            job::notified(owner,before_receive,effects.chronology(),
+                match &receipt { Ok(Notice::Signal(d))=>Some(*d), _=>None });
             primary::received(owner,before_receive,effects.chronology());
             let poll = before_stop.len()-1;
             wake::prefix_transitive(before_stop,before_receive,effects.chronology());
@@ -741,7 +615,6 @@ pub(super) fn supervise<S: DirectChild>(
             assert(exists|at:int| #[trigger] owned_poll(effects.chronology(),at,owner));
             if !(receipt matches Ok(Notice::Signal(_))) {
                 routing::silent(owner,before_receive,effects.chronology());
-                job::notified(owner,before_stop,before_receive,effects.chronology(),effects.chronology(),job,None);
             }
             extend_stops::<S::Error>(owner,before_stop,before_receive,effects.chronology(),stop);
             wake::prefix_transitive(old(effects).chronology(),before_receive,effects.chronology());
@@ -749,19 +622,13 @@ pub(super) fn supervise<S: DirectChild>(
         let Notice::Signal(delivery) = receipt? else {
             continue;
         };
-        proof_decl! {
-            let ghost received = effects.chronology();
-            let ghost prior_job = job;
-            let ghost message = Delivery { signal:S::signal_number(delivery.signal),
-                kind:delivery.kind, from_kernel:delivery.from_kernel };
-        }
-        job = job.request(&delivery.kind);
+        proof_decl! { let ghost received = effects.chronology(); }
+        job = job.request(delivery.signal);
         let dispatched = relay(effects, shared_group, delivery, &mut job);
         proof! {
             wake::prefix_transitive(old(effects).chronology(),received,effects.chronology());
             extend_stops::<S::Error>(owner,received,received,effects.chronology(),None);
             routing::dispatch(owner,before_receive,received,effects.chronology());
-            job::notified(owner,before_stop,before_receive,received,effects.chronology(),prior_job,Some(message));
         }
         if let Some(status) = dispatched? {
             return Ok(status);

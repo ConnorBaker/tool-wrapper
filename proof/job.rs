@@ -1,6 +1,6 @@
-//! A job-control request stays outstanding up to the first decision
-//! with a known child stop, even when the signal and status arrive
-//! in different iterations. A mismatch consumes the request too.
+//! What is still outstanding in one child's observation prefix?
+//! The last decisive wait supplies the current stop. The last request
+//! survives until a continue or a live poll with a stop to compare.
 use crate::child::{self, Child, WaitError};
 use crate::native_wait as wait;
 use crate::routing;
@@ -11,164 +11,116 @@ use vstd::prelude::*;
 verus! {
 type Log = Seq<Observation>;
 
-// A receipt of CONT or a continued wait cancels the request. A live
-// poll with a stop to compare also settles it, regardless of equality.
-pub(super) open spec fn settles(a:Admission,p:Log,i:int)->bool {
-    match p[i] {
-        Observation::Receive(r) => matches!(r.raw,18|20|21|22),
-        Observation::Wait(w) => owned_poll(p,i,a) &&
-            ((w.raw>0 && child::decoded(w.status->Some_0)==Some(Child::Continued))
-                || routing::resting(a,p.take(i+1))),
-        _ => false,
-    }
-}
-
-pub(super) open spec fn asks(e:Observation,s:i32)->bool {
-    routing::delivered(e) && (e matches Observation::Receive(r) && r.raw==s && matches!(s,20|21|22))
-}
-
-pub(super) open spec fn last(a:Admission,p:Log,i:int,s:i32)->bool {
-    &&& a.first<=i<p.len() && asks(p[i],s)
-    &&& forall|j:int| i<j<p.len() ==> !#[trigger] settles(a,p,j)
-}
-
+// Interpret the native records directly. An empty poll with a known
+// stop settles a request too, even when the two signal numbers differ.
 #[verifier::opaque]
-pub(super) open spec fn outstanding(a:Admission,p:Log,s:i32)->bool {
-    exists|i:int| #[trigger] last(a,p,i,s)
+pub(super) open spec fn facts(a:Admission,p:Log) -> JobControl
+    decreases p.len(),
+{
+    if p.len()<=a.first { JobControl { stopped_by:None, requested:None } }
+    else {
+        let prev=facts(a,p.drop_last());
+        let e=p.last();
+        let live=owned_poll(p,p.len()-1,a);
+        let stopped_by = if supervision::replaces_stop(e) {
+            match child::decoded(e->Wait_0.status->Some_0) {
+                Some(Child::Stopped(s)) if live && e->Wait_0.raw == a.pid => Some(s),
+                _ => None,
+            }
+        } else { prev.stopped_by };
+        let requested=match e {
+            Observation::Receive(r) if matches!(r.raw,18|20|21|22) =>
+                if r.raw!=18 && routing::delivered(e) { Some(r.raw as i32) } else { None },
+            Observation::Wait(w) if live && (stopped_by is Some
+                || (w.raw>0 && child::decoded(w.status->Some_0)==Some(Child::Continued))) => None,
+            _ => prev.requested,
+        };
+        JobControl { stopped_by, requested }
+    }
 }
 
 pub(super) open spec fn due(a:Admission,p:Log,s:i32)->bool {
-    owned_poll(p,p.len()-1,a) && supervision::last_stop(p,a)==Some(s) && outstanding(a,p.drop_last(),s)
+    owned_poll(p,p.len()-1,a) && facts(a,p).stopped_by==Some(s) && facts(a,p.drop_last()).requested==Some(s)
 }
 
 pub(super) proof fn catchable(a:Admission,p:Log,signal:i32)
-    requires due(a,p,signal),
+    requires facts(a,p).requested==Some(signal),
     ensures crate::native_stop::catchable_stop(signal),
+    decreases p.len(),
 {
-    reveal(outstanding);
-    let prior=p.drop_last();
-    let i=choose|i:int| last(a,prior,i,signal);
-    assert(asks(prior[i],signal));
-}
-
-pub(super) open spec fn reflects(a:Admission,p:Log,request:Option<i32>)->bool {
-    forall|s:i32| #[trigger] outstanding(a,p,s) == (request==Some(s))
-}
-
-pub(super) proof fn initial(a:Admission,p:Log)
-    requires a.first==p.len(),
-    ensures reflects(a,p,None),
-{ reveal(outstanding); }
-
-// A prefix has one meaning. To extend it, supply just the last
-// decisive observation in the suffix, or show there was none.
-proof fn extend(a:Admission,p:Log,q:Log,old:Option<i32>,new:Option<i32>,cut:int)
-    requires a.first<=p.len(), wake::prefix(p,q), p.len()<=cut<=q.len(),
-        if cut==p.len() { reflects(a,p,old) && new==old }
-        else { settles(a,q,cut-1) && forall|s:i32| #[trigger] asks(q[cut-1],s)==(new==Some(s)) },
-        forall|j:int| cut<=j<q.len() ==> !#[trigger] settles(a,q,j)
-            || (new is None && forall|s:i32| !#[trigger] asks(q[j],s)),
-    ensures reflects(a,q,new),
-{
-    reveal(outstanding);
-    assert forall|s:i32| #[trigger] outstanding(a,q,s) == (new==Some(s)) by {
-        if outstanding(a,q,s) {
-            let i=choose|i:int| #[trigger] last(a,q,i,s);
-            assert(settles(a,q,i));
-            assert(i<cut);
-            if cut==p.len() {
-                assert(p[i]==q[i]);
-                assert forall|j:int| i<j<p.len() implies !#[trigger] settles(a,p,j) by {
-                    assert(!settles(a,q,j));
-                    assert(q[j]==p[j] && q.take(j+1) =~= p.take(j+1));
-                }
-                assert(last(a,p,i,s));
-                assert(outstanding(a,p,s));
-            } else { assert(i==cut-1); }
-        } else if new==Some(s) {
-            if cut==p.len() {
-                assert(outstanding(a,p,s));
-                let i=choose|i:int| #[trigger] last(a,p,i,s);
-                assert(p[i]==q[i]);
-                assert forall|j:int| i<j<q.len() implies !#[trigger] settles(a,q,j) by {
-                    if j<cut { assert(!settles(a,p,j)); assert(q[j]==p[j] && q.take(j+1) =~= p.take(j+1)); }
-                }
-                assert(last(a,q,i,s));
-            } else { assert(last(a,q,cut-1,s)); }
-        }
+    reveal(facts);
+    if p.len()>a.first && facts(a,p.drop_last()).requested==Some(signal) {
+        catchable(a,p.drop_last(),signal);
     }
 }
 
-pub(super) proof fn decision<E:WaitError>(a:Admission,p:Log,q:Log,job:JobControl,c:Child)
-    requires a.pid>0, a.first<=p.len(), reflects(a,p,job.requested),
-        wait::complete(p,q,(a.handle,a.pid),wait::FLAGS),
-        supervision::observed_wait::<E>(a,q,wait::FLAGS,Ok(c)), !(c is Exited),
-        owned_poll(q,q.len()-1,a),
-        routing::records_stop(a,q,job.stopped_after(c)),
-    ensures reflects(a,q,job.polled(c).0.requested),
-        forall|s:i32| #[trigger] due(a,q,s) == (job.polled(c).1 == core::ops::ControlFlow::Continue(Some(s))),
+// An interrupted poll, an internal libc retry, and all calls outside
+// wait and synchronous signal receipt preserve both observations.
+pub(super) open spec fn neutral(e:Observation)->bool {
+    match e {
+        Observation::Wait(w) => w.raw == -4,
+        Observation::Receive(r) => !matches!(r.raw,18|20|21|22),
+        _ => true,
+    }
+}
+
+pub(super) proof fn unchanged(a:Admission,p:Log,q:Log)
+    requires a.pid>0, a.first<=p.len(), wake::prefix(p,q),
+        forall|i:int| p.len()<=i<q.len() ==> neutral(#[trigger] q[i]),
+    ensures facts(a,p)==facts(a,q),
+    decreases q.len()-p.len(),
+{
+    if p.len()==q.len() { assert(p =~= q); }
+    else {
+        let prev=q.drop_last();
+        assert forall|i:int| p.len()<=i<prev.len() implies neutral(#[trigger] prev[i]) by { assert(prev[i]==q[i]); }
+        unchanged(a,p,prev);
+        assert(q.last()==q[q.len()-1]);
+        reveal(facts);
+    }
+}
+
+proof fn interrupted(a:Admission,p:Log,q:Log)
+    requires a.pid>0, a.first<=p.len(), wait::complete(p,q,(a.handle,a.pid),wait::FLAGS),
+    ensures facts(a,q.drop_last())==facts(a,p),
 {
     wait::poll_events(p,q,(a.handle,a.pid));
     let prior=q.drop_last();
-    assert(wake::prefix(p,prior));
-    assert forall|i:int| p.len()<=i<prior.len() implies !#[trigger] settles(a,prior,i) by {
-        assert(prior[i]==q[i]);
-    }
-    extend(a,p,prior,job.requested,job.requested,p.len() as int);
-    let matched=job.polled(c);
-    let i=q.len()-1;
-    assert(q[i]==q.last() && q.take(i+1) =~= q);
-    extend(a,prior,q,job.requested,matched.0.requested,
-        if settles(a,q,i) { i+1 } else { i });
+    assert forall|i:int| p.len()<=i<prior.len() implies neutral(#[trigger] prior[i]) by { assert(prior[i]==q[i]); }
+    unchanged(a,p,prior);
 }
 
-// A suspension and any CONT repoll or forward cannot introduce a new
-// stop request. Of the raw receipts, only the delivered one can.
-pub(super) proof fn notified(a:Admission,p:Log,from:Log,got:Log,q:Log,job:JobControl,d:Option<Delivery<i32>>)
-    requires a.first<=p.len(), reflects(a,p,job.requested), wake::prefix(p,from),
-        forall|i:int| p.len()<=i<from.len() ==> !(#[trigger] from[i] is Wait || from[i] is Receive),
-        routing::arrival(from,got,a.target,d), if d is Some { routing::exchange(a,got,q) } else { got==q },
-    ensures reflects(a,q,match d { None=>job.requested, Some(msg)=>job.requested_by(&msg.kind).requested }),
+pub(super) proof fn decision<E:WaitError>(a:Admission,p:Log,q:Log,job:JobControl,c:Child)
+    requires a.pid>0, a.first<=p.len(), facts(a,p)==job,
+        wait::complete(p,q,(a.handle,a.pid),wait::FLAGS),
+        supervision::observed_wait::<E>(a,q,wait::FLAGS,Ok(c)), !(c is Exited),
+        owned_poll(q,q.len()-1,a),
+    ensures facts(a,q)==job.polled(c).0,
+        forall|s:i32| #[trigger] due(a,q,s) == (job.polled(c).1 == core::ops::ControlFlow::Continue(Some(s))),
 {
-    let new=match d { None=>job.requested, Some(msg)=>job.requested_by(&msg.kind).requested };
-    let checked=if d is Some { choose|k:Log| routing::interval(a,got,k,q) } else { got };
-    if checked!=got { wait::poll_events(got,checked,(a.handle,a.pid)); }
-    assert(wake::prefix(checked,q));
-    wake::prefix_transitive(got,checked,q);
-    wake::prefix_transitive(from,got,q);
-    wake::prefix_transitive(p,from,q);
-    let k=got.len()-1;
-    assert(q[k]==got.last());
-    let cut=if settles(a,q,k) { k+1 } else { p.len() as int };
-    assert forall|j:int| cut<=j<q.len() implies !#[trigger] settles(a,q,j)
-        || (new is None && forall|s:i32| !#[trigger] asks(q[j],s)) by {
-        if j<from.len() { assert(from[j]==q[j]); }
-        else if j<got.len() { assert(got[j]==q[j]); }
-        else if j<checked.len() { assert(checked[j]==q[j]); }
-        else { assert(q[j]==q.last()); }
-    }
-    extend(a,p,q,job.requested,new,cut);
+    interrupted(a,p,q);
+    assert(q[q.len()-1]==q.last());
+    reveal(facts);
 }
 
-// Every shared CONT repoll follows a receipt which already cancelled
-// any outstanding request. It cannot be a suspension point.
+pub(super) proof fn notified(a:Admission,p:Log,q:Log,d:Option<Delivery>)
+    requires a.pid>0, a.first<=p.len(), routing::arrival(p,q,a.target,d),
+    ensures facts(a,q)==match d { None=>facts(a,p), Some(msg)=>facts(a,p).requested_by(msg.signal) },
+{
+    assert(q.last()==q[q.len()-1]);
+    let prior=q.drop_last();
+    assert forall|i:int| p.len()<=i<prior.len() implies neutral(#[trigger] prior[i]) by { assert(prior[i]==q[i]); }
+    unchanged(a,p,prior);
+    reveal(facts);
+}
+
 pub(super) proof fn repoll(a:Admission,got:Log,p:Log)
-    requires a.first<got.len(), got.last() matches Observation::Receive(r) && r.raw==18,
+    requires a.pid>0, a.first<got.len(), got.last() matches Observation::Receive(r) && r.raw==18,
         wait::complete(got,p,(a.handle,a.pid),wait::FLAGS),
     ensures forall|s:i32| !#[trigger] due(a,p,s),
 {
-    wait::poll_events(got,p,(a.handle,a.pid));
-    reveal(outstanding);
-    let early=p.drop_last();
-    let k=got.len()-1;
-    assert(early[k]==got.last());
-    assert forall|s:i32| !#[trigger] due(a,p,s) by {
-        if outstanding(a,early,s) {
-            let i=choose|i:int| #[trigger] last(a,early,i,s);
-            assert(settles(a,early,k));
-            if i>k { assert(early[i]==p[i]); }
-        }
-    }
+    interrupted(a,got,p);
+    reveal(facts);
 }
 
 }

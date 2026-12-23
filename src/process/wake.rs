@@ -8,39 +8,34 @@ use super::{
 #[cfg(verus_keep_ghost)]
 use vstd::{iset::ISet, prelude::*};
 
-use super::supervision::{Delivery, WatchedSignals};
+use super::supervision::Delivery;
 
-pub(super) enum Notice<D> {
+pub(super) enum Notice {
     ChildChanged,
     Retry,
-    Signal(D),
+    Signal(Delivery),
 }
 
-// Linux signal numbers shared by the blocked set and receipt decoder.
+// HUP, TERM, USR1, USR2, INT, QUIT, TSTP, TTIN, TTOU, CONT, CHLD.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(super) const WATCHED: WatchedSignals = WatchedSignals {
-    child: 17,
-    cont: 18,
-    stop: [20, 21, 22],
-    interrupt_quit: [2, 3],
-    ordinary: [1, 15, 10, 12],
-};
+pub(super) const WATCHED: [i32; 11] = [1, 15, 10, 12, 2, 3, 20, 21, 22, 18, 17];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const INTERRUPTED: i32 = 4;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == match sample {
-    Ok(Some((number, signal, from_kernel))) => Ok(WATCHED.classified(number,signal,from_kernel)),
-    Ok(None) | Err(INTERRUPTED) => Ok(Notice::Retry),
+    Ok((17, _)) => Ok(Notice::ChildChanged),
+    Ok((signal, from_kernel)) if WATCHED@.contains(signal) => Ok(Notice::Signal(Delivery { signal, from_kernel })),
+    Ok(_) | Err(INTERRUPTED) => Ok(Notice::Retry),
     Err(error) => Err(error),
 },))]
-pub(super) fn received<S>(
-    sample: Result<Option<(i32, S, bool)>, i32>,
-) -> Result<Notice<Delivery<S>>, i32> {
+pub(super) fn received(sample: Result<(i32, bool), i32>) -> Result<Notice, i32> {
     match sample {
-        Ok(Some((number, signal, from_kernel))) => {
-            Ok(WATCHED.classify(number, signal, from_kernel))
-        }
-        Ok(None) | Err(INTERRUPTED) => Ok(Notice::Retry),
+        Ok((17, _)) => Ok(Notice::ChildChanged),
+        Ok((signal, from_kernel)) if WATCHED.contains(&signal) => Ok(Notice::Signal(Delivery {
+            signal,
+            from_kernel,
+        })),
+        Ok(_) | Err(INTERRUPTED) => Ok(Notice::Retry),
         Err(error) => Err(error),
     }
 }

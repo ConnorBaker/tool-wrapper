@@ -10,7 +10,6 @@ use std::fs::File;
 use std::io;
 use std::mem::MaybeUninit;
 use std::process::Command;
-use supervision::Delivery;
 
 mod child_hook;
 
@@ -28,16 +27,28 @@ pub(super) fn supervise(command: &mut Command, lease: Option<&File>) -> RunRepor
 }
 
 const _: () = {
-    let watch = wake::WATCHED;
-    assert!(watch.child == libc::SIGCHLD && watch.cont == libc::SIGCONT);
+    let [
+        hup,
+        term,
+        usr1,
+        usr2,
+        int,
+        quit,
+        tstp,
+        ttin,
+        ttou,
+        cont,
+        chld,
+    ] = wake::WATCHED;
     assert!(
-        watch.stop[0] == libc::SIGTSTP
-            && watch.stop[1] == libc::SIGTTIN
-            && watch.stop[2] == libc::SIGTTOU
+        hup == libc::SIGHUP
+            && term == libc::SIGTERM
+            && usr1 == libc::SIGUSR1
+            && usr2 == libc::SIGUSR2
     );
-    assert!(watch.interrupt_quit[0] == libc::SIGINT && watch.interrupt_quit[1] == libc::SIGQUIT);
-    assert!(watch.ordinary[0] == libc::SIGHUP && watch.ordinary[1] == libc::SIGTERM);
-    assert!(watch.ordinary[2] == libc::SIGUSR1 && watch.ordinary[3] == libc::SIGUSR2);
+    assert!(int == libc::SIGINT && quit == libc::SIGQUIT);
+    assert!(tstp == libc::SIGTSTP && ttin == libc::SIGTTIN && ttou == libc::SIGTTOU);
+    assert!(cont == libc::SIGCONT && chld == libc::SIGCHLD);
     assert!(wake::INTERRUPTED == libc::EINTR);
 };
 
@@ -46,7 +57,7 @@ pub(super) fn watched_signals() -> libc::sigset_t {
     unsafe {
         let mut watched = zeroed_mask();
         libc::sigemptyset(&raw mut watched);
-        for number in wake::WATCHED.members() {
+        for number in wake::WATCHED {
             libc::sigaddset(&raw mut watched, number);
         }
         watched
@@ -181,7 +192,6 @@ const _: () = {
 };
 
 impl supervision::DirectChild for LinuxChild {
-    type Signal = Signal;
     type Error = io::Error;
 
     fn has_output_pipes(&self) -> bool {
@@ -192,7 +202,7 @@ impl supervision::DirectChild for LinuxChild {
         waiting::wait(&self.handle, request)
     }
 
-    fn receive(&mut self) -> io::Result<wake::Notice<Delivery<Signal>>> {
+    fn receive(&mut self) -> io::Result<wake::Notice> {
         receive_signal(&self.watched)
     }
 
@@ -200,7 +210,7 @@ impl supervision::DirectChild for LinuxChild {
         suspend_linux(signal, &mut self.unrestored_stop)
     }
 
-    fn forward(&mut self, target: supervision::Target, delivery: Delivery<Signal>) {
+    fn forward(&mut self, target: supervision::Target, delivery: supervision::Delivery) {
         forwarding::send(stdio::child_pid(&self.handle), target, delivery.signal);
     }
 
@@ -217,18 +227,14 @@ impl supervision::DirectChild for LinuxChild {
     }
 }
 
-pub(super) fn receive_signal(
-    watched: &libc::sigset_t,
-) -> io::Result<wake::Notice<Delivery<Signal>>> {
+pub(super) fn receive_signal(watched: &libc::sigset_t) -> io::Result<wake::Notice> {
     let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
     // SAFETY: watched is a valid signal set and info is writable.
     let number = unsafe { libc::sigwaitinfo(watched, info.as_mut_ptr()) };
     let sample = check_errno(number).map(|()| {
-        Signal::from_named_raw(number).map(|signal| {
-            // SAFETY: A successful sigwaitinfo initialized the receipt.
-            let from_kernel = unsafe { info.assume_init_ref().si_code } == libc::SI_KERNEL;
-            (number, signal, from_kernel)
-        })
+        // SAFETY: A successful sigwaitinfo initialized the receipt.
+        let from_kernel = unsafe { info.assume_init_ref().si_code } == libc::SI_KERNEL;
+        (number, from_kernel)
     });
     wake::received(sample).map_err(io::Error::from_raw_os_error)
 }

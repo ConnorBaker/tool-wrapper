@@ -557,7 +557,10 @@ channel alone cannot establish that the vendor ran.
   cleanup ownership once with `WNOHANG`, or block after the termination
   request with no flags. Retry `EINTR` when monitoring or reaping.
   An interrupted ownership probe ends cleanup with its error.
-- Forward to the private group or, in a shared job, the child. Skip a group
+- A successful synchronous receipt supplies one Linux signal number and
+  its origin. A child change wakes the waiter. A forwarded signal must
+  have the exact number received, including which stop was requested.
+  Forward to the private group or, in a shared job, the child. Skip a group
   request for PID 1 because Linux interprets `-1` as a broadcast. Make at
   most one attempt per receipt and continue on a send error. In a shared
   job, skip kernel interrupts, quit and stop broadcasts and poll

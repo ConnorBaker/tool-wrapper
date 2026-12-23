@@ -28,12 +28,12 @@ pub(super) open spec fn delivered(event:Observation) -> bool {
         && r.request.mask.members()==receive::watched() && receive::watched().contains(r.raw as i32))
 }
 
-pub(super) open spec fn seen(event:Observation,d:Delivery<i32>)->bool {
+pub(super) open spec fn seen(event:Observation,d:Delivery)->bool {
     delivered(event) && (event matches Observation::Receive(r) && r.raw==d.signal
-        && d.from_kernel==(r.code==Some(128i32)) && d.kind==crate::native_delivery::kind(d.signal))
+        && d.from_kernel==(r.code==Some(128i32)))
 }
 
-pub(super) open spec fn arrival(prior:Log, log:Log, target:crate::native_fcntl::Target, delivery:Option<Delivery<i32>>) -> bool {
+pub(super) open spec fn arrival(prior:Log, log:Log, target:crate::native_fcntl::Target, delivery:Option<Delivery>) -> bool {
     &&& receive::receive_events(prior,log,log[prior.len() as int]->Receive_0.request,target)
     &&& forall|i:int| prior.len()<=i<log.len() ==> {
         let event=#[trigger] log[i];
@@ -44,11 +44,7 @@ pub(super) open spec fn arrival(prior:Log, log:Log, target:crate::native_fcntl::
 }
 
 pub(super) open spec fn resting(a:Admission,log:Log) -> bool {
-    child_io::last_stop(log,a) is Some
-}
-
-pub(super) open spec fn records_stop(a:Admission,log:Log,signal:Option<i32>) -> bool {
-    child_io::last_stop(log,a) == signal
+    crate::job::facts(a,log).stopped_by is Some
 }
 
 // A shared CONT consumes one fresh wait on this child. Every other
@@ -93,8 +89,8 @@ pub(super) open spec fn routed(a:Admission,log:Log) -> bool {
 
 pub(super) proof fn empty(a:Admission,log:Log)
     requires log.len()==a.first,
-    ensures routed(a,log), records_stop(a,log,None),
-{ reveal(routed); reveal(child_io::last_stop); }
+    ensures routed(a,log), crate::job::facts(a,log).stopped_by is None,
+{ reveal(routed); reveal(crate::job::facts); }
 
 proof fn keep(a:Admission,prior:Log,log:Log, i:int)
     requires routed(a,prior), wake::prefix(prior,log), a.first<=i<prior.len(), message(log[i]) || log[i] is Kill,
@@ -146,34 +142,21 @@ pub(super) proof fn dispatch(a:Admission,prior:Log,got:Log,end:Log)
     }
 }
 
-pub(super) proof fn unchanged(a:Admission,prior:Log,log:Log,signal:Option<i32>)
-    requires a.first <= prior.len(), wake::prefix(prior,log), records_stop(a,prior,signal),
-        forall|i:int| prior.len()<=i<log.len() ==> !(#[trigger] log[i] is Wait),
-    ensures records_stop(a,log,signal),
-{
-    child_io::retain_stop(a,prior,log);
-}
-
-// The latest owned wait is the only new evidence about the child's stop.
 pub(super) proof fn polled<E:WaitError>(a:Admission,prior:Log,log:Log,result:Result<Child,E>,job:JobControl)
     requires a.pid>0, primary::live(a,prior), primary::poll_due(a,prior), wait::complete(prior,log,(a.handle,a.pid),wait::FLAGS),
-        child_io::observed_wait(a,log,wait::FLAGS,result), records_stop(a,prior,job.stopped_by),
+        child_io::observed_wait(a,log,wait::FLAGS,result), crate::job::facts(a,prior)==job,
     ensures primary::sequence(a,log), routed(a,prior) ==> routed(a,log),
         child_io::owned_poll(log,log.len()-1,a) ==> (result matches Ok(c) && !(c is Exited)),
-        match result { Ok(c) if !(c is Exited) => records_stop(a,log,job.stopped_after(c)), _ => true },
+        match result { Ok(c) if !(c is Exited) => crate::job::facts(a,log)==job.polled(c).0
+            && (forall|s:i32| #[trigger] crate::job::due(a,log,s)==(job.polled(c).1==core::ops::ControlFlow::Continue(Some(s)))), _ => true },
 {
     wait::poll_events(prior,log,(a.handle,a.pid));
     primary::polled(a,prior,log);
     if routed(a,prior) { silent(a,prior,log); }
     let last=log.len()-1;
     assert(log[last]==log.last());
-    match result {
-        Ok(Child::Stopped(_)) | Ok(Child::Continued) => { reveal(child_io::last_stop); },
-        Ok(Child::Unchanged) => {
-            assert(child_io::current_stop(log,prior.len()-1));
-            child_io::retain_stop(a,prior,log);
-        },
-        _ => {},
+    if let Ok(c)=result {
+        if !(c is Exited) { crate::job::decision::<E>(a,prior,log,job,c); }
     }
 }
 
