@@ -101,6 +101,7 @@ pub(super) trait Vocabulary {
     fn file_relative() -> (r:bool)
         ensures r==Self::relative(), Self::gnu() ==> !r;
     spec fn gnu() -> bool;
+    proof fn gnu_base() ensures Self::gnu() ==> !Self::relative();
     spec fn observed(word:&Self::Word<'_>) -> Words;
 }
 
@@ -118,6 +119,7 @@ impl Vocabulary for Gnu {
     open spec fn relative() -> bool { false }
     fn file_relative() -> bool { bounds::gnu_file_relative() }
     open spec fn gnu() -> bool { true }
+    proof fn gnu_base() {}
     open spec fn observed(word:&&[u8]) -> Words { seq![(*word)@] }
 }
 }
@@ -405,6 +407,7 @@ fn classify<'w,S:Classify>(syntax:&S,frame:&'w Frame<'_>,index:usize,
             let reply = replay::group_reply(frame.at@,index as int,r);
             &&& r matches Ok((next,group)) && next == index + 1 && gnu_group::<S>(frame.args@[index as int]@,group)
             &&& observations::gnu_reply(log.push(reply),root,reply)
+            &&& observations::original(log.push(reply),root,frame.at@,index as int) == Some(frame.args@[index as int]@)
         },
 {
     let words = replay::args_slice(&frame.args);
@@ -1040,6 +1043,20 @@ spec fn failure<K:PathIo,F,S:Vocabulary>(steps:Steps<K,F,S>,fault:Failure) -> bo
     }
 }
 
+// Recover the operand from the group that introduced it. The generic
+// walker need only carry the group and the cursor, for every syntax.
+proof fn gnu_operand(log:History,root:Words,at:Address,i:int)
+    requires observations::gnu_profile(log,root), crate::paths::operand(log,at,i) is Some,
+    ensures (observations::original(log,root,at,i) matches Some(raw) &&
+        observations::gnu_include(raw) && crate::paths::operand(log,at,i)==Some((raw.skip(1),None))),
+{
+    let key=(at,observations::Site::Group(i));
+    let keys=observations::keys(log);
+    keys.index_of_first_ensures(key);
+    let j=keys.index_of_first(key)->Some_0;
+    assert(log[j].key()==key);
+}
+
 // On a failed walk the final observation identifies which file or word
 // failed. No later callback, file lookup or stage can appear in this log.
 spec fn stopped_at<S:Classify+Fields>(log:History,root:Words,fault:Failure,syntax:&S) -> bool {
@@ -1183,7 +1200,9 @@ impl<D:Inputs<K>,K:PathIo,
 
     closed spec fn chosen(&self,frame:&Frame<'_>,index:usize,word:S::Word<'_>) -> bool {
         word_group(self.log(),frame.at@,index as int) &&
-            classified_word(self.receipts.steps@,self.receipts.steps@.len() as int) == Some(word)
+            classified_word(self.receipts.steps@,self.receipts.steps@.len() as int) == Some(word) &&
+            (S::gnu() ==> (observations::original(self.log(),self.receipts.root@,frame.at@,index as int) matches Some(raw)
+                && !observations::gnu_include(raw) && S::observed(&word)==seq![raw]))
     }
 
     #[verifier::prophetic]
@@ -1394,6 +1413,10 @@ impl<D:Inputs<K>,K:PathIo,
     }
 
     fn next_file(&mut self,frame:&Frame<'_>,group:usize,input:&[u8],separator:Option<u8>,cursor:usize) -> (r:Result<Option<IncludeField>,Failure>) {
+        proof {
+            use_type_invariant(&self.receipts);
+            if S::gnu() { gnu_operand(self.log(),self.receipts.root@,frame.at@,group as int); }
+        }
         let answer = self.native.syntax.next_file(input,separator,cursor);
         let ghost observed = answer;
         let field = replay::field_reply(frame.source(),answer);
@@ -1413,6 +1436,11 @@ impl<D:Inputs<K>,K:PathIo,
     }
 
     fn encode_file(&mut self,frame:&Frame<'_>,group:usize,Ghost(cursor):Ghost<int>,path:Vec<u8>,separator:Option<u8>) -> (r:Option<Vec<u8>>) {
+        proof {
+            use_type_invariant(&self.receipts);
+            S::gnu_base();
+            if S::gnu() { gnu_operand(self.log(),self.receipts.root@,frame.at@,group as int); }
+        }
         let ghost operand = path@;
         let r = self.native.syntax.encode_file(path,separator);
         let ghost action = Action::<K,S>::Encode(frame.at@,group as int,cursor,operand,spelling_vec(r));
@@ -1430,15 +1458,25 @@ impl<D:Inputs<K>,K:PathIo,
         let ghost rejected = reason;
         let source = replay::rejection(reason);
         proof {
-            if let replay::Rejection::InvalidFrame(frame) = rejected {
-                assert(replay::invalid_frame(self.log(),self.receipts.root@,frame.at@));
+            use_type_invariant(&self.receipts);
+            let log=self.log();
+            let root=self.receipts.root@;
+            if S::gnu() {
+                S::gnu_base();
+                if let Reply::Field(at,i,_,Ok(Some(field)))=log.last() {
+                    if crate::paths::operand(log,at,i) is Some { gnu_operand(log,root,at,i); }
+                }
+                if let replay::Rejection::InvalidFrame(frame) = rejected {
+                    reveal(replay::invalid_frame);
+                    reveal(crate::chronology::ledger_closed);
+                    assert forall|base:int| 0<=base<=log.len() implies !crate::render::missed(log,frame.at@,base) by {}
+                }
             }
         }
         self.rejection = Ghost(Some(source));
         source.into()
     }
 
-    closed spec fn certified(&self) -> bool { S::gnu() ==> observations::gnu_profile(self.log(),self.receipts.root@) }
     type End = WalkEnd<K>;
 
     closed spec fn finished(&self,keep:bool,end:Self::End) -> bool {
@@ -1972,7 +2010,6 @@ proof fn child_rewrites<'a,D:Inputs<K>,K:PathIo,
     assert(log.skip(0) =~= log);
     assert(replay::gnu_rewrite::<Walker<D,K,F,Gnu>>());
     assert(output == Ok(ControlFlow::Continue(Some(crate::tool::PreparedArgs{args,inputs:owners}))));
-    assert(model::gnu_expansion::rewrite_fold(log,Address::empty(),word_bytes(args@),depth));
     prepared_install(args,owners,tool,capture,identity,admission,origin,lease,state);
     let child = &state.0;
     let image = child_exec::installed_image(child);
@@ -1985,7 +2022,7 @@ proof fn child_rewrites<'a,D:Inputs<K>,K:PathIo,
             assert(image.1.skip(1)[j] == image.1[j+1]);
         }
     }
-    installed_rewrite(log,depth,owners.0@,child.table(),image,reads,|description:int| crate::file_identity::inode(description),contents);
+    installed_rewrite(frame,initial,observed,output,log,depth,owners.0@,child.table(),image,reads,|description:int| crate::file_identity::inode(description),contents);
 }
 
 }

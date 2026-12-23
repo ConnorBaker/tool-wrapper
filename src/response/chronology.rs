@@ -76,6 +76,10 @@ pub(super) open spec fn split(log: History, here: Occurrence, work: Work, end: E
     &&& 0 <= at < log.len()
     &&& segment(log.take(at),here,work,prior)
     &&& item(log.skip(at),here,work,prior,end)
+    &&& (prior is At && end is At ==> {
+        let region=obs::group_suffix(here.at,prior->At_0);
+        obs::fresh(log.take(at),region) && obs::grows(log.take(at),log,region)
+    })
 }
 
 pub(super) open spec fn item(log: History, here: Occurrence, work: Work, prior: End, end: End) -> bool
@@ -185,6 +189,7 @@ pub(super) open spec fn child_visit(
                     let changed = obs::edited(body);
                     let complete = complete(body,child,input.prepared);
                     &&& load::opened(input, here.relative, requested)
+                    &&& obs::fresh(body,|k:obs::Key| k.0 == at && (k.1==obs::Site::Read || k.1==obs::Site::Stage))
                     &&& if stage {
                         &&& changed && !render::missed(body,at,0)
                         &&& match log.last() {
@@ -197,7 +202,8 @@ pub(super) open spec fn child_visit(
                     } else if decision is None {
                         complete || segment(body, child, Work::Frame(input.prepared), End::Cut)
                     } else {
-                        complete && !changed
+                        complete && !changed && (here.relative ||
+                            segment(body,child,Work::Frame(input.prepared),End::At(input.prepared.len() as int,input.prepared)))
                             && decision == Some(paths::unchanged(rebased))
                     }
                 },
@@ -227,6 +233,8 @@ pub(super) proof fn append(first:History,before:History,after:History,here:Occur
     requires super::replay::prefix(first,before), super::replay::prefix(before,after),
         segment(before.skip(first.len() as int),here,work,prior),
         item(after.skip(before.len() as int),here,work,prior,end),
+        prior is At && end is At ==> obs::fresh(before,obs::group_suffix(here.at,prior->At_0))
+            && obs::grows(before,after,obs::group_suffix(here.at,prior->At_0)),
     ensures segment(after.skip(first.len() as int),here,work,end),
 {
     reveal(split);
@@ -235,6 +243,13 @@ pub(super) proof fn append(first:History,before:History,after:History,here:Occur
     assert(log.take(at) =~= before.skip(first.len() as int));
     assert(log.skip(at) =~= after.skip(before.len() as int));
     assert(log[at]==log.skip(at)[0]);
+    if prior is At {
+        let region=obs::group_suffix(here.at,prior->At_0);
+        if end is At {
+            assert forall|j:int| 0<=j<at implies !region(#[trigger] log.take(at)[j].key()) by { assert(log.take(at)[j]==before[first.len()+j]); }
+            assert forall|j:int| at<=j<log.len() implies region(#[trigger] log[j].key()) by { assert(log[j]==after[first.len()+j]); }
+        }
+    }
     assert(split(log,here,work,end,at,prior));
     let w=(at,prior);
     assert(split(log,here,work,end,w.0,w.1));

@@ -326,6 +326,19 @@ fails the interval invariant and the separator test. Counting a rebase
 as an edit fails the edit-history assertion and the [test for unchanged relative
 includes](../src/response/tests.rs).
 
+The [GNU proof](../proof/gnu_expansion.rs) interprets those same intervals
+using the concrete [classifier and grammar replies](../proof/response_walker.rs).
+It compares callbacks with every defined reference expansion consistent
+with the original reads and supplies a finite witness. For a rewritten
+command, each unstaged occurrence must still yield its original contents.
+An installed stage must reopen on its own descriptor and yield the
+encoded words for that child. The generic loops carry no GNU invariant.
+
+Verus rejected letting any stage discharge a read in another occurrence,
+omitting the unchanged child's result and dropping the separation between
+completed groups. Ignoring a staged edit in the field loop broke its
+history invariant and the [repeated-include test](../src/response/tests.rs).
+
 Two separate Verus checks of the [staging predicate](../src/response/replay.rs)
 established that a read at that address is necessary and that only event
 three qualifies in a five-event example. The parent selects a group and
@@ -613,20 +626,27 @@ The two measures overlap.
 | `721355b` | 6,233 | 6,795 | 30,066 | 33,869 | 6,815 |
 | `289ccb8` | 6,190 | 6,752 | 29,785 | 33,546 | 6,811 |
 | `2d0298f` | 6,125 | 6,687 | 29,430 | 33,204 | 6,811 |
-| Child release | 6,106 | 6,668 | 29,285 | 33,059 | 6,811 |
+| `b302067` | 6,106 | 6,668 | 29,285 | 33,059 | 6,811 |
+| GNU expansion | 6,106 | 6,668 | 29,075 | 33,132 | 6,811 |
 
 Verus discharged 51 lemmas with their original contracts and empty bodies.
 The response traversal now composes one interval law and artifact ranges
 use the public storage directly. The [lease change](#lease-observations)
 removed two parallel protocols. [Child release](#child-release) and
 suspension now use the ordered observations directly. Combined, the three
-directories shrank by 1,595 lines and the filtered library by 127.
+directories shrank by 1,732 lines and the filtered library by 127.
 Whole-crate solver work with four threads on AArch64 Linux went from
 422,777,459 through 427,072,273 at `2d0298f` to 454,524,090 resource
-units. In particular, `run_blocked` rose from 15.0 to 47.9 million
-in the last change. Hiding `accounted` throughout the crate broke the
+units at `b302067`. In particular, `run_blocked` rose from 15.0 to 47.9 million
+in the child release change. Hiding `accounted` throughout the crate broke the
 links to the producer, wait status and launch channel. Hiding the
 internal stop steps only at the native child saved work there.
+
+Moving the GNU expansion argument out of the traversal saved 210 lines in
+`src/` and cost 73 lines in `proof/`. The first version left grammar
+obligations at each field and raised whole-crate work to 459,567,101
+units. Recovering the operand from the concrete classifier's receipt
+lowered that to 438,936,835. The executable expansion stayed the same.
 
 The [consumer fixtures](consumer-runtime.md#what-real-calls-require) used
 the same CUDA and tujob source including the baseline API adaptations.

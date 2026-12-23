@@ -366,6 +366,15 @@ preserves the other words. The [same rule](../src/response/chronology.rs)
 joins each completed prefix to its next group or field. The ordered replies
 also give the callback trace without a second sequence of visits.
 
+For GNU syntax the classifier takes one word at a time. A nonempty
+include has a single field. Its occurrence is the path of group indices
+and field positions from the root. Two references with identical spelling
+can therefore have different edits. Compare the original expansion to
+the callbacks up to the cut. On a successful rewrite compare the installed
+expansion to the accepted words. Only a stage for that occurrence can
+replace its original file evidence. The [file assumptions](io-model.md#response-files)
+also delimit agreement with the vendor.
+
 ## Commands
 
 ### Entry and transfer
