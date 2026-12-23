@@ -60,9 +60,9 @@ for file in "${binaries[@]}"; do
     boundary=${file#check_}
     features=wrapper
     if [[ $boundary == publication_sync ]]; then features=publish; fi
-    cargo kani --bin "verify-${boundary//_/-}" --features "$features" -Z stubbing -Z c-ffi \
-        -Z unstable-options --c-lib "proof/$boundary.c" --export-json "$reports/$boundary.json" \
-        --solver kissat --output-format terse
+    cargo kani --target-dir "$work/abi/target" --bin "verify-${boundary//_/-}" --features "$features" \
+        -Z stubbing -Z c-ffi -Z unstable-options --c-lib "proof/$boundary.c" \
+        --export-json "$reports/$boundary.json" --solver kissat --output-format terse
     check_report "$boundary"
 done
 
