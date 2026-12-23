@@ -1032,15 +1032,28 @@ lines respectively. With the three [filtered caller libraries](#producer-and-edi
 and the filtered wrapper, the total fell from 17,631 to 16,694 (5.3%).
 The savings in staged publication do not contribute to that last measure.
 
-[Caller restoration](#entry-and-execution) and the shared
-[descriptor table](#staged-command-lifetime), together with the
-[producer proof](#producer-report-ownership), save 43 filtered lines and
-335 physical lines. Source shrinks by 77 lines, including about 45 fewer
-lines in verification attributes, ghost declarations and proof macros.
-Separate proofs shrink by 258 lines including five more in the C model.
-Four-thread AArch64 Verus work fell from 375,423,041 to 359,590,850
-solver units. Both caller exports passed the 37 selected tests, 37
-predictions and workflow checks without further source changes.
+The physical source column includes proof code. To estimate the overlap,
+count complete `verus!`, `proof!`, `proof_decl!` and `proof_with!` blocks,
+verification attributes and standalone ghost or tracked declarations.
+Count each outer span once, including comments. Keep `proof_trait!`
+separate because it defines both executable signatures and contracts.
+The remaining lines include tests, imports and mixed Rust declarations.
+
+| Source spans | `ce9d036` | `e56e2ab` | `da73c04` |
+| --- | ---: | ---: | ---: |
+| Verification blocks and attributes | 12,587 | 11,252 | 11,257 |
+| Shared traits and their contracts | 1,638 | 292 | 242 |
+| Remaining source | 15,834 | 15,283 | 15,251 |
+
+[Caller restoration](#entry-and-execution), the shared
+[descriptor table](#staged-command-lifetime) and the
+[producer proof](#producer-report-ownership) save 43 filtered lines and
+335 physical lines. Removing two shared traits saves 50 lines, while
+other verification blocks grow by five. The rest of `src/` shrinks by
+32 lines. Separate proofs shrink by 258 lines including five more in
+the C model. Four-thread AArch64 Verus work fell from 375,423,041 to
+359,590,850 solver units. Both caller exports passed the 37 selected
+tests, 37 predictions and workflow checks without further source changes.
 
 [Immutable command captures](#staged-command-lifetime) and the separate
 producer test save 29 filtered lines and 363 physical lines. Source shrinks
@@ -1372,6 +1385,13 @@ segments grew from 2,932 to 65,464 bytes with 64 KiB alignment.
 | Kani | [Bounded harnesses](../verification/check-kani.sh) run standalone, as separate C ABI links and against the Cargo library. [Each report](../verification/kani-results.jq) must account for every selected harness. The gate recounts passes, unreachable assertions and satisfied covers from the checks and compares them with the reported totals. An empty check list, failed check or unsatisfied cover fails the gate. |
 | Rust | [Cargo](../nix/native-tests.nix) tests the base and all-feature builds, lints all three feature configurations and checks rustdoc and MIR. |
 | Process | [Native integration](../verification/check-process.sh) uses the actual shim and its pre-strip symbol image, GNU and static musl probes, Python process and fault drivers, and the installed Bash hook. |
+
+The [ABI harnesses](../verification/check-kani.sh) share a private
+target directory for one invocation. With `CARGO_TARGET_DIR` pointing at
+a previous checkout's artifacts, the earlier script accepted a changed
+`F_GETFD` argument of one. The isolated build rejected it at the
+[zero argument assertion](../proof/caller_state.c), even with that
+environment setting. The packaged Nix check already used a fresh build.
 
 Kani's gate checks consistency within a run. Harness selection and property
 discovery remain tool assumptions. Detecting a source obligation that Kani
