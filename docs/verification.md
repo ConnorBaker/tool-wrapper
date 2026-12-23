@@ -1056,19 +1056,20 @@ The two measures overlap.
 | `da73c04` | 5,296 | 5,799 | 26,750 | 27,744 | 6,821 |
 | `429569b` | 5,292 | 5,795 | 26,727 | 27,656 | 6,823 |
 | `4af1a4a` | 5,286 | 5,789 | 26,707 | 27,625 | 6,823 |
+| `7e9ac5a` | 5,255 | 5,758 | 26,482 | 27,416 | 6,885 |
 
-Since `a99117f` the filtered wrapper shrank by 1,847 lines. The three
-physical columns went from 76,033 to 61,155 lines, including 516 more
+Since `a99117f` the filtered wrapper shrank by 1,878 lines. The three
+physical columns went from 76,033 to 60,783 lines, including 578 more
 lines of checks under `verification/`.
 
-Since `ce9d036` the three directories shrank by 9,480 of 70,635 lines
-(13.4%). Source fell by 3,352 lines and separate proofs by 6,179. Checks
-grew by 51. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 101,458 lines (8.5% smaller). The caller
+Since `ce9d036` the three directories shrank by 9,852 of 70,635 lines
+(13.9%). Source fell by 3,577 lines and separate proofs by 6,388. Checks
+grew by 113. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
+in both rows gives 110,938 and 101,086 lines (8.9% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 16,684 (5.4%).
+and the filtered wrapper, the total fell from 17,631 to 16,653 (5.5%).
 The savings in staged publication do not contribute to that last measure.
 
 The physical source column includes proof code. To estimate the overlap,
@@ -1083,6 +1084,17 @@ The remaining lines include tests, imports and mixed Rust declarations.
 | Verification blocks and attributes | 12,587 | 11,252 | 11,257 |
 | Shared traits and their contracts | 1,638 | 292 | 242 |
 | Remaining source | 15,834 | 15,283 | 15,251 |
+
+The [file editor change](#file-only-artifact-editing) saves 31 filtered
+lines and 372 physical lines. The three editor source files lose 226
+lines. Of those, 65 come from verification blocks and attributes, 74
+from two effect interfaces and 74 from a mock test. The rest of those
+files shrink by 13. One feature guard keeps the shared trait macro out
+of builds without a user. Separate proofs shrink by 209 lines. Native
+checks grow by 62, including the replacement fault cases. Both caller
+exports passed 37 selected tests, 37 predictions and the workflows
+unchanged. Four-thread AArch64 Verus work went from 363,159,587 to
+361,283,881 solver units.
 
 The [locked directory change](#recursive-directory-stream-ownership)
 saves six filtered lines and 51 physical lines. The same two caller
