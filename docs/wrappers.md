@@ -100,7 +100,11 @@ Its tests use `object`. Other workspace members may still need either crate.
 
 ## Response files
 
-Call `response::walk` to inspect or edit arguments in expansion order.
+Call [`response::walk`](../src/response/walker.rs) to inspect or edit
+arguments in expansion order. The editor now has a named type parameter.
+For an explicit grammar use `walk::<Gnu, _>`. Calls with inferred types
+are unchanged.
+
 Return `Ok(Edit::Keep)` to keep a word, `Ok(Edit::replace(bytes))` to
 change it or `Ok(Edit::Stop)` to stop. For a replacement that needs
 descriptor paths, stage inputs in your own `InputFiles` and return

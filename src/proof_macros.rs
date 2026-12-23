@@ -164,3 +164,13 @@ macro_rules! artifact {
     (file) => { FileArtifact<K, A> };
     (borrow $handle:expr) => { &mut $handle };
 }
+
+// The verification build supplies the observer and its descriptor table.
+#[cfg(all(not(verus_keep_ghost), feature = "wrapper"))]
+macro_rules! walker {
+    () => { Walker<S, F> };
+}
+#[cfg(verus_keep_ghost)]
+macro_rules! walker {
+    () => { Walker<S, F, D, K> };
+}

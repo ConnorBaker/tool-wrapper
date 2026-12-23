@@ -1,7 +1,11 @@
 //! Resolve, read, decode, and prepare one included response file.
 
+#[cfg(not(verus_keep_ghost))]
+use super::Syntax;
 use crate::read_budget;
-use std::io;
+#[cfg(verus_keep_ghost)]
+use crate::response_walker::{Syntax, directory_reply, permitted};
+use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path};
 #[cfg(verus_keep_ghost)]
 use {
     crate::{
@@ -77,35 +81,6 @@ verus! {
     }
 }
 
-proof_trait! {
-    trait Grammar {
-        spec {
-            type Origin;
-            spec fn origin(&self) -> Self::Origin;
-            spec fn linked(&self) -> bool;
-            spec fn events(&self) -> Seq<Event>;
-        }
-        fn absolute(&mut self, spelling: &[u8]) -> (r: io::Result<Vec<u8>>) {
-            requires old(self).linked(), old(self).events().len()==0,
-            ensures final(self).linked(), final(self).origin()==old(self).origin(),
-                final(self).events() == old(self).events().push(Event::Absolute(spelling@,
-                match r { Ok(path) => Ok(path@), Err(e) => Err(e) },final(self).events().last()->Absolute_2)),
-                r matches Ok(path) ==> absolute_path(path@),
-        }
-        fn decode(&mut self, bytes: &[u8]) -> (r: io::Result<Words>) {
-            requires old(self).linked(),
-            ensures final(self).linked(), final(self).origin()==old(self).origin(),
-                final(self).events() == old(self).events().push(Event::Decode(bytes@,
-                match r { Ok(words) => Ok(argv(words@)), Err(e) => Err(e) })),
-        }
-        fn prepare(&mut self, path: &[u8], words: &mut [Vec<u8>]) -> (r: io::Result<()>) {
-            requires old(self).linked(),
-            ensures final(self).linked(), final(self).origin()==old(self).origin(), final(words).len() == old(words).len(),
-                final(self).events() == old(self).events().push(Event::Prepare(path@, argv(old(words)@), argv(final(words)@), r)),
-        }
-    }
-}
-
 verus! {
     pub(super) type LoadTrace = Trace<Event,(Seq<u8>,LoadError),(Seq<u8>,Argv)>;
 
@@ -176,23 +151,36 @@ verus! {
 
 }
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(files).events().len() == 0, old(grammar).events().len() == 0, old(grammar).linked(),
-    ensures final(files).origin()==old(files).origin(), final(grammar).origin()==old(grammar).origin(), final(grammar).linked(),
-        if relative && final(files).events().len()==0 { *final(files)==*old(files) } else { final(files).recorded() },
-        *final(remaining) <= *old(remaining), loaded(relative,spelling@,final(files).events(),final(grammar).events(),
+    requires old(files).events().len() == 0, old(log)@.len() == 0,
+    ensures final(files).origin()==old(files).origin(),
+        forall|i:int| 0 <= i < final(log)@.len() ==> permitted(grammar,#[trigger] final(log)@[i]),
+        if G::FILE_RELATIVE && final(files).events().len()==0 { *final(files)==*old(files) } else { final(files).recorded() },
+        *final(remaining) <= *old(remaining), loaded(G::FILE_RELATIVE,spelling@,final(files).events(),final(log)@,
         *old(remaining),*final(remaining),projected(r)),
-        r matches Ok((path,words)) ==> child_input(input(final(files).events(),final(grammar).events()),
-            relative,spelling@,path@,argv(words@),*old(remaining),*final(remaining)),
+        r matches Ok((path,words)) ==> child_input(input(final(files).events(),final(log)@),
+            G::FILE_RELATIVE,spelling@,path@,argv(words@),*old(remaining),*final(remaining)),
 ))]
-pub(super) fn run<G: Grammar, #[cfg(verus_keep_ghost)] N: PathIo>(
+pub(super) fn run<G: Syntax, #[cfg(verus_keep_ghost)] N: PathIo>(
     #[cfg(verus_keep_ghost)] files: &mut RegularInput<N>,
-    grammar: &mut G,
+    #[cfg(verus_keep_ghost)] log: &mut Ghost<Seq<Event>>,
+    grammar: &G,
     spelling: &[u8],
-    relative: bool,
     remaining: &mut usize,
 ) -> Loaded {
-    let path = if relative && spelling.first() != Some(&b'/') {
-        match grammar.absolute(spelling) {
+    let path = if G::FILE_RELATIVE && spelling.first() != Some(&b'/') {
+        #[cfg(verus_keep_ghost)]
+        let mut samples = verus_exec_expr!(Ghost(Seq::empty()));
+        let resolved = crate::unix_path::absolute_bytes(
+            spelling,
+            #[cfg(verus_keep_ghost)]
+            &mut samples,
+        );
+        proof! {
+            let result = match &resolved { Ok(path) => Ok(path@), Err(e) => Err(*e) };
+            directory_reply(grammar,spelling@,samples@,result);
+            *log = Ghost(seq![Event::Absolute(spelling@,result,samples@)]);
+        }
+        match resolved {
             Ok(path) => path,
             Err(e) => return Err(at(path_bytes(spelling), LoadError::Resolve(e))),
         }
@@ -201,14 +189,26 @@ pub(super) fn run<G: Grammar, #[cfg(verus_keep_ghost)] N: PathIo>(
     };
     // regular closes the file before decode. The input buffer drops before prepare.
     let decoded = match with_actor!(files, read_budget::regular(&path, remaining)) {
-        Ok(bytes) => grammar.decode(&bytes),
+        Ok(bytes) => {
+            let decoded = grammar.decode(&bytes);
+            proof! {
+                let answer = match &decoded { Ok(words) => Ok(argv(words@)), Err(e) => Err(*e) };
+                *log = Ghost(log@.push(Event::Decode(bytes@,answer)));
+            }
+            decoded
+        }
         Err(e) => return Err(at(path, LoadError::Read(e))),
     };
     let mut words = match decoded {
         Ok(words) => words,
         Err(e) => return Err(at(path, LoadError::Decode(e))),
     };
-    if let Err(e) = grammar.prepare(&path, &mut words) {
+    let source = OsStr::from_bytes(&path);
+    proof! { crate::std_os_str::borrowed_argument(source); }
+    proof_decl! { let ghost original = argv(words@); }
+    let prepared = grammar.prepare_file(Path::new(source), &mut words);
+    proof! { *log = Ghost(log@.push(Event::Prepare(path@,original,argv(words@),prepared))); }
+    if let Err(e) = prepared {
         return Err(at(path, LoadError::Prepare(e)));
     }
     Ok((path, words))

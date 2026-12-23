@@ -774,48 +774,45 @@ def staged_rewrite(mir, abort):
 
 
 def response_retirement(mir, abort):
-    # The real entry must give the shared session the entire argv, no
-    # enclosing file, the original limits, grammar and editor, and no owners.
-    entry = Body(mir, r"^response::walk\(")
-    session, statements, call = entry.site(r"= session::<", rf"^_0 = session::<.*>\({PLACE}, {PLACE}, {PLACE}\)")
-    walker, frame, depth = call.groups()
-    build = unique((line for line in statements if line.startswith(f"{walker} = Walker::<")), entry.name)
-    syntax, budget, files, editor = re.search(
-        rf"syntax: {PLACE}, remaining: {PLACE}, files: {PLACE}, editor: {PLACE} \}};", build).groups()
-    # With unwinding rustc stages the two generic values in drop-flagged locals.
-    drop_flags = r"(?:_\d+ = const (?:true|false); )*"
-    move_syntax = "" if syntax == "_2" else f"{syntax} = move _2; "
-    move_editor = "" if editor == "_4" else f"{editor} = move _4; "
-    entry.returning(
-        drop_flags + rf"{depth} = copy \(_3\.0: u8\); {move_syntax}{budget} = copy \(_3\.1: usize\); "
-        rf"{files} = <Owners<File> as std::default::Default>::default\(\)",
-        drop_flags + move_editor + re.escape(build) +
-        r" (_\d+) = Cow::<'_, \[Vec<u8>\]>::Borrowed\(copy _1\); (_\d+) = Option::<Vec<u8>>::None; "
-        rf"{frame} = Frame::<'_> \{{ args: move \1, source: move \2 \}}; " + re.escape(call[0]),
-    )
-    entry.check_unwind(session, abort, ())
+    # Verus checks the public entry's initial values and result. The compiled
+    # unwind path still owns the frame and the walker during traversal.
+    entry = Body(mir, r"^walk\(")
+    walk, setup, operands = entry.site(r"::words\(", rf"::words\({PLACE}, {PLACE}, {PLACE}\)")
+    walker, frame = (unique((re.fullmatch(rf"{arg} = &mut (_\d+);", line)[1] for line in setup
+                             if line.startswith(f"{arg} = &mut ")), arg) for arg in operands.groups()[:2])
+    # Byte equality alone cannot show that the first callback borrows argv.
+    args = re.search(rf"{frame} = Frame::<'_> \{{ args: {PLACE}, source: {PLACE} \}};", " ".join(setup))
+    assert f"{args[1]} = Cow::<'_, [Vec<u8>]>::Borrowed(copy _1);" in setup
+    assert f"{args[2]} = Option::<Vec<u8>>::None;" in setup
+    entry.check_unwind(walk, abort, (
+        f"({frame}.0: std::borrow::Cow<'_, [std::vec::Vec<u8>]>)",
+        f"({frame}.1: std::option::Option<std::vec::Vec<u8>>)", walker,
+    ))
     edit = Body(mir, r"^response::<impl .*>::edit\(_1: &mut Walker<")
     _, borrow, callback = edit.site(r"= one::<", rf"^(_\d+) = one::<.*, &mut F>\({PLACE}, {PLACE}\)")
     assert forwarded(borrow, callback[3], "_4")
     assert f"{callback[2]} = &mut ((*_1).3: F);" in borrow
-    _, move, apply = edit.site(r"= apply_edit::<", rf"^_0 = apply_edit::<.*>\({PLACE}, {PLACE}, copy _5,")
-    assert f"{apply[1]} = &mut ((*_1).2: staged::Owners<std::fs::File>);" in move
-    assert forwarded(move, apply[2], callback[1])
+    _, move, apply = edit.site(r"= apply_edit::<", rf"^_0 = apply_edit::<S>\({PLACE}, {PLACE}, {PLACE}, copy _5,")
+    assert f"{apply[1]} = &((*_1).0: S);" in move
+    assert f"{apply[2]} = &mut ((*_1).2: staged::Owners<std::fs::File>);" in move
+    assert forwarded(move, apply[3], callback[1])
 
-    # The walker sends its retained owners and exactly this child's final
-    # arguments to the shared staging driver. Both hooks borrow its syntax.
+    # Check the actual label at descent and the hooks' capture after erasure.
+    visit = Body(mir, r"^include::<impl .*>::visit\(")
+    _, setup, stage_call = visit.site(r"::stage\(", rf"Walker::<S, F>::stage\(copy _1, {PLACE}, {PLACE}, {PLACE}\)")
+    assert f"{stage_call[3]} = const <S as response::Syntax>::STAGED_NAME;" in setup
     stage = Body(mir, r"^response::<impl .*>::stage\(_1: &mut Walker<")
     _, setup, words = stage.site(r"= args_slice\(", rf"^(_\d+) = args_slice\({PLACE}\)")
-    call, hooks, operands = stage.site(r"= stage_encoded::<", rf"stage_encoded::<.*>\({', '.join([PLACE] * 5)}\)")
+    call, hooks, image = stage.site(r"= accepted_image::<", rf"accepted_image::<.*>\({PLACE}, {PLACE}, {PLACE}\)")
     assert re.search(rf"{words[2]} = &\(_2\.0: std::borrow::Cow<", " ".join(setup))
-    assert f"{operands[1]} = &mut ((*_1).2: staged::Owners<std::fs::File>);" in setup
-    assert f"{operands[2]} = const <S as response::Syntax>::STAGED_NAME;" in setup
-    assert operands[3] == words[1] and re.search(RETURN, words.string)[1] == call
-    for hook in operands[4], operands[5]:
-        capture = re.search(rf"{hook} = \{{closure@[^}}]+\}} \{{ self: {PLACE} \}};", " ".join(hooks))
-        assert f"{capture[1]} = &((*_1).0: S);" in hooks
+    assert image[1] == words[1] and re.search(RETURN, words.string)[1] == call
+    for hook in image[2], image[3]:
+        capture = re.search(rf"{hook} = \{{closure@[^}}]+\}} \{{ syntax: {PLACE} \}};", " ".join(hooks))
+        assert f"{capture[1]} = &((*_1).0: S);" in stage.blocks["bb0"][1]
+    _, _, store = stage.site(r"= store\(", rf"store\({PLACE}, copy _4, {PLACE}\)")
+    assert f"{store[1]} = &mut (((*_1).2: staged::Owners<std::fs::File>).0: std::vec::Vec<std::fs::File>);" in stage.body
     Body(mir, r"^response::<impl .*>::stage::\{closure#0\}").returning(
-        r"(_\d+) = no_retag copy \(\(\*_1\)\.0: &S\); (_\d+) = <Vec<u8> as Deref>::deref\(copy _2\)",
+        r"(_\d+) = no_retag copy \(\(\*_1\)\.0: &S\); (_\d+) = Vec::<u8>::as_slice\(copy _2\)",
         r"_0 = <S as Syntax>::can_encode\(copy _\d+, copy _\d+\)", abort=abort,
     )
     Body(mir, r"^response::<impl .*>::stage::\{closure#1\}").returning(
@@ -832,7 +829,7 @@ def response_retirement(mir, abort):
     take.check_unwind_edge(take.blocks["bb0"][1][-1], {}, abort, ("(_1.3: F)",))
 
     finish = Body(mir, rf"^response::<impl .*>::finish\(_1: {walker}, _2: Option<")
-    detach = rf"response::<impl {walker}>::into_files\((?:copy|move) _1\)"
+    detach = rf"Walker::<S, F>::into_files\((?:copy|move) _1\)"
     take, _, detached = finish.site(detach, rf"^(_\d+) = {detach} ->")
     finish.check_unwind(take, abort, ("_2",))
     send, moves, pair = finish.site(r"= finish_owners\(", rf"^_0 = finish_owners\((?:move|copy) {detached[1]}, {PLACE}\)")

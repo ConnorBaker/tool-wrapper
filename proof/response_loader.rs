@@ -1,8 +1,8 @@
 //! Relate a public walk to the data returned by its completed regular read.
 
 use super::{
-    Arguments, CStr, ControlFlow, Edit, Group, IncludeField, InputFiles, Kind, Limits, OsStrExt,
-    Path, Syntax, io, walk,
+    Arguments, CStr, ControlFlow, Edit, Group, IncludeField, Kind, Limits, OsStrExt, Path, Syntax,
+    io, walk,
 };
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -130,13 +130,12 @@ impl Syntax for Grammar {
     }
 }
 
-fn staging_during_visit<A, E>(
-    _: &mut InputFiles,
+fn staging_during_visit<S: Syntax, F>(
+    _: &mut super::Walker<S, F>,
+    _: super::Frame<'_>,
+    _: u8,
     _: &CStr,
-    _: &[Vec<u8>],
-    _: A,
-    _: E,
-) -> Result<Vec<u8>, crate::staged::StageError> {
+) -> Result<Vec<u8>, super::Failure> {
     unreachable!("inspection cannot stage a response file")
 }
 
@@ -144,7 +143,7 @@ fn staging_during_visit<A, E>(
 #[kani::solver(cadical)]
 #[kani::unwind(4)]
 #[kani::stub(crate::read_budget::regular, regular)]
-#[kani::stub(crate::staged::stage_encoded, staging_during_visit)]
+#[kani::stub(crate::response::Walker::stage, staging_during_visit)]
 fn public_visit_uses_observed_include_and_stops_before_next_field() {
     let observed = kani::any();
     OBSERVED.store(observed, Relaxed);

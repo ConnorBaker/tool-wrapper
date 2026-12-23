@@ -168,10 +168,6 @@ pub(super) fn gnu_group(words: &[Vec<u8>]) -> super::option::Group<'_, &[u8]> {
 pub(super) fn nul_free(word: &[u8]) -> bool {
     !word.contains(&0)
 }
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures !r,))]
-pub(super) const fn gnu_file_relative() -> bool {
-    false
-}
 #[cfg_attr(verus_keep_ghost, verus_spec(ensures
     crate::installed_open::label(GNU_STAGED_NAME) == b"gnu-response"@,
 ))]

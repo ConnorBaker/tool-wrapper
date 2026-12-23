@@ -174,7 +174,7 @@ fn case<const KEEP_FIRST: bool, const DECISION: u8>() -> usize {
 // The traversal stub fails the proof if either ordinary argument needs a path.
 macro_rules! check_owners {
     ($($name:ident: $keep:literal, $decision:ident, $count:literal; $witness:literal;)*) => {$(
-        #[kani::stub(crate::response::paths::walk, crate::response::paths::no_includes)]
+        #[kani::stub(crate::response::Walker::fields, crate::response::Walker::no_includes)]
         #[kani::stub(create_memfd, create)]
         #[kani::stub(<File as FileExt>::write_at, write)]
         #[kani::stub(<OwnedFd as Drop>::drop, close)]

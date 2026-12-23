@@ -91,7 +91,7 @@ copies both surviving slices with `Vec::extend_from_slice` and moves the
 new word between them. The proof uses the pinned vector extension and
 byte cloning laws. Later edits replace owned words in place. `OsStr` and
 `Path` preserve all Unix bytes.
-[Response law](design.md#response-file-reuse) · [Walk](../src/response/replay.rs) · [Loader](../src/response/load.rs) · [Rust Cow](https://doc.rust-lang.org/std/borrow/enum.Cow.html) · [Unix OsStrExt](https://doc.rust-lang.org/std/os/unix/ffi/trait.OsStrExt.html)
+[Response law](design.md#response-file-reuse) · [Walk](../src/response/walker.rs) · [Loader](../src/response/load.rs) · [Rust Cow](https://doc.rust-lang.org/std/borrow/enum.Cow.html) · [Unix OsStrExt](https://doc.rust-lang.org/std/os/unix/ffi/trait.OsStrExt.html)
 
 Staging assumes the pinned slice iterator's `position` calls the predicate
 on each original occurrence in order through the first refusal. The verifier
@@ -99,7 +99,11 @@ uses its consumed-prefix and result contract. The native harness checks call
 counts and argument identity even when words are equal.
 [Pinned slice iterator](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/core/src/slice/iter/macros.rs#L372-L388) · [Admission harness](../proof/response_storage.rs)
 
-Store an encoded child on the descriptor table left by the encoder. Custom
+Store an encoded child on the descriptor table left by the encoder.
+The [field loop](../src/response/include.rs) supplies the grammar's
+`STAGED_NAME`. Verus represents this static C string through a method.
+[Compiled calls](../verification/tests/editor-unwind.py) check the label
+and both encoder captures in the Rust build. Custom
 syntax, callbacks and destructors can change unrelated slots. Returning
 `PreparedArgs` transfers changed argv and retained owners.
 

@@ -1,6 +1,7 @@
 //! Compare native response visits with the pinned C-locale GNU expansion.
 
 use super::{Address, Image, Registration, Words, backs};
+use crate::response_walker::{Syntax, Vocabulary};
 use crate::{
     chronology::{self as order, End, Occurrence, Work},
     exec_runtime::{install_effects, installed_descriptor},
@@ -190,8 +191,8 @@ pub(crate) closed spec fn visited(log:History,argv:Words,complete:bool,files:Fil
 pub(crate) proof fn native_visits<I:replay::Traversal>(
     frame:&Frame<'_>,depth:nat,initial:I,observed:I,output:replay::ReplayResult,files:Files)
     requires replay::returned(frame,depth,initial,observed,output),
-        Frame::address(frame)==Address::empty(), !I::file_relative(), initial.progress().history.len()==0,
-        I::gnu(), same_contents(observed.progress().history,files,false),
+        Frame::address(frame)==Address::empty(), !I::Grammar::FILE_RELATIVE, initial.progress().history.len()==0,
+        I::Grammar::gnu(), same_contents(observed.progress().history,files,false),
     ensures visited(observed.progress().history,Frame::words(frame),
         output matches Ok(core::ops::ControlFlow::Continue(_)),files),
 {
@@ -344,7 +345,7 @@ pub(crate) open spec fn argv(root:&Frame<'_>,output:replay::ReplayResult) -> Wor
 pub(crate) open spec fn successful<I:replay::Traversal>(root:&Frame<'_>,depth:nat,before:I,after:I,r:replay::ReplayResult) -> bool {
     &&& replay::returned(root,depth,before,after,r)
     &&& before.progress().history.len()==0 && Frame::address(root)==Address::empty()
-    &&& replay::gnu_rewrite::<I>() && obs::encoded_stages(after.progress().history,I::encoding())
+    &&& replay::gnu_rewrite::<I>()
     &&& after.progress().fault is None
 }
 
@@ -478,7 +479,7 @@ impl Grammar {
 proof fn grammar(g:Grammar, ordinary:spec_fn(Bytes)->bool)
     requires g.editing ==> supplies(g.all,g.files), obs::gnu_profile(g.all,g.root), obs::keys(g.all).no_duplicates(),
         g.editing ==> obs::encoded_stages(g.all,|words:Words,bytes:Bytes| gnu_represents(bytes,words)),
-        g.editing ==> obs::admissible(g.all,0,ordinary),
+        g.editing ==> obs::admissible(g.all,ordinary),
         g.editing ==> forall|w:Bytes| #[trigger] ordinary(w) ==> !include_word(w),
     ensures g.accepts(g.all),
 {
@@ -750,7 +751,7 @@ proof fn nested(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,choice:Optio
 proof fn interpret<I:replay::Traversal>(root:&Frame<'_>,depth:nat,before:I,after:I,output:replay::ReplayResult,
     files:Files,editing:bool,d:nat)
     requires replay::returned(root,depth,before,after,output), Frame::address(root)==Address::empty(),
-        before.progress().history.len()==0, !I::file_relative(), I::gnu(),
+        before.progress().history.len()==0, !I::Grammar::FILE_RELATIVE, I::Grammar::gnu(),
         same_contents(after.progress().history,files,editing),
         editing ==> successful(root,depth,before,after,output) && supplies(after.progress().history,files) && d==depth,
     ensures agrees(vendor(files,Address::empty(),if editing {argv(root,output)} else {Frame::words(root)},d,0),
@@ -761,7 +762,7 @@ proof fn interpret<I:replay::Traversal>(root:&Frame<'_>,depth:nat,before:I,after
     let log=after.progress().history;
     let g=Grammar{all:log,root:orig,editing,files};
     assert(log.skip(0) =~= log);
-    grammar(g,|w:Bytes| I::ordinary(w));
+    grammar(g,|w:Bytes| I::Grammar::ordinary(w));
     if after.progress().fault is None {
         let words=argv(root,output);
         frame(g,h,log,orig,End::At(orig.len() as int,words),d);

@@ -200,20 +200,8 @@ pub(super) open spec fn admitted_word(log:History,i:int,ordinary:spec_fn(Seq<u8>
         && !word.contains(0) && ordinary(word))
 }
 
-pub(super) open spec fn admissible(log:History,base:int,ordinary:spec_fn(Seq<u8>)->bool) -> bool {
-    forall|i:int| 0 <= i && base <= i < log.len() ==> #[trigger] admitted_word(log,i,ordinary)
-}
-
-pub(super) proof fn join_admissible(before:History,after:History,base:int,ordinary:spec_fn(Seq<u8>)->bool)
-    requires super::replay::prefix(before,after), admissible(before,base,ordinary), admissible(after,before.len() as int,ordinary),
-    ensures admissible(after,base,ordinary),
-{
-    assert forall|i:int| 0 <= i && base <= i < after.len() implies #[trigger] admitted_word(after,i,ordinary) by {
-        if i < before.len() {
-            assert(admitted_word(before,i,ordinary));
-            assert(before.take(i+1) =~= after.take(i+1));
-        }
-    }
+pub(super) open spec fn admissible(log:History,ordinary:spec_fn(Seq<u8>)->bool) -> bool {
+    forall|i:int| 0 <= i < log.len() ==> #[trigger] admitted_word(log,i,ordinary)
 }
 
 pub(super) open spec fn lookup(log:History, key:Key) -> Option<Reply> {

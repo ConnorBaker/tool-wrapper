@@ -943,9 +943,8 @@ fn include_closes_before_decode_and_charges_before_prepare_errors()
     }
     let mut remaining = input.len() + 7;
     let result = load::run(
-        &mut &Reject(&path, false),
+        &Reject(&path, false),
         path.as_os_str().as_bytes(),
-        true,
         &mut remaining,
     );
     let failure = result.unwrap_err();
@@ -1091,8 +1090,13 @@ fn failed_response_prefix_suppresses_source_display() {
 
 #[test]
 fn empty_absolute_spelling_retains_the_native_resolution_failure() {
-    let mut grammar = &Gnu;
-    let error = load::Grammar::absolute(&mut grammar, b"").unwrap_err();
+    let mut remaining = 7;
+    let failure = load::run(&FileRelative(None), b"", &mut remaining).unwrap_err();
+    assert!(failure.path.is_empty());
+    assert_eq!(remaining, 7);
+    let LoadError::Resolve(error) = failure.source else {
+        panic!("an empty name must fail before opening");
+    };
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert!(error.raw_os_error().is_none());
     assert!(error.get_ref().is_none());

@@ -1,16 +1,16 @@
-//! Depth-first traversal of response groups, file lists and decoded child frames.
+//! Argument frames, word edits and the contract of a completed or interrupted walk.
 
+use super::issue::Cause;
+#[cfg(verus_keep_ghost)]
+use super::issue::{Contextual, GrammarError};
 #[cfg(verus_keep_ghost)]
 use super::{
-    chronology::{self as order, End, Work},
+    chronology::{self as order, End},
     model::{self, Address, Words},
     observations::{self as obs, History, Reply, Shape},
-    render,
-};
-use super::{
-    issue::{Cause, Contextual, GrammarError, contextual},
     option::{Group, Kind},
-    paths,
+    paths, render,
+    response_walker::{Syntax, Vocabulary},
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::process::tool::PreparedArgs;
@@ -24,10 +24,12 @@ use crate::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::{native_direct_output::PathIo, response_stage::descriptor_table as table};
+#[cfg(verus_keep_ghost)]
 use core::ops::ControlFlow;
 use std::borrow::Cow;
 #[cfg(verus_keep_ghost)]
 use std::fs::File;
+#[cfg(verus_keep_ghost)]
 use std::io;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -61,13 +63,6 @@ impl Default for Limits {
     }
 }
 
-pub(super) enum Rejection<'a, 'words> {
-    Depth(&'a [u8]),
-    InvalidPath,
-    InvalidSpan(&'a Frame<'words>),
-    InvalidFrame(&'a Frame<'words>),
-}
-
 /// The decision for one effective argument.
 pub enum Edit {
     /// Keep the argument and continue.
@@ -87,23 +82,6 @@ impl Edit {
     ))]
     pub fn replace(word: Vec<u8>) -> Self {
         Self::Replace(word, Owners::default())
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures match reason {
-        Rejection::Depth(path) => r.0 matches Some(bytes) && bytes@ == path@ && r.1 == GrammarError::Depth,
-        Rejection::InvalidPath => r == (None,GrammarError::InvalidPath),
-        Rejection::InvalidSpan(frame) => path_word(r.0) == Frame::path(frame) && r.1 == GrammarError::InvalidSpan,
-        Rejection::InvalidFrame(frame) => path_word(r.0) == Frame::path(frame) && r.1 == GrammarError::InvalidRebase,
-    },
-))]
-pub(super) fn rejection(reason: Rejection<'_, '_>) -> Contextual {
-    match reason {
-        Rejection::Depth(path) => contextual(Some(path), GrammarError::Depth),
-        Rejection::InvalidPath => (None, GrammarError::InvalidPath),
-        Rejection::InvalidSpan(frame) => contextual(frame.source(), GrammarError::InvalidSpan),
-        Rejection::InvalidFrame(frame) => contextual(frame.source(), GrammarError::InvalidRebase),
     }
 }
 
@@ -138,150 +116,14 @@ verus! {
     }
 }
 
-verus! {
-    #[verifier::prophetic]
-    pub(super) open spec fn checked(word:Seq<u8>, source:Option<&[u8]>,
-        validate:impl FnOnce(&[u8])->io::Result<()>, result:Result<(),Contextual>,
-    ) -> bool {
-        let at = |path:Option<Vec<u8>>| match (path,source) {
-            (Some(bytes),Some(name)) => bytes@ == name@,
-            (None,None) => true,
-            _ => false,
-        };
-        if word.contains(0) {
-            result matches Err((path,GrammarError::Nul)) && at(path)
-        } else {
-            match result {
-                Ok(()) => exists|candidate:&[u8]|
-                    candidate@ == word && #[trigger] validate.ensures((candidate,),Ok(())),
-                Err((path,GrammarError::Replacement(error))) => at(path) && (exists|candidate:&[u8]|
-                    candidate@ == word && #[trigger] validate.ensures((candidate,),Err(error))),
-                _ => false,
-            }
-        }
-    }
-}
-
-// The replacement owns exactly the files retained through validation.
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires forall|word:&[u8]| (decision matches Ok(Edit::Replace(value,_))
-            && word@ == prefix@+value@ && !word@.contains(0)) ==> #[trigger] validate.requires((word,)),
-    ensures final(files).0@ == old(files).0@ + transferred(decision),
-        match decision {
-            Ok(Edit::Replace(value,_)) => {
-                let spelling = prefix@+value@;
-                match r {
-                    Ok(Some(word)) => word@ == spelling && checked(spelling,source,validate,Ok(())),
-                    Err(Failure::Error(Cause::Grammar(error))) => checked(spelling,source,validate,Err(error)),
-                    _ => false,
-                }
-            },
-            _ => r == project_proposal(decision),
-        },
-))]
-pub(super) fn apply_edit(
-    files: &mut InputFiles,
-    decision: io::Result<Edit>,
-    prefix: &[u8],
-    source: Option<&[u8]>,
-    validate: impl FnOnce(&[u8]) -> io::Result<()>,
-) -> Result<Option<Vec<u8>>, Failure> {
-    proof_decl! { let ghost validator = validate; }
-    match decision {
-        Ok(Edit::Replace(value, mut inputs)) => {
-            files.0.append(&mut inputs.0);
-            let word = prefixed(prefix, value);
-            let candidate = word.as_slice();
-            let answer = if !super::bounds::nul_free(candidate) {
-                Err(contextual(source, GrammarError::Nul))
-            } else {
-                let reply = validate(candidate);
-                proof! { if let Ok(unit) = &reply { assert(*unit == ()); } }
-                match reply {
-                    Ok(()) => Ok(()),
-                    Err(error) => Err(contextual(source, GrammarError::Replacement(error))),
-                }
-            };
-            proof! {
-                if !word@.contains(0) {
-                    match &answer {
-                        Ok(()) => assert(validator.ensures((candidate,),Ok(()))),
-                        Err((_,GrammarError::Replacement(e))) => assert(validator.ensures((candidate,),Err(*e))),
-                        _ => assert(false),
-                    }
-                }
-                assert(checked(word@,source,validator,answer));
-            }
-            answer?;
-            Ok(Some(word))
-        }
-        Ok(Edit::Keep) => Ok(None),
-        Ok(Edit::Stop) => Err(Failure::Stopped),
-        Err(error) => Err(Failure::Error(Cause::Callback(error))),
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures admitted_group(index as int,len as nat,match source { Some(path) => Some(path@), None => None },answer,r),
-        r matches Ok((next,group)) ==> index < next <= len && next as int == index as int + group.words,
-))]
-pub(super) fn classify_group<'w, W>(
-    index: usize,
-    len: usize,
-    source: Option<&[u8]>,
-    answer: io::Result<Group<'w, W>>,
-) -> Result<(usize, Group<'w, W>), Contextual> {
-    let group = answer.map_err(
-        #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-            path_word(r.0) == match source { Some(path) => Some(path@), None => None },
-            r.1 == GrammarError::Group(e),
-        ))]
-        |e: io::Error| -> Contextual { contextual(source, GrammarError::Group(e)) },
-    )?;
-    match index.checked_add(group.words) {
-        Some(next) if group.words != 0 && next <= len => Ok((next, group)),
-        _ => Err(contextual(source, GrammarError::InvalidGroup)),
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures match answer {
-        Ok(value) => r == Ok(value),
-        Err(e) => r matches Err((path,GrammarError::Field(issue))) && issue == e
-            && path_word(path) == match source { Some(bytes) => Some(bytes@), None => None },
-    },
-))]
-pub(super) fn field_reply<T>(
-    source: Option<&[u8]>,
-    answer: io::Result<T>,
-) -> Result<T, Contextual> {
-    answer.map_err(
-        #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-            path_word(r.0) == match source { Some(path) => Some(path@), None => None },
-            r.1 == GrammarError::Field(e),
-        ))]
-        |e: io::Error| -> Contextual { contextual(source, GrammarError::Field(e)) },
-    )
-}
-
 pub(super) type Args<'a> = Cow<'a, [Vec<u8>]>;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(super) struct Walker<S, F> {
-    pub(super) syntax: S,
-    pub(super) remaining: usize,
-    pub(super) files: InputFiles,
-    pub(super) editor: F,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(super) struct Frame<'a> {
+pub(crate) struct Frame<'a> {
     pub(super) args: Args<'a>,
     pub(super) source: Option<Vec<u8>>,
     #[cfg(verus_keep_ghost)]
     pub(super) at: Ghost<Address>,
-    #[cfg(verus_keep_ghost)]
-    pub(super) input: Ghost<Option<super::load::Input>>,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -304,11 +146,10 @@ verus! {
         }
 
         pub(super) open spec fn path(frame: &Self) -> Option<Seq<u8>> {
-            match frame.source { Some(path) => Some(path@), None => None }
+            path_word(frame.source)
         }
 
         pub(super) open spec fn address(frame: &Self) -> Address { frame.at@ }
-        pub(super) open spec fn opened(frame: &Self) -> Option<super::load::Input> { frame.input@ }
     }
 }
 
@@ -328,7 +169,7 @@ pub(super) fn args_slice<'a, 'b>(args: &'b Args<'a>) -> &'b [Vec<u8>] {
         crate::quoting::word_bytes(final(words)@) ==
             crate::quoting::word_bytes(old(words)@).update(index as int, word@),
 ))]
-fn replace_word(words: &mut Args<'_>, index: usize, word: Vec<u8>) {
+pub(super) fn replace_word(words: &mut Args<'_>, index: usize, word: Vec<u8>) {
     match words {
         Cow::Borrowed(input) => {
             let mut args = Vec::with_capacity(input.len());
@@ -366,17 +207,17 @@ verus! {
         // A certified prefix identifies its initial actor, limit and callback.
         pub input_origin: Option<O>,
         pub fault: Option<Failure>,
-        pub fault_at: spec_fn(History,Words,Failure) -> bool,
+        pub diagnosed: bool,
     }
 
     impl<K:Observations,O> Progress<K,O> {
         pub(super) open spec fn ready(self) -> bool {
-            self.fault is None
+            self.fault is None && self.input_origin is Some
         }
         pub(super) open spec fn reports<T>(self,result:Result<T,Failure>) -> bool {
             match result {
                 Ok(_) => self.fault is None,
-                Err(e) => self.fault == Some(e) && (self.fault_at)(self.history,self.root_words,e),
+                Err(e) => self.fault == Some(e) && self.diagnosed,
             }
         }
         pub(super) open spec fn registrations(self) -> model::Registrations { obs::registrations(self.history) }
@@ -400,7 +241,7 @@ verus! {
     // meaningful together with that history and carries no second copy of it.
     pub(super) open spec fn observed<T,K:Observations,O>(before: Progress<K,O>, after: Progress<K,O>, reply: Result<T,Failure>) -> bool {
         &&& after.root_words == before.root_words
-        &&& before.input_origin is Some ==> after.input_origin == before.input_origin
+        &&& before.input_origin is Some && after.input_origin == before.input_origin
         &&& after.reports(reply)
     }
 
@@ -462,7 +303,7 @@ verus! {
         }
     }
 
-    proof fn missed_completed_frame(log:History,root:Words,at:Address,words:Words,revised:Words,scope:(int,nat,bool))
+    pub(super) proof fn missed_completed_frame(log:History,root:Words,at:Address,words:Words,revised:Words,scope:(int,nat,bool))
         requires group_end(log,at), obs::source(log,root,at) == Some(words),
             order::ledger_closed(log,scope.0,at,words,scope.1,scope.2,revised),
             obs::edited(log.skip(scope.0)), render::missed(log,at,scope.0),
@@ -478,6 +319,18 @@ verus! {
             (paths::operand(log,at,id) matches Some((input,_)) && !field.valid(cursor,input.len())))
     }
 
+    // A structural error follows a completed operation. It adds no new
+    // reply and must refer to the field, frame or file just reached.
+    pub(super) open spec fn structural(log:History,root:Words,relative:bool,source:Option<Seq<u8>>,reason:GrammarError) -> bool {
+        match reason {
+            GrammarError::InvalidSpan => invalid_span(log,source),
+            GrammarError::InvalidPath => source is None && invalid_stage_path(log),
+            GrammarError::InvalidRebase => exists|at:Address| #[trigger] invalid_frame(log,root,at) && obs::origin(log,at)==source,
+            GrammarError::Depth => source matches Some(path) && (paths::request(log,relative) matches Some((_,name)) && name==path),
+            _ => false,
+        }
+    }
+
     pub(super) open spec fn word_reply<E>(address:Address,index:int,word:Words,result:Result<Option<Vec<u8>>,E>) -> Reply {
         Reply::Word(address,index,model::Observation {
             word, replacement: match result { Ok(Some(word)) => Some(word@), _ => None },
@@ -485,135 +338,13 @@ verus! {
     }
 }
 
-proof_trait! {
-    trait Traversal {
-        spec {
-            type End;
-            spec fn finished(&self, keep:bool, end:Self::End) -> bool;
-            spec fn chosen(&self,frame:&Frame<'_>,index:usize,word:Self::Word<'_>) -> bool;
-            type Native: Observations;
-            type Origin;
-            #[verifier::prophetic]
-            spec fn progress(&self) -> Progress<Self::Native,Self::Origin>;
-            spec fn file_relative() -> bool;
-            spec fn gnu() -> bool;
-            spec fn observe(word: &Self::Word<'_>) -> Words;
-            spec fn base_path(frame: &Frame<'_>) -> Option<Seq<u8>>;
-            spec fn encoding() -> spec_fn(Words,Seq<u8>) -> bool;
-            spec fn ordinary(word: Seq<u8>) -> bool;
-        }
-        type Word<'a>;
-        fn group<'a>(&mut self, frame: &'a Frame<'_>, index: usize) -> (r: Result<(usize, Group<'a, Self::Word<'a>>), Failure>) {
-            requires old(self).progress().ready(), index < Frame::words(frame).len(),
-                group_input(old(self).progress().history,old(self).progress().root_words,Frame::address(frame),
-                    index as int,Frame::words(frame).skip(index as int),Frame::path(frame)),
-            ensures local(old(self).progress(), final(self).progress(), r),
-                final(self).progress().history == old(self).progress().history.push(group_reply(Frame::address(frame),index as int,r)),
-                r matches Ok((next, group)) ==> index < next <= Frame::words(frame).len() && next == index + group.words,
-                r matches Ok((_,Group { kind:Kind::Word(word), .. })) ==> final(self).chosen(frame,index,word),
-        }
-        fn edit(&mut self, frame: &Frame<'_>, index: usize, word: Self::Word<'_>, before_word: &[u8]) -> (r: Result<Option<Vec<u8>>, Failure>) {
-            requires old(self).progress().ready(), old(self).progress().input_origin is Some,
-                old(self).chosen(frame,index,word),
-                old(self).progress().history.last() matches Reply::Group(at,i,Some((_,p,Shape::Word)))
-                    && at == Frame::address(frame) && i == index && p == before_word@,
-                Frame::path(frame) == obs::origin(old(self).progress().history,Frame::address(frame)),
-                obs::source(old(self).progress().history,old(self).progress().root_words,Frame::address(frame)) is Some,
-            ensures {
-                let reply = final(self).progress().history.last();
-                let replacement = reply->Word_2.replacement;
-                &&& observed(old(self).progress(), final(self).progress(), r)
-                &&& final(self).progress().history == old(self).progress().history.push(reply)
-                &&& reply matches Reply::Word(at,i,call) && at == Frame::address(frame)
-                    && i == index && call.word == Self::observe(&word)
-                &&& final(self).progress().bytes_left == old(self).progress().bytes_left
-                &&& match r {
-                    Ok(Some(accepted)) => replacement matches Some(raw)
-                        && accepted@ == before_word@ + raw && !accepted@.contains(0) && Self::ordinary(accepted@),
-                    Ok(None) => replacement is None,
-                    Err(_) => true,
-                }
-            },
-        }
-        fn base<'a>(frame: &'a Frame<'_>) -> (r: Option<&'a [u8]>) {
-            requires Self::file_relative() ==> (Frame::path(frame) matches Some(path) ==> super::load::absolute_path(path)),
-            ensures Self::base_path(frame) == match r { Some(base) => Some(base@), None => None },
-                Self::base_path(frame) == paths::directory(Self::file_relative(),Frame::path(frame)),
-                !Self::file_relative() ==> r is None,
-        }
-        fn load<'a>(&mut self, parent: &Frame<'a>, group: usize, start: usize, path: &[u8]) -> (r: Result<Frame<'a>, Failure>) {
-            requires old(self).progress().ready(),
-                paths::request(old(self).progress().history,Self::file_relative()) ==
-                    Some((Frame::address(parent).push((group as int,start as int)),path@)),
-            ensures observed(old(self).progress(), final(self).progress(), r),
-                final(self).progress().history == old(self).progress().history.push(Reply::Read(
-                    Frame::address(parent).push((group as int,start as int)),path@,
-                    match r { Ok(child) => Frame::opened(&child), Err(_) => None })),
-                final(self).progress().bytes_left <= old(self).progress().bytes_left,
-                r matches Ok(child) ==> Frame::address(&child) == Frame::address(parent).push((group as int,start as int))
-                    && (Frame::opened(&child) matches Some(input) && Frame::path(&child) == Some(input.source)
-                        && super::load::child_input(input, Self::file_relative(), path@, input.source,
-                            Frame::words(&child), old(self).progress().bytes_left, final(self).progress().bytes_left)),
-        }
-        fn stage(&mut self, child: Frame<'_>, depth: u8) -> (r: Result<Vec<u8>, Failure>) {
-            requires
-                old(self).progress().ready() && Frame::path(&child) is Some,
-                obs::keys(old(self).progress().history).no_duplicates(),
-                exists|entered:int| #[trigger] staged_arguments(old(self).progress().history,entered,Frame::address(&child),
-                    Frame::path(&child)->Some_0,Frame::words(&child),depth as nat,Self::file_relative()),
-            ensures observed(old(self).progress(), final(self).progress(), r),
-                final(self).progress().history == old(self).progress().history.push(final(self).progress().history.last()),
-                final(self).progress().bytes_left == old(self).progress().bytes_left,
-                match r {
-                    Ok(path) => {
-                        &&& final(self).progress().history.last() matches Reply::Stage(reg)
-                        &&& reg.address == Frame::address(&child) && reg.depth == depth
-                        &&& reg.image.path == path@ && reg.image.words == Frame::words(&child)
-                        &&& reg.image.slot >= 3 && crate::staged::names_slot(path@,reg.image.slot)
-                        &&& (Self::encoding())(reg.image.words,reg.image.bytes)
-                    },
-                    Err(_) => final(self).progress().history.last() == Reply::FailedStage(Frame::address(&child)),
-                },
-        }
-        fn next_file(&mut self, frame: &Frame<'_>, group:usize, input:&[u8], separator:Option<u8>, cursor:usize) -> (r: Result<Option<super::bounds::IncludeField>,Failure>) {
-            requires old(self).progress().ready(), cursor <= input.len(),
-                Frame::path(frame) == obs::origin(old(self).progress().history,Frame::address(frame)),
-                obs::source(old(self).progress().history,old(self).progress().root_words,Frame::address(frame)) is Some,
-                paths::operand(old(self).progress().history,Frame::address(frame),group as int) == Some((input@,separator)),
-            ensures local(old(self).progress(), final(self).progress(), r),
-                final(self).progress().history == old(self).progress().history.push(Reply::Field(
-                    Frame::address(frame),group as int,cursor as int,match r { Ok(f) => Ok(f), Err(_) => Err(()) })),
-        }
-        fn encode_file(&mut self, frame:&Frame<'_>, group:usize, #[cfg(verus_keep_ghost)] cursor:Ghost<int>, path:Vec<u8>, separator:Option<u8>) -> (r:Option<Vec<u8>>) {
-            requires old(self).progress().ready(),
-                paths::operand(old(self).progress().history,Frame::address(frame),group as int) matches Some((_,sep)) && sep==separator,
-                !Self::file_relative() ==> path.len() > 0,
-            ensures local::<(),_,_>(old(self).progress(), final(self).progress(), Ok(())),
-                final(self).progress().history == old(self).progress().history.push(Reply::Encode(
-                    Frame::address(frame),group as int,cursor@,path@,match r { Some(b) => Some(b@), None => None })),
-        }
-        fn reject(&mut self, reason: Rejection<'_, '_>) -> (e: Failure) {
-            requires old(self).progress().ready(), old(self).progress().input_origin is Some,
-                reason matches Rejection::InvalidSpan(frame) ==> invalid_span(old(self).progress().history,Frame::path(frame)),
-                reason is InvalidPath ==> invalid_stage_path(old(self).progress().history),
-                reason matches Rejection::InvalidFrame(frame) ==>
-                    Frame::path(frame)==obs::origin(old(self).progress().history,Frame::address(frame)) &&
-                    invalid_frame(old(self).progress().history,old(self).progress().root_words,Frame::address(frame)),
-                reason matches Rejection::Depth(path) ==> (paths::request(old(self).progress().history,Self::file_relative())
-                    matches Some((_,name)) && name == path@),
-            ensures local::<(),_,_>(old(self).progress(), final(self).progress(), Err(e)),
-                final(self).progress().history == old(self).progress().history,
-        }
-        fn finish(self,args: Option<Vec<Vec<u8>>>,#[cfg(verus_keep_ghost)] end:&mut Ghost<Self::End>)
-            -> (r:Option<PreparedArgs<InputFiles>>) {
-            requires self.progress().input_origin is Some,
-            ensures Self::gnu() ==> obs::gnu_profile(self.progress().history,self.progress().root_words),
-                self.progress().holds_stages(), self.finished(args is Some,final(end)@),
-                match args {
-                    Some(words) => r matches Some(p) && p.args==words && p.inputs.0@==self.progress().owners,
-                    None => r is None,
-                },
-        }
+verus! {
+    pub(super) trait Traversal {
+        type Native: Observations;
+        type Origin;
+        #[verifier::prophetic]
+        spec fn progress(&self) -> Progress<Self::Native,Self::Origin>;
+        type Grammar: Syntax;
     }
 }
 
@@ -621,26 +352,24 @@ verus! {
     // The fixed initial state and each recorded primitive reply determine the
     // observed prefix. The concrete trace justifies the descriptor state at finish.
     pub(super) open spec fn traversal_result<T,K:Observations,O>(before: Progress<K,O>, after: Progress<K,O>, result: Result<T,Failure>) -> bool {
-        &&& after.root_words == before.root_words
-        &&& after.bytes_left <= before.bytes_left
-        &&& before.input_origin is Some && after.input_origin == before.input_origin
-        &&& after.reports(result)
+        observed(before,after,result) && after.bytes_left <= before.bytes_left
     }
 }
 
 verus! {
     pub(super) open spec fn occurrence<I:Traversal>(frame:&Frame<'_>,depth:nat) -> order::Occurrence {
         order::Occurrence { at:Frame::address(frame),source:Frame::path(frame),depth,
-            relative:I::file_relative() }
+            relative:I::Grammar::FILE_RELATIVE }
     }
 
     pub(super) open spec fn gnu_rewrite<I:Traversal>() -> bool {
-        &&& I::gnu() && !I::file_relative()
-        &&& forall|word:Seq<u8>| #[trigger] I::ordinary(word) ==> !obs::gnu_include(word)
-        &&& I::encoding() == |words:Words,bytes:Seq<u8>| crate::quoting::gnu_represents(bytes,words)
+        &&& I::Grammar::gnu() && !I::Grammar::FILE_RELATIVE
+        &&& forall|word:Seq<u8>| #[trigger] I::Grammar::ordinary(word) ==> !obs::gnu_include(word)
+        &&& I::Grammar::encoding() == |words:Words,bytes:Seq<u8>| crate::quoting::gnu_represents(bytes,words)
     }
 }
 
+#[cfg(verus_keep_ghost)]
 pub(super) type ReplayResult = Result<ControlFlow<(), Option<PreparedArgs<InputFiles>>>, Cause>;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -677,15 +406,16 @@ verus! {
         let first=before.progress().history;
         let edited=obs::edited(progress.history.skip(first.len() as int));
         &&& progress.holds_stages()
+        &&& obs::encoded_stages(progress.history,I::Grammar::encoding())
         &&& obs::source(first,before.progress().root_words,here.at) == Some(Frame::words(root))
-        &&& I::gnu() ==> obs::gnu_profile(progress.history,progress.root_words)
+        &&& I::Grammar::gnu() ==> obs::gnu_profile(progress.history,progress.root_words)
         &&& {
             let original = Frame::words(root);
             let log = progress.history.skip(first.len() as int);
             if progress.fault is Some { order::walk_prefix(log,here,original,End::Cut) }
             else if let Ok(ControlFlow::Continue(Some(PreparedArgs{args,..}))) = output {
                 order::walk_prefix(log,here,original,End::At(original.len() as int,crate::quoting::word_bytes(args@)))
-            } else if !I::file_relative() {
+            } else if !I::Grammar::FILE_RELATIVE {
                 order::walk_prefix(log,here,original,End::At(original.len() as int,original))
             } else {
                 exists|words:Words| #[trigger] order::walk_prefix(log,here,original,End::At(original.len() as int,words))
@@ -694,7 +424,7 @@ verus! {
         &&& obs::keys(progress.history).no_duplicates()
         &&& obs::grows(before.progress().history,progress.history,obs::group_suffix(Frame::address(root),0))
         &&& traversal_result(before.progress(),progress,match progress.fault { None => Ok(()), Some(e) => Err(e) })
-        &&& (progress.fault is None ==> obs::admissible(progress.history,before.progress().history.len() as int,|word:Seq<u8>| I::ordinary(word)))
+        &&& (progress.fault is None ==> obs::admissible(progress.history,|word:Seq<u8>| I::Grammar::ordinary(word)))
         &&& match progress.fault {
             Some(Failure::Error(e)) => output == Err(e),
             Some(Failure::Stopped) => output == Ok(ControlFlow::Break(())),
@@ -705,306 +435,6 @@ verus! {
         }
     }
 
-    #[verifier::prophetic]
-    pub(super) open spec fn concluded<I:Traversal>(root:&Frame<'_>,depth:nat,before:I,
-        actual:(I,I::End), output:ReplayResult) -> bool {
-        returned(root,depth,before,actual.0,output)
-            && actual.0.finished(output matches Ok(ControlFlow::Continue(Some(_))),actual.1)
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(output =>
-    requires io.progress().ready(), io.progress().input_origin is Some,
-        obs::keys(io.progress().history).no_duplicates(),
-        obs::fresh(io.progress().history,obs::group_suffix(Frame::address(&frame),0)),
-        I::file_relative() ==> (Frame::path(&frame) matches Some(path) ==> super::load::absolute_path(path)),
-        obs::source(io.progress().history,io.progress().root_words,Frame::address(&frame)) == Some(Frame::words(&frame)),
-        Frame::path(&frame) == obs::origin(io.progress().history,Frame::address(&frame)),
-    ensures concluded(&frame,depth as nat,io,final(actual)@,output),
-))]
-pub(super) fn session<I: Traversal>(
-    mut io: I,
-    mut frame: Frame<'_>,
-    depth: u8,
-    #[cfg(verus_keep_ghost)] actual: &mut Ghost<(I, I::End)>,
-) -> ReplayResult {
-    proof_decl! { let ghost initial = io; let ghost root = frame; }
-    let traversed = walk(&mut io, &mut frame, depth);
-    proof_decl! { let ghost after = io; let ghost revised = Frame::words(&frame); }
-    #[cfg(verus_keep_ghost)]
-    let mut end = verus_exec_expr!(Ghost(actual@.1));
-    let args = match (&traversed, frame.args) {
-        (Ok(true), Cow::Owned(args)) => Some(args),
-        _ => None,
-    };
-    let prepared = io.finish(
-        args,
-        #[cfg(verus_keep_ghost)]
-        &mut end,
-    );
-    let output = match traversed {
-        Ok(_) => Ok(ControlFlow::Continue(prepared)),
-        Err(Failure::Stopped) => Ok(ControlFlow::Break(())),
-        Err(Failure::Error(error)) => Err(error),
-    };
-    proof! {
-        if traversed is Ok {
-            let here = occurrence::<I>(&root,depth as nat);
-            let before = initial.progress().history;
-            assert(order::walk_prefix(after.progress().history.skip(before.len() as int),here,
-                Frame::words(&root),End::At(Frame::words(&root).len() as int,revised)));
-        }
-        *actual = Ghost((after,end@));
-        assert(concluded(&root,depth as nat,initial,actual@,output));
-    }
-    output
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).progress().ready(), old(io).progress().input_origin is Some,
-        obs::keys(old(io).progress().history).no_duplicates(),
-        I::file_relative() ==> (Frame::path(old(frame)) matches Some(path) ==> super::load::absolute_path(path)),
-        obs::fresh(old(io).progress().history,obs::group_suffix(Frame::address(old(frame)),0)),
-        obs::source(old(io).progress().history,old(io).progress().root_words,Frame::address(old(frame))) == Some(Frame::words(old(frame))),
-        Frame::path(old(frame)) == obs::origin(old(io).progress().history,Frame::address(old(frame))),
-    ensures {
-        let at = Frame::address(old(frame));
-        &&& traversal_result(old(io).progress(), final(io).progress(), r)
-        &&& order::walk_prefix(final(io).progress().history.skip(old(io).progress().history.len() as int),
-            occurrence::<I>(old(frame),depth as nat),Frame::words(old(frame)),
-            if r is Ok { End::At(Frame::words(old(frame)).len() as int,Frame::words(final(frame))) } else { End::Cut })
-        &&& Frame::address(final(frame)) == at && Frame::opened(final(frame)) == Frame::opened(old(frame))
-        &&& Frame::path(final(frame)) == Frame::path(old(frame))
-        &&& obs::keys(final(io).progress().history).no_duplicates()
-        &&& obs::grows(old(io).progress().history,final(io).progress().history,obs::group_suffix(at,0))
-        &&& r matches Ok(edited) ==> {
-            let log=final(io).progress().history;
-            &&& edited ==> final(frame).args is Owned
-            &&& Frame::words(final(frame)).len() == Frame::words(old(frame)).len()
-            &&& obs::admissible(log,old(io).progress().history.len() as int,|word:Seq<u8>| I::ordinary(word))
-                && (!edited || !render::missed(log,at,old(io).progress().history.len() as int))
-                && ((!I::file_relative() && !edited) ==> Frame::words(final(frame))==Frame::words(old(frame)))
-                && (edited == obs::edited(final(io).progress().history.skip(old(io).progress().history.len() as int)))
-        }
-    },
-    decreases depth, 2int,
-))]
-#[cfg_attr(verus_keep_ghost, verifier::rlimit(80))]
-#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
-pub(super) fn walk<I: Traversal>(
-    io: &mut I,
-    frame: &mut Frame<'_>,
-    depth: u8,
-) -> Result<bool, Failure> {
-    proof_decl! {
-        let ghost at = Frame::address(frame);
-        let ghost child_input = Frame::opened(frame);
-        let ghost region = obs::group_suffix(at,0);
-        let ghost original = Frame::words(frame);
-        let ghost work = Work::Frame(original);
-        let ghost first=io.progress().history;
-        let ghost base=first.len() as int;
-        let ghost here=occurrence::<I>(frame,depth as nat);
-    }
-    let len = args_slice(&frame.args).len();
-    let mut index = 0;
-    let mut did_edit = false;
-    let mut invalid_rebase = false;
-    proof! {
-        assert(original.take(0) =~= Words::empty());
-        assert(io.progress().history.skip(base) =~= Seq::<Reply>::empty());
-        assert(order::segment(Seq::<Reply>::empty(),here,work,End::At(0,original))) by {
-            reveal(order::segment);
-        }
-    }
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant io.progress().input_origin == old(io).progress().input_origin,
-            io.progress().bytes_left <= old(io).progress().bytes_left, io.progress().fault is None,
-            Frame::address(frame) == at, Frame::words(frame).len() == len,
-            Frame::opened(frame) == child_input, index <= len,
-            Frame::path(frame) == Frame::path(old(frame)),
-            index>0 ==> group_end(io.progress().history,at),
-            did_edit ==> index > 0 && frame.args is Owned,
-            did_edit == obs::edited(io.progress().history.skip(base)),
-            obs::keys(io.progress().history).no_duplicates(),
-            I::file_relative() ==> (Frame::path(frame) matches Some(path) ==> super::load::absolute_path(path)),
-            here == occurrence::<I>(frame,depth as nat),
-            work == Work::Frame(original),
-            order::segment(io.progress().history.skip(base),here,work,End::At(index as int,Frame::words(frame))),
-            obs::grows(old(io).progress().history,io.progress().history,region),
-            obs::fresh(io.progress().history,obs::group_suffix(at,index as int)),
-            Frame::words(frame).skip(index as int) == original.skip(index as int),
-            !I::file_relative() && !did_edit ==> Frame::words(frame)==original,
-            render::missed(io.progress().history,at,base) == invalid_rebase,
-            io.progress().root_words == old(io).progress().root_words,
-            obs::source(io.progress().history,io.progress().root_words,at) == Some(original),
-            Frame::path(frame) == obs::origin(io.progress().history,at),
-            obs::admissible(io.progress().history,base,|word:Seq<u8>| I::ordinary(word)),
-        decreases len-index,
-    ))]
-    while index < len {
-        proof_decl! {
-            let ghost start = index as int;
-            let ghost before_words = Frame::words(frame);
-            let ghost progress_at = End::At(start,before_words);
-            let ghost prior = io.progress().history;
-            let ghost untouched = obs::group_suffix(at,start);
-            let ghost group_key = (at,obs::Site::Group(start));
-            let ghost word_key = (at,obs::Site::Word(start));
-            let ghost fields = obs::field_suffix(at,start,0);
-            let ghost root_words = io.progress().root_words;
-            let ghost was_edited = did_edit;
-        }
-        proof! {
-            assert(Frame::words(frame).skip(start)[0] == original.skip(start)[0]);
-            assert(Frame::words(frame)[start] == original[start]);
-        }
-        let (next, replacement) = {
-            let grouped = io.group(frame, index);
-            proof_decl! {
-                let ghost begun = io.progress().history;
-                let ghost entry = io.progress().history.last();
-                let ghost beginning = |k:obs::Key| k == group_key;
-            }
-            proof! {
-                obs::fresh_subset(prior,untouched,beginning);
-                obs::recorded(prior,begun,group_key,beginning);
-                render::preserve_missed(prior,begun,at,base,beginning);
-                assert(begun.skip(prior.len() as int) =~= seq![begun.last()]);
-                obs::preserve_source(prior,begun,root_words,at);
-                obs::combine(old(io).progress().history,prior,begun,region,beginning);
-                obs::preserve_fresh(prior,begun,beginning,untouched,fields);
-                obs::preserve_fresh(prior,begun,beginning,untouched,|k:obs::Key| k == word_key);
-                if grouped is Err {
-                    order::step_suffix(prior,prior,begun,base);
-                    order::append(first,prior,begun,here,work,progress_at,End::Cut);
-                }
-            }
-            let (next, Group { prefix, kind, .. }) = grouped?;
-            proof_decl! { let ghost selected_group = begun.last(); let ghost later = obs::group_suffix(at,next as int); }
-            proof! {
-                obs::edited_reply(selected_group);
-                assert(!obs::edited(seq![selected_group]));
-                obs::join_admissible(prior,begun,base,|word:Seq<u8>| I::ordinary(word));
-                obs::preserve_fresh(prior,begun,beginning,untouched,later);
-            }
-            let replacement = match kind {
-                Kind::Word(word) => {
-                    let checked = io.edit(frame, index, word, prefix);
-                    proof! {
-                        let progress = io.progress().history;
-                        let word = |k:obs::Key| k == word_key;
-                        obs::recorded(begun,progress,word_key,word);
-                        obs::preserve_source(begun,progress,root_words,at);
-                        let body = progress.skip(begun.len() as int);
-                        assert(body =~= seq![progress.last()]);
-                        obs::edited_reply(progress.last());
-                        order::step_suffix(prior,begun,progress,base);
-                        assert(progress.skip(prior.len() as int) =~= seq![entry,progress.last()]);
-                        if checked is Err {
-                            order::append(first,prior,progress,here,work,progress_at,End::Cut);
-                        }
-                        obs::combine(old(io).progress().history,begun,progress,region,word);
-                        obs::preserve_fresh(begun,progress,word,later,later);
-                    }
-                    let replacement = checked?;
-                    did_edit |= replacement.is_some();
-                    proof! {
-                        let log=io.progress().history;
-                        assert(begun.push(log.last()) =~= log);
-                        let body=|k:obs::Key| k == word_key;
-                        render::preserve_missed(begun,log,at,base,body);
-                        obs::join_admissible(begun,io.progress().history,base,|word:Seq<u8>| I::ordinary(word));
-                        assert(obs::edited(io.progress().history.skip(base)) == (was_edited || replacement is Some));
-                    }
-                    replacement
-                }
-                Kind::Files { paths, separator } => {
-                    proof! {
-                        obs::lookup_observed(begun,begun.len()-1);
-                        assert(entry == Reply::Group(at,start,Some((next as int,prefix@,Shape::Fields(paths@,separator)))));
-                    }
-                    let selection = paths::walk(io, frame, index, paths, separator, depth);
-                    proof! {
-                        let progress = io.progress().history;
-                        let complete = selection is Ok;
-                        let item=progress.skip(prior.len() as int);
-                        assert(item =~= seq![entry]+progress.skip(begun.len() as int));
-                        assert(item[0]==entry && item.skip(1)=~=progress.skip(begun.len() as int));
-                        if !complete {
-                            assert(order::segment(item.skip(1),here,Work::Fields(start,paths@),End::Cut));
-                            order::append(first,prior,progress,here,work,progress_at,End::Cut);
-                        }
-                        order::step_suffix(prior,begun,progress,base);
-                        obs::combine(old(io).progress().history,begun,progress,region,fields);
-                        obs::preserve_fresh(begun,progress,fields,later,later);
-                    }
-                    let (selection, missed_here) = selection?;
-                    proof! {
-                        let log=io.progress().history;
-                        render::extend_missed(begun,log,at,base);
-                        assert(!I::file_relative() ==> !(selection is Rebase));
-                        let edit=paths::meaning(selection);
-                        assert(order::item(log.skip(prior.len() as int),here,work,progress_at,
-                            order::group_result(before_words,next as int,prefix@,edit.replacement())));
-                        obs::join_admissible(begun,io.progress().history,base,|word:Seq<u8>| I::ordinary(word));
-                        assert(obs::edited(io.progress().history.skip(base)) == (was_edited || selection is Stage));
-                    }
-                    invalid_rebase |= missed_here;
-                    did_edit |= matches!(selection, paths::PathEdit::Stage(_));
-                    match selection {
-                        paths::PathEdit::Keep => None,
-                        paths::PathEdit::Stage(word) | paths::PathEdit::Rebase(word) => {
-                            Some(prefixed(prefix, word))
-                        }
-                    }
-                }
-            };
-            (next, replacement)
-        };
-        proof! {
-            obs::preserve_source(prior,io.progress().history,root_words,at);
-            assert(obs::edited(io.progress().history.skip(base)) == did_edit);
-        }
-        proof_decl! {
-            let ghost actual=match &replacement {
-                Some(word) => before_words.update((next-1) as int,word@),
-                None => before_words,
-            };
-        }
-        proof! {
-            assert(obs::grows(prior,io.progress().history,untouched));
-            order::append(first,prior,io.progress().history,here,work,progress_at,End::At(next as int,actual));
-            assert forall|i:int| next <= i < len implies #[trigger] actual[i]==original[i] by {
-                assert(before_words[i]==before_words.skip(start)[i-start]);
-                assert(original[i]==original.skip(start)[i-start]);
-            }
-            assert(actual.skip(next as int) =~= original.skip(next as int));
-        }
-        index = next;
-        if let Some(word) = replacement {
-            replace_word(&mut frame.args, index - 1, word);
-        }
-    }
-    if did_edit && invalid_rebase {
-        proof! {
-            let log=io.progress().history;
-            assert(log.take(base) =~= old(io).progress().history);
-            let scope=(base,depth as nat,!I::file_relative());
-            assert(order::ledger_closed(log,scope.0,at,original,scope.1,scope.2,Frame::words(frame))) by {
-                reveal(order::ledger_closed);
-            }
-            assert(group_end(log,at));
-            missed_completed_frame(log,io.progress().root_words,at,original,Frame::words(frame),scope);
-            order::completed(log.skip(base),here,original,Frame::words(frame));
-        }
-        return Err(io.reject(Rejection::InvalidFrame(frame)));
-    }
-    proof! {
-        assert(original.take(len as int) =~= original);
-        assert(Frame::words(frame).take(len as int) =~= Frame::words(frame));
-    }
-    Ok(did_edit)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == prefix@ + value@,))]
