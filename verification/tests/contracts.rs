@@ -149,7 +149,7 @@ fn main() -> ExitCode {
                 &args.next().unwrap(),
                 mode == "scratch-wrapper-error",
             ),
-            b"elf-edit" => {
+            b"elf-edit" | b"archive-edit" => {
                 use std::io::{Seek, SeekFrom};
 
                 let mut file = File::options().read(true).write(true).open(path)?;
@@ -161,18 +161,29 @@ fn main() -> ExitCode {
                 if let Some(ordinal) = allocation {
                     ALLOCATION_TO_FAIL.set(ordinal);
                 }
-                let changed =
+                let archive = mode == "archive-edit";
+                let changed = if archive {
+                    tool_wrapper::artifact::normalize_archive_metadata(&mut artifact).map(|()| true)
+                } else {
                     tool_wrapper::artifact::edit_elf_sections(&mut artifact, b".edit", |payload| {
                         assert_eq!(payload, b"old");
                         println!("edit");
                         payload.copy_from_slice(b"new");
                         true
-                    });
+                    })
+                };
                 let remaining = ALLOCATION_TO_FAIL.replace(0);
                 assert_eq!(file.stream_position()?, 31);
                 if allocation.is_some() {
                     assert_eq!(remaining, 0);
-                    assert_eq!(changed.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+                    let error = changed.unwrap_err();
+                    if archive {
+                        error
+                            .downcast::<std::collections::TryReserveError>()
+                            .unwrap();
+                    } else {
+                        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+                    }
                     println!("allocation failed");
                     return Ok(0);
                 }

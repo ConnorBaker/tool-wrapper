@@ -40,6 +40,7 @@ macro_rules! with_actor {
 
 // Share the Rust effect declarations with the verifier. Only the contracts
 // and their logical state are erased from the normal build.
+#[cfg(any(feature = "wrapper", verus_keep_ghost))]
 macro_rules! proof_trait {
     (trait $($declaration:tt)*) => { proof_trait!(pub(super) trait $($declaration)*); };
     (

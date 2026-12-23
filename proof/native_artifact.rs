@@ -4,6 +4,10 @@ use crate::artifact_admission as admission;
 use crate::artifact_exact_write::{self as write, pwrite};
 use crate::elf_exact_read as read;
 use crate::file_bytes::positioned_write;
+use crate::native_commit::{self, Abi, File, Reply, current_slots};
+use crate::native_direct_output::PathIo;
+use crate::native_directory::has_slot;
+use crate::native_publication_io;
 use crate::rewrite;
 use crate::staged::{OpenFile, same_descriptor};
 use crate::transfers::advancing;
@@ -25,6 +29,7 @@ pub(crate) enum Error {
     ChangedLength,
     AddressRange,
     Allocation,
+    ArchiveReservation(Ghost<std::collections::TryReserveError>),
     UnexpectedEof,
     WriteZero,
     Malformed,
@@ -302,12 +307,14 @@ impl<K: Kernel,A: read::Allocator> Backing<K,A> {
     }
 
     pub(crate) open spec fn mode_checked(&self, end: &Self, r: Result<(), Error>) -> bool {
-        flag_event(self.kernel, end.kernel, r) && retains(&self.kernel, &end.kernel) &&
+        (r matches Err(e) ==> e is Os || e is Append) &&
+            flag_event(self.kernel, end.kernel, r) && retains(&self.kernel, &end.kernel) &&
             self.allocator == end.allocator
     }
 
     pub(crate) open spec fn range_written(&self, end: &Self, offset: u64, bytes: Seq<u8>, r: Result<(), Error>) -> bool {
         self.allocator == end.allocator &&
+            (r matches Err(e) ==> e is Os || e is Append || e is WriteZero) &&
             retains(&self.kernel, &end.kernel) && write_attempt(self.kernel,end.kernel,offset,bytes,r) &&
             (writable(self.kernel,end.kernel) ==> r is Ok)
     }
@@ -323,6 +330,7 @@ impl<K:Kernel,A:read::Allocator> Backing<K,A> {
         requires offset+bytes.len() <= old(self).image().len(), offset+bytes.len() <= u64::MAX,
         ensures old(self).allocator == final(self).allocator,
             write::completed(&old(self).kernel,&final(self).kernel,offset,bytes@,r),
+            r matches Err(e) ==> e is Os || e is WriteZero,
             positioned_write(old(self).image(),offset,bytes@,final(self).image(),old(self).buffered(),r),
     { write::all(&mut self.kernel,bytes,offset) }
 }
@@ -366,6 +374,85 @@ pub(crate) fn check_mode<K:Kernel,A:read::Allocator>(file:&mut Backing<K,A>) -> 
         final(file).buffered() == old(file).buffered(),
 {
     admission::require_positioned(appends(&mut file.kernel))
+}
+
+// Only Linux's stable-file view crosses from descriptor to byte operations.
+// Positioned calls record physical effects. Neither borrowing the
+// file nor returning it consumes or replaces a descriptor.
+pub(crate) trait EditIo:PathIo {
+    type Kernel:self::Kernel;
+    type Allocator:crate::elf_exact_read::Allocator;
+    spec fn image(&self,fd:i32) -> Seq<u8>;
+    fn borrow(&self,file:&File,size:u64,verified:Ghost<(Abi,Self)>) -> (b:Buffer<Self>)
+        requires native_publication_io::admitted(&verified@.1,self,verified@.0,*file,size,Ok(size)),
+        ensures stable_view(self,*file,size,self.image(file.descriptor),&b);
+    // Rejoin after a returning byte callback, whose other descriptor effects
+    // remain external. The active open description must still be borrowed.
+    fn resume(&mut self,file:&File,output:&Buffer<Self>)
+        requires binding(old(self),*file,output.descriptor()),
+        ensures native_commit::retains(old(self),final(self)), native_publication_io::retains(old(self),final(self),file.descriptor),
+            final(self).image(file.descriptor) == output.image();
+
+    spec fn retired<F>(&self,capture:F,after:&Self,borrowed:Option<File>) -> bool;
+
+    fn after_edit(&mut self,file:&File,reply:&Result<(),Error>)
+        ensures native_commit::retains(old(self),final(self)),
+            native_publication_io::retains(old(self),final(self),file.descriptor);
+
+    // Rust destroys this capture. Its returning effects extend the history and
+    // let the wrapper keep borrowing its own file description.
+    fn drop_capture<F>(&mut self,capture:F,borrowed:Option<&File>)
+        ensures native_commit::retains(old(self),final(self)),
+            old(self).retired(capture,final(self),match borrowed { Some(file) => Some(*file), None => None }),
+            borrowed matches Some(file) ==> native_publication_io::retains(old(self),final(self),file.descriptor);
+}
+
+pub(crate) type Buffer<K> = Backing<<K as EditIo>::Kernel,<K as EditIo>::Allocator>;
+
+pub(crate) open spec fn binding<K:PathIo>(io:&K,file:File,descriptor:(u32,int,int,bool)) -> bool {
+    let slots = current_slots(io);
+    let (fd,description,_,close) = descriptor;
+    has_slot(slots,file.descriptor) ==> (fd == file.descriptor && description == slots[fd].description
+        && close == slots[fd].close_on_exec)
+}
+
+pub(crate) open spec fn stable_view<I:PathIo,K:Kernel,A:crate::elf_exact_read::Allocator>(
+    io:&I,file:File,size:u64,image:Seq<u8>,b:&Backing<K,A>,
+) -> bool {
+    &&& b.ready() && b.image().len() == size && b.image() == image
+    &&& b.descriptor().0 == file.descriptor
+    &&& binding(io,file,b.descriptor())
+    &&& io.history().last().1 matches Reply::Flags(bits) ==> b.kernel.flags()==bits
+}
+
+// Return the borrowed image before retiring any unused capture.
+pub(crate) open spec fn completed<K:EditIo,C>(start:&K, end:&K, loan:&File, file:&Buffer<K>, unused:Option<C>) -> bool {
+    &&& native_commit::retains(start,end)
+    &&& native_publication_io::retains(start,end,loan.descriptor)
+    &&& exists|joined:K| #[trigger] native_commit::retains(start,&joined) &&
+        native_publication_io::retains(start,&joined,loan.descriptor) &&
+        joined.image(loan.descriptor) == file.image() &&
+        match unused {
+            Some(edit) => joined.retired(edit,end,Some(*loan)) && native_commit::retains(&joined,end) &&
+                native_publication_io::retains(&joined,end,loan.descriptor),
+            None => joined == *end,
+        }
+}
+
+pub(crate) fn finish<K:EditIo,C>(io:&mut K, loan:&File, file:&Buffer<K>, unused:Option<C>)
+    requires binding(old(io),*loan,file.descriptor()),
+    ensures completed(old(io),final(io),loan,file,unused),
+{
+    io.resume(loan,file);
+    let ghost joined = *io;
+    if let Some(edit) = unused {
+        io.drop_capture(edit,Some(loan));
+        proof {
+            native_commit::retain(old(io),&joined,io);
+            native_publication_io::retain_loan(old(io),&joined,io,loan.descriptor);
+        }
+    }
+    assert(native_commit::retains(old(io),&joined));
 }
 
 // Each primitive has already proved progress under conditions on its

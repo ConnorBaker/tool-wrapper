@@ -724,10 +724,8 @@ fn refuse_write(file: &File, bytes: &[u8], offset: u64) -> io::Result<usize> {
 #[kani::stub(<File as std::os::unix::fs::FileExt>::write_at, refuse_write)]
 #[kani::unwind(4)]
 fn writes_keep_the_admitted_file() {
-    use crate::artifact::metadata::ArchiveEdit;
     let (fd, at, size, data): (i32, u64, u64, [u8; 24]) = kani::any();
-    let elf: bool = kani::any();
-    let len: usize = if elf { kani::any() } else { data.len() };
+    let len: usize = kani::any();
     let index: usize = kani::any();
     kani::assume(
         fd >= 0 && index < len && len <= data.len() && at <= size && len as u64 <= size - at,
@@ -743,13 +741,9 @@ fn writes_keep_the_admitted_file() {
     // SAFETY: The model supplies this open slot and no close is issued.
     let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
     let mut output = Artifact { file: &file, size };
-    let result = if elf {
-        output.write(at, &data[..len])
-    } else {
-        ArchiveEdit::write(&mut output, at, &data)
-    };
+    let result = output.write(at, &data[..len]);
     assert!(WRITE.get().is_none());
     assert!(result.unwrap_err().raw_os_error() == Some(Errno::NOSPC.raw_os_error()));
-    kani::cover!(elf && at > i64::MAX as u64, "high ELF offset");
-    kani::cover!(!elf && index == 23, "last byte of the archive fields");
+    kani::cover!(at > i64::MAX as u64, "high ELF offset");
+    kani::cover!(index == 23, "last byte of the archive fields");
 }

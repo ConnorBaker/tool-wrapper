@@ -3,11 +3,20 @@
 #[cfg(not(verus_keep_ghost))]
 use crate::archive::{header, layout};
 #[cfg(verus_keep_ghost)]
-use crate::file_bytes::{overwrite, positioned_write};
-#[cfg(verus_keep_ghost)]
-use crate::{header, layout};
+use crate::{
+    archive_metadata::{Reservation, Slots, malformed, reservation_error},
+    elf_exact_read::Allocator,
+    file_bytes::overwrite,
+    header, layout,
+    native_artifact::{self as native, Artifact, Error, Kernel},
+};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(not(verus_keep_ghost))]
+use {
+    super::Artifact,
+    std::{io::Error, vec::Vec as Slots},
+};
 
 #[cfg(verus_keep_ghost)]
 #[path = "../../proof/archive_normal_form.rs"]
@@ -22,36 +31,6 @@ verus! {
         else { overwrite(normalized(bytes,offsets.drop_last(),value),offsets.last() as int,value) }
     }
 
-    pub(super) type Reservation<E> = (nat,Result<(),E>);
-
-    pub(super) open spec fn reserved<E>(calls:Seq<Reservation<E>>, count:nat) -> bool {
-        calls.len() == count && forall|i:int| 0 <= i < count ==> {
-            let call = #[trigger] calls[i];
-            call.0 == i && call.1 is Ok
-        }
-    }
-
-    pub(super) open spec fn allocation_phase<E>(calls:Seq<Reservation<E>>, r:Result<(),E>) -> bool {
-        reserved(calls,calls.len()) || (r matches Err(e) && calls.len() > 0
-            && reserved(calls.drop_last(),(calls.len()-1) as nat)
-            && calls.last() == ((calls.len()-1) as nat,Err(e)))
-    }
-
-    pub(super) type Write<E> = (u64,Seq<u8>,Result<(),E>);
-
-    // Reads, mode checks and reservations leave this state unchanged.
-    pub(super) struct Image<E> {
-        pub bytes: Seq<u8>,
-        pub descriptor: (u32,int,int,bool),
-        pub buffered: bool,
-        pub ready: bool,
-        pub writes: Seq<Write<E>>,
-    }
-
-    pub(super) open spec fn status<E>(fault:Option<E>) -> Result<(),E> {
-        match fault {Some(e) => Err(e), None => Ok(())}
-    }
-
     pub(super) open spec fn valid(offsets:Seq<u64>, limit:u64) -> bool {
         forall|j:int| 0 <= j < offsets.len() ==> (#[trigger] offsets[j]) + (header::MODE - header::DATE) <= limit
     }
@@ -61,93 +40,10 @@ verus! {
             (#[trigger] offsets[a]) + header::LENGTH <= (#[trigger] offsets[b])
     }
 
-    pub(super) open spec fn success<E>(writes:Seq<Write<E>>, offsets:Seq<u64>, value:Seq<u8>) -> bool {
-        writes.len() == offsets.len() &&
-            forall|i:int| 0 <= i < offsets.len() ==> #[trigger] writes[i] == (offsets[i],value,Ok(()))
-    }
-
     pub(super) open spec fn outside(p:int, offsets:Seq<u64>, count:int) -> bool {
         !(exists|j:int| 0 <= j < count && #[trigger] offsets[j] <= p < offsets[j] + (header::MODE - header::DATE))
     }
 
-    pub(super) open spec fn finished<E>(before:Seq<u8>, offsets:Seq<u64>, value:Seq<u8>, limit:u64,
-        writes:Seq<Write<E>>, after:Seq<u8>, buffered:bool, r:Result<(),E>) -> bool {
-        &&& after.len() == before.len()
-        &&& match r {
-            Ok(()) => success(writes,offsets,value) && after == normalized(before,offsets,value),
-            Err(e) => {
-                let n = writes.len() - 1;
-                &&& 0 <= n < offsets.len()
-                &&& success(writes.drop_last(),offsets.take(n),value)
-                &&& writes.last() == (offsets[n],value,Err(e))
-                &&& positioned_write(normalized(before,offsets.take(n),value),
-                    offsets[n],value,after,buffered,Err(e))
-            }
-        }
-        &&& forall|p:int| 0 <= p < limit && outside(p,offsets,offsets.len() as int)
-            ==> #[trigger] after[p] == before[p]
-    }
-}
-
-proof_trait! {
-    trait ArchiveEdit {
-        spec {
-            spec fn gate(&self, end:&Self, r:Result<(),Self::Error>) -> bool;
-            spec fn capacity(offsets:&Vec<u64>) -> usize;
-            spec fn frame(&self, end:&Self) -> bool;
-            spec fn write_step(&self, end:&Self, at:u64, bytes:Seq<u8>, r:Result<(),Self::Error>) -> bool;
-            spec fn read_step(&self, end:&Self, at:u64, len:nat, r:Result<(),Self::Error>) -> bool;
-            spec fn reserve_step(&self, end:&Self, r:Result<(),Self::Error>) -> bool;
-            spec fn image(&self) -> Image<Self::Error>;
-            spec fn reserves(&self) -> Seq<Reservation<Self::Error>>;
-            spec fn fault(&self) -> Option<Self::Error>;
-            spec fn invalid() -> Self::Error;
-        }
-        type Error;
-        fn check_mode(&mut self) -> (r:Result<(),Self::Error>) {
-            ensures old(self).gate(final(self),r), old(self).frame(final(self)),
-                forall|a:&Self| a.frame(old(self)) ==> #[trigger] a.frame(final(self)),
-                final(self).image() == old(self).image(),
-                final(self).fault() == old(self).fault(), final(self).reserves() == old(self).reserves(),
-        }
-        fn extent(&self) -> (r:u64) {
-            requires self.image().ready,
-            ensures r == self.image().bytes.len(),
-        }
-        fn read(&mut self, offset:u64, into:&mut [u8]) -> (r:Result<(),Self::Error>) {
-            requires old(self).image().ready, old(self).fault() is None,
-                offset + old(into).len() <= old(self).image().bytes.len(),
-            ensures final(self).image() == old(self).image(),
-                forall|a:&Self| a.frame(old(self)) ==> #[trigger] a.frame(final(self)),
-                final(self).reserves() == old(self).reserves(), status(final(self).fault()) == r,
-                r is Ok ==> final(into)@ == old(self).image().bytes.subrange(offset as int,offset+old(into).len()),
-                old(self).read_step(final(self),offset,old(into).len() as nat,r),
-        }
-        fn reserve(&mut self, offsets:&mut Vec<u64>) -> (r:Result<(),Self::Error>) {
-            requires old(self).fault() is None, old(self).reserves().len() == old(offsets).len(),
-            ensures old(self).reserve_step(final(self),r),
-                forall|a:&Self| a.frame(old(self)) ==> #[trigger] a.frame(final(self)),
-                final(self).image() == old(self).image(), final(self).fault() == match r {Err(e) => Some(e), Ok(_) => None},
-                final(offsets)@ == old(offsets)@,
-                final(self).reserves() == old(self).reserves().push((old(offsets).len() as nat,r)),
-                r is Ok ==> final(offsets).len() < Self::capacity(final(offsets)),
-        }
-        fn write(&mut self, offset:u64, value:&[u8]) -> (r:Result<(),Self::Error>) {
-            requires old(self).image().ready, offset as int + value.len() <= old(self).image().bytes.len(),
-            ensures old(self).write_step(final(self),offset,value@,r),
-                forall|a:&Self| a.frame(old(self)) ==> #[trigger] a.frame(final(self)),
-                final(self).image().ready, final(self).image().descriptor == old(self).image().descriptor,
-                final(self).image().writes == old(self).image().writes.push((offset,value@,r)),
-                final(self).image().buffered == old(self).image().buffered,
-                final(self).reserves() == old(self).reserves(),
-                final(self).fault() == old(self).fault(),
-                positioned_write(old(self).image().bytes,offset,value@,final(self).image().bytes,old(self).image().buffered,r),
-        }
-        fn malformed(&self) -> (error:Self::Error) { ensures error == Self::invalid(), }
-    }
-}
-
-verus! {
     pub(super) open spec fn edit(raw:Seq<u8>, value:Seq<u8>) -> bool {
         let prior = raw.subrange(header::DATE as int,header::MODE as int);
         prior != value && !(header::name_field(raw) == header::NAMES@ &&
@@ -169,125 +65,138 @@ verus! {
         }
     }
 
-    pub(super) open spec fn planned<E>(wanted:Option<Seq<u64>>, fault:Option<E>, invalid:E, result:Result<Vec<u64>,E>) -> bool {
-        match fault {
-            Some(e) => result == Err(e),
-            None => match wanted {
-                Some(offsets) => result matches Ok(edits) && edits@ == offsets,
-                None => result == Err(invalid),
-            }
-        }
+    pub(super) open spec fn reserved(n:nat) -> Seq<Reservation> {
+        Seq::new(n,|i:int| (i as nat,1usize,Ok(())))
     }
 
-    pub(super) open spec fn keeps<A:ArchiveEdit>(start:&A, end:&A) -> bool {
-        forall|entry:&A| entry.frame(start) ==> #[trigger] entry.frame(end)
+    // Stack reads and fixed-width writes share this descriptor for the whole operation.
+    pub(super) open spec fn frame<K:Kernel,A:Allocator>(begin:&Artifact<K,A>,end:&Artifact<K,A>) -> bool {
+        &&& end.ready() && begin.size == end.size && begin.descriptor() == end.descriptor()
+        &&& begin.buffered() == end.buffered() && begin.file.allocator == end.file.allocator && begin.file.retained(&end.file)
+    }
+
+    pub(super) open spec fn available<K:Kernel,A:Allocator>(begin:&Artifact<K,A>, end:&Artifact<K,A>, calls:Seq<Reservation>) -> bool {
+        &&& native::readable(begin.file.kernel,end.file.kernel)
+        &&& native::writable(begin.file.kernel,end.file.kernel)
+        &&& forall|i:int| 0 <= i < calls.len() ==> (#[trigger] calls[i]).2 is Ok
+    }
+
+    pub(super) open spec fn read<K:Kernel,A:Allocator>(begin:&Artifact<K,A>, end:&Artifact<K,A>,
+        at:u64, len:nat, r:Result<(),Error>) -> bool {
+        begin.size == end.size && exists|bytes:Seq<u8>| bytes.len() == len &&
+            #[trigger] begin.file.exact_read(&end.file,at,bytes,r)
     }
 
     // A complete member consumes one header and reserves one slot iff edited.
-    // None is a terminal observation, including EOF or a malformed short tail.
-    pub(super) open spec fn member<A:ArchiveEdit>(begin:&A, end:&A, at:u64, next:Option<u64>, thin:bool, value:Seq<u8>) -> bool {
-        let limit = begin.image().bytes.len() as u64;
-        let n = header::LENGTH as nat;
-        let r = status(end.fault());
-        if !layout::wants_header(at,limit) { next is None && begin == end }
-        else {
-            let raw = begin.image().bytes.subrange(at as int,at + n);
-            ||| next is None && r is Err && begin.read_step(end,at,n,r)
-            ||| match layout::decoded_at(raw,at,limit,thin) {
-                None => next is None && r is Ok && begin.read_step(end,at,n,Ok(())),
-                Some((_,pos)) if edit(raw,value) =>
-                    next == (if r is Ok {Some(pos)} else {None}) && exists|mid:&A|
-                        #[trigger] begin.read_step(mid,at,n,Ok(())) && mid.fault() is None && mid.reserve_step(end,r),
-                Some((_,pos)) => next == Some(pos) && r is Ok && begin.read_step(end,at,n,Ok(())),
+    // None terminates the scan at EOF, a malformed member or a failed operation.
+    pub(super) open spec fn member<K:Kernel,A:Allocator>(begin:&Artifact<K,A>, end:&Artifact<K,A>,
+        at:u64, next:Option<u64>, thin:bool, n:nat, calls:Seq<Reservation>, r:Result<(),Error>) -> bool {
+        let len = header::LENGTH as nat;
+        if !layout::wants_header(at,begin.size) {
+            next is None && begin == end && calls == reserved(n)
+                && r == if at == begin.size { Ok(()) } else { Err(Error::Malformed) }
+        } else {
+            let raw = begin.image().subrange(at as int,at + len);
+            ||| next is None && r is Err && calls == reserved(n) && read(begin,end,at,len,r)
+            ||| read(begin,end,at,len,Ok(())) && match layout::decoded_at(raw,at,begin.size,thin) {
+                None => next is None && r == Err(Error::Malformed) && calls == reserved(n),
+                Some((_,pos)) if edit(raw,ZERO_FIELDS@) =>
+                    next == (if r is Ok {Some(pos)} else {None}) && calls == reserved(n).push((n,1usize,r))
+                    && (r matches Err(e) ==> e is ArchiveReservation),
+                Some((_,pos)) => next == Some(pos) && r is Ok && calls == reserved(n),
             }
         }
     }
 
-    pub(super) open spec fn through<A:ArchiveEdit>(begin:&A, end:&A, at:u64, thin:bool, value:Seq<u8>) -> bool
+    pub(super) open spec fn through<K:Kernel,A:Allocator>(begin:&Artifact<K,A>, end:&Artifact<K,A>, at:u64, thin:bool, n:nat) -> bool
         decreases at,
     {
-        &&& keeps(begin,end)
-        &&& end.fault() is None
-        &&& if at == 8 { begin.read_step(end,0,8,Ok(())) }
-        else { exists|prev:&A,pos:u64| pos < at && #[trigger] member(prev,end,pos,Some(at),thin,value)
-            && through(begin,prev,pos,thin,value) }
+        if at == 8 { n == 0 && read(begin,end,0,8,Ok(())) }
+        else { exists|prev:&Artifact<K,A>,pos:u64,m:nat| pos < at &&
+            #[trigger] member(prev,end,pos,Some(at),thin,m,reserved(n),Ok(())) && through(begin,prev,pos,thin,m) }
     }
 
-    pub(super) open spec fn scanned<A:ArchiveEdit>(begin:&A, end:&A) -> bool {
-        let format = header::format(begin.image().bytes.take(8));
-        &&& keeps(begin,end)
-        &&& if begin.image().bytes.len() < 8 { begin == end }
+    pub(super) open spec fn scanned<K:Kernel,A:Allocator>(begin:&Artifact<K,A>, end:&Artifact<K,A>, calls:Seq<Reservation>, r:Result<(),Error>) -> bool {
+        let format = header::format(begin.image().take(8));
+        if begin.size < 8 { begin == end && calls.len() == 0 && r is Ok }
         else {
-            ||| (status(end.fault()) is Err || format is None) && begin.read_step(end,0,8,status(end.fault()))
-            ||| format matches Some(thin) && exists|prev:&A,at:u64|
-                #[trigger] through(begin,prev,at,thin,ZERO_FIELDS@)
-                && member(prev,end,at,None,thin,ZERO_FIELDS@)
+            ||| (r is Err || format is None) && calls.len() == 0 && read(begin,end,0,8,r)
+            ||| format matches Some(thin) && exists|prev:&Artifact<K,A>,at:u64,n:nat|
+                #[trigger] through(begin,prev,at,thin,n) && member(prev,end,at,None,thin,n,calls,r)
         }
     }
 
-    pub(super) open spec fn edits<A:ArchiveEdit>(begin:&A, end:&A) -> bool
-        decreases end.image().writes.len(),
-    {
-        &&& keeps(begin,end)
-        &&& if end.image().writes.len() == 0 { begin == end }
-        else {
-            let op = end.image().writes.last();
-            exists|prev:&A| #[trigger] prev.write_step(end,op.0,op.1,op.2)
-                && end.image().writes == prev.image().writes.push(op)
-                && positioned_write(prev.image().bytes,op.0,op.1,end.image().bytes,prev.image().buffered,op.2)
-                && edits(begin,prev)
-        }
-    }
-
-    // The actual descriptor and allocator endpoints of adjacent calls coincide.
-    // One scan ends before the first edit. Either phase can end on a failure.
-    pub(super) open spec fn effects<A:ArchiveEdit>(begin:&A, end:&A) -> bool {
-        exists|scan:&A| #[trigger] scanned(begin,scan) && edits(scan,end)
+    pub(super) open spec fn scan_result<K:Kernel,A:Allocator>(begin:&Artifact<K,A>, end:&Artifact<K,A>, calls:Seq<Reservation>, r:Result<(),Error>) -> bool {
+        let wanted = plan(begin.image());
+        &&& begin.image() == end.image() && scanned(begin,end,calls,r)
+        &&& r == Err(Error::Malformed) ==> wanted is None
+        &&& available(begin,end,calls) ==> r == if wanted is Some { Ok(()) } else { Err(Error::Malformed) }
+        &&& wanted matches Some(fields) ==> calls.len() <= fields.len()
+        &&& if r matches Err(Error::ArchiveReservation(_)) {
+            calls.len() > 0 && calls == reserved((calls.len()-1) as nat).push(((calls.len()-1) as nat,1usize,r))
+        } else { calls == reserved(calls.len()) }
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn malformed() -> Error {
+    Error::other("the output is a malformed ar archive")
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn reservation_error(e: std::collections::TryReserveError) -> Error {
+    Error::other(e)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).image().ready, old(io).fault() is None, old(io).image().bytes.len() == limit, old(io).reserves().len() == 0,
-    ensures scanned(old(io),final(io)),
-        final(io).image() == old(io).image(), allocation_phase(final(io).reserves(),match r { Ok(_) => Ok(()), Err(e) => Err(e) }),
-        planned(plan(old(io).image().bytes),final(io).fault(),A::invalid(),r),
-        plan(old(io).image().bytes) matches Some(edits)
-            ==> final(io).reserves().len() <= edits.len(),
-        r matches Ok(fields) ==> valid(fields@,limit) && separated(fields@) && reserved(final(io).reserves(),fields@.len()),
+    requires old(io).ready(), old(io).size == limit, old(alloc).calls().len() == 0,
+    ensures scan_result(old(io),final(io),final(alloc).calls(),match r { Ok(_) => Ok(()), Err(e) => Err(e) }),
+        frame(old(io),final(io)),
+        r matches Ok(fields) ==> plan(old(io).image()) == Some(fields@) &&
+            valid(fields@,limit) && separated(fields@) && final(alloc).calls() == reserved(fields@.len()),
 ))]
-fn collect<A: ArchiveEdit>(io: &mut A, limit: u64) -> Result<Vec<u64>, A::Error> {
+fn collect<
+    #[cfg(verus_keep_ghost)] K: Kernel,
+    #[cfg(verus_keep_ghost)] A: Allocator,
+    #[cfg(verus_keep_ghost)] B: Slots,
+>(
+    #[cfg(verus_keep_ghost)] alloc: &mut B,
+    io: &mut artifact!(),
+    limit: u64,
+) -> Result<Vec<u64>, Error> {
     let mut offsets = Vec::new();
+    proof! { assert(alloc.calls() =~= reserved(0)); }
     if limit < 8 {
         return Ok(offsets);
     }
     let mut magic = [0; 8];
-    io.read(0, &mut magic)?;
-    proof! { assert(magic@ =~= io.image().bytes.take(8)); }
+    io.read_exact(0, &mut magic)?;
+    proof! { assert(magic@ =~= io.image().take(8)); }
     let Some(thin) = header::format_of(&magic) else {
         return Ok(offsets);
     };
     let mut at = 8u64;
-    proof_decl! { let ghost wanted = plan(io.image().bytes); }
-    proof! { assert(wanted == members(io.image().bytes,at,limit,thin,ZERO_FIELDS@)); }
+    proof_decl! { let ghost wanted = plan(io.image()); }
+    proof! { assert(wanted == members(io.image(),at,limit,thin,ZERO_FIELDS@)); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant 8 <= at <= limit, io.image().ready, io.image().bytes.len() == limit, io.fault() is None, io.image() == old(io).image(),
-            header::format(old(io).image().bytes.take(8)) == Some(thin),
-            through(old(io),io,at,thin,ZERO_FIELDS@),
-            wanted == plan(old(io).image().bytes),
-            wanted == layout::prepend(offsets@,members(io.image().bytes,at,limit,thin,ZERO_FIELDS@)),
-            separated(offsets@), reserved(io.reserves(),offsets@.len()),
+        invariant 8 <= at <= limit == old(io).size, frame(old(io),io), io.image() == old(io).image(),
+            header::format(old(io).image().take(8)) == Some(thin),
+            through(old(io),io,at,thin,offsets@.len()),
+            wanted == plan(old(io).image()),
+            wanted == layout::prepend(offsets@,members(io.image(),at,limit,thin,ZERO_FIELDS@)),
+            separated(offsets@), alloc.calls() == reserved(offsets@.len()),
             forall|j:int| 0 <= j < offsets.len() ==> (#[trigger] offsets@[j]) + header::LENGTH <= at + header::DATE,
         decreases limit-at,
     ))]
     while at < limit {
         proof_decl! { let ghost start = *io; }
         if limit - at < header::LENGTH as u64 {
-            return Err(io.malformed());
+            return Err(malformed());
         }
         let mut raw = [0; header::LENGTH];
-        io.read(at, &mut raw)?;
+        io.read_exact(at, &mut raw)?;
         let Some((_, next)) = layout::decode_at(&raw, at, limit, thin) else {
-            return Err(io.malformed());
+            return Err(malformed());
         };
         let prior_bytes = header::metadata(&raw);
         let blank = [b' '; 24];
@@ -295,7 +204,7 @@ fn collect<A: ArchiveEdit>(io: &mut A, limit: u64) -> Result<Vec<u64>, A::Error>
         let change = !crate::bytes::equal(prior_bytes, ZERO_FIELDS)
             && !(crate::bytes::equal(header::unpad(header::name(&raw)), header::NAMES)
                 && crate::bytes::equal(prior_bytes, &blank));
-        proof_decl! { let ghost prior = offsets@; let ghost rest = members(io.image().bytes,next,limit,thin,ZERO_FIELDS@); }
+        proof_decl! { let ghost prior = offsets@; let ghost rest = members(io.image(),next,limit,thin,ZERO_FIELDS@); }
         let position = at + header::DATE as u64;
         proof! {
             if forall|i:int| 0 <= i < 24 ==> #[trigger] prior_bytes@[i] == b' ' {
@@ -304,29 +213,19 @@ fn collect<A: ArchiveEdit>(io: &mut A, limit: u64) -> Result<Vec<u64>, A::Error>
             assert(change == edit(raw@,ZERO_FIELDS@));
         }
         if change {
-            proof_decl! { let ghost earlier = io.reserves(); }
-            let reservation = io.reserve(&mut offsets);
+            let result =
+                with_actor!(alloc, Slots::try_reserve(&mut offsets, 1)).map_err(reservation_error);
+            proof! { assert(alloc.calls()[prior.len() as int] == (prior.len(),1usize,result)); }
+            result?;
             proof! {
-                assert(io.reserves().drop_last() =~= earlier);
-                assert(io.reserves().len() == earlier.len() + 1);
-                assert(io.reserves().last() == (offsets@.len(),reservation));
-                assert(reserved(earlier,offsets@.len()));
-                if reservation is Ok {
-                    assert forall|j:int| 0 <= j < io.reserves().len() implies {
-                        let call = #[trigger] io.reserves()[j];
-                        call.0 == j && call.1 is Ok
-                    } by {
-                        if j < earlier.len() { assert(io.reserves()[j] == earlier[j]); }
-                        else { assert(io.reserves()[j] == io.reserves().last()); }
-                    }
-                }
+                let n = prior.len();
+                assert(reserved(n+1) =~= reserved(n).push((n,1usize,Ok(()))));
+                assert(offsets.len() < B::capacity(&offsets));
             }
-            reservation?;
-            proof! { assert(offsets.len() < A::capacity(&offsets)); }
             offsets.push(position);
         }
         proof! {
-            assert(member(&start,io,at,Some(next),thin,ZERO_FIELDS@));
+            assert(member(&start,io,at,Some(next),thin,prior.len(),reserved(offsets@.len()),Ok(())));
             if let Some(tail) = rest {
                 if change {assert(prior+(seq![position]+tail) =~= offsets@+tail);}
             }
@@ -345,74 +244,83 @@ fn collect<A: ArchiveEdit>(io: &mut A, limit: u64) -> Result<Vec<u64>, A::Error>
     Ok(offsets)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) const ZERO_FIELDS: &[u8; 24] = b"0           0     0     ";
+
 verus! {
-    // The first failed scan observation prevents every write. Otherwise
-    // the original bytes determine all reservations and the ordered edits.
-    pub(super) open spec fn applied<A:ArchiveEdit>(begin:&A,end:&A,r:Result<(),A::Error>) -> bool {
-        let a = begin.image();
-        let b = end.image();
-        let limit = a.bytes.len() as u64;
-        let edits = plan(a.bytes);
-        &&& allocation_phase(end.reserves(),r)
-        &&& edits matches Some(fields) ==> end.reserves().len() <= fields.len()
-        &&& r is Ok ==> plan(b.bytes) == Some(Seq::empty())
-        &&& match (end.fault(),edits) {
-            (Some(e),_) => r == Err(e) && b.writes.len() == 0 && a.bytes == b.bytes,
-            (None,None) => r == Err(A::invalid()) && b.writes.len() == 0 && a.bytes == b.bytes,
-            (None,Some(offsets)) => {
-                &&& reserved(end.reserves(),offsets.len()) && valid(offsets,limit) && separated(offsets)
-                &&& finished(a.bytes,offsets,ZERO_FIELDS@,limit,b.writes,b.bytes,a.buffered,r)
-            }
+    // Match successful writes directly against the plan. A failed write has
+    // exactly one additional attempt, with the normal positioned-write law.
+    pub(super) open spec fn applied<K:Kernel,A:Allocator>(begin:&Artifact<K,A>, end:&Artifact<K,A>, fields:Seq<u64>) -> bool
+        decreases fields.len(),
+    {
+        &&& end.image() == normalized(begin.image(),fields,ZERO_FIELDS@)
+        &&& if fields.len() == 0 { begin == end } else {
+            exists|prev:&Artifact<K,A>| #[trigger] prev.written(end,fields.last(),ZERO_FIELDS@,Ok(()))
+                && applied(begin,prev,fields.drop_last())
         }
     }
 
-    pub(super) open spec fn normalization<A:ArchiveEdit>(begin:&A,end:&A,r:Result<(),A::Error>) -> bool {
-        &&& begin.image().bytes.len() <= u64::MAX && end.image().bytes.len() == begin.image().bytes.len()
-        &&& end.image().ready && begin.image().descriptor == end.image().descriptor
-        &&& begin.frame(end)
-        &&& (r is Err && begin.gate(end,r)) || (applied(begin,end,r) &&
-            exists|checked:&A| begin.gate(checked,Ok(())) && #[trigger] effects(checked,end))
+    pub(super) open spec fn finished<K:Kernel,A:Allocator>(begin:&Artifact<K,A>, end:&Artifact<K,A>, fields:Seq<u64>, r:Result<(),Error>) -> bool {
+        &&& valid(fields,begin.size) && separated(fields)
+        &&& if r is Ok {
+            applied(begin,end,fields) && plan(end.image()) == Some(Seq::empty())
+        } else {
+            exists|i:int,prev:&Artifact<K,A>| 0 <= i < fields.len() &&
+                #[trigger] prev.written(end,fields[i],ZERO_FIELDS@,r) && applied(begin,prev,fields.take(i))
+        }
+        &&& forall|p:int| 0 <= p < begin.size && outside(p,fields,fields.len() as int)
+            ==> #[trigger] end.image()[p] == begin.image()[p]
+    }
+
+    pub open(crate) spec fn normalization<K:Kernel,A:Allocator>(begin:&Artifact<K,A>, end:&Artifact<K,A>, calls:Seq<Reservation>, r:Result<(),Error>) -> bool {
+        let wanted = plan(begin.image());
+        &&& frame(begin,end)
+        &&& available(begin,end,calls) ==> r == if wanted is Some { Ok(()) } else { Err(Error::Malformed) }
+        &&& r == Err(Error::Malformed) ==> wanted is None
+        &&& r matches Err(Error::ArchiveReservation(_)) ==> calls.len() > 0 && calls.last().2 == r
+        &&& (r is Err && calls.len() == 0 && begin.file.mode_checked(&end.file,r) && begin.image() == end.image())
+            || exists|checked:&Artifact<K,A>| #[trigger] begin.file.mode_checked(&checked.file,Ok(())) &&
+                checked.image() == begin.image() && checked.size == begin.size && (
+                    (r is Err && scan_result(checked,end,calls,r)) ||
+                    (wanted matches Some(fields) && calls == reserved(fields.len()) && exists|scan:&Artifact<K,A>|
+                        #[trigger] scan_result(checked,scan,calls,Ok(())) && finished(scan,end,fields,r)))
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).image().ready, old(io).fault() is None, old(io).image().writes.len() == 0,
-        old(io).image().bytes.len() == limit, old(io).reserves().len() == 0,
-    ensures effects(old(io),final(io)), applied(old(io),final(io),r), keeps(old(io),final(io)),
-        final(io).image().ready, final(io).image().descriptor == old(io).image().descriptor,
+    requires old(io).ready(), plan(old(io).image()) == Some(offsets@),
+        valid(offsets@,old(io).size), separated(offsets@),
+    ensures finished(old(io),final(io),offsets@,r), frame(old(io),final(io)),
+        native::writable(old(io).file.kernel,final(io).file.kernel) ==> r is Ok,
+        r matches Err(e) ==> e is Os || e is Append || e is WriteZero,
 ))]
-fn normalize<A: ArchiveEdit>(io: &mut A, limit: u64) -> Result<(), A::Error> {
-    let offsets = collect(io, limit)?;
-    proof_decl! { let ghost scan = *io; }
+fn apply<#[cfg(verus_keep_ghost)] K: Kernel, #[cfg(verus_keep_ghost)] A: Allocator>(
+    io: &mut artifact!(),
+    offsets: Vec<u64>,
+) -> Result<(), Error> {
+    proof_decl! { let ghost limit = io.size; }
     #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-        invariant io.image().ready, io.image().descriptor == old(io).image().descriptor, io.fault() is None, separated(offsets@),
-            scanned(old(io),&scan), edits(&scan,io),
-            plan(old(io).image().bytes) == Some(offsets@), io.image().bytes.len() == limit,
-            io.image().buffered == old(io).image().buffered,
-            valid(offsets@,limit), old(io).image().bytes.len() == limit, reserved(io.reserves(),offsets@.len()),
-            plan(io.image().bytes) == Some(offsets@.skip(iter.index())),
-            success(io.image().writes,offsets@.take(iter.index()),ZERO_FIELDS@),
-            io.image().bytes == normalized(old(io).image().bytes,offsets@.take(iter.index()),ZERO_FIELDS@),
+        invariant frame(old(io),io), limit == old(io).size,
+            old(io).ready(), valid(offsets@,limit), separated(offsets@), plan(old(io).image()) == Some(offsets@),
+            plan(io.image()) == Some(offsets@.skip(iter.index())),
+            applied(old(io),io,offsets@.take(iter.index())),
             forall|p:int| 0 <= p < limit && outside(p,offsets@,iter.index())
-                ==> #[trigger] io.image().bytes[p] == old(io).image().bytes[p],
+                ==> #[trigger] io.image()[p] == old(io).image()[p],
     ))]
     for &pos in &offsets {
-        proof_decl! { let ghost prior = *io; let ghost earlier = io.image().writes; }
-        proof_decl! { let ghost input = io.image().bytes; }
+        proof_decl! { let ghost prior = *io; let ghost input = io.image(); }
         let result = io.write(pos, ZERO_FIELDS);
         proof! {
             if result is Ok {
                 let pending = offsets@.skip(iter.index());
                 normal_form::first_edit(input,8,limit,input.take(8) != header::MAGIC@,ZERO_FIELDS@,pending);
-                assert(io.image().bytes.take(8) =~= input.take(8));
+                assert(io.image().take(8) =~= input.take(8));
                 assert(pending.drop_first() =~= offsets@.skip(iter.index()+1));
             }
-            assert(io.image().writes.drop_last() =~= earlier);
-            let op = io.image().writes.last();
-            assert(prior.write_step(io,op.0,op.1,op.2));
+            assert(prior.written(io,offsets@[iter.index()],ZERO_FIELDS@,result));
             assert(offsets@.take(iter.index()+1).drop_last() =~= offsets@.take(iter.index()));
             assert forall|p:int| 0 <= p < limit && outside(p,offsets@,iter.index()+1)
-                implies #[trigger] io.image().bytes[p] == old(io).image().bytes[p] by {
+                implies #[trigger] io.image()[p] == old(io).image()[p] by {
                 assert(p < pos || p >= pos + ZERO_FIELDS.len());
             }
             assert(offsets@.take(iter.index()+1).last() == pos);
@@ -422,104 +330,50 @@ fn normalize<A: ArchiveEdit>(io: &mut A, limit: u64) -> Result<(), A::Error> {
     proof! {
         assert(offsets@.take(offsets.len() as int) =~= offsets@);
         assert(offsets@.skip(offsets.len() as int) =~= Seq::<u64>::empty());
-        assert(plan(io.image().bytes) == Some(Seq::empty()));
-        assert(applied(old(io),io,Ok(())));
+        assert(plan(io.image()) == Some(Seq::empty()));
     }
     Ok(())
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(super) const ZERO_FIELDS: &[u8; 24] = b"0           0     0     ";
-
+/// Set each regular or GNU thin archive member's date, UID, and GID to zero.
+/// A GNU name table with blank metadata retains its padding. Inputs without
+/// archive magic are left untouched. After success, normalizing the same
+/// bytes again requires no writes.
+///
+/// # Errors
+///
+/// Layout, read, and allocation failures occur before editing. Fields are
+/// written in physical order. A file write error leaves earlier fields applied
+/// and can partially change the attempted field. Direct I/O can leave that
+/// field inconsistent. These guarantees require a stable file of the declared
+/// length with append mode disabled.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires old(io).image().ready, old(io).fault() is None, old(io).reserves().len() == 0,
-        old(io).image().writes.len() == 0,
-    ensures normalization(old(io),final(io),r),
+    requires old(io).ready(), old(alloc).calls().len() == 0,
+    ensures normalization(old(io),final(io),final(alloc).calls(),r),
 ))]
-pub(super) fn normalize_checked<A: ArchiveEdit>(io: &mut A) -> Result<(), A::Error> {
-    let limit = io.extent();
-    io.check_mode()?;
-    proof_decl! { let ghost admitted = *io; }
-    let result = normalize(io, limit);
-    proof! { assert(effects(&admitted,io)); }
+pub fn normalize_archive_metadata<
+    #[cfg(verus_keep_ghost)] K: Kernel,
+    #[cfg(verus_keep_ghost)] A: Allocator,
+    #[cfg(verus_keep_ghost)] B: Slots,
+>(
+    #[cfg(verus_keep_ghost)] alloc: &mut B,
+    io: &mut artifact!(),
+) -> Result<(), Error> {
+    let limit = io.size();
+    proof! { broadcast use native::mode_progress; }
+    io.check_edit_mode()?;
+    proof_decl! { let ghost checked = *io; }
+    let offsets = with_actor!(alloc, collect(io, limit))?;
+    proof_decl! { let ghost scan = *io; }
+    let result = apply(io, offsets);
+    proof! {
+        assert(scan_result(&checked,&scan,alloc.calls(),Ok(())));
+        if let Ok(unit) = result { assert(unit == ()); }
+        if available(old(io),io,alloc.calls()) { assert(native::writable(scan.file.kernel,io.file.kernel)); }
+    }
     result
 }
 
 const _: () = {
     assert!(header::DATE + ZERO_FIELDS.len() == header::MODE);
 };
-
-#[test]
-fn normalization_stops_at_the_first_scan_or_write_error() {
-    const MEMBER: &[u8; 60] = b"member/         123         12    12    100644  0         `\n";
-    struct Output {
-        bytes: Vec<u8>,
-        fail_read: Option<u64>,
-        fail_reserve: Option<usize>,
-        attempts: Vec<u64>,
-    }
-    impl ArchiveEdit for Output {
-        type Error = &'static str;
-        fn extent(&self) -> u64 {
-            self.bytes.len() as u64
-        }
-        fn check_mode(&mut self) -> Result<(), Self::Error> {
-            Ok(())
-        }
-        fn read(&mut self, at: u64, into: &mut [u8]) -> Result<(), Self::Error> {
-            if self.fail_read == Some(at) {
-                return Err("reader");
-            }
-            let at = usize::try_from(at).unwrap();
-            into.copy_from_slice(&self.bytes[at..at + into.len()]);
-            Ok(())
-        }
-        fn reserve(&mut self, offsets: &mut Vec<u64>) -> Result<(), Self::Error> {
-            if self.fail_reserve == Some(offsets.len()) {
-                return Err("reserve");
-            }
-            offsets.reserve(1);
-            Ok(())
-        }
-        fn write(&mut self, offset: u64, value: &[u8]) -> Result<(), Self::Error> {
-            self.attempts.push(offset);
-            let at = usize::try_from(offset).unwrap();
-            if self.attempts.len() == 2 {
-                self.bytes[at] = value[0];
-                return Err("partial write");
-            }
-            self.bytes[at..at + value.len()].copy_from_slice(value);
-            Ok(())
-        }
-        fn malformed(&self) -> Self::Error {
-            "bounds"
-        }
-    }
-
-    let bytes = [b"!<arch>\n".as_slice(), MEMBER, MEMBER, MEMBER].concat();
-    let mut expected = bytes.clone();
-    let mut out = Output {
-        bytes,
-        fail_read: Some(128),
-        fail_reserve: Some(1),
-        attempts: Vec::new(),
-    };
-    assert_eq!(normalize_checked(&mut out), Err("reserve"));
-    assert!(out.attempts.is_empty());
-    assert_eq!(out.bytes, expected);
-    out.fail_reserve = None;
-    assert_eq!(normalize_checked(&mut out), Err("reader"));
-    assert!(out.attempts.is_empty());
-    assert_eq!(out.bytes, expected);
-    out.fail_read = None;
-    let last = out.bytes.pop().unwrap();
-    assert_eq!(normalize_checked(&mut out), Err("bounds"));
-    assert!(out.attempts.is_empty());
-    assert_eq!(out.bytes, expected[..expected.len() - 1]);
-    out.bytes.push(last);
-    assert_eq!(normalize_checked(&mut out), Err("partial write"));
-    expected[24..48].copy_from_slice(ZERO_FIELDS);
-    expected[84] = ZERO_FIELDS[0];
-    assert_eq!(out.bytes, expected);
-    assert_eq!(out.attempts, [24, 84]);
-}

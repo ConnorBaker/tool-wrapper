@@ -254,6 +254,83 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
     return retirement
 
 
+def trace_edit(artifact, editor, mode, ordinal=None, error=None, allocation=None, setup=None, syscall="pread64"):
+    path = re.escape(str(artifact))
+    operation = re.compile(rf"p(read|write)64\((\d+)<{path}>, .*, (\d+), (\d+)\)")
+    opened = re.compile(rf"open(?:at2?)?\(.* = (\d+)<{path}>$")
+    trace = artifact.parent / "trace"
+    command = ["strace", "-qq", "-y", "-e", "trace=pread64,pwrite64,/^open,close", "-o", trace]
+    if ordinal is not None:
+        command += ["-e", f"inject={syscall}:error={errno.errorcode[error]}:when={ordinal}"]
+    allocation_arg = [] if allocation is None else [str(allocation)]
+    result = subprocess.run([*command, editor, mode, artifact, *allocation_arg], capture_output=True,
+                            text=True, timeout=10,
+                            preexec_fn=setup)
+    events = trace.read_text().splitlines()
+    (opened_at, owner), = [(i, m[1]) for i, event in enumerate(events) if (m := opened.match(event))]
+    closed_at, = [i for i, event in enumerate(events) if event.startswith(f"close({owner}<{artifact}>)")]
+    ordinals, effects = [], []
+    reads = 0
+    for i, line in enumerate(events):
+        reads += line.startswith("pread64(")
+        if (match := operation.match(line)) is not None:
+            kind, fd, count, offset = match.groups()
+            assert fd == owner and opened_at < i < closed_at, events
+            effects.append((kind, int(offset), int(count)))
+            if kind == "read":
+                ordinals.append(reads)
+    return result, ordinals, effects
+
+
+def check_archive(root, editor):
+    artifact = root / "members.a"
+    image = ARCHIVE + ARCHIVE[8:] * 2
+    reads = [("read", 0, 8)] + [("read", at, 60) for at in (8, 68, 128)]
+    writes = [("write", at, 24) for at in (24, 84, 144)]
+
+    def run(data, **fault):
+        artifact.write_bytes(data)
+        return trace_edit(artifact, editor, "archive-edit", **fault)
+
+    result, ordinals, effects = run(image)
+    assert result.returncode == 0 and effects == reads + writes, (result, effects)
+    expected = EDITED + EDITED[8:] * 2
+    assert artifact.read_bytes() == expected
+    result, _, effects = run(expected)
+    assert result.returncode == 0 and effects == reads, (result, effects)
+
+    # A failed reservation at the first changed field preempts a later read error.
+    error = dict(ordinal=ordinals[-1], error=errno.EIO)
+    data = EDITED + image[68:]
+    result, _, effects = run(data, allocation=1, **error)
+    assert result.returncode == 0 and result.stdout == "allocation failed\n", result
+    assert effects == reads[:-1] and artifact.read_bytes() == data, effects
+    result, _, effects = run(image, **error)
+    assert result.returncode == 1 and f"os error {errno.EIO}" in result.stderr, result
+    assert effects == reads and artifact.read_bytes() == image, effects
+    result, _, effects = run(image[:-1])
+    assert result.returncode == 1 and "malformed ar archive" in result.stderr, result
+    assert effects == reads[:-1] and artifact.read_bytes() == image[:-1], effects
+
+    result, _, effects = run(image, syscall="pwrite64", ordinal=2, error=errno.ENOSPC)
+    assert result.returncode == 1 and f"os error {errno.ENOSPC}" in result.stderr, result
+    assert effects == reads + writes[:2] and artifact.read_bytes() == EDITED + image[68:], effects
+
+    artifact.write_bytes(image)
+    limited_edit([editor, "archive-edit", artifact], 85)
+    assert artifact.read_bytes() == expected[:85] + image[85:]
+
+
+def limited_edit(command, limit):
+    def stop_at_limit():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10, preexec_fn=stop_at_limit)
+    assert result.returncode == 1 and f"os error {errno.EFBIG}" in result.stderr, result
+    return result
+
+
 def check_elf_write_prefix(root, editor):
     """The first match ends above the file limit. The second lies entirely below it."""
     artifact = root / "reversed.elf"
@@ -268,14 +345,9 @@ def check_elf_write_prefix(root, editor):
         section.pack_into(image, row, 1, 1, 0, 0, offset, 3, 0, 0, 1, 0)
         image[offset:offset + 3] = b"old"
 
-    def stop_after_one_byte():
-        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-        resource.setrlimit(resource.RLIMIT_FSIZE, (high + 1, high + 1))
-
     command = [editor, "elf-edit", artifact]
     artifact.write_bytes(image)
-    result = subprocess.run(command, capture_output=True, text=True, timeout=10, preexec_fn=stop_after_one_byte)
-    assert result.returncode == 1 and f"os error {errno.EFBIG}" in result.stderr, result
+    result = limited_edit(command, high + 1)
     assert result.stdout == "edit\n", result
     assert artifact.read_bytes() == image[:high] + b"n" + image[high + 1:]
 
@@ -304,9 +376,6 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
     image[names:names + 7] = b"\0.edit\0"
     image[payload:payload + 3] = b"old"
     updated = image[:payload] + b"new" + image[payload + 3:]
-    path = re.escape(str(artifact))
-    operation = re.compile(rf"p(read|write)64\((\d+)<{path}>, .*, (\d+), (\d+)\)")
-    opened = re.compile(rf"open(?:at2?)?\(.* = (\d+)<{path}>$")
     size = base + max(len(image), programs + 56 * program_rows if programs else 0)
 
     def limit_address_space():
@@ -326,27 +395,8 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
             file.seek(base + 64)
             file.write(image[64:])
             file.truncate(size)
-        trace = root / "trace"
-        command = ["strace", "-qq", "-y", "-e", "trace=pread64,pwrite64,/^open,close", "-o", trace]
-        if ordinal is not None:
-            command += ["-e", f"inject=pread64:error={errno.errorcode[error]}:when={ordinal}"]
-        allocation_arg = [] if allocation is None else [str(allocation)]
-        result = subprocess.run([*command, editor, "elf-edit", artifact, *allocation_arg], capture_output=True,
-                                text=True, timeout=10,
-                                preexec_fn=limit_address_space if program_rows > 1 else None)
-        events = trace.read_text().splitlines()
-        (opened_at, owner), = [(i, m[1]) for i, event in enumerate(events) if (m := opened.match(event))]
-        closed_at, = [i for i, event in enumerate(events) if event.startswith(f"close({owner}<{artifact}>)")]
-        ordinals, effects = [], []
-        reads = 0
-        for i, line in enumerate(events):
-            reads += line.startswith("pread64(")
-            if (match := operation.match(line)) is not None:
-                kind, fd, count, offset = match.groups()
-                assert fd == owner and opened_at < i < closed_at, events
-                effects.append((kind, int(offset), int(count)))
-                if kind == "read":
-                    ordinals.append(reads)
+        result, ordinals, effects = trace_edit(artifact, editor, "elf-edit", ordinal, error, allocation,
+                                               limit_address_space if program_rows > 1 else None)
         if allocation is not None:
             assert result.returncode == 0 and result.stdout == "allocation failed\n", result
             assert bytes_after_edit() == image
@@ -386,6 +436,7 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
 
 with tempfile.TemporaryDirectory() as scratch:
     root = Path(scratch).resolve()
+    check_archive(root, sys.argv[3])
     check_elf_write_prefix(root, sys.argv[3])
     for extended_count in (False, True):
         for extended_names in (False, True):

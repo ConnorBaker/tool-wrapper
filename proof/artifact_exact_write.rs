@@ -66,6 +66,7 @@ pub(crate) open spec fn completed<K: Kernel>(before: &K, after: &K, start: u64, 
 pub(crate) fn all<K: pwrite::Write>(writer: &mut K, bytes: &[u8], start: u64) -> (r: Result<(), Error>)
     requires start + bytes.len() <= u64::MAX, start + bytes.len() <= old(writer).bytes().len(),
     ensures completed(old(writer), final(writer), start, bytes@, r),
+        r matches Err(e) ==> e is Os || e is WriteZero,
         observed(old(writer),final(writer)),
         same_descriptor(old(writer),final(writer)), old(writer).buffered() == final(writer).buffered(),
         old(writer).write_frame() == final(writer).write_frame(),

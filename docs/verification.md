@@ -800,13 +800,13 @@ branches have the narrower [coverage recorded separately](artifact-workflows.md#
 | Admit ELF64 from an ordered prefix of up to four ranges. Declared table extents must fit, including an end exactly at EOF. Reject before editing or visit matching sections in order, including empty matches. | [Wire law](../proof/elf_wire_tables.rs), [table driver](../src/artifact/table_driver.rs), [row observation](../src/artifact/object_row.rs), [plan](../src/artifact/elf.rs), [editing](../src/artifact/sections.rs) and [admission proof](../proof/elf_wire_admission.rs). | [Native comparisons](../src/tests.rs) use pinned `object` to check [wire coordinates](../src/artifact/object_layout.rs) and all eight numbering combinations. The wire proof checks table shape and endpoints with mathematical byte counts. Verus rejects a misdirected metadata read and a scan that rejects touching ranges. The sorted scan uses the same pairwise isolation rule as planning. [Kani](../proof/object_elf.rs) checks the native error prefix. For a nonempty interval it checks the requested position and the returned allocation. Empty and invalid ranges must never reach the file. [Injected failures](../verification/tests/producer_effects.py) exercise distinct overlapping requests and [allocation refusal](../proof/elf_allocation.rs). [Compiled MIR](../verification/tests/editor-unwind.py) checks the mode gate and plan before editing. |
 | Consult the version policy once for an identified header with a file version above one. Use its returned decision before reading tables. | [Admission](../src/artifact/table_driver.rs) invokes the supplied `FnOnce`. The [wire law](../proof/elf_wire_tables.rs) determines its input and when a call is due. [The public editor](../src/artifact/sections.rs) ties the response to the actual call and proves that the default policy never admits an extension. | Verus rejects inverting the callback's decision. [Kani](../proof/object_elf.rs) checks the decoded fields, both answers and the ordering between header and table reads. [MIR](../verification/tests/editor-unwind.py) checks transfer of the original policy, its consumption or release, and editor retirement first on a failed mode check. |
 | Traverse physical headers through the first break or failure. Report every GNU thin member in order with its physical offset. | [Opening](../src/archive/read.rs), [layout](../src/archive/layout.rs), [thin walk](../src/archive/thin.rs), [name decoding](../src/archive/index.rs), and [call prefixes](../proof/archive_thin_api.rs). | [Public traces](../src/archive.rs) distinguish a skipped repeat, a read after a break or callback error, a duplicate table, a pad byte included in the table and a lost read error. The [interruption matrix](../src/archive.rs) cuts a GNU fixture at every request and callback, with or without a short tail. [Symbolic magic and fields](../proof/archive_fields.rs) and [borrow checks](../proof/kani_object.rs) check addresses and whole entries. [Native cases](../src/archive/object_cases.rs) compare the common GNU subset with the pinned reader. |
-| Normalize only after validation. A failed scan preserves its original error and the entire image. A failed write retains its effects. A second successful normalization needs no writes. | [Normalization](../src/artifact/metadata.rs) relates the mode check, read and reservation failures, write history and final image to one plan from the initial bytes. [Native refinement](../proof/archive_metadata.rs) · [Idempotence](../proof/archive_normal_form.rs) | Verus rejects replacing a failed header read with a malformed-input error. [Fault tests](../src/artifact/metadata.rs) check reads, reservation failures and partial writes in order. |
+| Normalize only after validation. A failed scan preserves its original error and the entire image. A failed write retains its effects. A second successful normalization needs no writes. | [Normalization](../src/artifact/metadata.rs) relates the mode check, read and reservation failures, write history and final image to one plan from the initial bytes. [Reservation boundary](../proof/archive_metadata.rs) · [Idempotence](../proof/archive_normal_form.rs) | Verus rejects replacing a failed read with a malformed-input error or requesting two extra slots. [Native tests](../verification/tests/producer_effects.py) check the first failing operation, an unchanged second pass and failure one byte into the second write. |
 | Preserve untouched bytes, escape order and last matching prefix. Detect store hashes across read boundaries. Require a whole-component store prefix and reject later `..`. | [Splicing](../src/byte_edits.rs), [quoting](../src/quoting.rs) and [prefix maps](../proof/public_values.rs) check their byte laws. The [public scan](../src/nix_store.rs) and [block law](../src/nix_store/positioned.rs) partition one raw pread history on the borrowed description under the [pinned FileExt contract](io-model.md#artifact-source-offsets). [Store path and hash](../src/nix_store.rs) under the [Unix path contract](io-model.md#unix-path-coordinates) and [blanking](../src/nix_store/blank.rs). | Verus and the [native store tests](../src/nix_store.rs) reject restarting each block at zero. Native checks also exercise component spelling, truncation, early stop and seek preservation. |
 
 #### File-only artifact editing
 
-The [public range methods](../src/artifact/storage.rs) serve ELF payloads
-and whole-file rewrites. Both routes check append mode before every
+The [public range methods](../src/artifact/storage.rs) serve ELF payloads,
+archive fields and whole-file rewrites. All check append mode before every
 mutation. A [rewrite](../src/artifact/rewrite.rs) checks it before the
 snapshot and checks again before a resize and before writing. Removing
 the last check fails the [alias test](../src/tests.rs), the write proof
@@ -816,6 +816,18 @@ log from the kernel contract and calls the [installed read](../src/artifact/posi
 The loan still assumes a stable image. The transfer receipt, post-admission
 flag sampling, resize and native write behavior depend on the
 [platform contracts](io-model.md#artifact-source-offsets).
+
+[Archive normalization](../src/artifact/metadata.rs) uses the same descriptor
+and positioned operations throughout. The original bytes determine the plan.
+Successful writes must match its prefix. The first failed attempt must name
+the next field and obey the buffered or direct write law. The [native fixture](../verification/tests/contracts.rs)
+downcasts an allocation error and checks the seek position on return.
+The [producer](../proof/public_producer_direct.rs) now uses the rewrite
+postcondition directly. The [native model](../proof/native_artifact.rs)
+records the final image before retiring an unused editor with the descriptor
+still borrowed. Verus rejects skipping that retirement
+on snapshot failure. The compiled check follows the snapshot slice and
+the original editor through the shared callback helper under both panic strategies.
 
 The [ELF trace](../proof/elf_wire_admission.rs) starts at the original
 file and records requests through the current read, including the first

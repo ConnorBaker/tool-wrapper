@@ -72,49 +72,7 @@ pub fn is_elf(output: &mut Artifact<'_>) -> io::Result<bool> {
 
 pub use sections::{edit_elf_sections, edit_elf_sections_with_versions};
 
-/// Set each regular or GNU thin archive member's date, UID, and GID to zero.
-/// A GNU name table with blank metadata retains its padding. Inputs without
-/// archive magic are left untouched. After success, normalizing the same
-/// bytes again requires no writes.
-///
-/// # Errors
-///
-/// Layout, read, and allocation failures occur before editing. Fields are
-/// written in physical order. A file write error leaves earlier fields applied
-/// and can partially change the attempted field. Direct I/O can leave that
-/// field inconsistent. These guarantees require a stable file of the declared
-/// length with append mode disabled.
-pub fn normalize_archive_metadata(output: &mut Artifact<'_>) -> io::Result<()> {
-    metadata::normalize_checked(output)
-}
-
-impl metadata::ArchiveEdit for Artifact<'_> {
-    type Error = io::Error;
-
-    fn check_mode(&mut self) -> io::Result<()> {
-        self.check_edit_mode()
-    }
-
-    fn extent(&self) -> u64 {
-        self.size()
-    }
-
-    fn read(&mut self, offset: u64, into: &mut [u8]) -> io::Result<()> {
-        self.read_exact(offset, into)
-    }
-
-    fn reserve(&mut self, offsets: &mut Vec<u64>) -> io::Result<()> {
-        offsets.try_reserve(1).map_err(io::Error::other)
-    }
-
-    fn write(&mut self, offset: u64, value: &[u8]) -> io::Result<()> {
-        Artifact::write(self, offset, value)
-    }
-
-    fn malformed(&self) -> io::Error {
-        io::Error::other("the output is a malformed ar archive")
-    }
-}
+pub use metadata::normalize_archive_metadata;
 
 #[cfg(test)]
 mod tests {

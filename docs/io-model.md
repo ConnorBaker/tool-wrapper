@@ -334,9 +334,12 @@ Rust slice addresses. [Native comparisons](../src/archive/object_cases.rs)
 use the pinned reader on common GNU inputs. The thin magic determines the
 variant throughout the walk.
 
-Normalization admits each header window before reading it,
-then completes scanning and reservations before writing. A write failure stops later writes and preserves completed fields.
-[ELF law](design.md#elf-sections) · [Archive law](design.md#archives) · [Archive borrowing](../src/archive/index.rs) · [Normalization proof](../proof/archive_metadata.rs) · [GNU reference cases](https://github.com/gimli-rs/object/blob/b94077c46c165929c399471056105e21d18698cf/src/read/archive.rs#L477-L496)
+Normalization admits each header window before reading it. The
+[reservation contract](../proof/archive_metadata.rs) models a request for
+one additional offset, unchanged vector contents, capacity on success and
+the original cause on failure. Scanning and reservations finish before
+writing. A write failure stops later writes and preserves completed fields.
+[ELF law](design.md#elf-sections) · [Archive law](design.md#archives) · [Archive borrowing](../src/archive/index.rs) · [Normalization proof](../src/artifact/metadata.rs) · [GNU reference cases](https://github.com/gimli-rs/object/blob/b94077c46c165929c399471056105e21d18698cf/src/read/archive.rs#L477-L496)
 
 ## Scratch directory contents
 

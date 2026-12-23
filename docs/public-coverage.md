@@ -13,7 +13,7 @@ connects public behavior to production paths, evidence and open obligations.
 | `Artifact::{read,write,rewrite}` | [Positioned ranges](../src/artifact/storage.rs), [snapshot and editor](../src/artifact/rewrite.rs), [surviving bytes](../proof/native_artifact.rs) |
 | `is_elf` | [Four-byte prefix and short inputs](../proof/artifact_read.rs) |
 | `edit_elf_sections`, `edit_elf_sections_with_versions`, `ElfHeaderVersion` | [Wire ranges and policy](../proof/elf_wire_tables.rs), [admission and read failures](../proof/elf_wire_admission.rs) and [selected writes](../src/artifact/sections.rs) |
-| `normalize_archive_metadata` | [Scan before writes](../proof/archive_metadata.rs) and [idempotence](../proof/archive_normal_form.rs) |
+| `normalize_archive_metadata` | [Scan and ordered writes](../src/artifact/metadata.rs) and [idempotence](../proof/archive_normal_form.rs) |
 | `ByteEdits::{new,replace,finish}` | [Ordered splices and untouched gaps](../src/byte_edits.rs) |
 | `StoreHash::{from_bytes,from_store_path,blank_in}` | [Hash alphabet, path components and exact substitution](../src/nix_store.rs) |
 | `blank_store_hashes`, `contains_store_hash_candidate` | [Blanking](../src/nix_store/blank.rs) and [public fixed-width scan](../src/nix_store.rs) and its [block law](../src/nix_store/positioned.rs) |

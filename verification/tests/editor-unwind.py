@@ -992,7 +992,6 @@ def check(path, abort):
     for signature, call, drops in (
         (r"::rewrite_text\(_1: GeneratedFile,", r"\bgenerated::<impl GeneratedFile>::edit::<", ()),
         (r"::rewrite_text::\{closure#0\}\(", r"::rewrite::<", ()),
-        (r"^rewrite::call\(_1: C, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::edit_file\(_1: F,", r"= one::<&mut Storage<F>, R, C>\(", ("_5",)),
         (r"^one\(_1: impl FnOnce\(A\) -> R,", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::publish\(_1: PendingOutput,", r"\bReserved::publish::<", ()),
@@ -1054,11 +1053,12 @@ def byte_rewrite_dispatch(mir, abort):
             returned = re.search(RETURN, result.string)[1]
             assert list(driver.at(use, before=(gate,))), (method, "mutation before flag check")
             assert not list(driver.at(use, entry=(returned, {result[1]: 1}))), (method, "mutation after rejection")
-    invoke, _, callback = body.site(r"\brewrite::call::<", rf"rewrite::call::<.*>\({PLACE}, {PLACE}\)")
+    invoke, _, callback = body.site(r"\bone::<", rf"one::<&\[u8\], .*?, C>\({PLACE}, {PLACE}\)")
     buffer = unique(re.findall(rf"(_\d+) = move \(\({snapshot['result']} as Ok\)\.0: std::vec::Vec<u8>\);", body.body), body.name)
     owner = unique(re.findall(rf"(_\d+) = move {buffer};", body.body), body.name)
     address = unique(re.findall(rf"(_\d+) = &{owner};", body.body), body.name)
-    assert f"{callback[2]} = <Vec<u8> as Deref>::deref(copy {address})" in body.body
+    assert callback[1] == "_2" or f"{callback[1]} = move _2;" in body.body, (body.name, "wrong editor")
+    assert f"{callback[2]} = Vec::<u8>::as_slice(move {address})" in body.body
     assert ">::call_once(" not in body.body
     body.check_unwind(invoke, abort, (owner,), before=("::read(",), forbidden=("::resize(", "::write("))
     retire, statements, call = body.site(r"std::mem::drop::<C>\(", rf"std::mem::drop::<C>\({PLACE}\)")

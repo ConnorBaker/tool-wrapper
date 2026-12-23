@@ -8,7 +8,7 @@ use crate::inheritance::Table;
 use crate::inheritance::captured_bindings;
 use crate::installed_open::{self as installed, description, slot};
 use crate::native_artifact::Kernel as _;
-use crate::native_artifact::{Artifact, Error as FileError};
+use crate::native_artifact::{Artifact, Buffer, EditIo, Error as FileError, stable_view};
 use crate::native_commit::Reply;
 use crate::native_commit::{
     self, Abi, File, Observations, borrowed, carrying_close, current_slots, retain, retains,
@@ -27,10 +27,7 @@ use crate::native_publication_io::{
     key, os, os_result,
 };
 use crate::native_wait::Error as WaitError;
-use crate::{
-    artifact_admission as admission, native_artifact,
-    rewrite::{self, RetireEditor as _},
-};
+use crate::{artifact_admission as admission, native_artifact, rewrite};
 use crate::{command_drop, launch, native_child, signals};
 use std::{fs::File as Owner, os::fd::AsRawFd};
 use vstd::prelude::*;
@@ -58,55 +55,6 @@ type RunReport = Report;
 
 
 type EditResult = Result<Result<(),FileError>,FileError>;
-
-// Only Linux's stable-file view crosses from descriptor to byte operations.
-// Positioned calls record physical effects. Neither borrowing the
-// file nor returning it consumes or replaces a descriptor.
-pub(crate) trait EditIo:PathIo {
-    type Kernel:native_artifact::Kernel;
-    type Allocator:crate::elf_exact_read::Allocator;
-    spec fn image(&self,fd:i32) -> Seq<u8>;
-    fn borrow(&self,file:&File,size:u64,verified:Ghost<(Abi,Self)>) -> (b:Buffer<Self>)
-        requires admitted(&verified@.1,self,verified@.0,*file,size,Ok(size)),
-        ensures stable_view(self,*file,size,self.image(file.descriptor),&b);
-    // Rejoin after a returning byte callback, whose other descriptor effects
-    // remain external. The active open description must still be borrowed.
-    fn resume(&mut self,file:&File,output:&Buffer<Self>)
-        requires binding(old(self),*file,output.descriptor()),
-        ensures retains(old(self),final(self)), native_publication_io::retains(old(self),final(self),file.descriptor),
-            final(self).image(file.descriptor) == output.image();
-
-    spec fn retired<F>(&self,capture:F,after:&Self,borrowed:Option<File>) -> bool;
-
-    fn after_edit(&mut self,file:&File,reply:&Result<(),FileError>)
-        ensures retains(old(self),final(self)),
-            native_publication_io::retains(old(self),final(self),file.descriptor);
-
-    // Rust destroys this capture. Its returning effects extend the history and
-    // let the wrapper keep borrowing its own file description.
-    fn drop_capture<F>(&mut self,capture:F,borrowed:Option<&File>)
-        ensures retains(old(self),final(self)),
-            old(self).retired(capture,final(self),match borrowed { Some(file) => Some(*file), None => None }),
-            borrowed matches Some(file) ==> native_publication_io::retains(old(self),final(self),file.descriptor);
-}
-
-type Buffer<K> = native_artifact::Backing<<K as EditIo>::Kernel,<K as EditIo>::Allocator>;
-
-pub(crate) closed spec fn binding<K:PathIo>(io:&K,file:File,descriptor:(u32,int,int,bool)) -> bool {
-    let slots = current_slots(io);
-    let (fd,description,_,close) = descriptor;
-    has_slot(slots,file.descriptor) ==> (fd == file.descriptor && description == slots[fd].description
-        && close == slots[fd].close_on_exec)
-}
-
-pub(crate) closed spec fn stable_view<I:PathIo,K:native_artifact::Kernel,A:crate::elf_exact_read::Allocator>(
-    io:&I,file:File,size:u64,image:Seq<u8>,b:&native_artifact::Backing<K,A>,
-) -> bool {
-    &&& b.ready() && b.image().len() == size && b.image() == image
-    &&& b.descriptor().0 == file.descriptor
-    &&& binding(io,file,b.descriptor())
-    &&& io.history().last().1 matches Reply::Flags(bits) ==> b.kernel.flags()==bits
-}
 
 spec fn view<K:EditIo>(io:&K,file:File,size:u64,b:&Buffer<K>) -> bool {
     &&& stable_view(io,file,size,io.image(file.descriptor),b)
@@ -233,43 +181,6 @@ impl<K:EditIo,C:FnOnce(&[u8])->Decision> Text<K,C> {
     { Text(edit,Ghost(core::marker::PhantomData)) }
 }
 
-impl<K:EditIo,C> rewrite::RetireEditor<K::Kernel,K::Allocator,C> for K {
-    type Loan = File;
-
-    closed spec fn ready(&self, loan:&File, descriptor:(u32,int,int,bool)) -> bool {
-        binding(self,*loan,descriptor)
-    }
-
-    closed spec fn completed(&self, end:&Self, loan:&File, file:&Buffer<K>, unused:Option<C>) -> bool {
-        &&& retains(self,end)
-        &&& native_publication_io::retains(self,end,loan.descriptor)
-        &&& exists|joined:K| #[trigger] retains(self,&joined) &&
-            native_publication_io::retains(self,&joined,loan.descriptor) &&
-            joined.image(loan.descriptor) == file.image() &&
-            match unused {
-                Some(edit) => joined.retired(edit,end,Some(*loan)) && retains(&joined,end) &&
-                    native_publication_io::retains(&joined,end,loan.descriptor),
-                None => joined == *end,
-            }
-    }
-
-    fn discard(&mut self, loan:&File, file:&Buffer<K>, edit:C) {
-        self.resume(loan,file);
-        let ghost joined = *self;
-        self.drop_capture(edit,Some(loan));
-        proof {
-            retain(old(self),&joined,self);
-            native_publication_io::retain_loan(old(self),&joined,self,loan.descriptor);
-            assert(retains(old(self),&joined));
-        }
-    }
-
-    fn finish(&mut self, loan:&File, file:&Buffer<K>) {
-        self.resume(loan,file);
-        assert(retains(old(self),self));
-    }
-}
-
 #[verifier::prophetic]
 spec fn rewritten<K:EditIo,C:FnOnce(&[u8])->Decision>(
     start:&K,end:&K,file:File,initial:u64,edit:C,r:Result<(),FileError>,
@@ -278,9 +189,7 @@ spec fn rewritten<K:EditIo,C:FnOnce(&[u8])->Decision>(
             after:native_artifact::Artifact<K::Kernel,K::Allocator>,actual:rewrite::Actual<FileError>|
         before.size == initial && #[trigger] view(start,file,initial,&before.file)
         && before.file.descriptor() == after.file.descriptor() && after.file.ready()
-        && #[trigger] rewrite::file_finished(&before,&after,edit,actual,r)
-        && <K as rewrite::RetireEditor<K::Kernel,K::Allocator,C>>::completed(start,end,&file,&after.file,
-            if actual is None { Some(edit) } else { None })
+        && #[trigger] before.rewritten(&after,edit,start,end,&file,actual,r)
 }
 
 impl<K:EditIo,C:FnOnce(&[u8])->Decision> Editor for Text<K,C> {
@@ -297,16 +206,9 @@ impl<K:EditIo,C:FnOnce(&[u8])->Decision> Editor for Text<K,C> {
 
     fn invoke(self,io:&mut K,file:&File,size:u64,checked:Ghost<(Abi,K)>) -> Result<(),FileError> {
         proof { use_type_invariant(&self); }
-        let ghost start = *io;
         let mut open = native_artifact::Artifact {file:lend(io,file,size,checked),size};
-        let ghost before = open;
         let mut actual = Ghost(None);
-        let reply = open.rewrite(self.0,io,file,&mut actual);
-        proof {
-            assert(<K as rewrite::RetireEditor<K::Kernel,K::Allocator,C>>::completed(&start,io,file,&open.file,
-                if actual@ is None { Some(self.0) } else { None }));
-        }
-        reply
+        open.rewrite(self.0,io,file,&mut actual)
     }
 
     fn discard(self,io:&mut K,file:Option<&File>) {

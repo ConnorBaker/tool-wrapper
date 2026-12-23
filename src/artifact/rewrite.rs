@@ -5,7 +5,8 @@ use crate::file_bytes::positioned_write;
 #[cfg(verus_keep_ghost)]
 use crate::{
     elf_exact_read::Allocator,
-    native_artifact::{Artifact, Backing, Error, Kernel},
+    native_artifact::{Artifact, Backing, EditIo, Error, Kernel, binding, completed, finish},
+    native_commit::File,
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -27,48 +28,11 @@ verus! {
     pub(super) open spec fn returned<E,C:FnOnce(&[u8])->Decision<E>>(edit:C, input:Seq<u8>, reply:Decision<E>) -> bool {
         exists|s:&[u8]| s@ == input && #[trigger] edit.ensures((s,),reply)
     }
-}
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires callable(edit,snapshot@), old(actual)@ is None,
-    ensures final(actual)@ == Some((snapshot@,r)), returned(edit,snapshot@,r),
-))]
-fn call<E, C: FnOnce(&[u8]) -> Decision<E>>(
-    edit: C,
-    snapshot: &[u8],
-    #[cfg(verus_keep_ghost)] actual: &mut Ghost<Actual<E>>,
-) -> Decision<E> {
-    let reply = edit(snapshot);
-    proof! { *actual = Ghost(Some((snapshot@,reply))); }
-    reply
-}
-
-verus! {
     pub(super) open spec fn resized(image: Seq<u8>, size: u64) -> Seq<u8> {
         Seq::new(size as nat, |i: int| if i < image.len() { image[i] } else { 0u8 })
     }
-}
 
-#[cfg(verus_keep_ghost)]
-proof_trait! {
-    trait RetireEditor<K: Kernel, A: Allocator, C> {
-        spec {
-            spec fn ready(&self, loan: &Self::Loan, descriptor: (u32,int,int,bool)) -> bool;
-            spec fn completed(&self, end: &Self, loan: &Self::Loan, file: &Backing<K,A>, unused: Option<C>) -> bool;
-        }
-        type Loan;
-        fn discard(&mut self, loan: &Self::Loan, file: &Backing<K,A>, edit: C) -> (r: ()) {
-            requires old(self).ready(loan,file.descriptor()),
-            ensures old(self).completed(final(self), loan, file, Some(edit)),
-        }
-        fn finish(&mut self, loan: &Self::Loan, file: &Backing<K,A>) -> (r: ()) {
-            requires old(self).ready(loan,file.descriptor()),
-            ensures old(self).completed(final(self), loan, file, None),
-        }
-    }
-}
-
-verus! {
     #[verifier::prophetic]
     pub(super) open spec fn file_finished<K:Kernel,A:Allocator,C:FnOnce(&[u8])->Decision<Error>>(
         before:&Artifact<K,A>, after:&Artifact<K,A>, edit:C, actual:Actual<Error>, r:Result<(),Error>,
@@ -113,22 +77,20 @@ verus! {
                 && positioned_write(resized(before.file.image(),wanted),0,bytes,after.file.image(),before.file.buffered(),r),
         }
     }
-}
 
-verus! {
     impl<K:Kernel,A:Allocator> Artifact<K,A> {
         #[verifier::prophetic]
-        pub open(crate) spec fn editable<C:FnOnce(&[u8])->Decision<Error>, R:RetireEditor<K,A,C>>(
-            &self, edit:C, on:&R, loan:&R::Loan) -> bool {
-            callable(edit,self.image()) && on.ready(loan,self.descriptor())
+        pub open(crate) spec fn editable<C:FnOnce(&[u8])->Decision<Error>, R:EditIo<Kernel=K,Allocator=A>>(
+            &self, edit:C, on:&R, loan:&File) -> bool {
+            callable(edit,self.image()) && binding(on,*loan,self.descriptor())
         }
 
         #[verifier::prophetic]
-        pub open(crate) spec fn rewritten<C:FnOnce(&[u8])->Decision<Error>, R:RetireEditor<K,A,C>>(
-            &self, end:&Self, edit:C, on:&R, retired:&R, loan:&R::Loan, actual:Actual<Error>, r:Result<(),Error>,
+        pub open(crate) spec fn rewritten<C:FnOnce(&[u8])->Decision<Error>, R:EditIo<Kernel=K,Allocator=A>>(
+            &self, end:&Self, edit:C, on:&R, retired:&R, loan:&File, actual:Actual<Error>, r:Result<(),Error>,
         ) -> bool {
             file_finished(self,end,edit,actual,r) &&
-                on.completed(retired,loan,&end.file,if actual is None { Some(edit) } else { None })
+                completed(on,retired,loan,&end.file,if actual is None { Some(edit) } else { None })
         }
     }
 }
@@ -164,12 +126,12 @@ impl<#[cfg(verus_keep_ghost)] K: Kernel, #[cfg(verus_keep_ghost)] A: Allocator> 
     ))]
     pub fn rewrite<
         C: FnOnce(&[u8]) -> Decision<Error>,
-        #[cfg(verus_keep_ghost)] R: RetireEditor<K, A, C>,
+        #[cfg(verus_keep_ghost)] R: EditIo<Kernel = K, Allocator = A>,
     >(
         &mut self,
         edit: C,
         #[cfg(verus_keep_ghost)] on: &mut R,
-        #[cfg(verus_keep_ghost)] loan: &R::Loan,
+        #[cfg(verus_keep_ghost)] loan: &File,
         #[cfg(verus_keep_ghost)] actual: &mut Ghost<Actual<Error>>,
     ) -> Result<(), Error> {
         let gate = self.check_edit_mode();
@@ -185,12 +147,13 @@ impl<#[cfg(verus_keep_ghost)] K: Kernel, #[cfg(verus_keep_ghost)] A: Allocator> 
                 #[cfg(not(verus_keep_ghost))]
                 drop(edit);
                 #[cfg(verus_keep_ghost)]
-                on.discard(loan, &self.file, edit);
+                finish(on, loan, &self.file, Some(edit));
                 proof! {
                     assert(old(self).file.mode_checked(&checked,gate));
                     if gate is Ok {
                         assert(checked.range_read(&snap,0,old(self).size,Err(error)));
                     }
+                    assert(file_finished(old(self),self,edit,None,Err(error)));
                 }
                 return Err(error);
             }
@@ -200,12 +163,8 @@ impl<#[cfg(verus_keep_ghost)] K: Kernel, #[cfg(verus_keep_ghost)] A: Allocator> 
             assert(checked.range_read(&snap,0,old(self).size,Ok(snapshot)));
             assert(snapshot@ =~= old(self).file.image());
         }
-        let reply = call(
-            edit,
-            &snapshot,
-            #[cfg(verus_keep_ghost)]
-            actual,
-        );
+        let reply = crate::invoke::one(edit, snapshot.as_slice());
+        proof! { *actual = Ghost(Some((snapshot@,reply))); }
         drop(snapshot);
         let result = match reply {
             Err(error) => Err(error),
@@ -236,8 +195,11 @@ impl<#[cfg(verus_keep_ghost)] K: Kernel, #[cfg(verus_keep_ghost)] A: Allocator> 
             }
         };
         #[cfg(verus_keep_ghost)]
-        on.finish(loan, &self.file);
-        proof! { assert(old(self).file.mode_checked(&checked, gate)); }
+        finish(on, loan, &self.file, None::<C>);
+        proof! {
+            assert(old(self).file.mode_checked(&checked,gate));
+            assert(file_finished(old(self),self,edit,actual@,result));
+        }
         result
     }
 }
