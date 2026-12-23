@@ -163,35 +163,12 @@ impl Tool {
 }
 
 verus! {
-    pub(super) open spec fn prepared_selection(
-        current: Seq<Vec<u8>>, replacements: Option<PreparedArgs>,
-        args: Seq<Vec<u8>>, files: InputFiles,
-    ) -> bool {
-        match replacements {
-            Some(value) => args == value.parts().0@ && files == value.parts().1,
-            None => args == current && files.0.len() == 0,
-        }
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl Tool {
-    #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-        requires forall|args: &[Vec<u8>], files: InputFiles|
-            prepared_selection(self.args@,replacements,args@,files)
-                ==> #[trigger] build.requires((args,files)),
-        ensures exists|args: &[Vec<u8>], files: InputFiles|
-            prepared_selection(self.args@,replacements,args@,files)
-                && #[trigger] build.ensures((args,files),result),
-    ))]
-    pub(super) fn prepared_command<T>(
-        &self,
-        replacements: Option<PreparedArgs>,
-        build: impl FnOnce(&[Vec<u8>], InputFiles) -> T,
-    ) -> T {
-        match replacements {
-            Some(prepared) => build(&prepared.args, prepared.inputs),
-            None => build(&self.args, InputFiles::default()),
+    pub(super) open spec fn selected(current:Seq<Vec<u8>>, prepared:Option<PreparedArgs>)
+        -> (Seq<Vec<u8>>,Seq<std::fs::File>)
+    {
+        match prepared {
+            Some(value) => (value.args@,value.inputs.0@),
+            None => (current,Seq::empty()),
         }
     }
 }

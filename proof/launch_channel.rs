@@ -182,7 +182,7 @@ fn run_child_hooks<C:CallerHooks,
 {
     proof { native_parent::outside_prefix(&command,child.table().remove(writer),writer); }
     child.observe_restore_frame();
-    let (prefix,command,child,hooks) = native_parent::run_native_hooks::<_,true>(command,child,Ghost(Some(writer)));
+    let (prefix,command,child,hooks,_) = native_parent::run_native_hooks::<_,true>(command,child,Ghost(Some(writer)));
     let step = if prefix.is_ok() {
         let parent = crate::child_hook::registered_parent();
         *sampled = Ghost(Some(parent));

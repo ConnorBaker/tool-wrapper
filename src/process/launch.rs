@@ -464,7 +464,7 @@ verus! {
         &&& signal_history(prior,signals,stage) && notifications(signals,stage)
         &&& signal_reported(stage,prior,signals,report,watched)
         &&& stage matches Stage::Failed(error) ==>
-            crate::native_stdio_guard::setup_error(before,after,error,original.rejects_input() && command.saw_nul)
+            crate::native_stdio_guard::setup_error(before,after,error,original.rejects_input() && command.saw_nul@)
         &&& rejection_mask(before,after,stage,signals)
         &&& stage is Spawned ==> crate::native_stdio_guard::born(before,after)
         &&& crate::native_stdio_guard::born(before,after)

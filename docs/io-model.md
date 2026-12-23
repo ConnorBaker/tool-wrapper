@@ -1000,7 +1000,18 @@ directly. On return, the stored program, argument zero and tail are
 unchanged. A command with sticky rejection for a NUL argument returns a
 Rust error without a raw errno. The [returning contract](../proof/std_command.rs)
 applies when std returns the error. The kernel transfer and the ordered
-hook effects use the separate [process model](../proof/supervised_command.rs).
+hook effects use the [process model](../proof/supervised_command.rs).
+
+The [common setup contract](../proof/child_setup.rs) relates the entering
+and resulting task to the first failed operation, if any. The descriptor
+moves, credential receipts, cwd change and group assignments belong to
+that task. Fork additionally requires the child's birth identity. In-place
+execution keeps the same PID. Only completed setup reaches the signal reset.
+[Dispatch](../proof/native_parent.rs) returns the visited callbacks and
+the original error of a failing caller callback. The fork channel uses
+the OS number or `EINVAL` when it lacks one. In place, even a custom
+error reaches command retirement intact. Std preparation and binding
+the callback observations to the live invocation remain assumptions.
 
 - [Credentials](../proof/command_setup.rs) set the configured effective
   group, clear supplementary groups before a configured effective user
@@ -1012,8 +1023,9 @@ hook effects use the separate [process model](../proof/supervised_command.rs).
   unchanged rows on direct exec and unchanged, edited, cleared and rejected
   environments under supervision.
   [Native environment fixture](../verification/tests/inherited-environment.py)
-- The [command builder](../src/process/command_words.rs) samples caller state
-  before converting the iterator and registers restoration before the
+- The [public entry](../src/process.rs) samples caller state before converting
+  the iterator. The [builder](../src/process/command_words.rs) registers
+  restoration before the
   owned-input hook. [Prepared arguments](../src/process/tool.rs) transfer
   their ordered owners into that command. The [returning driver](../src/process/exec.rs)
   retains the Rust error and copies `Command::get_program` into an `OsString`

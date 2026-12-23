@@ -129,7 +129,7 @@ pub(super) type LaunchImage = (Seq<Capture>,(Seq<u8>,crate::execvp::Words),Child
 pub(super) struct Command {
     pub(super) line: crate::command_runtime::CommandLine,
     pub(super) env: supervised_command::Environment,
-    pub(super) saw_nul: bool,
+    pub(super) saw_nul: Ghost<bool>,
     pub(super) credentials: crate::command_setup::Credentials,
     pub(super) cwd: Option<Vec<u8>>,
     pub(super) stdin: Option<Stdio>,
@@ -143,7 +143,7 @@ impl Command {
     pub(super) closed spec fn stdio(&self) -> Streams { settings(self,Stdio::Inherit,true) }
 
     pub(super) open spec fn rejects_input(&self) -> bool {
-        supervised_command::rejects_environment(self.saw_nul,&self.env)
+        supervised_command::rejects_environment(self.saw_nul@,&self.env)
     }
 
     pub(super) open spec fn image(&self) -> LaunchImage {
@@ -192,10 +192,10 @@ impl Command {
     }
 
     pub(super) fn from_tool(
-        line:crate::command_runtime::CommandLine, saw_nul:bool,
+        line:crate::command_runtime::CommandLine,
         restore:Option<crate::caller::CallerState>, staged:Option<Hook>, identity:Ghost<int>,
     ) -> (r:Self)
-        ensures r.line == line, r.saw_nul == saw_nul, r.identity@ == identity@,
+        ensures r.line == line, r.saw_nul@ == line.rejects(), r.identity@ == identity@,
             supervised_command::environment(&r.env,None), r.pgroup() == line.pgroup() && r.cwd is None,
             r.credentials.uid is None && r.credentials.gid is None,
             r.stdin is None && r.stdout is None && r.stderr is None,
@@ -222,7 +222,7 @@ impl Command {
                 assert(hooks@.filter(|h:CommandHook| h is Lease) =~= seq![entry]);
             }
         }
-        let result = Self { line, env:supervised_command::Environment::inherited(), saw_nul,
+        let result = Self { line, env:supervised_command::Environment::inherited(), saw_nul:Ghost(line.rejects()),
             credentials:crate::command_setup::Credentials { uid:None,gid:None },
             cwd:None,stdin:None,stdout:None,stderr:None,hooks,identity };
         proof {
@@ -1023,7 +1023,7 @@ impl<K:LaunchKernel> Guarded<K> {
 
     pub(super) closed spec fn same_command(before: &Command, after: &Command) -> bool {
         before.unchanged_except_validation(after)
-            && after.saw_nul == supervised_command::rejects_environment(before.saw_nul,&before.env)
+            && after.saw_nul@ == supervised_command::rejects_environment(before.saw_nul@,&before.env)
     }
 
     pub(super) open spec fn scope(before:&Self,after:&Self,cut:Cut<Self>,r:Result<Spawned,K::Error>) -> bool {
@@ -1129,7 +1129,7 @@ pub(crate) trait LaunchKernel: Linux {
         requires occupied(old(self).table(),3), old(command).hooks@.len() > 0,
         ensures command_returned(old(command),old(self),final(self),entry@,returned.1@,returned.0),
             old(command).unchanged_except_validation(final(command)),
-            final(command).saw_nul == supervised_command::rejects_environment(old(command).saw_nul,&old(command).env);
+            final(command).saw_nul@ == supervised_command::rejects_environment(old(command).saw_nul@,&old(command).env);
 
 
     // Frame the physical retirement performed by the shared stdio leaf.
@@ -1174,7 +1174,7 @@ fn release_child<K: LaunchKernel, M>(
         old(command).unchanged_except_validation(final(command)), r is Err ==> final(io).kernel.table() == old(io).kernel.table(),
         native_commit::retains(&old(io).kernel,&final(io).kernel),
         r matches Err(e) ==> low::setup_error(&old(io).kernel,&final(io).kernel,e,
-            old(command).rejects_input() && final(command).saw_nul),
+            old(command).rejects_input() && final(command).saw_nul@),
         r is Ok ==> !old(command).rejects_input(),
         r matches Ok(child) ==> child.watched == *watched && child.unrestored_stop is None &&
         child.owns_handle() && child.pid() > 0 && child.process().fork_observed() && child.process().fork_fields() == old(command).fork_fields() && child.closed_input() &&

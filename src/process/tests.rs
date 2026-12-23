@@ -1,9 +1,10 @@
 use super::*;
+use crate::files::InputFiles;
 use std::ffi::OsString;
 use std::{
     env, fs,
     os::unix::{
-        ffi::OsStringExt,
+        ffi::{OsStrExt, OsStringExt},
         process::{CommandExt, ExitStatusExt},
     },
     path::Path,

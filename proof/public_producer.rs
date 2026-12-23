@@ -179,8 +179,8 @@ verus! {
     ) -> bool {
         &&& command.line.readable() && command.line.program()==native_word(tool.vendor_bytes())
         &&& command.line.argv()==seq![native_word(tool.argv0_bytes())]+args.map_values(|w:Seq<u8>|native_word(w))
-        &&& command.saw_nul == crate::command_words::rejected(tool.vendor_bytes(),tool.argv0_bytes(),args)
-        &&& command.line.rejects() == command.saw_nul
+        &&& command.saw_nul@ == crate::command_words::rejected(tool.vendor_bytes(),tool.argv0_bytes(),args)
+        &&& command.line.rejects() == command.saw_nul@
         &&& command.identity@==identity && command.captures()==tool_captures(owners)
         &&& crate::supervised_command::environment(&command.env,None)
         &&& command.pgroup() is None && command.cwd is None
@@ -224,7 +224,7 @@ verus! {
         ensures crate::native_stdio_guard::last_origin(&release.retiring) matches Some(origin)
             && submitted(tool,owners,words,capture,identity,admission,origin,lease),
     {
-        crate::supervised_command::accepted_input(cmd.saw_nul,&cmd.env);
+        crate::supervised_command::accepted_input(cmd.saw_nul@,&cmd.env);
         let origin = crate::native_stdio_guard::last_origin(&release.retiring)->Some_0;
         crate::supervised_command::inherited_only(&cmd.env,origin.4);
         assert(words.map_values(|w:Seq<u8>|native_word(w)) =~= words);
@@ -283,7 +283,8 @@ verus! {
         {
             proof { no_scratch(&pipes); }
             let name = self.name().as_bytes();
-            let command = self.command(word, permission, &self.args, identity);
+            let state = crate::native_invocation::load(word,Tracked(permission.borrow()));
+            let command = self.assemble_slice(state,&self.args,None,Ghost(old(permission)@.value()),identity);
             let ghost built = command;
             let run = native_run_then(pipes, signals, process, target, name, exit, command, None, EmptyCompletion);
             let result = (run, Ghost(built));

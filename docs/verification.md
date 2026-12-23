@@ -188,6 +188,15 @@ satisfies the former event law. Omitting the error identity or whether a
 write was attempted broke uniqueness. The [live process connection](#open-connections)
 remains open.
 
+The [setup prefix](../proof/child_setup.rs) now applies to both paths.
+The [in-place proof](../proof/supervised_command.rs) uses the observed task
+at entry, after setup, after callbacks and at the end of lookup. An early
+failure leaves later states unchanged. Retirement uses the callback interval
+returned by [dispatch](../proof/native_parent.rs). Local faults that dropped
+a caller error, rebuilt it from errno, ignored the environment override or
+treated a failed reset as successful all failed Verus. Without the local
+error assertion the first fault exhausted the solver budget.
+
 ### Process lifecycle
 
 The [Linux adapter](../src/process/linux.rs) passes the owned handle
@@ -365,12 +374,15 @@ drop. It distinguishes the three failure positions and exact errno, an
 uncalled closure, and restoration after partial setup or failed restoration.
 Leaving the hook unarmed fails at the first close.
 
-[Command assembly](../proof/command_runtime.rs) hands the Unix builder's
-command, sticky NUL flag and captured owners to both launch paths. The
-[iterator proof](../proof/tool_values.rs) allows conversion to change the
-saved caller byte after sampling. [MIR](../verification/tests/editor-unwind.py)
-checks registration on the same command, after caller restoration and before
-argument iteration, for both panic strategies. Moving the registration
+The [Unix builder](../src/process/command_words.rs) selects the current or
+replacement arguments and the corresponding owners. Its verified loop
+connects the iterator's yielded words to the stored bytes and sticky NUL
+flag on the same command. Both launch paths consume that observation.
+[MIR](../verification/tests/editor-unwind.py) checks each public call,
+including the original caller snapshot and the iterator returned by
+conversion, and checks registration after restoration and before iteration.
+Sampling after conversion failed both panic strategies and the
+[side-effecting iterator test](../src/process/invocation.rs). Moving the registration
 before restoration or to a different command fails this check. Verus rejects
 discarding the new lease during registration. The [duplication contract](../src/files/open.rs)
 and [descriptor history](../proof/response_stage.rs) apply to the same
@@ -607,7 +619,7 @@ that handoff. Check that changing the handoff can fail the composed proof.
 | Boundary | What remains |
 | --- | --- |
 | Static shim | The [static proof](../proof/exec_runtime.rs) projects the public overlay under the [startup contract](io-model.md#startup). The reset, registered callback, libc and retirement observations must describe one task. The [image check](../verification/tests/linked-startup.rs) and [fault trace](../verification/tests/startup_hooks.py) connect selected linked instructions and the first failed descriptor mark. Attach the live callback and terminal observations to that same task. |
-| Direct exec | Join actual callback dispatch, descriptor retirement and the replacement or returning lookup failure on one actor under the [in-place contract](io-model.md#in-place-command-admission). [Ordered process proof](../proof/supervised_command.rs) |
+| Direct exec | [Dispatch and lookup](../proof/supervised_command.rs) use one modeled task. Connect the observed std setup, callback entry and resulting descriptor state to the live command, including child and parent stream cleanup on return. The [public proof](../proof/public_exec.rs) still assumes the caller and destruction views describe that process. |
 | CLI diagnostics | Packaged startup uses the [same typed write receipt](../proof/native_diagnostic.rs) as library entry. Join the [installed stderr lock](../src/diagnostic.rs) to that receipt for stable formatting. The [pinned Verus formatting contracts](https://github.com/verus-lang/verus/blob/f823b28/source/vstd/std_specs/fmt.rs#L91-L161) hide the template bytes and typed argument order. [External effects](io-model.md#reporting-and-completion) · [Native write faults](../verification/tests/startup_hooks.py) |
 | Parent spawn | Supply the [conditional proofs](../proof/launch_channel.rs) with observations from one live std call. Join the [fork](../proof/std_child.rs) to the [descriptor history](../src/process/stdio.rs), reader close, native setup logs and observed child path. Account for stream-owner cleanup after a failure. Bind callback dispatch, the registered closure’s signals and image replacement to that child. [Native traces](../verification/tests/credential_setup.py) cover selected failures. |
 | Calling thread signals | Tie each installed libc reply and saved or restored signal state to the calling task used by spawn, supervision and cleanup. An errno observation belongs to the failed call on that task. The [returning signal model](../proof/native_signals.rs) and [installed adapter](../src/process/linux.rs) still use separate actors. [Linux and libc contracts](io-model.md#process-effects) |
@@ -772,21 +784,22 @@ The two measures overlap.
 | `028cedd` | 5,832 | 6,358 | 28,463 | 31,144 | 6,797 |
 | `2497550` | 5,801 | 6,327 | 28,233 | 31,065 | 6,808 |
 | `dd7575b` | 5,792 | 6,318 | 28,240 | 30,905 | 6,808 |
-| Response and command owners | 5,715 | 6,241 | 27,930 | 30,490 | 6,833 |
+| `8c2ce8a` | 5,715 | 6,241 | 27,930 | 30,490 | 6,833 |
+| Shared command assembly and setup | 5,708 | 6,234 | 27,929 | 29,944 | 6,852 |
 
-Since `a99117f` the filtered wrapper shrank by 1,418 lines. The three
-physical columns went from 76,033 to 65,253 lines, including 526 more
+Since `a99117f` the filtered wrapper shrank by 1,425 lines. The three
+physical columns went from 76,033 to 64,725 lines, including 545 more
 lines of checks under `verification/`. Most of that reduction predates
 `721355b`.
 
-Since `ce9d036` the three directories shrank by 5,382 of 70,635 lines
-(7.6%). Source fell by 2,129 lines and separate proofs by 3,314. Checks
-grew by 61. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 105,556 lines (4.9% smaller). The caller
+Since `ce9d036` the three directories shrank by 5,910 of 70,635 lines
+(8.4%). Source fell by 2,130 lines and separate proofs by 3,860. Checks
+grew by 80. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
+in both rows gives 110,938 and 105,028 lines (5.3% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 17,113 (2.9%).
+and the filtered wrapper, the total fell from 17,631 to 17,106 (3.0%).
 The savings in staged publication do not contribute to that last measure.
 
 In the signal pass the first concrete adapter retained a second sequence
@@ -949,6 +962,21 @@ and removing repeated root equalities in the traversal loops account
 for much of that difference. Hiding occurrence lookup throughout the
 crate broke both the original GNU operand and finite file domain proofs.
 Revealing it only there left the field traversal more expensive.
+
+The [shared builder](#staged-command-lifetime) and [setup prefix](#entry-and-execution)
+save 528 physical lines against `8c2ce8a`. The filtered library shrinks by
+seven. Source falls by one line, with about eight fewer lines of
+inline verification. Separate proofs shrink by 546 and the compiled checks
+grow by 19. Both consumers keep their existing entry points.
+
+On AArch64 with four Verus threads, the initial setup change used
+375,557,896 solver units. That version still assumed the callback log
+could be reconstructed. Returning the original caller failure and exact
+callback interval, verifying selection on the shared builder and using
+the Unix command's NUL flag brought the total to 381,805,642. The
+baseline was 380,130,480. An opaque view of the builder used 379,296,235
+but added a projection and increased costs in unrelated functions,
+including diagnostic rendering. The shared proof uses the command directly.
 
 #### Process interfaces
 

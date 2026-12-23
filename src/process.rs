@@ -29,7 +29,6 @@ pub use caller_hook::set_descriptor_flags;
 pub use invocation::{Invocation, caller_state, save_invocation, wrapper_main};
 
 use crate::diagnostic;
-use crate::files::InputFiles;
 use crate::scratch::ScratchDirectory;
 use exec::launch_failed;
 use linux::LinuxExit;
@@ -39,7 +38,6 @@ pub use linux::check_signal_setup_and_restoration;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -103,37 +101,22 @@ impl Tool {
     /// Prepare a command with inherited standard I/O. Descriptors closed at wrapper startup are
     /// absent after ordinary exec, even if the command redirects them.
     pub fn command(&self, args: &[Argument]) -> Command {
-        self.command_from(command_words::borrowed(args))
+        self.assemble_slice(caller_state(), args, None)
     }
 
     /// Configure a command from borrowed argument bytes. This accepts
     /// composed iterators without copying the arguments into a temporary list.
     pub fn command_from<'a>(&self, args: impl IntoIterator<Item = &'a [u8]>) -> Command {
-        self.command_with_inputs(args, InputFiles::default())
+        // IntoIterator is caller code and can change the saved byte.
+        let state = caller_state();
+        self.assemble(state, Vec::new(), args.into_iter())
     }
 
     /// Prepare one command from replacement arguments and transfer their files to it.
     /// Without a replacement, use the current arguments.
     #[must_use]
     pub fn command_prepared(&self, prepared: Option<PreparedArgs>) -> Command {
-        self.prepared_command(prepared, |args, owners| {
-            self.command_with_inputs(command_words::borrowed(args), owners)
-        })
-    }
-
-    fn command_with_inputs<'a>(
-        &self,
-        args: impl IntoIterator<Item = &'a [u8]>,
-        inputs: InputFiles,
-    ) -> Command {
-        let state = caller_state();
-        command_words::command(
-            self.vendor().as_os_str().as_bytes(),
-            self.argv0().as_bytes(),
-            args.into_iter(),
-            state,
-            inputs.0,
-        )
+        self.assemble_slice(caller_state(), &self.args, prepared)
     }
 
     /// Pass the shim's public path to the executable as `argv[0]`.

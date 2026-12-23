@@ -2,6 +2,7 @@
 
 #[cfg(not(verus_keep_ghost))]
 use super::CallerState;
+use super::tool::{PreparedArgs, Tool};
 #[cfg(verus_keep_ghost)]
 use crate::caller::CallerState;
 use crate::inheritance::Hook;
@@ -9,19 +10,27 @@ use crate::inheritance::Hook;
 use crate::native_arguments::byte_words;
 #[cfg(verus_keep_ghost)]
 use crate::path_coordinates::{name_bytes, parent_bytes};
+use crate::staged::InputFiles;
 #[cfg(verus_keep_ghost)]
 use crate::std_path::path_bytes;
 use crate::unix_path::file_name;
 #[cfg(verus_keep_ghost)]
 use crate::unix_path::prefix;
 #[cfg(verus_keep_ghost)]
-use crate::{std_command as unix, std_os_str, supervised_command::safe_string};
+use crate::{
+    caller, command_runtime::CommandLine, native_pipes::Command as Built,
+    public_producer::tool_image, quoting::word_bytes, supervised_command, tool::selected,
+};
+#[cfg(verus_keep_ghost)]
+use crate::{std_command as unix, std_os_str};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::{
     ffi::{OsStrExt, OsStringExt},
     process::CommandExt,
 };
 use std::path::PathBuf;
+#[cfg(not(verus_keep_ghost))]
+use std::process::Command as Built;
 use std::process::Command;
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, std_specs::iter::IteratorSpec};
@@ -197,85 +206,114 @@ fn borrowed_word(word: &[u8]) -> &OsStr {
     word
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires words.obeys_prophetic_iter_laws(), words.decrease() is Some,
-        old(captured).0 is None,
-    ensures words_of(&r, vendor@, argv0@, words.remaining().map_values(|w: &[u8]| w@)),
-        words.produces().all(|p| p),
-        unix::process_group(&r) is None, crate::caller_hook::installed(&r,state),
-        final(captured).1 == unix::rejected(&r),
-        match final(captured).0 {
-            None => files.len()==0,
-            Some(hook) => files.len()>0 && hook.owners()==files@ && !hook.armed(),
-        },
-))]
-pub(super) fn command<'a>(
-    vendor: &[u8],
-    argv0: &[u8],
-    words: impl Iterator<Item = &'a [u8]>,
-    state: CallerState,
-    files: Vec<std::fs::File>,
-    #[cfg(verus_keep_ghost)] captured: &mut (Option<Hook>, bool),
-) -> Command {
-    proof! {
-        let input = words.remaining();
-        let view = |word: &[u8]| word@;
-        assert(input.take(0).map_values(view) =~= Seq::<Seq<u8>>::empty());
-        assert(input.take(input.len() as int).map_values(view) =~= input.map_values(view));
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Tool {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires caller::decodes(capture@,state),
+        ensures r.line.restores(state), supervised_command::admissible_native(&r),
+            ({
+                let (args,owners) = selected(current@,prepared);
+                tool_image(self,owners,word_bytes(args),capture@,identity@,&r)
+            }),
+    ))]
+    pub(super) fn assemble_slice(
+        &self,
+        state: CallerState,
+        current: &[Vec<u8>],
+        prepared: Option<PreparedArgs>,
+        #[cfg(verus_keep_ghost)] capture: Ghost<u8>,
+        #[cfg(verus_keep_ghost)] identity: Ghost<int>,
+    ) -> Built {
+        let (args, files) = match prepared {
+            Some(PreparedArgs { ref args, inputs }) => (args.as_slice(), inputs),
+            None => (current, InputFiles::default()),
+        };
+        let words = args.iter().map(Vec::as_slice);
+        let built = self.assemble(
+            state,
+            files.0,
+            words,
+            #[cfg(verus_keep_ghost)]
+            capture,
+            #[cfg(verus_keep_ghost)]
+            identity,
+        );
+        proof! { assert(words.remaining().map_values(|w:&[u8]| w@) =~= word_bytes(args@)); }
+        built
     }
-    let mut command = Command::new(borrowed_word(vendor));
-    command.arg0(borrowed_word(argv0));
-    proof! {
-        assert(Seq::<Seq<u8>>::empty().map_values(|word: Seq<u8>| unix::stored(word)) =~= Seq::<Seq<u8>>::empty());
-        assert(words_of(&command, vendor@, argv0@, Seq::empty()));
-    }
-    state.restore(&mut command);
-    if !files.is_empty() {
-        let hook = Hook::capture(files);
-        // The native proof runs the retained hook against the child descriptor table.
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires caller::decodes(capture@,state), words.obeys_prophetic_iter_laws(), words.decrease() is Some,
+        ensures words.produces().all(|p|p), r.line.restores(state), supervised_command::admissible_native(&r),
+            tool_image(self,files@,words.remaining().map_values(|w:&[u8]| w@),capture@,identity@,&r),
+    ))]
+    pub(super) fn assemble<'a>(
+        &self,
+        state: CallerState,
+        files: Vec<std::fs::File>,
+        words: impl Iterator<Item = &'a [u8]>,
+        #[cfg(verus_keep_ghost)] capture: Ghost<u8>,
+        #[cfg(verus_keep_ghost)] identity: Ghost<int>,
+    ) -> Built {
+        let vendor = self.vendor().as_os_str().as_bytes();
+        let argv0 = self.argv0().as_bytes();
+        #[cfg(verus_keep_ghost)]
+        let mut staged = None;
+        proof! {
+            let input = words.remaining();
+            let view = |word: &[u8]| word@;
+            assert(input.take(0).map_values(view) =~= Seq::<Seq<u8>>::empty());
+            assert(input.take(input.len() as int).map_values(view) =~= input.map_values(view));
+        }
+        let mut command = Command::new(borrowed_word(vendor));
+        command.arg0(borrowed_word(argv0));
+        proof! {
+            assert(Seq::<Seq<u8>>::empty().map_values(|word: Seq<u8>| unix::stored(word)) =~= Seq::<Seq<u8>>::empty());
+            assert(words_of(&command, vendor@, argv0@, Seq::empty()));
+        }
+        state.restore(&mut command);
+        if !files.is_empty() {
+            let hook = Hook::capture(files);
+            // The native proof runs the retained hook against the child descriptor table.
+            #[cfg(verus_keep_ghost)]
+            {
+                staged = Some(hook);
+            }
+            #[cfg(not(verus_keep_ghost))]
+            hook.install(&mut command);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
+            invariant iter.iter.obeys_prophetic_iter_laws(), iter.iter.decrease() is Some,
+                words_of(&command, vendor@, argv0@, iter.seq().take(iter.index()).map_values(|w: &[u8]| w@)),
+                crate::caller_hook::installed(&command,state),
+                unix::process_group(&command) is None,
+        ))]
+        for word in words {
+            proof_decl! { let ghost prior = iter.seq().take(iter.index()).map_values(|w: &[u8]| w@); }
+            command.arg(borrowed_word(word));
+            proof! {
+                broadcast use Seq::lemma_push_map_commute;
+                iter.seq().lemma_map_take_succ(|w: &[u8]| w@,iter.index());
+                rejected_push(vendor@, argv0@, prior, word@);
+            }
+        }
         #[cfg(verus_keep_ghost)]
         {
-            captured.0 = Some(hook);
+            let restore = if caller::needs_restore(state) {
+                Some(state)
+            } else {
+                None
+            };
+            let built = Built::from_tool(CommandLine { command }, restore, staged, identity);
+            proof! {
+                supervised_command::tool_admissible(&built,vendor@,argv0@,
+                    words.remaining().map_values(|w:&[u8]| w@),state);
+            }
+            built
         }
         #[cfg(not(verus_keep_ghost))]
-        hook.install(&mut command);
+        command
     }
-    // Mirror the Unix builder's sticky NUL flag as each word is stored.
-    #[cfg(verus_keep_ghost)]
-    let mut invalid = !safe_string(vendor) || !safe_string(argv0);
-    #[cfg_attr(verus_keep_ghost, verus_spec(iter =>
-        invariant iter.iter.obeys_prophetic_iter_laws(), iter.iter.decrease() is Some,
-            invalid == unix::rejected(&command),
-            words_of(&command, vendor@, argv0@, iter.seq().take(iter.index()).map_values(|w: &[u8]| w@)),
-            crate::caller_hook::installed(&command,state),
-            unix::process_group(&command) is None,
-    ))]
-    for word in words {
-        proof_decl! { let ghost prior = iter.seq().take(iter.index()).map_values(|w: &[u8]| w@); }
-        command.arg(borrowed_word(word));
-        #[cfg(verus_keep_ghost)]
-        {
-            invalid = invalid || !safe_string(word);
-        }
-        proof! {
-            broadcast use Seq::lemma_push_map_commute;
-            iter.seq().lemma_map_take_succ(|w: &[u8]| w@,iter.index());
-            rejected_push(vendor@, argv0@, prior, word@);
-        }
-    }
-    #[cfg(verus_keep_ghost)]
-    {
-        captured.1 = invalid;
-    }
-    command
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r.obeys_prophetic_iter_laws(), r.decrease() is Some, r.remaining().len() == args.len() == r.produces().len(),
-        forall|i:int| 0 <= i < args.len() && r.produces()[i] ==> #[trigger] r.remaining()[i]@ == args@[i]@,
-))]
-pub(super) fn borrowed(args: &[Vec<u8>]) -> impl Iterator<Item = &[u8]> {
-    args.iter().map(Vec::as_slice)
 }
 
 verus! {

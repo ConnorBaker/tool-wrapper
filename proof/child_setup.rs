@@ -1,4 +1,4 @@
-//! Returning prefix of the pinned std child's preparation before the first hook.
+//! std prepares the same streams, credentials, directory and group after fork and in place.
 use crate::launch_channel::ForkOrigin;
 use crate::native_pipes::native_parent::CallerHooks;
 use crate::{command_setup, native_group, native_pipes, supervised_command};
@@ -18,12 +18,19 @@ pub(super) open spec fn reply(stop:Option<Failure>, step:Step) -> Result<(),i32>
 pub(super) open spec fn prepared<C:CallerHooks + command_setup::Linux + native_group::Child>(
     origin:ForkOrigin, before:&C, after:&C, stop:Option<Failure>,
 ) -> bool {
-    let ((_,group),_,_,settings) = origin.1;
+    &&& before.child_birth() == Some(origin.0) && after.child_birth() == Some(origin.0)
+    &&& before.pid() == origin.0.1
+    &&& prefix(&origin.5,origin.1.0.1,origin.1.3,before,after,stop)
+}
+
+pub(super) open spec fn prefix<C:CallerHooks + command_setup::Linux + native_group::Child>(
+    streams:&native_pipes::ChildPipes, group:Option<i32>, settings:native_pipes::ChildSettings,
+    before:&C, after:&C, stop:Option<Failure>,
+) -> bool {
     let log = before.credential_log();
     let observed = after.credential_log().skip(log.len() as int);
-    &&& before.child_birth() == Some(origin.0) && after.child_birth() == Some(origin.0)
-    &&& before.pid() == origin.0.1 && after.pid() == origin.0.1
-    &&& native_pipes::routes(origin.5.sources(),native_pipes::recorded(before),
+    &&& before.pid() == after.pid()
+    &&& native_pipes::routes(streams.sources(),native_pipes::recorded(before),
         native_pipes::recorded(after),reply(stop,Step::Streams))
     &&& if stop matches Some((Step::Streams,_)) {
         after.credential_log() == log && after.credentials() == before.credentials()

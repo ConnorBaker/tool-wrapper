@@ -180,7 +180,7 @@ impl<K:Kernel> Overlay<'_,K> {
         ensures r == self.final_actor(),
     { self.kernel }
 
-    pub(crate) closed spec fn attempt_steps(&self) -> Seq<native::ExecStep<K::Error>> {
+    pub(crate) closed spec fn attempt_steps(&self) -> Seq<native::ExecStep<K::Error,K::Tail>> {
         self.attempted@.history().skip(self.started@.history().len() as int)
     }
 }
@@ -273,7 +273,7 @@ impl Tool {
             tool_image(self,Seq::empty(),word_bytes(self.args@),capture@,identity@,&r.2@),
             r.2@.line.restores(state), r.2@.line.program() == native_word(self.vendor_bytes()), outcome(&r.0,r.2@,r.1),
     {
-        self.exec(kernel,self.assemble_slice(state,capture,identity,InputFiles::default(),&self.args))
+        self.exec(kernel,self.assemble_slice(state,&self.args,None,capture,identity))
     }
 
     pub(crate) fn execute_prepared<'a,K:Kernel>(&'a self,kernel:K,state:caller::CallerState,
@@ -281,11 +281,12 @@ impl Tool {
         -> (r:(Overlay<'a,K>,Result<i32,End<K::Error>>,Ghost<NativeCommand>))
         requires usable(&kernel), caller::decodes(capture@,state),
         ensures r.0.initial() == kernel, r.0.diagnostic_name() == self.name_bytes(), outcome(&r.0,r.2@,r.1),
-            exists|words:Seq<Vec<u8>>,files:InputFiles|
-                #[trigger] crate::tool::prepared_selection(self.args@,prepared,words,files)
-                    && tool_image(self,files.0@,word_bytes(words),capture@,identity@,&r.2@),
+            ({
+                let (words,owners) = crate::tool::selected(self.args@,prepared);
+                tool_image(self,owners,word_bytes(words),capture@,identity@,&r.2@)
+            }),
     {
-        self.exec(kernel,self.transferred(state,capture,identity,prepared))
+        self.exec(kernel,self.assemble_slice(state,&self.args,prepared,capture,identity))
     }
 
 }
@@ -315,7 +316,7 @@ pub(crate) proof fn prepared_forward<K:Kernel>(
             Err(end) => {
                 let image = end->Replaced_0@;
                 let steps = io.attempt_steps();
-                let effects = steps[2]->Run_3@;
+                let effects = steps[2]->Run_3@.effects();
                 &&& !invalid && end is Replaced && image.5.0 == io.initial().caller()
                 &&& steps.len() >= 3 && steps[2] is Run && effects.len() > 0
                 &&& effects.last() matches native::Effect::Exec(program,argv,lookup,Ok(installed))
@@ -339,7 +340,7 @@ pub(crate) proof fn prepared_forward<K:Kernel>(
     assert(cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) });
     match result {
         Ok(_) => {
-            if cmd.saw_nul {
+            if cmd.saw_nul@ {
                 native::early_nul(&io.initial(),&io.after_exec(),cmd,io.attempt_steps(),io.returned()->Some_0.0);
             }
             if all.len()>0 {
@@ -366,7 +367,3 @@ pub(crate) proof fn prepared_forward<K:Kernel>(
 }
 
 } // verus!
-
-#[verus_verify]
-#[path = "tool_values.rs"]
-mod values;

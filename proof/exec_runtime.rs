@@ -33,13 +33,6 @@ use crate::std_path::path_bytes;
 use crate::supervised_command::{self as native, ChildState, Effect, End, ImageState, InPlace};
 use crate::tool::Tool;
 
-#[verus_spec(copy => ensures copy@ == bytes@,)]
-pub(super) fn copy_word(bytes: &[u8]) -> Vec<u8> {
-    let mut copy = Vec::new();
-    copy.extend_from_slice(bytes);
-    copy
-}
-
 verus! {
     trait KernelExec: Linux + InPlace + Sized {
         type EntryMemory: Memory;
@@ -501,18 +494,19 @@ verus! {
             native::plain_prefix(&origin,&before,&command@,overlay.attempt_steps(),code,restore);
             seen.caller = Some(input);
             seen.before = before;
-            let effects = overlay.attempt_steps()[2]->Run_3@;
+            let run = overlay.attempt_steps()[2]->Run_3@;
+            let effects = run.effects();
             origin.observe_static_exec(&overlay,command@,report,effects,input);
             let result = native::overlay_reply(code).unwrap();
-            let reset = effects[2]->BeforeHooks_2.unwrap();
+            let reset = run.reset().unwrap();
             let ready = (seen.runtime.image().0,libc::SIG_DFL);
             let pipe = (libc::SIG_DFL,if reset is Ok { seen.runtime.image().1 } else { libc::SIG_ERR });
             let controls_before = (seen.runtime.pipe_calls().push(pipe),seen.runtime.marks());
             let marks = before.marks().skip(seen.runtime.marks().len() as int);
             assert(origin.image() == seen.runtime.image() && controls(&origin) == controls(&seen.runtime));
             assert(origin.native_calls() == initial.native_calls());
-            if effects.len() > 3 && effects[3] is Hook {
-                let hook = effects[3];
+            if effects.len() > 0 && effects[0] is Hook {
+                let hook = effects[0];
                 reveal(crate::native_pipes::native_parent::matching_capture);
                 reveal(crate::native_pipes::native_parent::callback_effect);
                 assert(command@.fork_fields().1[0] == crate::native_pipes::Capture::Restore(input));
@@ -525,7 +519,8 @@ verus! {
                 assert(native_invocation::prefix_closed(ready.0,input,3) =~= ready.0);
             }
             assert(plan_words(plan) == command@.line.argv());
-            if let Effect::Exec(file,argv,lookup,_) = effects.last() {
+            if effects.len() > 0 && effects.last() is Exec {
+                let (file,argv,lookup) = (effects.last()->Exec_0,effects.last()->Exec_1,effects.last()->Exec_2);
                 lookup.source.literal_musl(file,argv,lookup.context,lookup.calls,result);
                 assert(lookup.calls =~= seq![lookup.calls[0]]);
                 assert(before.native_calls() =~= initial.native_calls().push(lookup.calls[0]));
@@ -596,36 +591,38 @@ verus! {
             result:Result<i32,End<Self::Error>>,effects:Seq<Effect>,state:CallerState)
             requires io.initial() == *self, !self.startup().broken_pipe_used,
                 public_exec::outcome(io,command,result), io.attempt_steps().len() >= 3,
-                io.attempt_steps()[2] matches native::ExecStep::Run(_,_,_,observed,_) && observed@ == effects,
-                command.line.restores(state), effects.len() >= 3,
-                effects[2] matches Effect::BeforeHooks(_,_,Some(_)),
+                io.attempt_steps()[2] matches native::ExecStep::Run(_,_,_,observed,_) && observed@.effects() == effects
+                    && observed@.reset() is Some,
+                command.line.restores(state),
                 native::plain(&command, if caller::restore_needed(state) { Some(state) } else { None }),
             ensures
                 ({
                     let cut = io.after_exec();
-                    let reset = effects[2]->BeforeHooks_2.unwrap();
+                    let run = io.attempt_steps()[2]->Run_3@;
+                    let reset = run.reset().unwrap();
                     let pipes = self.pipe_calls().push((libc::SIG_DFL,
                         if reset is Ok { self.image().1 } else { libc::SIG_ERR }));
                     &&& cut.frame() == self.frame() && cut.self_links() == self.self_links()
                     &&& cut.shutdown() == self.shutdown()
-                    &&& if effects.len() > 3 && effects[3] is Hook {
-                        effects[3]->Hook_1 matches crate::native_pipes::native_parent::Observation::Restore(_,target,first,last)
+                    &&& if effects.len() > 0 && effects[0] is Hook {
+                        effects[0]->Hook_1 matches crate::native_pipes::native_parent::Observation::Restore(_,target,first,last)
                             && target == Self::fcntl_target() && first == (pipes,self.marks())
                             && last == controls(&cut)
-                        && cut.image() == effects[3]->Hook_3.1
+                        && cut.image() == effects[0]->Hook_3.1
                     } else {
                         controls(&cut) == (pipes,self.marks())
                             && cut.image() == (self.image().0,if reset is Ok {libc::SIG_DFL} else {self.image().1})
                     }
-                    &&& if let Effect::Exec(_,_,lookup,_) = effects.last() {
+                    &&& if effects.len() > 0 && effects.last() is Exec {
+                        let lookup = effects.last()->Exec_2;
                         &&& cut.native_calls() == self.native_calls() + lookup.calls
                         &&& lookup.source.abi is Musl && lookup.context.process == self.frame().0
                         &&& (lookup.context.envp,lookup.context.environment) == inherited_environment(self)
                         &&& lookup.context.ready == cut.image()
                         &&& cut.installed() == match lookup.calls.last().result { Ok(image) => Some(image), Err(_) => None }
                     } else { cut.native_calls() == self.native_calls() && cut.installed() is None }
-                    &&& effects.last() matches Effect::Hook(_,_,_,_,Err(e)) ==>
-                        cut.errno_state() == Errno::Read(e)
+                    &&& effects.len() > 0 ==> (effects.last() matches Effect::Hook(_,_,_,_,Err(e)) ==>
+                        cut.errno_state() == Errno::Read(e))
                     &&& reset matches Err(e) ==> cut.errno_state() == Errno::Read(e)
                     &&& result is Ok ==> {
                         let retired = io.before_diagnostic();

@@ -428,7 +428,7 @@ def boundary(mir, abort, signature, call, drops=()):
     body = Body(mir, signature)
     target = body.call(call)
     _, (*statements, exit) = body.blocks[target]
-    if signature.startswith((r"^rewrite::borrowed\(", r"::rewrite\(_1: &mut Storage")):
+    if signature.startswith((r"^borrowed\(", r"::rewrite\(_1: &mut Storage")):
         # Every direct byte callback must pass through the checked receipt.
         assert ">::call_once(" not in body.body, (body.name, "unrecorded rewrite callback")
     if drops in (("reserved",), ("pending",)):
@@ -870,16 +870,35 @@ def response_retirement(mir, abort):
 
 
 def command_registration(mir):
+    # Conversion may change the global caller byte. Follow the original
+    # snapshot and the returned iterator into the same builder.
+    source = Body(mir, r"::command_from\(_1: &Tool,")
+    _, _, saved = source.site("caller_state", r"(_\d+) = caller_state\(\)")
+    _, _, files = source.site("Vec::<File>::new", r"(_\d+) = Vec::<File>::new\(\)")
+    block, moves, args = source.site("::into_iter", rf"(_\d+) = .*::into_iter\({PLACE}\)")
+    assert forwarded(moves, args[2], "_2") and list(source.at(block, before=("caller_state()",)))
+    source.site("::assemble::", rf"_0 = .*::assemble::<.*>\(copy _1, copy {saved[1]}, move {files[1]}, move {args[1]}\)")
+    Body(mir, r"::command\(_1: &Tool,").returning(
+        r"_3 = caller_state\(\)",
+        r"_4 = Option::<PreparedArgs>::None; _0 = .*::assemble_slice\(copy _1, move _3, copy _2, move _4\)",
+    )
+    prepared = Body(mir, r"::command_prepared\(_1: &Tool,")
+    _, _, saved = prepared.site("caller_state", r"(_\d+) = caller_state\(\)")
+    _, moves, words = prepared.site("::deref", rf"(_\d+) = .*::deref\({PLACE}\)")
+    assert any(line.startswith(f"{words[2]} = &((*_1).5:") for line in moves)
+    _, moves, call = prepared.site("::assemble_slice", rf"_0 = .*::assemble_slice\(copy _1, move {saved[1]}, copy {words[1]}, {PLACE}\)")
+    assert forwarded(moves, call[1], "_2")
+
     # The proof keeps the File owners to run the child and retirement laws.
     # At erasure they must move into this Command's next pre_exec closure.
-    body = Body(mir, r"^command\(.*_4: CallerState, _5: Vec<File>\)")
+    body = Body(mir, r"::assemble\(_1: &Tool, _2: CallerState, _3: Vec<File>,")
     _, _, new = body.site(r"Command::new::", r"(_\d+) = Command::new::")
-    _, moves, restore = body.site(r"::restore\(", rf"::restore\(copy _4, {PLACE}\)")
+    _, moves, restore = body.site(r"::restore\(", rf"::restore\(copy _2, {PLACE}\)")
     assert f"{restore[1]} = &mut {new[1]};" in moves
     test, moves, empty = body.site(r"::is_empty\(", rf"(_\d+) = Vec::<File>::is_empty\({PLACE}\)")
-    assert f"{empty[2]} = &_5;" in moves and list(body.at(test, before=("::restore(",)))
+    assert f"{empty[2]} = &_3;" in moves and list(body.at(test, before=("::restore(",)))
     _, moves, take = body.site(r"Hook::capture\(", rf"(_\d+) = Hook::capture\({PLACE}\)")
-    assert forwarded(moves, take[2], "_5")
+    assert forwarded(moves, take[2], "_3")
     install, moves, add = body.site(r"Hook::install\(", rf"Hook::install\({PLACE}, {PLACE}\)")
     assert add[1] == take[1] and f"{add[2]} = &mut {new[1]};" in moves
     assert re.search(RETURN, take.string)[1] == install
@@ -999,8 +1018,8 @@ def check(path, abort):
         (r"::rewrite_text\(_1: GeneratedFile,", r"\bgenerated::<impl GeneratedFile>::edit::<", ()),
         (r"::rewrite_text::\{closure#0\}\(", r"::rewrite::<", ()),
         (r"::rewrite\(_1: &mut Storage", r"= file::<C>\(copy _\d+, (?:copy|move) _2\)", ()),
-        (r"::rewrite\(_1: &mut Storage", r"= rewrite::borrowed::<C>\(copy _\d+, (?:copy|move) _2\)", ()),
-        (r"^rewrite::borrowed\(", r"\brewrite::call::<", ()),
+        (r"::rewrite\(_1: &mut Storage", r"= borrowed::<C>\(copy _\d+, (?:copy|move) _2\)", ()),
+        (r"^borrowed\(", r"\brewrite::call::<", ()),
         (r"^rewrite::call\(_1: C, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
         (r"::edit_file\(_1: F,", r"= one::<&mut Storage<'_, F>, R, C>\(", ("_5",)),
         (r"^one\(_1: impl FnOnce\(A\) -> R,", r"\bFnOnce<.*>>::call_once\(", ()),
