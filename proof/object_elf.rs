@@ -675,3 +675,68 @@ fn positioned_requests_stop_at_the_first_error() {
     kani::cover!(extended && fail == 3, "table error");
     kani::cover!(extended && fail == 4, "overlapping string table error");
 }
+
+#[derive(Clone, Copy)]
+struct ExpectedWrite {
+    fd: i32,
+    at: u64,
+    len: usize,
+    index: usize,
+    byte: u8,
+    checked: bool,
+}
+
+thread_local! {
+    static WRITE: Cell<Option<ExpectedWrite>> = const { Cell::new(None) };
+}
+
+fn admitted_slot(file: &File) -> io::Result<bool> {
+    let w = WRITE.get().unwrap();
+    assert!(!w.checked && file.as_raw_fd() == w.fd);
+    WRITE.set(Some(ExpectedWrite { checked: true, ..w }));
+    Ok(false)
+}
+
+fn refuse_write(file: &File, bytes: &[u8], offset: u64) -> io::Result<usize> {
+    let w = WRITE.take().unwrap();
+    assert!(w.checked && file.as_raw_fd() == w.fd);
+    assert!(offset == w.at && bytes.len() == w.len && bytes[w.index] == w.byte);
+    Err(Errno::NOSPC.into())
+}
+
+// Observe the installed writers through write_all_at. The probe index is
+// arbitrary and invisible to the implementation, so it checks every byte.
+#[kani::proof]
+#[kani::stub(crate::artifact::positioned_file::appends, admitted_slot)]
+#[kani::stub(<File as std::os::unix::fs::FileExt>::write_at, refuse_write)]
+#[kani::unwind(4)]
+fn writes_keep_the_admitted_file() {
+    use crate::artifact::{FileArtifact, metadata::ArchiveEdit, sections::Edits};
+    let (fd, at, size, data): (i32, u64, u64, [u8; 24]) = kani::any();
+    let elf: bool = kani::any();
+    let len: usize = if elf { kani::any() } else { data.len() };
+    let index: usize = kani::any();
+    kani::assume(
+        fd >= 0 && index < len && len <= data.len() && at <= size && len as u64 <= size - at,
+    );
+    WRITE.set(Some(ExpectedWrite {
+        fd,
+        at,
+        len,
+        index,
+        byte: data[index],
+        checked: false,
+    }));
+    // SAFETY: The model supplies this open slot and no close is issued.
+    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+    let mut output = Artifact::File(FileArtifact { file: &file, size });
+    let result = if elf {
+        Edits::write(&mut output, at, &data[..len])
+    } else {
+        ArchiveEdit::write(&mut output, at, &data)
+    };
+    assert!(WRITE.get().is_none());
+    assert!(result.unwrap_err().raw_os_error() == Some(Errno::NOSPC.raw_os_error()));
+    kani::cover!(elf && at > i64::MAX as u64, "high ELF offset");
+    kani::cover!(!elf && index == 23, "last byte of the archive fields");
+}

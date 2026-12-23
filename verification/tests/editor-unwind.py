@@ -961,7 +961,7 @@ def check(path, abort):
         (r"^file\(_1: &mut FileStorage<F>,", r"\brewrite::call::<", ("_12",)),
         (r"^rewrite::borrowed\(", r"\brewrite::call::<", ()),
         (r"^rewrite::call\(_1: C, _2: &\[u8\]", r"\bFnOnce<.*>>::call_once\(", ()),
-        (r"::update\(_1: &mut DirectOutput,", r"::edit_checked::<", ()),
+        (r"::update\(_1: &mut DirectOutput,", r"^_0 = .*::edit_checked::<C>\(copy _2, copy _3, (?:copy|move) _4\)", ()),
         (r"::edit\(_1: &mut Filesystem, _2: &File", r"::edit_checked::<", ()),
         (r"::edit_checked\(_1: &File", r"= complete_edit::<File,", ()),
         (r"^complete_edit\(_1: &mut I,", r"\bEditing<H, C, R>>::invoke\(", ()),
@@ -1040,11 +1040,20 @@ def elf_plan_admission(mir):
         returned = re.search(RETURN, reply.string)[1]
         assert not list(edit.at(requested, entry=(returned, {reply[1]: 1}))), (edit.name, gate)
 
+    # Both inspected borrows must come from the output that receives the
+    # edits. Carry the caller's name and the admitted table into selection.
+    start = "table_driver::admit::<"
+    _, lines, call = edit.site(re.escape(start), r"^(_\d+) = .+>\(move (_\d+), move (_\d+),")
+    assert f"{call[2]} = &(*_1);" in lines and forwarded(lines, call[3], "_3")
+    _, lines, plan = edit.site(r"elf::prepare::<", rf"^(_\d+) = .+>\(move (_\d+), copy _2, copy {call[1]}\)")
+    assert f"{plan[2]} = &(*_1);" in lines
+    _, _, branch = edit.site(rf"as Try>::branch\(move {plan[1]}\)", r"^(_\d+) = ")
+    _, lines, apply = edit.site(r"sections::edit::<", r"^_0 = .+>\(copy _1, copy (_\d+), copy (_\d+)\)")
+    assert f"{apply[1]} = &mut _4;" in lines
+    assert f"{apply[2]} = move (({branch[1]} as Continue).0: artifact::elf::Plan);" in edit.body
+
     # A mode rejection retires the editor then the policy. Otherwise
     # admission gets that policy and either calls it or drops it on return.
-    start = "table_driver::admit::<"
-    _, lines, call = edit.site(re.escape(start), r"\(move _\d+, move (_\d+),")
-    assert forwarded(lines, call[1], "_3")
     assert list(edit.at(edit.call(r"^drop\(_3\)"), before=("drop(_4)",), forbidden=(start,)))
     assert {seen for _, seen in edit.paths(edit.call("^return;"), (start, "drop(_3)"))} == {
         frozenset((start,)), frozenset(("drop(_3)",)),

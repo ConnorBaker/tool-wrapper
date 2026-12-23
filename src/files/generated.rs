@@ -387,6 +387,12 @@ mod tests {
 
     #[test]
     fn changed_length_before_editor_leaves_direct_output_in_place() -> io::Result<()> {
+        check_truncation(8)?;
+        // After truncation to one byte, only the high bits distinguish the lengths.
+        check_truncation((1_u64 << 32) + 1)
+    }
+
+    fn check_truncation(initial: u64) -> io::Result<()> {
         use std::cell::Cell;
 
         struct Capture<'a> {
@@ -455,6 +461,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("output");
         fs::write(&path, b"produced")?;
+        File::options().write(true).open(&path)?.set_len(initial)?;
         let retired = Cell::new(false);
         let capture = Capture {
             _file: tempfile::tempfile()?,

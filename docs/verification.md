@@ -19,6 +19,95 @@ the same child, descriptor or input. Remove a repeated claim once the
 remaining evidence implies it at the public boundary. Track [source size
 and solver work](#redesign-size) separately.
 
+The design studies below measure local experiments. Their `review/*`
+branches and `study/` scripts are local to the development checkout.
+The [production checks](#build-selection) run from a clone of `main`.
+
+The [architecture comparison](architecture-comparison.md) tests those
+priorities on child supervision and response-file ownership. It records
+which distinctions survive a change of representation, the size and proof
+cost of each design, and the errors each verifier detected. These
+experiments leave the production contracts unchanged.
+
+The [artifact comparison](artifact-workflows.md) examines a common
+operation for ELF and archive edits. Two smaller prototypes use focused
+proof roots. The [shared selector](artifact-workflows.md#where-the-native-proof-composes)
+uses the full native root. The inventory below describes the shipped code.
+Preserve the read and write prefixes, including the order of writes
+through a descriptor that outlives cleanup, in any replacement.
+
+The [consumer runtime study](consumer-runtime.md) uses CUDA and tujob.
+The [controlled substitutions](consumer-runtime.md#isolating-the-process-change)
+on `review/consumer-runtime` initially saved 1,435 filtered lines with production's
+process implementation or 1,914 with the connected job at `c1f0eeb`.
+The branch's `study/supervision.md` states the law and `study/README.md`
+links the implementation and checks. The old compact runner failed on
+a trace stop during cleanup and a panic after signal setup. The new
+runner keeps [production supervision](../src/process/supervision.rs)
+and [cleanup](../src/process/reap.rs). `study/shared.sh` checks identical
+sources and verifies the parent root. A missing shared CONT repoll fails
+the forwarding precondition. This proves the policy under its child
+contract. The new native adapter still needs to establish that contract.
+
+The [connected checks](consumer-runtime.md#who-constructs-the-report)
+start from a child outcome and [signal ABI](../proof/signal_restore.c).
+Kani executes the parent operations and the public edit path. The
+[PID-order check](../verification/tests/process_lifecycle.py) exposed a
+query after blocking. The revised identity stub rejects that order.
+Losing a repair error at public return passed both
+separate checks and fails the connected runner check. `study/repair.py`
+distinguishes a forbidden edit after an injected EIO. Other controls catch
+a skipped producer gate, a wrong staged name, skipped substitution and
+omission of the independent lock. The latter checks assume a recursive
+child result or an acquired lease. Open work includes the native child
+and completion path, composition through arbitrary nested inputs and
+exec, acquisition and partial removal. Publication is outside the study.
+The shipped obligations below still apply.
+
+### File runtime study
+
+The [file comparison](consumer-runtime.md#isolating-the-file-changes)
+at `ba5fb8f` on `review/consumer-files` keeps the production process tree. Its
+`study/runtime` also keeps production scratch. The compact alternative
+is `475aaf7:study/runtime`. They save 1,068 and 1,419 filtered lines
+respectively. The prototype inventory below uses paths in that branch.
+The production links describe the original guarantees.
+
+| Law | Refinement and check | Distinguishing failure and scope |
+| --- | --- | --- |
+| A completed input retains one usable owner. A reservation keeps an independent writer. | [Production staging](../src/files/staged.rs), candidate `src/files.rs`, `proof/stage.rs`, `study/boundary.py` and `study/chain.rs` | Unconditional duplication fails Kani and the real fatbinary adapter with one free slot. GNU chains check capacities and lifetimes through exec. General recursive composition remains open. |
+| Preparation requires a valid entry and a newly inspected locked directory. | [Production acquisition](../src/scratch/acquire.rs), [preparation](../src/scratch/prepare.rs), retained `proof/native_scratch_open.rs`, compact `proof/release.rs` and `study/boundary.py` | A trailing slash previously allowed deletion through a symlink. Omitting post-lock privacy fails Kani. Native checks exercise a rebind, chmod, interrupted reopen and a second unlink failure. The compact proof begins at claim and separately at release. It lacks a general preparation and removal proof. Mode change before release distinguishes the two policies. |
+| A successful producer and matching admission authorize one edit. A close consumes the descriptor exactly once. | [Production admission](../src/artifact/admission.rs), [close](../src/files/open.rs), compact `proof/authorization.rs`, `proof/direct_close.c`, `study/length.py` and `study/close.c` | Assuming the same length at both reads masked a missing comparison. Independent replies catch it. The nvlink fixture checks real close and immediate slot reuse on EINTR and EIO. The editor check assumes a producer report. The runner check assumes a launch reply. |
+
+The [evidence and assumptions](consumer-runtime.md#which-repetitions-matter)
+keep native examples separate from general claims. The checked Linux
+target was AArch64 with glibc. Publication and the production verification
+matrix remain outside this experiment.
+
+### Producer and editor
+
+The [full comparison](producer-editor.md) starts from the shipped
+[producer](../src/files/generated.rs), [edit law](../src/files/direct.rs)
+and [native proof](../proof/public_producer_direct.rs). It retains
+publication, scratch, both CUDA editors and the full Verus root. The
+[obligation inventory](producer-editor.md#what-happened-to-the-proofs)
+separates a removed private interface from lost generality and remaining
+assumptions. The smaller concrete driver on `review/producer-owner`
+still requires a connection between the compiled calls and their native
+proof. Swallowing an error, replacing its filename and narrowing the
+admitted length distinguish three parts of that connection. Keep the
+production contracts and code pending a larger, adequately checked saving.
+
+The [direct editor](../src/files/generated.rs) must pass the entire
+opened length to [admission](../src/artifact/admission.rs). The
+[compiler check](../verification/tests/editor-unwind.py) follows the
+installed adapter's three arguments and direct return. Truncating the
+expected length to 32 bits falsely rejects unchanged large files and
+can authorize editing after a shrink of exactly 4 GiB.
+`changed_length_before_editor_leaves_direct_output_in_place` checks
+both the ordinary change and that equal-low-bits case. See the
+[two faulty adapters](producer-editor.md#distinguishing-failures).
+
 ### Entry and execution
 
 | Law | Production and proof | Distinguishing evidence |
@@ -50,6 +139,13 @@ the forwarding driver. Forcing a process target here fails the compiled
 check. Inside the driver, Verus rejects a process send for a group and
 a group send for PID 1. The [timing and delivery assumptions](io-model.md#wait-and-delivery-effects)
 still apply.
+
+One compiled operand remains unchecked by this inspector. Replacing
+`SIGKILL` with `SIGTERM` in the [Linux cleanup adapter](../src/process/linux.rs)
+passed the focused Verus checks, the producer harness and the existing
+MIR check. The [owned-child test](../src/process/linux/tests.rs) rejected
+the change. The [comparison](architecture-comparison.md#5-which-tool-earns-its-cost)
+also tested a separate MIR check for the handle and kill operand.
 
 The [group law](design.md#selecting-the-launch-group) applies to the shared
 selector. The [comparison](launch-groups.md) records the proof boundary
@@ -151,6 +247,11 @@ distinguishes skipped restoration and lost closes after partial enable.
 
 ### Inputs and response files
 
+The [response ownership comparison](architecture-comparison.md#response-file-ownership)
+separates preservation of argument bytes from the first callback's use
+of the original allocation. The [first-edit test](../src/response/tests.rs)
+distinguishes an eager copy even when the byte-level proof succeeds.
+
 | Law | Production and proof | Distinguishing evidence |
 | --- | --- | --- |
 | Resolve Unix bytes lexically. Only relative nonempty input samples cwd, and its failure preserves the errno. | [Shared std call](../src/unix_path.rs), [observed CWD sample](../src/unix_path.rs) and [original error projection](../proof/response_walker.rs) under the [Unix path contract](io-model.md#unix-path-coordinates). | [Pinned lexical cases](../verification/tests/contracts.rs) distinguish root and component spellings. [Native response test](../src/response/tests.rs#L982) checks the empty spelling's exact error. |
@@ -237,6 +338,38 @@ target. A separate preparation fault checks stream then lease retirement.
 Panic and abort inside the standard library remain outside this contract.
 
 ### Artifact layout and byte transforms
+
+The [reversed-section check](../verification/tests/producer_effects.py)
+exercises the [public editor](../src/artifact.rs) through the
+[compiled probe](../verification/tests/contracts.rs). A short write
+at the first match must stop the visit and leave a lower-addressed
+second match untouched. Sorting writes by offset failed this check
+even though every successful output byte was correct. The
+[second prototype](artifact-workflows.md#restoring-the-proof) rejects
+reversed input rows and swapped destinations under its source contracts.
+Its native storage and retirement proofs remain open.
+On `review/elf-selection`, the native proof calls `elf::select` and
+then passes the final metadata state to the payload editor. Verus
+rejects restoring the earlier kernel state. The compiled check still
+has to establish that both borrows are of the same output.
+
+The [compiled ELF check](../verification/tests/editor-unwind.py) follows
+the public name, policy, output, editor, admitted table and resulting
+plan in [the installed caller](../src/artifact.rs). Substituting an empty
+name or sending a valid plan to a different output fails with either
+panic strategy. The [writer harness](../proof/object_elf.rs)
+`writes_keep_the_admitted_file` follows the [ELF](../src/artifact/sections.rs)
+and [archive](../src/artifact/metadata.rs) writer calls through
+`write_all_at` to the first `write_at`. Given a stable open slot and
+a successful non-append check, it requires that slot, the requested
+offset, length and every byte, then the original terminal error. It
+checks nonempty ELF writes through 24 bytes and the entire 24-byte
+archive field. A different slot after admission fails the assertion.
+See the [I/O assumptions](io-model.md#artifact-source-offsets) for the
+remaining gap between a descriptor number and the underlying file.
+The Rust, process, Kani and Verus package checks passed with these
+production checks on AArch64 and x86-64 Linux. The experimental
+branches have the narrower [coverage recorded separately](artifact-workflows.md#restoring-the-proof).
 
 | Law | Production and proof | Distinguishing evidence |
 | --- | --- | --- |

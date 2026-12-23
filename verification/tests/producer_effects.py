@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import resource
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -253,6 +254,38 @@ def check(root, shim, status=0, inject=None, error=errno.EIO, initial="existing"
     return retirement
 
 
+def check_elf_write_prefix(root, editor):
+    """The first match ends above the file limit. The second lies entirely below it."""
+    artifact = root / "reversed.elf"
+    high, low = 480, 400
+    image = bytearray(512)
+    struct.pack_into("<16sHHIQQQIHHHHHH", image, 0, b"\x7fELF\x02\x01\x01",
+                     1, 62, 1, 0, 0, 64, 0, 64, 0, 0, 64, 4, 1)
+    section = struct.Struct("<IIQQQQIIQQ")
+    section.pack_into(image, 128, 0, 3, 0, 0, 320, 7, 0, 0, 1, 0)
+    image[320:327] = b"\0.edit\0"
+    for row, offset in [(192, high), (256, low)]:
+        section.pack_into(image, row, 1, 1, 0, 0, offset, 3, 0, 0, 1, 0)
+        image[offset:offset + 3] = b"old"
+
+    def stop_after_one_byte():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (high + 1, high + 1))
+
+    command = [editor, "elf-edit", artifact]
+    artifact.write_bytes(image)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10, preexec_fn=stop_after_one_byte)
+    assert result.returncode == 1 and f"os error {errno.EFBIG}" in result.stderr, result
+    assert result.stdout == "edit\n", result
+    assert artifact.read_bytes() == image[:high] + b"n" + image[high + 1:]
+
+    # Establish that both sections really are matches in this image.
+    artifact.write_bytes(image)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10, check=True)
+    assert result.stdout == "edit\nedit\n", result
+    assert artifact.read_bytes() == image[:low] + b"new" + image[low + 3:high] + b"new" + image[high + 3:]
+
+
 def check_elf(root, editor, extended_count, extended_names, program_count, *, aliases=False,
               base=0, program_rows=1):
     artifact = root / "module.elf"
@@ -353,6 +386,7 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
 
 with tempfile.TemporaryDirectory() as scratch:
     root = Path(scratch).resolve()
+    check_elf_write_prefix(root, sys.argv[3])
     for extended_count in (False, True):
         for extended_names in (False, True):
             for program_count in (0, 1, 0xffff):
