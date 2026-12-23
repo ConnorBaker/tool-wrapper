@@ -35,6 +35,12 @@ tempfile = { version = "3.27", default-features = false }
 name = "tool-wrapper"
 required-features = ["wrapper"]
 
+[[test]]
+name = "producers"
+path = "src/process/producer_tests.rs"
+required-features = ["wrapper"]
+harness = false
+
 [[example]]
 name = "contracts"
 path = "verification/tests/contracts.rs"
