@@ -985,20 +985,34 @@ The two measures overlap.
 | `f5c35f8` | 5,425 | 5,928 | 27,036 | 28,686 | 6,813 |
 | `acae098` | 5,369 | 5,872 | 26,953 | 28,338 | 6,787 |
 | `99e6687` | 5,368 | 5,871 | 26,956 | 28,245 | 6,812 |
+| `3146d58` | 5,339 | 5,842 | 26,827 | 28,002 | 6,821 |
 
-Since `a99117f` the filtered wrapper shrank by 1,765 lines. The three
-physical columns went from 76,033 to 62,013 lines, including 505 more
+Since `a99117f` the filtered wrapper shrank by 1,794 lines. The three
+physical columns went from 76,033 to 61,650 lines, including 514 more
 lines of checks under `verification/`.
 
-Since `ce9d036` the three directories shrank by 8,622 of 70,635 lines
-(12.2%). Source fell by 3,103 lines and separate proofs by 5,559. Checks
-grew by 40. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
-in both rows gives 110,938 and 102,316 lines (7.8% smaller). The caller
+Since `ce9d036` the three directories shrank by 8,985 of 70,635 lines
+(12.7%). Source fell by 3,232 lines and separate proofs by 5,802. Checks
+grew by 49. Including the [same CUDA and tujob sources](consumer-runtime.md#what-real-calls-require)
+in both rows gives 110,938 and 101,953 lines (8.1% smaller). The caller
 count includes 1,457 CUDA and 38,846 tujob Rust lines under package
 `src/` directories. The common API migrations add 64 and one of those
 lines respectively. With the three [filtered caller libraries](#producer-and-editor)
-and the filtered wrapper, the total fell from 17,631 to 16,766 (4.9%).
+and the filtered wrapper, the total fell from 17,631 to 16,737 (5.1%).
 The savings in staged publication do not contribute to that last measure.
+
+[Immutable command captures](#staged-command-lifetime) and the separate
+producer test save 29 filtered lines and 363 physical lines. Source shrinks
+by 129 lines, including about 62 fewer inline proof lines and 11 fewer
+test lines. Separate proofs shrink by 243 and checks grow by nine.
+The Cargo test target adds six manifest lines outside the three columns.
+The original 37 tests, 37 predictions and workflows passed on both
+pinned caller exports with unchanged sources. Four-thread AArch64 Verus
+work rose from 374,001,337 to 375,423,041 solver units. Retirement fell
+from 5.28 to 3.89 million units while launch and the child channel
+together grew by 6.69 million. An earlier version of the same history
+proof spent 13.53 million units on retirement. Isolating the proof about
+the private copy and naming its first close reduced that cost.
 
 The [private lease change](#staged-command-lifetime) removes one
 vector and one callback registration per leased launch. The filtered
