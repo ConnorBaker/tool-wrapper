@@ -252,7 +252,7 @@ pub fn exit_status(status: WaitStatus) -> i32 {
     apply_exit(completion::ExitDirective::Wait(status))
 }
 
-// Exercise the actual rustix conversion used by the receipt adapter on the
+// Exercise the actual Rustix conversion used by the forwarding driver on the
 // two supported Linux ABIs. Real-time signals are outside its named set.
 #[cfg(kani)]
 #[kani::proof]

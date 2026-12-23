@@ -48,9 +48,11 @@ pub(super) enum ExitDirective {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures match directive {
-            ExitDirective::Code(code) => r == Ok(code) && *final(io) == *old(io),
-            ExitDirective::Wait(status) => exit::projection(old(io),final(io),status,r.ok()),
-        },
+        ExitDirective::Code(code) => r == Ok(code) && *final(io) == *old(io),
+        ExitDirective::Wait(status) =>
+            exit::projection(old(io),final(io),status,r.ok())
+            && (r matches Ok(code) ==> code == returning_code(status)),
+    },
 ))]
 pub(super) fn apply<#[cfg(verus_keep_ghost)] I: exit::Boundary>(
     #[cfg(verus_keep_ghost)] io: &mut I,
