@@ -271,7 +271,6 @@ verified_modules! {
     read_budget => "../src/files/read_budget.rs",
     reap => "../src/process/reap.rs",
     remap => "../src/path_prefix_map/remap.rs",
-    render => "../src/response/render.rs",
     replay => "../src/response/replay.rs",
     reservation => "../src/output/reservation.rs",
     rewrite => "../src/artifact/rewrite.rs",

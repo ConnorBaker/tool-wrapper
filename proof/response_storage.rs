@@ -1,5 +1,5 @@
 //! Check the native staging entry against exact descriptor and buffer observations.
-use super::{Args, Cause, Failure, FileError, Frame, Group, InputFiles, Syntax, Walker};
+use super::{Cause, Failure, FileError, Group, InputFiles, Syntax, Walker};
 use crate::staged::{StageError, StoreOperation};
 use rustix::fs::{MemfdFlags, memfd_create as create_memfd};
 use rustix::io::Errno;
@@ -69,7 +69,7 @@ fn duplicate<F: AsFd>(file: F, minimum: i32) -> Result<OwnedFd, Errno> {
 
 fn close(file: &mut OwnedFd) {
     let slot = match CLOSES.fetch_add(1, Relaxed) {
-        0 if FAIL_AT.load(Relaxed) == CREATE => PRIOR,
+        0 if STEP.load(Relaxed) == 0 || FAIL_AT.load(Relaxed) == CREATE => PRIOR,
         0 => SOURCE,
         1 => PRIOR,
         2 => NEW,
@@ -113,7 +113,7 @@ fn response_admission_visits_each_occurrence_once() {
     kani::cover!(accepted == 3, "all three equal words reach the encoder");
 }
 
-// The native fixture starts at a changed frame, after traversal and before
+// The native fixture starts at a completed frame, after traversal and before
 // admission. Invoke the walker's own grammar hooks and diagnostic mapping.
 struct Encoding {
     word: u8,
@@ -168,13 +168,20 @@ fn staged(failure: Option<StoreOperation>) -> bool {
         files: inputs,
         editor: |()| unreachable!(),
     };
-    let frame = Frame {
-        args: Args::Owned(vec![vec![word]]),
-        source: Some(vec![name]),
-    };
-    let result = walker.stage(frame, 0, label);
+    let changed: bool = kani::any();
+    let revised = changed.then(|| vec![vec![word]]);
+    let result = walker.finish_child(vec![name], revised, label);
     let inputs = walker.files;
     assert_eq!(inputs.0[0].as_raw_fd(), PRIOR);
+    kani::cover!(!changed, "reused child needs no owner");
+    if !changed {
+        assert!(matches!(result, Ok(None)));
+        assert!(STEP.load(Relaxed) == 0 && CLOSES.load(Relaxed) == 0);
+        assert!(inputs.0.len() == 1);
+        drop(inputs);
+        assert_eq!(CLOSES.load(Relaxed), 1);
+        return false;
+    }
     let candidate = u8::from(failure != Some(StoreOperation::Create));
     assert_eq!(CLOSES.load(Relaxed), candidate);
     let covered = if let Some(operation) = failure {
@@ -196,7 +203,9 @@ fn staged(failure: Option<StoreOperation>) -> bool {
                 libc::EINTR
             }
     } else {
-        let Ok(path) = result else { unreachable!() };
+        let Ok(Some(path)) = result else {
+            unreachable!()
+        };
         assert!(path.len() == 15 && &path[..8] == b"/proc/se" && &path[8..] == b"lf/fd/5");
         assert!(inputs.0.len() == 2 && STEP.load(Relaxed) == DUPLICATE);
         assert_eq!(inputs.0[1].as_raw_fd(), NEW);

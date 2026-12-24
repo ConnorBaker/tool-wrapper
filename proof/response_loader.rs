@@ -130,20 +130,20 @@ impl Syntax for Grammar {
     }
 }
 
-fn staging_during_visit<S: Syntax, F>(
+fn premature_return<S: Syntax, F>(
     _: &mut super::Walker<S, F>,
-    _: super::Frame<'_>,
-    _: u8,
+    _: Vec<u8>,
+    _: Option<Vec<Vec<u8>>>,
     _: &CStr,
-) -> Result<Vec<u8>, super::Failure> {
-    unreachable!("inspection cannot stage a response file")
+) -> Result<Option<Vec<u8>>, super::Failure> {
+    unreachable!("the editor stopped before either child could return")
 }
 
 #[kani::proof]
 #[kani::solver(cadical)]
 #[kani::unwind(4)]
 #[kani::stub(crate::read_budget::regular, regular)]
-#[kani::stub(crate::response::Walker::stage, staging_during_visit)]
+#[kani::stub(crate::response::Walker::finish_child, premature_return)]
 fn public_visit_uses_observed_include_and_stops_before_next_field() {
     let observed = kani::any();
     OBSERVED.store(observed, Relaxed);

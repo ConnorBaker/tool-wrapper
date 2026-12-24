@@ -1,12 +1,11 @@
 //! Compare native response visits with the pinned C-locale GNU expansion.
 
-use super::{Address, Image, Registration, Words, backs};
+use super::{Address, Context, Image, Operand, Words};
 use crate::response_walker::{Syntax, Vocabulary, built_in};
 use crate::{
     chronology::{self as order, End, Occurrence, Work},
-    exec_runtime::{install_effects, installed_descriptor},
+    exec_runtime::installed_fd,
     file_identity::FileIdentity,
-    inheritance::{self, DescriptorTable},
     native_direct_output::PathIo,
     native_invocation::InstalledImage,
     observations::{self as obs, History, Reply, Site},
@@ -112,7 +111,10 @@ proof fn vendor_split(files:Files,at:Address,argv:Words,depth:nat,start:int,cut:
 // Compare the words as received by callbacks, before applying any edits.
 // A failed or unreached include supplies no constraint on a vendor lookup.
 pub(crate) open spec fn uses_original(log:History,at:Address,edited:bool) -> bool {
-    !edited || obs::fresh(log, |key:obs::Key| key == (at,Site::Stage))
+    !edited || match obs::lookup(log,(at,Site::Return)) {
+        Some(Reply::Stage(_) | Reply::FailedStage(..)) => false,
+        _ => true,
+    }
 }
 
 pub(crate) open spec fn same_contents(log:History,files:Files,edited:bool) -> bool {
@@ -198,22 +200,6 @@ pub(crate) proof fn native_visits<S:Syntax>(orig:Words,depth:nat,log:History,out
     }
 }
 
-spec fn backing_index<F:OpenFile>(owners:Seq<F>, image:Image) -> int {
-    choose|i:int| 0 <= i < owners.len() && #[trigger] backs(owners[i],image)
-}
-
-proof fn installed_stage<F:OpenFile>(stage:Image,owner:F,ready:DescriptorTable,
-    installed:InstalledImage)
-    requires backs(owner,stage), crate::staged::names_slot(stage.path,owner.slot()),
-        inheritance::marked(owner,ready,false),
-        install_effects(installed,(ready,installed.4),installed.5),
-    ensures installed.3.contains_key(stage.slot), installed.3[stage.slot] == stage.description,
-        inheritance::named_description(stage.path,ready) == Some(stage.description),
-{
-    assert(inheritance::after_exec(owner.slot(),ready) == Some(owner.description()));
-    installed_descriptor(installed,(ready,installed.4),installed.5,stage.slot);
-}
-
 // A fresh procfs description must name the inherited file. Follow the
 // actual Rust reader's individual replies to derive the returned bytes.
 fn read_staged<N:PathIo>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut usize,
@@ -251,7 +237,7 @@ fn read_staged<N:PathIo>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut us
 spec fn replay_files(log:History,other:Files) -> Files {
     |at:Address,path:Bytes| {
         if uses_original(log,at,true) { other(at,path) } else {
-            match obs::lookup(log,(at,Site::Stage)) {
+            match obs::lookup(log,(at,Site::Return)) {
                 Some(Reply::Stage(reg)) if reg.image.path == path => Some(reg.image.bytes),
                 _ => other(at,path),
             }
@@ -295,30 +281,25 @@ spec fn supplies(log:History,files:Files) -> bool {
 
 pub(crate) proof fn installed_rewrite<F:OpenFile,S:Syntax>(
     root:Words,output:ReplayResult,
-    log:History,depth:nat,owners:Seq<F>,ready:DescriptorTable,installed:InstalledImage,
+    log:History,depth:nat,owners:Seq<F>,installed:InstalledImage,
     reads:ChildReads,object:spec_fn(int)->FileIdentity,contents:spec_fn(FileIdentity)->Bytes,
 )
     requires
         replay::ordered::<S>(root,depth,log,output), built_in::<S>(), output matches Ok(ControlFlow::Continue(_)),
         argv(root,output)==crate::quoting::word_bytes(installed.1.skip(1)),
         same_contents(log,child_bytes(reads),true),
-        super::backed(obs::registrations(log),owners),
-        forall|j:int| 0 <= j < owners.len() ==> inheritance::marked(#[trigger] owners[j],ready,false),
-        install_effects(installed,(ready,installed.4),installed.5),
+        super::backed(log,owners),
+        forall|j:int| 0 <= j < owners.len() ==>
+            installed_fd(installed.3,(#[trigger] owners[j]).slot()) == Some(owners[j].description()),
         staged_reopens(log,installed,reads,object,contents),
     ensures child_expands(log,installed,depth,reads),
 {
     assert forall|i:int| 0<=i<log.len() implies (#[trigger] log[i] matches Reply::Stage(reg) ==>
         child_bytes(reads)(reg.address,reg.image.path)==Some(reg.image.bytes)) by {
         if let Reply::Stage(reg)=log[i] {
-            let staged=|r:Reply| r is Stage;
-            log.lemma_filter_contains(staged,i);
-            let stages=log.filter(staged);
-            let k=choose|k:int| 0<=k<stages.len() && stages[k]==Reply::Stage(reg);
-            stages.map_values(|r:Reply| r->Stage_0).lemma_index_contains(k);
-            assert(obs::registrations(log).contains(reg));
-            let owner=owners[backing_index(owners,reg.image)];
-            installed_stage(reg.image,owner,ready,installed);
+            log.lemma_index_contains(i);
+            let owner=owners[reg.owner];
+            assert(installed_fd(installed.3,owner.slot()) == Some(owner.description()));
         }
     }
     interpret::<S>(root,depth,log,output,child_bytes(reads),true,depth);
@@ -352,65 +333,19 @@ spec fn agrees(expected:Option<Words>,actual:Words,installed:bool,complete:bool)
     else { expected matches Some(words) ==> visit_agrees(actual,words,complete) }
 }
 
-// A read can use different bytes only when its own stage is in the
-// interval. Group boundaries and child returns preserve this property.
-proof fn restrict(log:History,l:int,r:int,files:Files,editing:bool)
-    requires same_contents(log,files,editing), 0<=l<=r<=log.len(),
-        editing ==> forall|i:int,j:int| l<=i<r && 0<=j<log.len() && (j<l || j>=r)
-            && (#[trigger] log[i]) is Read ==> #[trigger] log[j].key()!=(log[i]->Read_0,Site::Stage),
-    ensures same_contents(log.subrange(l,r),files,editing),
-{
-    let part=log.subrange(l,r);
-    assert forall|i:int| 0<=i<part.len() implies (#[trigger] part[i] matches Reply::Read(at,path,Some(data)) ==>
-        uses_original(part,at,editing) ==> files(at,path)==Some(data.contents)) by {
-        assert(log[i+l]==part[i]);
-        if let Reply::Read(at,_,Some(_))=part[i] {
-            if editing && uses_original(part,at,true) {
-                assert forall|j:int| 0<=j<log.len() implies (#[trigger] log[j]).key()!=(at,Site::Stage) by {
-                    if l<=j<r { assert(part[j-l]==log[j]); }
-                }
-            }
-        }
-    }
-}
-
-proof fn bound_group(log:History,cut:int,at:Address,i:int,files:Files,editing:bool)
-    requires same_contents(log,files,editing),0<=cut<log.len(),
-        editing ==> obs::fresh(log.take(cut),obs::group_suffix(at,i)) &&
-            (forall|j:int| 0<=j<log.len()-cut ==> obs::group_suffix(at,i)(#[trigger] log.skip(cut)[j].key())),
-    ensures same_contents(log.take(cut),files,editing),same_contents(log.skip(cut),files,editing),
-{
-    let region=obs::group_suffix(at,i);
-    if editing {
-        assert forall|k:int| 0<=k<log.len() implies region(#[trigger] log[k].key()) == (k>=cut) by {
-            if k<cut {assert(log[k]==log.take(cut)[k]);} else {assert(log[k]==log.skip(cut)[k-cut]);}
-        }
-        assert forall|j:int,k:int| 0<=j<log.len() && 0<=k<log.len() && (j<cut)!=(k<cut)
-            && (#[trigger] log[j]) is Read implies #[trigger] log[k].key()!=(log[j]->Read_0,Site::Stage) by {
-            assert(region(log[j].key())==region((log[j]->Read_0,Site::Stage)));
-        }
-    }
-    restrict(log,0,cut,files,editing);
-    restrict(log,cut,log.len() as int,files,editing);
-}
-
-proof fn trim(log:History,event:Reply,first:bool,files:Files,editing:bool)
-    requires log.len()>0, event==if first {log[0]} else {log.last()}, !(event is Word), event.key().1!=Site::Stage,
-        same_contents(log,files,editing),
-    ensures ({
-        let body=if first {log.skip(1)} else {log.drop_last()};
-        same_contents(body,files,editing) && reported(log,editing)==reported(body,editing)
-    }),
+// A non-word contributes no callbacks. File selection belongs to each
+// occurrence and is settled at its return, even for an unchanged child.
+proof fn trim(log:History,event:Reply,first:bool,editing:bool)
+    requires log.len()>0, event==if first {log[0]} else {log.last()}, !(event is Word),
+    ensures reported(log,editing)==reported(if first {log.skip(1)} else {log.drop_last()},editing),
 {
     let body=if first {log.skip(1)} else {log.drop_last()};
     if first {
         assert(log =~= seq![event]+body);
         observed_join(seq![event],body,editing);
-        restrict(log,1,log.len() as int,files,editing);
     } else {
         assert(log =~= body+seq![event]);
         observed_join(body,seq![event],editing);
-        restrict(log,0,log.len()-1,files,editing);
     }
     observed_single(event,editing);
 }
@@ -444,12 +379,14 @@ proof fn extend(left:History,part:History,at:Address,argv:Words,i:int,files:File
 
 // Interpret one completed or interrupted history. Every subinterval uses
 // the same source words, grammar receipts and vendor file observations.
-struct Grammar { all:History, root:Words, editing:bool, files:Files }
+struct Grammar { all:History, editing:bool, files:Files }
 
 impl Grammar {
     spec fn admits(self, r:Reply) -> bool {
-        &&& obs::gnu_reply(self.all,self.root,r)
-        &&& r matches Reply::Read(at,_,Some(data)) ==> at.len()>0 ==> obs::source(self.all,self.root,at)==Some(data.prepared)
+        &&& r matches Reply::Read(at,path,Some(data)) ==> uses_original(self.all,at,self.editing) ==>
+            (self.files)(at,path)==Some(data.contents)
+        &&& r matches Reply::Reuse(at) ==> uses_original(self.all,at,self.editing)
+        &&& obs::gnu_reply(r)
         &&& self.editing ==> match r {
             Reply::Word(_,_,word) => !include_word(callback_word(word,true)),
             Reply::Stage(reg) => (self.files)(reg.address,reg.image.path)==Some(reg.image.bytes) && reg.image.path.len()>0 && gnu_represents(reg.image.bytes,reg.image.words),
@@ -462,7 +399,7 @@ impl Grammar {
 }
 
 proof fn grammar(g:Grammar, ordinary:spec_fn(Bytes)->bool)
-    requires g.editing ==> supplies(g.all,g.files), obs::gnu_profile(g.all,g.root), obs::keys(g.all).no_duplicates(),
+    requires same_contents(g.all,g.files,g.editing), g.editing ==> supplies(g.all,g.files), obs::gnu_profile(g.all), obs::keys(g.all).no_duplicates(),
         g.editing ==> obs::encoded_stages(g.all,|words:Words,bytes:Bytes| gnu_represents(bytes,words)),
         g.editing ==> obs::admissible(g.all,ordinary),
         g.editing ==> forall|w:Bytes| #[trigger] ordinary(w) ==> !include_word(w),
@@ -471,12 +408,12 @@ proof fn grammar(g:Grammar, ordinary:spec_fn(Bytes)->bool)
     let log=g.all;
     assert forall|i:int| 0<=i<log.len() implies g.admits(#[trigger] log[i]) by {
         obs::lookup_observed(log,i);
-        assert(obs::gnu_reply(log,g.root,log[i]));
+        assert(obs::gnu_reply(log[i]));
         if g.editing && obs::replacement(log[i]) {
             assert(obs::admitted_word(log,i,ordinary));
             let part=log.take(i+1);
             assert(part.last()==log[i] && part[i-1]==log[i-1]);
-            assert(obs::gnu_reply(log,g.root,log[i-1]));
+            assert(obs::gnu_reply(log[i-1]));
             let prefix=log[i-1]->Group_2->Some_0.1;
             let value=log[i]->Word_2.replacement->Some_0;
             assert(prefix+value =~= value);
@@ -489,38 +426,34 @@ proof fn parts(log:History,h:Occurrence,w:Work,end:End) -> (p:(int,End))
     requires order::segment(log,h,w,end), log.len()>0,
     ensures 0<=p.0<log.len(), order::segment(log.take(p.0),h,w,p.1),
         order::item(log.skip(p.0),h,w,p.1,end),
-        p.1 is At && end is At ==> ({
-            let region=obs::group_suffix(h.at,p.1->At_0);
-            obs::fresh(log.take(p.0),region) && (forall|j:int| 0<=j<log.len()-p.0 ==> region(#[trigger] log.skip(p.0)[j].key()))
-        }),
 {
     reveal(order::segment);
     reveal(order::split);
     let p=choose|p:(int,End)| 0<=p.0<log.len() && ((#[trigger] log[p.0]) is Group || log[p.0] is Field)
         && order::split(log,h,w,end,p.0,p.1);
-    assert forall|j:int| 0<=j<log.len()-p.0 implies #[trigger] log.skip(p.0)[j] == log[p.0+j] by {}
     p
 }
 
 spec fn words_after(orig:Words,end:End,editing:bool) -> Words {
     match end {
-        End::At(i,words) => (if editing {words} else {orig}).take(i),
+        End::At(i,words,_) => (if editing {words} else {orig}).take(i),
         _ => orig,
     }
 }
 
 #[verifier::spinoff_prover]
-proof fn frame(g:Grammar,h:Occurrence,log:History,orig:Words,end:End,d:nat)
-    requires same_contents(log,g.files,g.editing), g.editing ==> d==h.depth, g.accepts(log), !h.relative, obs::source(g.all,g.root,h.at)==Some(orig),
-        order::segment(log,h,Work::Frame(orig),end), g.editing ==> end is At,
-    ensures agrees(vendor(g.files,h.at,words_after(orig,end,g.editing),d,0),reported(log,g.editing),g.editing,end is At),
+proof fn frame(g:Grammar,h:Occurrence,log:History,end:End,d:nat)
+    requires g.editing ==> d==h.depth, g.accepts(log), !h.relative,
+        order::segment(log,h,Work::Frame,end), g.editing ==> end is At,
+    ensures agrees(vendor(g.files,h.context.at,words_after(h.context.words,end,g.editing),d,0),reported(log,g.editing),g.editing,end is At),
         match end {
-            End::At(i,words) => 0<=i<=orig.len() && words.len()==orig.len() && words.skip(i)==orig.skip(i),
+            End::At(i,words,_) => 0<=i<=h.context.words.len() && words.len()==h.context.words.len() && words.skip(i)==h.context.words.skip(i),
             _ => end is Cut,
         },
     decreases log.len(), 3int,
 {
-    let at=h.at;
+    let orig=h.context.words;
+    let at=h.context.at;
     if log.len()==0 {
         reveal(order::segment);
         assert(log =~= History::empty());
@@ -528,13 +461,12 @@ proof fn frame(g:Grammar,h:Occurrence,log:History,orig:Words,end:End,d:nat)
         assert(reported(log,g.editing)=~=Words::empty());
         return;
     }
-    let (cut,prior)=parts(log,h,Work::Frame(orig),end);
+    let (cut,prior)=parts(log,h,Work::Frame,end);
     let i=prior->At_0;
     let before=prior->At_1;
     let (left,part)=(log.take(cut),log.skip(cut));
     assert(prior is At && log =~= left+part);
-    bound_group(log,cut,at,i,g.files,g.editing);
-    frame(g,h,left,orig,prior,d);
+    frame(g,h,left,prior,d);
     assert(before[i]==before.skip(i)[0] && orig[i]==orig.skip(i)[0]);
     let choice=part[0]->Group_2;
     let word=orig[i];
@@ -563,15 +495,15 @@ proof fn frame(g:Grammar,h:Occurrence,log:History,orig:Words,end:End,d:nat)
         assert(word =~= seq![b'@']+word.skip(1));
         let raw=word.skip(1);
         let fields=part.skip(1);
-        let start=Work::Fields(i,raw);
+        let start=Work::Fields(i,Operand { context:h.context, bytes:raw, sep:None },prior->At_2);
         let done=if end is Cut { End::Cut } else {
-            let edit=choose|edit:Option<Bytes>| order::segment(fields,h,start,End::Done(edit))
-                && end== #[trigger] order::group_result(before,i+1,seq![b'@'],edit);
-            End::Done(edit)
+            let edit=choose|edit:Option<Bytes>| order::segment(fields,h,start,End::Done(edit,end->At_2))
+                && end== #[trigger] order::group_result(before,i+1,seq![b'@'],edit,end->At_2);
+            End::Done(edit,end->At_2)
         };
         assert(g.accepts(fields));
-        trim(part,part[0],true,g.files,g.editing);
-        operand(g,h,fields,i,word,done,d);
+        trim(part,part[0],true,g.editing);
+        operand(g,h,fields,i,word,done,prior->At_2,d);
         assert(all[i] == spelling(g,word,done));
         assert(part =~= seq![part[0]]+fields);
     }
@@ -582,19 +514,19 @@ proof fn frame(g:Grammar,h:Occurrence,log:History,orig:Words,end:End,d:nat)
 // A GNU operand has one field, no separators and no relative rebasing.
 spec fn spelling(g:Grammar,word:Bytes,end:End) -> Bytes {
     match end {
-        End::Done(Some(path)) | End::Scan(_,Some(path)) => if g.editing {seq![b'@']+path} else {word},
+        End::Done(Some(path),_) | End::Scan(_,Some(path),_) => if g.editing {seq![b'@']+path} else {word},
         _ => word,
     }
 }
 
 #[verifier::spinoff_prover]
-proof fn operand(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,end:End,d:nat)
-    requires same_contents(log,g.files,g.editing), g.editing ==> d==h.depth, g.accepts(log), !h.relative, include_word(word), obs::original(g.all,g.root,h.at,i)==Some(word),
-        order::segment(log,h,Work::Fields(i,word.skip(1)),end), g.editing ==> !(end is Cut),
+proof fn operand(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,end:End,missed:bool,d:nat)
+    requires g.editing ==> d==h.depth, g.accepts(log), !h.relative, include_word(word), obs::original(h.context,i)==Some(word),
+        order::segment(log,h,Work::Fields(i,Operand { context:h.context, bytes:word.skip(1), sep:None },missed),end), g.editing ==> !(end is Cut),
     ensures
         (end is Done || end is Cut || end is Scan),
-        end matches End::Scan(cursor,edit) ==> if cursor==0 {log.len()==0 && edit is None} else {cursor==word.len()-1},
-        (end is Scan && end->Scan_0==0) || agrees(vendor_group(g.files,h.at,spelling(g,word,end),d,i),reported(log,g.editing),g.editing,!(end is Cut)),
+        end matches End::Scan(cursor,edit,_) ==> if cursor==0 {log.len()==0 && edit is None} else {cursor==word.len()-1},
+        (end is Scan && end->Scan_0==0) || agrees(vendor_group(g.files,h.context.at,spelling(g,word,end),d,i),reported(log,g.editing),g.editing,!(end is Cut)),
     decreases log.len(), 2int,
 {
     if log.len()==0 {
@@ -603,7 +535,7 @@ proof fn operand(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,end:End,d:n
         return;
     }
     let raw=word.skip(1);
-    let (cut,prior)=parts(log,h,Work::Fields(i,raw),end);
+    let (cut,prior)=parts(log,h,Work::Fields(i,Operand { context:h.context, bytes:raw, sep:None },missed),end);
     let cursor=prior->Scan_0;
     let left=log.take(cut);
     let part=log.skip(cut);
@@ -612,17 +544,17 @@ proof fn operand(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,end:End,d:n
     if cut>0 {
         assert(cursor==raw.len()) by {
             reveal(order::field_tail);
-            let (j,_)=parts(left,h,Work::Fields(i,raw),prior);
+            let (j,_)=parts(left,h,Work::Fields(i,Operand { context:h.context, bytes:raw, sep:None },missed),prior);
             assert(g.admits(left.skip(j)[0]));
         }
         assert(log =~= left+seq![scan]);
         assert(log.last()==scan && log.drop_last() =~= left);
-        trim(log,scan,false,g.files,g.editing);
-        operand(g,h,left,i,word,prior,d);
+        trim(log,scan,false,g.editing);
+        operand(g,h,left,i,word,prior,missed,d);
         assert(end is Cut || spelling(g,word,prior)==spelling(g,word,end));
         return;
     }
-    assert(prior == End::Scan(0,None)) by { reveal(order::segment); }
+    assert(prior == End::Scan(0,None,missed)) by { reveal(order::segment); }
     if log.len()==1 && end is Cut {
         assert(log =~= seq![scan]);
         observed_single(scan,false);
@@ -631,26 +563,25 @@ proof fn operand(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,end:End,d:n
         assert(part==log && field.filename(raw) =~= raw);
         let tail=log.skip(1);
         let value=spelling(g,word,end);
-        let at=h.at;
+        let at=h.context.at;
         reveal(order::field_tail);
-        assert(order::field_tail(tail,h,i,raw,0,field,None,end));
-        trim(log,scan,true,g.files,g.editing);
-        if tail.len()>0 && tail.last() is Encode && tail.last()->Encode_0==at
-            && tail.last()->Encode_1==i && tail.last()->Encode_2==0 {
+        assert(order::field_tail(tail,h,i,Operand { context:h.context, bytes:raw, sep:None },field,None,missed,end));
+        trim(log,scan,true,g.editing);
+        if tail.len()>0 && tail.last() is Encode && tail.last()->Encode_0==at.push((i,0)) {
             let encode=tail.last();
             assert(g.admits(encode));
             let child=tail.drop_last();
-            let path=encode->Encode_3;
+            let path=encode->Encode_1;
             let choice=Ok(Some(path));
-            assert(order::child_visit(child,h,i,0,raw,choice));
+            assert(order::child_visit(child,h.context.at.push((i,0)),h.depth,h.relative,raw,choice));
             assert(g.accepts(child));
-            trim(tail,encode,false,g.files,g.editing);
+            trim(tail,encode,false,g.editing);
             nested(g,h,child,i,word,choice,d);
             reveal(crate::byte_edits::splice);
             assert(crate::byte_edits::splice(raw.len(),raw,0,raw.len() as int,path) =~= path);
             assert(tail =~= child + seq![encode]);
         } else {
-            let decision=if order::child_visit(tail,h,i,0,raw,Err(())) && end is Cut {Err(())} else {Ok(None)};
+            let decision=if order::child_visit(tail,h.context.at.push((i,0)),h.depth,h.relative,raw,Err(())) && end is Cut {Err(())} else {Ok(None)};
             assert(g.accepts(tail));
             nested(g,h,tail,i,word,decision,d);
             assert(value==word && word =~= seq![b'@']+raw);
@@ -660,15 +591,15 @@ proof fn operand(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,end:End,d:n
 
 #[verifier::spinoff_prover]
 proof fn nested(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,choice:order::Child,d:nat)
-    requires same_contents(log,g.files,g.editing), g.editing ==> d==h.depth, g.accepts(log), !h.relative, include_word(word),
-        order::child_visit(log,h,i,0,word.skip(1),choice), g.editing ==> choice is Ok,
-    ensures agrees(vendor_group(g.files,h.at,if g.editing {seq![b'@']+choice->Ok_0.unwrap_or(word.skip(1))} else {word},d,i),
+    requires g.editing ==> d==h.depth, g.accepts(log), !h.relative, include_word(word),
+        order::child_visit(log,h.context.at.push((i,0)),h.depth,h.relative,word.skip(1),choice), g.editing ==> choice is Ok,
+    ensures agrees(vendor_group(g.files,h.context.at,if g.editing {seq![b'@']+choice->Ok_0.unwrap_or(word.skip(1))} else {word},d,i),
             reported(log,g.editing),g.editing,choice is Ok),
     decreases log.len(), 1int,
 {
     reveal_with_fuel(order::child_visit,2);
     reveal(order::complete);
-    let at=h.at.push((i,0));
+    let at=h.context.at.push((i,0));
     assert(word =~= seq![b'@']+word.skip(1));
     if log.len()==0 || log[0]->Read_2 is None {
         if log.len()>0 { assert(log =~= seq![log[0]]); observed_single(log[0],false); }
@@ -677,51 +608,40 @@ proof fn nested(g:Grammar,h:Occurrence,log:History,i:int,word:Bytes,choice:order
     }
     let read=log[0];
     let input=read->Read_2->Some_0;
-    let staged=log.len()>1 && log.last().key()==(at,Site::Stage);
-    let stage=if staged {Some(log.last())} else {None};
-    let body=log.subrange(1,log.len() as int-(if staged {1int} else {0int}));
-    let here=Occurrence{at, source:Some(input.source),depth:(h.depth-1) as nat,..h};
+    let returned=log.len()>1 && log.last().key()==(at,Site::Return);
+    let stage=if returned {Some(log.last())} else {None};
+    let body=log.subrange(1,log.len() as int-(if returned {1int} else {0int}));
+    let here=Occurrence{context:Context{at, source:Some(input.source), words:input.prepared},depth:(h.depth-1) as nat,..h};
     let suffix=order::optional_reply(stage);
     assert(log =~= seq![read]+body+suffix);
     assert(g.admits(read) && g.accepts(body));
     observed_single(read,g.editing);
-    if staged {
+    if returned {
         assert(g.admits(log.last()));
         observed_single(log.last(),g.editing);
     }
     observed_join(seq![read],body,g.editing);
     observed_join(seq![read]+body,suffix,g.editing);
     assert(reported(log,g.editing) =~= reported(body,g.editing));
-    let n=body.len()+1;
-    assert forall|j:int,k:int| 1<=j<n && 0<=k<log.len() && (k<1 || k>=n)
-        && (#[trigger] log[j]) is Read implies #[trigger] log[k].key()!=(log[j]->Read_0,Site::Stage) by {
-        assert(log[j]==body[j-1]);
-        assert(body[j-1].key()!=(at,Site::Read));
-        if k==0 {assert(log[k]==read);} else {assert(log[k]==log.last());}
-    }
-    restrict(log,1,n as int,g.files,g.editing);
     let words=input.prepared;
-    let work=Work::Frame(words);
+    let work=Work::Frame;
     // A failed stage can follow a completed child. A stop inside that
     // child instead leaves a prefix of its original expansion.
-    let end=if staged && log.last() is Stage {End::At(words.len() as int,log.last()->Stage_0.image.words)}
-        else if g.editing {End::At(words.len() as int,words)}
-        else if order::complete(body,here,words) {
-            let revised=choose|v:Words| #[trigger] v.len()==words.len() && order::segment(body,here,work,End::At(words.len() as int,v));
-            End::At(words.len() as int,revised)
+    let end=if returned && log.last() is Stage {End::At(words.len() as int,log.last()->Stage_0.image.words,false)}
+        else if returned && log.last() is FailedStage {End::At(words.len() as int,log.last()->FailedStage_2,false)}
+        else if g.editing {End::At(words.len() as int,words,false)}
+        else if order::complete(body,here) {
+            let revised=choose|v:Words| #[trigger] v.len()==words.len() && order::segment(body,here,work,End::At(words.len() as int,v,false));
+            End::At(words.len() as int,revised,false)
         } else {End::Cut};
-    frame(g,here,body,words,end,(d-1) as nat);
+    frame(g,here,body,end,(d-1) as nat);
     let path=if g.editing {choice->Ok_0.unwrap_or(word.skip(1))} else {word.skip(1)};
-    let bytes=if g.editing && staged {
+    let bytes=if g.editing && log.last() is Stage && returned {
         let image=log.last()->Stage_0.image;
         lexer::encoded_tokens(image.bytes,image.words);
         image.bytes
     } else {
-        if g.editing {
-            assert forall|j:int| 0<=j<log.len() implies (#[trigger] log[j]).key()!=(at,Site::Stage) by {
-                if j>0 {assert(log[j]==body[j-1]);}
-            }
-        }
+        assert(uses_original(g.all,at,g.editing));
         lexer::decoded_tokens(input.contents,words);
         input.contents
     };
@@ -739,19 +659,19 @@ proof fn interpret<S:Syntax>(root:Words,depth:nat,log:History,output:ReplayResul
         reported(log,editing),editing,output matches Ok(ControlFlow::Continue(_))),
 {
     let orig=root;
-    let h=Occurrence { at:Address::empty(),source:None,depth,relative:false };
-    let g=Grammar{all:log,root:orig,editing,files};
+    let h=Occurrence { context:Context{at:Address::empty(),source:None,words:root},depth,relative:false };
+    let g=Grammar{all:log,editing,files};
     grammar(g,|w:Bytes| S::ordinary(w));
     if output matches Ok(ControlFlow::Continue(_)) {
         let words=argv(root,output);
-        frame(g,h,log,orig,End::At(orig.len() as int,words),d);
+        frame(g,h,log,End::At(orig.len() as int,words,false),d);
         assert(words.take(orig.len() as int) =~= words && orig.take(orig.len() as int) =~= orig);
-    } else if order::segment(log,h,Work::Frame(orig),End::Cut) {
-        frame(g,h,log,orig,End::Cut,d);
+    } else if order::segment(log,h,Work::Frame,End::Cut) {
+        frame(g,h,log,End::Cut,d);
     } else {
         reveal(order::complete);
-        let revised=choose|v:Words| #[trigger] v.len()==orig.len() && order::segment(log,h,Work::Frame(orig),End::At(orig.len() as int,v));
-        frame(g,h,log,orig,End::At(orig.len() as int,revised),d);
+        let revised=choose|v:Words| #[trigger] v.len()==orig.len() && order::segment(log,h,Work::Frame,End::At(orig.len() as int,v,false));
+        frame(g,h,log,End::At(orig.len() as int,revised,false),d);
         assert(orig.take(orig.len() as int) =~= orig);
     }
 }

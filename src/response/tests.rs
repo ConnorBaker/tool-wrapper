@@ -422,27 +422,42 @@ fn repeated_gnu_includes_keep_each_rewritten_image() -> Result<(), Box<dyn std::
     let input = response(b"edit '' unchanged");
     let include = reference(&input);
     let expected = [b"first \"argument".as_slice(), b"second-\xff"];
-    let mut replacements = expected.into_iter();
+    // One spelling, three independent decisions. User files occupy slots in
+    // the same owner list as the response files, before their stages.
+    let mut edits = [Some(expected[0]), None, Some(expected[1])].into_iter();
+    let mut attachments = Vec::new();
     let prepared = walk(
-        &[include.clone(), include],
+        &[include.clone(), include.clone(), include.clone()],
         Gnu,
         Limits::default(),
         |word| {
-            Ok(if word == b"edit" {
-                Edit::replace(replacements.next().unwrap().to_vec())
-            } else {
-                Edit::Keep
-            })
+            if word != b"edit" {
+                return Ok(Edit::Keep);
+            }
+            let Some(value) = edits.next().unwrap() else {
+                return Ok(Edit::Keep);
+            };
+            let mut files = InputFiles::default();
+            attachments.push(files.stage(c"attachment", value).map_err(|e| e.source)?);
+            Ok(Edit::Replace(value.to_vec(), files))
         },
     )?
     .continue_value()
     .flatten()
     .unwrap();
-    assert!(replacements.next().is_none());
-    assert_eq!(prepared.inputs.len(), 2);
-    assert_ne!(prepared.args[0], prepared.args[1]);
+    assert!(edits.next().is_none());
+    assert_eq!(prepared.inputs.len(), 4);
+    assert_eq!(prepared.args[1], include);
+    assert_eq!(
+        included_args(&prepared.args[1]),
+        [b"edit".as_slice(), b"", b"unchanged"]
+    );
     drop(input);
-    for (arg, expected) in prepared.args.iter().zip(expected) {
+    for (i, expected) in expected.into_iter().enumerate() {
+        let owners = &prepared.inputs.0[2 * i..];
+        assert_eq!(attachments[i], descriptor_path(&owners[0]).as_bytes());
+        let arg = &prepared.args[2 * i];
+        assert_eq!(*arg, reference(&owners[1]));
         assert_eq!(included_args(arg), [expected, b"", b"unchanged"]);
     }
     Ok(())

@@ -6,7 +6,7 @@ use vstd::prelude::*;
 verus! {
 
 pub(super) enum Site {
-    Group(int), Word(int), Field(int,int), Read, Encode(int,int), Stage,
+    Group(int), Word(int), Field(int,int), Read, Encode, Return,
 }
 
 pub(super) enum Shape {
@@ -15,13 +15,14 @@ pub(super) enum Shape {
 }
 
 pub(super) enum Reply {
-    Group(Address,int,Option<(int,Seq<u8>,Shape)>),
-    Word(Address,int,Observation),
-    Field(Address,int,int,Result<Option<IncludeField>,()>),
+    Group(Context,int,Option<(int,Seq<u8>,Shape)>),
+    Word(Context,int,Observation),
+    Field(Operand,int,int,Result<Option<IncludeField>,()>),
     Read(Address,Seq<u8>,Option<load::Input>),
-    Encode(Address,int,int,Seq<u8>,Option<Seq<u8>>),
+    Encode(Address,Seq<u8>,Option<Seq<u8>>,Option<u8>),
+    Reuse(Address),
     Stage(Registration),
-    FailedStage(Address),
+    FailedStage(Address,nat,Words,Seq<u8>),
 }
 
 pub(super) type History = Seq<Reply>;
@@ -31,13 +32,13 @@ pub(super) type Region = spec_fn(Key) -> bool;
 impl Reply {
     pub(super) open spec fn key(self) -> Key {
         match self {
-            Self::Group(at,i,_) => (at,Site::Group(i)),
-            Self::Word(at,i,_) => (at,Site::Word(i)),
-            Self::Field(at,i,c,_) => (at,Site::Field(i,c)),
+            Self::Group(at,i,_) => (at.at,Site::Group(i)),
+            Self::Word(at,i,_) => (at.at,Site::Word(i)),
+            Self::Field(at,i,c,_) => (at.context.at,Site::Field(i,c)),
             Self::Read(at,_,_) => (at,Site::Read),
-            Self::Encode(at,i,cursor,_,_) => (at,Site::Encode(i,cursor)),
-            Self::Stage(r) => (r.address,Site::Stage),
-            Self::FailedStage(at) => (at,Site::Stage),
+            Self::Encode(child,_,_,_) => (child,Site::Encode),
+            Self::Stage(r) => (r.address,Site::Return),
+            Self::Reuse(at) | Self::FailedStage(at,..) => (at,Site::Return),
         }
     }
 }
@@ -46,13 +47,19 @@ pub(super) open spec fn replacement(reply:Reply) -> bool {
     reply matches Reply::Word(_,_,word) && word.replacement is Some
 }
 
+#[verifier::opaque]
 pub(super) open spec fn edited(log:History) -> bool {
     exists|i:int| 0 <= i < log.len() && replacement(#[trigger] log[i])
 }
 
+pub(super) proof fn no_edits()
+    ensures !edited(Seq::empty()),
+{ reveal(edited); }
+
 pub(super) proof fn edited_reply(reply:Reply)
     ensures edited(seq![reply]) == replacement(reply),
 {
+    reveal(edited);
     let one = seq![reply];
     if replacement(reply) {
         assert(one[0] == reply);
@@ -65,11 +72,14 @@ pub(super) proof fn edited_reply(reply:Reply)
 pub(super) proof fn edited_suffix(log:History,start:int)
     requires 0 <= start <= log.len(), edited(log.skip(start)),
     ensures edited(log),
-{}
+{
+    reveal(edited);
+}
 
 pub(super) proof fn edited_join(left:History,right:History)
     ensures edited(left+right) == (edited(left) || edited(right)),
 {
+    reveal(edited);
     if edited(left) {
         let i = choose|i:int| 0 <= i < left.len() && replacement(#[trigger] left[i]);
         assert((left+right)[i] == left[i]);
@@ -83,10 +93,6 @@ pub(super) proof fn edited_join(left:History,right:History)
     }
 }
 
-pub(super) open spec fn registrations(log: History) -> Registrations {
-    log.filter(|r:Reply| r is Stage).map_values(|r:Reply| r->Stage_0).to_set()
-}
-
 pub(super) open spec fn encoded_stages(log: History, encodes: spec_fn(Words, Seq<u8>) -> bool) -> bool {
     forall|i:int| 0 <= i < log.len() ==> ((#[trigger] log[i]) matches Reply::Stage(reg) ==> {
         let image = reg.image;
@@ -96,68 +102,37 @@ pub(super) open spec fn encoded_stages(log: History, encodes: spec_fn(Words, Seq
     })
 }
 
-pub(super) proof fn append(log:History,reply:Reply)
-    ensures registrations(log.push(reply)) == match reply {
-        Reply::Stage(r) => registrations(log).insert(r), _ => registrations(log),
-    },
-{
-    log.lemma_filter_push(reply,|r:Reply| r is Stage);
-    if let Reply::Stage(r) = reply {
-        let old = log.filter(|r:Reply| r is Stage).map_values(|r:Reply| r->Stage_0);
-        let now = log.push(reply).filter(|r:Reply| r is Stage).map_values(|r:Reply| r->Stage_0);
-        assert(now =~= old.push(r));
-        broadcast use vstd::seq_lib::lemma_seq_contains_after_push;
-        assert(now.to_set() =~= old.to_set().insert(r));
-    }
-}
-
 pub(super) open spec fn keys(log:History) -> Seq<Key> {
     log.map_values(|r:Reply| r.key())
 }
 
-// The argv at an occurrence comes from the caller or that occurrence's read.
-pub(super) open spec fn source(log:History,root:Words,at:Address) -> Option<Words> {
-    if at.len() == 0 { Some(root) } else {
-        match child_input(log,at) { Some(read) => Some(read.prepared), None => None }
-    }
-}
-
-pub(super) open spec fn original(log:History,root:Words,at:Address,index:int) -> Option<Seq<u8>> {
-    match source(log,root,at) {
-        Some(words) if 0 <= index < words.len() => Some(words[index]),
-        _ => None,
-    }
-}
-
-pub(super) open spec fn origin(log:History,at:Address) -> Option<Seq<u8>> {
-    if at.len() == 0 { None } else { match child_input(log,at) { Some(input) => Some(input.source), None => None } }
-}
-
-pub(super) proof fn preserve_source(before:History,after:History,root:Words,at:Address)
-    requires super::replay::prefix(before,after), source(before,root,at) is Some,
-    ensures source(after,root,at) == source(before,root,at), origin(after,at) == origin(before,at),
-{
-    if at.len() > 0 { lookup_prefix(before,after,(at,Site::Read)); }
+pub(super) open spec fn original(at:Context,index:int) -> Option<Seq<u8>> {
+    if 0 <= index < at.words.len() { Some(at.words[index]) } else { None }
 }
 
 pub(super) open spec fn gnu_include(word:Seq<u8>) -> bool { word.len() > 1 && word[0] == b'@' }
 
 // A depth rejection names the field just requested. There was no read.
-pub(super) open spec fn pending_include(log:History,root:Words,path:Seq<u8>) -> bool {
+pub(super) open spec fn pending_include(log:History,path:Seq<u8>) -> bool {
     log.len() > 0 && (log.last() matches Reply::Field(at,group,_,Ok(Some(field))) &&
-        (original(log,root,at,group) matches Some(raw) && gnu_include(raw) && field.filename(raw.skip(1)) == path))
+        (original(at.context,group) matches Some(raw) && gnu_include(raw) && field.filename(raw.skip(1)) == path))
 }
 
-pub(super) open spec fn gnu_reply(log:History,root:Words,reply:Reply) -> bool {
+#[verifier::opaque]
+pub(super) open spec fn gnu_operand(at:Operand,i:int) -> bool {
+    original(at.context,i) matches Some(raw) && gnu_include(raw) && at.bytes == raw.skip(1) && at.sep is None
+}
+
+pub(super) open spec fn gnu_reply(reply:Reply) -> bool {
     match reply {
         Reply::Group(at,i,Some((next,prefix,shape))) =>
-            original(log,root,at,i) matches Some(raw) && next == i+1 &&
+            original(at,i) matches Some(raw) && next == i+1 &&
             if gnu_include(raw) { prefix == seq![b'@'] && shape == Shape::Fields(raw.skip(1),None) }
             else { prefix.len() == 0 && shape is Word },
-        Reply::Word(at,i,word) => original(log,root,at,i) matches Some(raw) && !gnu_include(raw) && word.word == seq![raw],
+        Reply::Word(at,i,word) => original(at,i) matches Some(raw) && !gnu_include(raw) && word.word == seq![raw],
         Reply::Field(at,i,cursor,Ok(answer)) =>
-            original(log,root,at,i) matches Some(raw) && gnu_include(raw) && {
-                let len = raw.len()-1;
+            gnu_operand(at,i) && {
+                let len = at.bytes.len();
                 match answer {
                     Some(field) => 0 <= cursor < len && field.span.start == cursor && field.span.end == len
                         && field.next == len && field.decoded is None,
@@ -165,31 +140,22 @@ pub(super) open spec fn gnu_reply(log:History,root:Words,reply:Reply) -> bool {
                 }
             },
         Reply::Read(_,_,Some(read)) => crate::quoting::tujob_gnu::decoded(read.contents,read.decoded) && read.decoded == read.prepared,
-        Reply::Encode(_,_,_,path,answer) => answer == Some(path),
+        Reply::Encode(_,path,answer,sep) => sep is None && answer == Some(path),
         _ => true,
     }
 }
 
-pub(super) open spec fn gnu_profile(log:History,root:Words) -> bool {
-    forall|i:int| 0 <= i < log.len() ==> gnu_reply(log,root,#[trigger] log[i])
+pub(super) open spec fn gnu_profile(log:History) -> bool {
+    forall|i:int| 0 <= i < log.len() ==> gnu_reply(#[trigger] log[i])
 }
 
-pub(super) proof fn checked_append(log:History,root:Words,reply:Reply)
-    requires gnu_profile(log,root), gnu_reply(log.push(reply),root,reply),
-    ensures gnu_profile(log.push(reply),root),
+pub(super) proof fn checked_append(log:History,reply:Reply)
+    requires gnu_profile(log), gnu_reply(reply),
+    ensures gnu_profile(log.push(reply)),
 {
     let updated = log.push(reply);
-    assert(super::replay::prefix(log,updated));
-    assert forall|i:int| 0 <= i < updated.len() implies gnu_reply(updated,root,#[trigger] updated[i]) by {
-        if i < log.len() {
-            assert(updated[i] == log[i]);
-            assert(gnu_reply(log,root,log[i]));
-            match log[i] {
-                Reply::Group(at,_,Some(_)) | Reply::Word(at,_,_) | Reply::Field(at,_,_,Ok(_)) =>
-                    preserve_source(log,updated,root,at),
-                _ => (),
-            }
-        }
+    assert forall|i:int| 0 <= i < updated.len() implies gnu_reply(#[trigger] updated[i]) by {
+        if i < log.len() { assert(updated[i] == log[i]); }
     }
 }
 
@@ -218,30 +184,14 @@ pub(super) proof fn lookup_observed(log:History,i:int)
     all.index_of_first_ensures(key);
 }
 
-pub(super) proof fn lookup_prefix(before:History,after:History,key:Key)
-    requires super::replay::prefix(before,after), lookup(before,key) is Some,
-    ensures lookup(after,key) == lookup(before,key),
-{
-    let a = keys(before);
-    let b = keys(after);
-    a.index_of_first_ensures(key);
-    let i = a.index_of_first(key)->Some_0;
-    assert(b[i] == a[i]);
-    b.lemma_index_contains(i);
-    b.index_of_first_ensures(key);
-    let j = b.index_of_first(key)->Some_0;
-    assert(j <= i);
-    assert(a[j] == b[j]);
-    assert(i == j);
-}
-
 pub(super) open spec fn subtree(at:Address) -> Region {
-    |key:Key| super::replay::prefix(at,key.0)
+    // The enclosing field formats the returned path *after* the visit.
+    |key:Key| super::replay::prefix(at,key.0) && key != (at,Site::Encode)
 }
 
 pub(super) open spec fn group_number(site:Site) -> Option<int> {
     match site {
-        Site::Group(i) | Site::Word(i) | Site::Field(i,_) | Site::Encode(i,_) => Some(i),
+        Site::Group(i) | Site::Word(i) | Site::Field(i,_) => Some(i),
         _ => None,
     }
 }
@@ -258,7 +208,7 @@ pub(super) open spec fn field_suffix(at:Address,group:int,first:int) -> Region {
         i == group && start >= first
     } else {
         match key.1 {
-            Site::Field(i,cursor) | Site::Encode(i,cursor) => i == group && cursor >= first,
+            Site::Field(i,cursor) => i == group && cursor >= first,
             _ => false,
         }
     }
@@ -292,9 +242,6 @@ pub(super) proof fn appended(a:History,b:History,key:Key)
     append_unique(a,b.last());
 }
 
-pub(super) open spec fn child_input(log:History,at:Address) -> Option<load::Input> {
-    match lookup(log,(at,Site::Read)) { Some(Reply::Read(_,_,input)) => input, _ => None }
-}
 
 
 }

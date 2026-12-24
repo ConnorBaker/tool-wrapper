@@ -32,6 +32,8 @@ def successors(exit, flags):
         return (jump[1],)
     if returns := re.search(RETURN, exit):
         return (returns[1],)
+    if exit.startswith("assert(") and (success := re.search(r"success: (bb\d+)", exit)):
+        return (success[1],)
     assert exit in ("return;", "unreachable;"), exit
     return ()
 
@@ -59,6 +61,9 @@ class Body:
         flags = before.copy()
         for statement in statements:
             if not (assign := re.fullmatch(LOCAL, statement)):
+                # The response walker updates the two fields of Changes.
+                if re.fullmatch(r"\(_\d+\.[01]: bool\) = (?:BitOr\(copy \(_\d+\.[01]: bool\), (?:copy|move) _\d+\)|const true);", statement):
+                    continue
                 # Writing through a reference does not set a local drop flag.
                 assert re.fullmatch(
                     r"(?:\(\*_\d+\)|\(\(\*_1\)\.1: u64\)) = (?:copy|move) _\d+;",
@@ -70,6 +75,10 @@ class Body:
             # visible in this body. Forget the old facts about that local.
             if alias := re.match(r"&(?:mut|raw (?:mut|const)) \(?(?:\*)?(_\d+)", value):
                 flags.pop(alias[1], None)
+            # A Files projection identifies Kind's second variant. During
+            # cleanup rustc samples the discriminant again to guard Word's drop.
+            if files := re.fullmatch(r"copy \(\((_[0-9]+) as Files\)\.0: &\[u8\]\)", value):
+                flags[files[1]] = 1
             prior = None
             if value in ("const false", "const true"):
                 prior = int(value == "const true")
@@ -761,44 +770,63 @@ def response_retirement(mir, abort):
     # unwind path still owns the frame and the walker during traversal.
     entry = Body(mir, r"^walk\(")
     walk, setup, operands = entry.site(r"::words\(", rf"::words\({PLACE}, {PLACE}, {PLACE}\)")
-    walker, frame = (unique((re.fullmatch(rf"{arg} = &mut (_\d+);", line)[1] for line in setup
-                             if line.startswith(f"{arg} = &mut ")), arg) for arg in operands.groups()[:2])
+    walker = re.search(rf"{operands[1]} = &mut (_\d+);", " ".join(setup))[1]
+    frame = operands[2]
     # Byte equality alone cannot show that the first callback borrows argv.
     args = re.search(rf"{frame} = Frame::<'_> \{{ args: {PLACE}, source: {PLACE} \}};", " ".join(setup))
     assert f"{args[1]} = Cow::<'_, [Vec<u8>]>::Borrowed(copy _1);" in setup
-    assert f"{args[2]} = Option::<Vec<u8>>::None;" in setup
-    entry.check_unwind(walk, abort, (
-        f"({frame}.0: std::borrow::Cow<'_, [std::vec::Vec<u8>]>)",
-        f"({frame}.1: std::option::Option<std::vec::Vec<u8>>)", walker,
-    ))
+    assert f"{args[2]} = Option::<&[u8]>::None;" in setup
+    entry.check_unwind(walk, abort, (walker,))
+    traversal = Body(mir, r"^include::<impl .*>::words\(")
+    local = re.search(r"(_\d+) = move _2;", " ".join(traversal.blocks["bb0"][1]))[1]
+    for operation in (r"args_slice", r"::group", r"::edit", r"::fields", r"replace_word", r"::reject"):
+        traversal.check_unwind(traversal.call(operation + r"\("), abort, (
+            f"({local}.0: std::borrow::Cow<'_, [std::vec::Vec<u8>]>)",
+        ))
     edit = Body(mir, r"^response::<impl .*>::edit\(_1: &mut Walker<")
     _, borrow, callback = edit.site(r"= one::<", rf"^(_\d+) = one::<.*, &mut F>\({PLACE}, {PLACE}\)")
-    assert forwarded(borrow, callback[3], "_4")
+    assert forwarded(borrow, callback[3], "_3")
     assert f"{callback[2]} = &mut ((*_1).3: F);" in borrow
-    _, move, apply = edit.site(r"= apply_edit::<", rf"^_0 = apply_edit::<S>\({PLACE}, {PLACE}, {PLACE}, copy _5,")
+    _, move, apply = edit.site(r"= apply_edit::<", rf"^_0 = apply_edit::<S>\({PLACE}, {PLACE}, {PLACE}, copy _4,")
     assert f"{apply[1]} = &((*_1).0: S);" in move
     assert f"{apply[2]} = &mut ((*_1).2: staged::InputFiles);" in move
     assert forwarded(move, apply[3], callback[1])
 
     # Check the actual label at descent and the hooks' capture after erasure.
     visit = Body(mir, r"^include::<impl .*>::visit\(")
-    _, setup, stage_call = visit.site(r"::stage\(", rf"Walker::<S, F>::stage\(copy _1, {PLACE}, {PLACE}, {PLACE}\)")
+    _, setup, stage_call = visit.site(r"::finish_child\(", rf"Walker::<S, F>::finish_child\(copy _1, {PLACE}, {PLACE}, {PLACE}\)")
     assert f"{stage_call[3]} = const <S as response::Syntax>::STAGED_NAME;" in setup
-    stage = Body(mir, r"^response::<impl .*>::stage\(_1: &mut Walker<")
-    _, setup, words = stage.site(r"= args_slice\(", rf"^(_\d+) = args_slice\({PLACE}\)")
+    descend, source, result = visit.site(r"::words\(", rf"^(_\d+) = .*::words\(copy _1, {PLACE}, {PLACE}\)")
+    _, setup_path, path = visit.site(r"Vec::<u8>::as_slice\(", rf"^(_\d+) = Vec::<u8>::as_slice\({PLACE}\)")
+    name = re.search(rf"{path[2]} = &(_\d+);", " ".join(setup_path))[1]
+    visit.check_unwind(descend, abort, (name,))
+    assert forwarded(setup, stage_call[1], name)
+    source_ref = re.search(rf"{result[2]} = Frame::<'_> \{{ args: {PLACE}, source: {PLACE} \}};", " ".join(source))[2]
+    assert f"{source_ref} = Option::<&[u8]>::Some(copy {path[1]});" in source
+    _, _, branch = visit.site(r"Result<Option<Vec<Vec<u8>>>, Failure> as Try", rf"^(_\d+) = .*::branch\({PLACE}\)")
+    assert branch[2] == result[1]
+    revised = re.search(rf"(_\d+) = move \(\({branch[1]} as Continue\).0: .*?\);", " ".join(setup))[1]
+    assert stage_call[2] == revised or forwarded(setup, stage_call[2], re.search(rf"(_\d+) = move {revised};", " ".join(setup))[1])
+    stage = Body(mir, r"^response::<impl .*>::finish_child\(_1: &mut Walker<")
+    entry = stage.blocks["bb0"][1]
+    tag = re.search(r"(_\d+) = discriminant\(_3\);", " ".join(entry))[1]
+    rewrite, reuse = re.fullmatch(rf"switchInt\(move {tag}\) -> \[1: (bb\d+), 0: (bb\d+), otherwise: bb\d+\];", entry[-1]).groups()
+    assert re.search(r"(_\d+) = Option::<Vec<u8>>::None; _0 = .*::Ok\(move \1\);", " ".join(stage.blocks[reuse][1]))
+    use, setup, words = stage.site(r"Vec::<Vec<u8>>::as_slice\(", rf"^(_\d+) = Vec::<Vec<u8>>::as_slice\({PLACE}\)")
+    assert use == rewrite
+    assert re.search(rf"(_\d+) = move \(\(_3 as Some\).0: .*?\); .*{words[2]} = &\1;", " ".join(setup))
     call, hooks, image = stage.site(r"= accepted_image::<", rf"accepted_image::<.*>\({PLACE}, {PLACE}, {PLACE}\)")
-    assert re.search(rf"{words[2]} = &\(_2\.0: std::borrow::Cow<", " ".join(setup))
     assert image[1] == words[1] and re.search(RETURN, words.string)[1] == call
     for hook in image[2], image[3]:
         capture = re.search(rf"{hook} = \{{closure@[^}}]+\}} \{{ syntax: {PLACE} \}};", " ".join(hooks))
-        assert f"{capture[1]} = &((*_1).0: S);" in stage.blocks["bb0"][1]
+        assert f"{capture[1]} = &((*_1).0: S);" in stage.blocks[rewrite][1]
     _, _, store = stage.site(r"= store\(", rf"store\({PLACE}, copy _4, {PLACE}\)")
     assert f"{store[1]} = &mut (((*_1).2: staged::InputFiles).0: std::vec::Vec<std::fs::File>);" in stage.body
-    Body(mir, r"^response::<impl .*>::stage::\{closure#0\}").returning(
+    Body(mir, r"^response::<impl .*>::finish_child::\{closure#0\}").returning(
         r"(_\d+) = no_retag copy \(\(\*_1\)\.0: &S\); (_\d+) = Vec::<u8>::as_slice\(copy _2\)",
         r"_0 = <S as Syntax>::can_encode\(copy _\d+, copy _\d+\)", abort=abort,
     )
-    Body(mir, r"^response::<impl .*>::stage::\{closure#1\}").returning(
+    Body(mir, r"^response::<impl .*>::finish_child::\{closure#1\}").returning(
         r"(_\d+) = no_retag copy \(_1\.0: &S\); _0 = <S as Syntax>::encode\(copy \1, copy _2\)", abort=abort,
     )
 

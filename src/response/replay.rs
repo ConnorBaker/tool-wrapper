@@ -6,10 +6,10 @@ use super::issue::{Contextual, GrammarError};
 #[cfg(verus_keep_ghost)]
 use super::{
     chronology::{self as order, End},
-    model::{self, Address, Words},
+    model::{self, Address, Context, Words},
     observations::{self as obs, History, Reply, Shape},
     option::{Group, Kind},
-    paths, render,
+    paths,
     response_walker::{Syntax, Vocabulary},
 };
 #[cfg(not(verus_keep_ghost))]
@@ -116,22 +116,9 @@ pub(super) type Args<'a> = Cow<'a, [Vec<u8>]>;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) struct Frame<'a> {
     pub(super) args: Args<'a>,
-    pub(super) source: Option<Vec<u8>>,
+    pub(super) source: Option<&'a [u8]>,
     #[cfg(verus_keep_ghost)]
-    pub(super) at: Ghost<Address>,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl Frame<'_> {
-    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-        Frame::path(self) == match r { Some(bytes) => Some(bytes@), None => None },
-    ))]
-    pub(super) fn source(&self) -> Option<&[u8]> {
-        match &self.source {
-            Some(path) => Some(path.as_slice()),
-            None => None,
-        }
-    }
+    pub(super) entry: Ghost<Context>,
 }
 
 verus! {
@@ -141,10 +128,10 @@ verus! {
         }
 
         pub(super) open spec fn path(frame: &Self) -> Option<Seq<u8>> {
-            path_word(frame.source)
+            super::response_walker::spelling(frame.source)
         }
 
-        pub(super) open spec fn address(frame: &Self) -> Address { frame.at@ }
+        pub(super) open spec fn address(frame: &Self) -> Address { frame.entry@.at }
     }
 }
 
@@ -195,22 +182,15 @@ verus! {
 
     // Only internally staged files have registrations. An editor can
     // contribute additional owners under its own descriptor contract.
-    pub(super) open spec fn registered(regs:model::Registrations, table:crate::inheritance::DescriptorTable) -> bool {
-        forall|reg:model::Registration| #[trigger] regs.contains(reg) ==> {
+    pub(super) open spec fn registered(log:History, table:crate::inheritance::DescriptorTable) -> bool {
+        forall|reg:model::Registration| #[trigger] log.contains(Reply::Stage(reg)) ==> {
             let image = reg.image;
             &&& image.slot >= 3 && table.contains_key(image.slot)
             &&& table[image.slot] == (crate::inheritance::Descriptor { description:image.description, close_on_exec:true, directory:None })
         }
     }
 
-    // The grammar may inspect every word remaining in this occurrence, even on
-    // rejection. Earlier replacements cannot change the request.
-    pub(super) open spec fn group_input(log:History,root:Words,at:Address,index:int,tail:Words,path:Option<Seq<u8>>) -> bool {
-        &&& path == obs::origin(log,at)
-        &&& obs::source(log,root,at) matches Some(args) && 0 <= index < args.len() && tail == args.skip(index)
-    }
-
-    pub(super) open spec fn group_reply<W,E>(address:Address,index:int,result:Result<(usize,Group<'_,W>),E>) -> Reply {
+    pub(super) open spec fn group_reply<W,E>(address:Context,index:int,result:Result<(usize,Group<'_,W>),E>) -> Reply {
         Reply::Group(address,index,match result {
             Ok((next,group)) => Some((next as int,group.prefix@,match group.kind {
                 Kind::Word(_) => Shape::Word,
@@ -225,15 +205,14 @@ verus! {
         match (log[log.len()-2],log.last()) {
             (Reply::Group(at,i,Some((_,prefix,obs::Shape::Word))),Reply::Word(place,index,call))
                 if log.len() >= 2 && at == place && i == index && call.replacement is Some =>
-                Some((obs::origin(log,at),prefix+call.replacement->Some_0)),
+                Some((at.source,prefix+call.replacement->Some_0)),
             _ => None,
         }
     }
 
     pub(super) open spec fn invalid_stage_path(log:History) -> bool {
-        log.len() >= 2 && (log.last() matches Reply::Encode(at,i,cursor,path,None) &&
-            obs::lookup(log,(at,obs::Site::Field(i,cursor))) matches Some(Reply::Field(_,_,_,Ok(Some(field)))) &&
-            render::staged_at(log.drop_last(),at.push((i,field.span.start as int)),path))
+        log.len() >= 2 && (log.last() matches Reply::Encode(child,path,None,_) &&
+            order::staged_at(log.drop_last(),child,path))
     }
 
     // A refused optional rebase matters only at the end of a changed frame.
@@ -242,24 +221,26 @@ verus! {
         &&& log.last() is Word || (log.last() matches Reply::Field(_,_,_,Ok(None)))
     }
 
-    pub(super) open spec fn missed_frame(log:History,at:Address,words:Words) -> bool {
-        exists|scope:(int,nat,bool), revised:Words|
-            #[trigger] order::ledger_closed(log,scope.0,at,words,scope.1,scope.2,revised)
-            && obs::edited(log.skip(scope.0)) && render::missed(log,at,scope.0)
+    pub(super) open spec fn entered(log:History,root:Words,context:Context,start:int) -> bool {
+        if context.at.len() == 0 {
+            start == 0 && context.source is None && context.words == root
+        } else {
+            start > 0 && (log[start-1] matches Reply::Read(at,_,Some(input))
+                && at == context.at && context.source == Some(input.source) && context.words == input.prepared)
+        }
     }
 
     #[verifier::opaque]
-    pub(super) open spec fn invalid_frame(log:History,root:Words,at:Address) -> bool {
-        group_end(log,at) && match obs::source(log,root,at) {
-            Some(words) => missed_frame(log,at,words),
-            None => false,
-        }
+    pub(super) open spec fn invalid_frame(log:History,root:Words,context:Context) -> bool {
+        group_end(log,context.at) && exists|scope:(int,nat,bool), revised:Words|
+            #[trigger] order::ledger_closed(log,scope.0,context,scope.1,scope.2,revised,true)
+            && entered(log,root,context,scope.0)
+            && obs::edited(log.skip(scope.0))
     }
 
     pub(super) open spec fn invalid_span(log:History,source:Option<Seq<u8>>) -> bool {
         log.len()>0 && (log.last() matches Reply::Field(at,id,cursor,Ok(Some(field))) &&
-            obs::origin(log,at)==source &&
-            (paths::operand(log,at,id) matches Some((input,_)) && !field.valid(cursor,input.len())))
+            at.context.source==source && !field.valid(cursor,at.bytes.len()))
     }
 
     // A structural error follows a completed operation. It adds no new
@@ -268,13 +249,13 @@ verus! {
         match reason {
             GrammarError::InvalidSpan => invalid_span(log,source),
             GrammarError::InvalidPath => source is None && invalid_stage_path(log),
-            GrammarError::InvalidRebase => exists|at:Address| #[trigger] invalid_frame(log,root,at) && obs::origin(log,at)==source,
+            GrammarError::InvalidRebase => relative && exists|at:Context| #[trigger] invalid_frame(log,root,at) && at.source==source,
             GrammarError::Depth => source matches Some(path) && (paths::request(log,relative) matches Some((_,name)) && name==path),
             _ => false,
         }
     }
 
-    pub(super) open spec fn word_reply<E>(address:Address,index:int,word:Words,result:Result<Option<Vec<u8>>,E>) -> Reply {
+    pub(super) open spec fn word_reply<E>(address:Context,index:int,word:Words,result:Result<Option<Vec<u8>>,E>) -> Reply {
         Reply::Word(address,index,model::Observation {
             word, replacement: match result { Ok(Some(word)) => Some(word@), _ => None },
         })
@@ -283,7 +264,7 @@ verus! {
 
 verus! {
     pub(super) open spec fn occurrence<S:Syntax>(frame:&Frame<'_>,depth:nat) -> order::Occurrence {
-        order::Occurrence { at:Frame::address(frame),source:Frame::path(frame),depth,relative:S::FILE_RELATIVE }
+        order::Occurrence { context:frame.entry@,depth,relative:S::FILE_RELATIVE }
     }
 }
 
@@ -319,23 +300,19 @@ verus! {
     // An expansion depends on the original arguments and their ordered observations.
     // It does not require the editor, the descriptor table or a second traversal.
     pub(super) open spec fn ordered<S:Syntax>(root:Words,depth:nat,log:History,output:ReplayResult) -> bool {
-        let here=order::Occurrence { at:Address::empty(),source:None,depth,relative:S::FILE_RELATIVE };
+        let here=order::Occurrence { context:Context { at:Address::empty(),source:None,words:root },depth,relative:S::FILE_RELATIVE };
         &&& obs::keys(log).no_duplicates()
-        &&& obs::grows(Seq::empty(),log,obs::group_suffix(here.at,0))
-        &&& S::gnu() ==> obs::gnu_profile(log,root)
+        &&& obs::grows(Seq::empty(),log,obs::group_suffix(here.context.at,0))
+        &&& S::gnu() ==> obs::gnu_profile(log)
         &&& obs::encoded_stages(log,S::encoding())
         &&& match output {
             Ok(ControlFlow::Continue(value)) => {
                 &&& obs::admissible(log,|word:Seq<u8>| S::ordinary(word))
-                &&& obs::edited(log) == (value is Some)
-                &&& value is Some ==> !render::missed(log,here.at,0)
-                &&& match value {
-                    Some(p) => order::walk_prefix(log,here,root,End::At(root.len() as int,crate::quoting::word_bytes(p.args@))),
-                    None if !S::FILE_RELATIVE => order::walk_prefix(log,here,root,End::At(root.len() as int,root)),
-                    None => order::complete(log,here,root),
-                }
+                &&& order::replayed(log,here,match value {
+                    Some(p) => Some(crate::quoting::word_bytes(p.args@)), None => None,
+                })
             },
-            _ => order::walk_prefix(log,here,root,End::Cut),
+            _ => order::walk_prefix(log,here,End::Cut),
         }
     }
 }
@@ -349,16 +326,4 @@ pub(super) fn prefixed(prefix: &[u8], value: Vec<u8>) -> Vec<u8> {
     word.extend_from_slice(prefix);
     word.extend_from_slice(&value);
     word
-}
-
-verus! {
-    #[verifier::opaque]
-    pub(super) open spec fn staged_arguments(log:History,entered:int,at:Address,source:Seq<u8>,words:Words,depth:nat,relative:bool) -> bool {
-        &&& 0 < entered <= log.len()
-        &&& log[entered-1] matches Reply::Read(address,_,Some(input)) && address==at && input.source==source && {
-            &&& order::ledger_closed(log,entered,at,input.prepared,depth,!relative,words)
-            &&& obs::edited(log.skip(entered))
-            &&& !render::missed(log,at,entered)
-        }
-    }
 }

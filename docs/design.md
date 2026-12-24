@@ -387,14 +387,21 @@ flowchart TD
   Format the cause only after writing the quoted path, when present.
 
 The reply ledger records the depth-first prefix, including completed siblings
-and the group or field where traversal stopped. A field's raw scan cursor
-identifies its encode reply. Its span start identifies the child it actually
-entered. A field contributes its splice to that operand in scan order. An
-unencodable optional rebase leaves the operand intact and records the
-refusal. A completed group updates the final slot of its interval and
-preserves the other words. The [same rule](../src/response/chronology.rs)
-joins each completed prefix to its next group or field. The ordered replies
-also give the callback trace without a second sequence of visits.
+and the group or field where traversal stopped. The raw cursor identifies
+one call to the field parser. The selected span can start later. Its start,
+together with the parent occurrence and group position, identifies the
+child's read, return and any subsequent spelling of its path. The parent
+asks for that spelling only after the child returns. The field parser's
+resume cursor need not be the end of the span.
+
+A staged path takes priority over rebasing the original name. An unencodable
+staged path fails immediately. Refusing an optional rebase leaves that field
+intact and matters only if the enclosing file finishes with an edit. A stop
+or earlier error takes precedence. The [interval law](../src/response/chronology.rs)
+uses the frame's original source and words, the edits in the completed
+prefix and the actual encoding replies. No second list of visits or stages
+is needed. Each successful stage identifies its position among all retained
+owners, including those transferred directly by callbacks.
 
 For GNU syntax the classifier takes one word at a time. A nonempty
 include has a single field. Its occurrence is the path of group indices

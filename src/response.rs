@@ -19,8 +19,6 @@ mod observations;
 mod option;
 #[cfg(verus_keep_ghost)]
 mod paths;
-#[cfg(verus_keep_ghost)]
-mod render;
 mod replay;
 #[cfg(kani)]
 #[path = "../proof/response_loader.rs"]
