@@ -59,7 +59,10 @@ impl InputFiles {
                 drop(rewrite);
                 #[cfg(verus_keep_ghost)]
                 reader.storage.after_editor(self, None);
-                proof! { *ready=Ghost(reader.storage); }
+                proof! {
+                    *ready=Ghost(reader.storage);
+                    assert(crate::response_open::read(old(reader),&seen@,path,usize::MAX,usize::MAX,Err(error)));
+                }
                 return Err(RewriteError::Read(error));
             }
         };
