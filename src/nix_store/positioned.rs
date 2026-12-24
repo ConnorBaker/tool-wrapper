@@ -26,6 +26,9 @@ verus! {
         if i * BLOCK_SIZE <= size { i * BLOCK_SIZE } else { size as int }
     }
 
+    // The block law is needed only for the newest read. Previous blocks
+    // already describe their own complete transfer intervals.
+    #[verifier::opaque]
     spec fn block(
         fd:i32,image:Seq<u8>,size:u64,before:Reads,after:Reads,i:int,failed:Failure,
     ) -> bool {
@@ -72,7 +75,7 @@ verus! {
     {
         let failed = failure(bytes,reply);
         reveal(records);
-        assert(block(fd,image,size,prior,end,logs.len() as int,failed));
+        assert(block(fd,image,size,prior,end,logs.len() as int,failed)) by { reveal(block); }
         let next = logs.push(end);
         assert forall|i:int| 0 <= i < next.len() implies block(fd,image,size,
             if i == 0 { origin } else { next[i-1] },#[trigger] next[i],i,
@@ -82,25 +85,10 @@ verus! {
             if advancing(origin.0.len(),end.0) {
                 progress(prior.0.len(),end.0,offset as int,offset+bytes.len(),outcome(Err(e)));
             }
-            finish(fd,image,size,origin,end,logs.push(end),failed,Err(e));
+            assert(records(fd,image,size,origin,end,next,failed));
         }
     }
 
-    proof fn finish(
-        fd:i32,image:Seq<u8>,size:u64,origin:Reads,trace:Reads,logs:Seq<Reads>,failed:Failure,result:io::Result<bool>,
-    )
-        requires records(fd,image,size,origin,trace,logs,failed), size >= HASH_LEN, logs.len() > 0,
-            match failed {
-                Some((_,e)) => result == Err(e),
-                None => {
-                    let end = boundary(logs.len() as int,size);
-                    let matched = has_candidate(image.take(end));
-                    &&& !matched ==> end == size
-                    &&& result == Ok(matched)
-                },
-            },
-        ensures scanned(fd,image,size,origin,trace,result),
-    {}
     pub(crate) closed spec fn scanned(
         fd:i32,image:Seq<u8>,size:u64,origin:Reads,trace:Reads,result:io::Result<bool>,
     ) -> bool {
@@ -190,12 +178,10 @@ pub(super) fn scan_file(
                 let at = choose|i:int| #[trigger] candidate_at(image@.take(offset+length),i);
                 broadcast use vstd::seq::lemma_seq_subrange_composition;
                 assert(candidate_at(image@.take(size as int),at));
-                finish(slot(file),image@,size,old(log)@,log@,logs,None,Ok(true));
             }
             return Ok(true);
         }
         offset += length as u64;
     }
-    proof! { finish(slot(file),image@,size,old(log)@,log@,logs,None,Ok(false)); }
     Ok(false)
 }
