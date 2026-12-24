@@ -103,5 +103,8 @@ def check_lease_launch(probe, directory):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
+        source = Path(root) / "input"
+        source.write_bytes(b"input")
+        subprocess.run([sys.argv[1], "rewrite-slot", source], timeout=10, check=True)
         check(sys.argv[1], Path(root))
         check_lease_launch(sys.argv[1], Path(root))

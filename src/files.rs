@@ -17,7 +17,7 @@ pub use inputs::RewriteError;
 #[path = "../proof/response_owners.rs"]
 mod response_owners;
 use crate::read_budget;
-pub use crate::read_budget::{ReadError, ReadOperation};
+pub use crate::read_budget::{ReadError, ReadOperation, read_regular};
 use crate::staged;
 pub use crate::staged::{InputFiles, StoreError, StoreOperation, anonymous_file};
 
@@ -29,8 +29,11 @@ use rustix::fs::OFlags;
 #[cfg(test)]
 use rustix::io::FdFlags;
 use std::env;
-use std::ffi::{CStr, OsStr, OsString};
+#[cfg(test)]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs::File;
+#[cfg(test)]
 use std::io;
 #[cfg(test)]
 use std::os::fd::AsRawFd;
@@ -47,42 +50,8 @@ pub fn descriptor_path(file: &File) -> String {
         .unwrap_or_else(|_| unreachable!("the procfs prefix and decimal digits are ASCII"))
 }
 
+#[cfg(test)]
 impl InputFiles {
-    /// Store the contents and return the inherited file's path as argument bytes.
-    ///
-    /// # Errors
-    /// Identifies the failed create, write or duplicate operation and its original error.
-    pub fn stage(&mut self, name: &CStr, contents: &[u8]) -> Result<Vec<u8>, StoreError> {
-        staged::store(&mut self.0, name, contents)
-    }
-
-    /// Reserve a path now and fill it through the returned handle before launch.
-    /// Positioned writes leave the command's file offset at the beginning.
-    ///
-    /// # Errors
-    /// Identifies a failed create or duplicate operation. This method never writes.
-    pub fn reserve(&mut self, name: &CStr) -> Result<(Vec<u8>, File), StoreError> {
-        inputs::reserve(&mut self.0, name)
-    }
-
-    /// Read a regular input and stage the replacement returned by the editor.
-    /// `Ok(None)` leaves the original argument in use. The read releases
-    /// its input before calling the editor or dropping it unused on failure.
-    ///
-    /// # Errors
-    /// Returns errors from reading the input, editing its bytes, or staging the replacement.
-    pub fn stage_rewrite(
-        &mut self,
-        name: &CStr,
-        path: &OsStr,
-        rewrite: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
-    ) -> Result<Option<Vec<u8>>, RewriteError> {
-        let mut remaining = usize::MAX;
-        let read = read_regular(path, &mut remaining);
-        inputs::stage_replacement(self, name, read, rewrite)
-    }
-
-    #[cfg(test)]
     pub(crate) const fn len(&self) -> usize {
         self.0.len()
     }
@@ -111,16 +80,6 @@ pub fn special_file(path: &Path) -> bool {
 /// A pathname containing a NUL byte returns `EINVAL` before lookup.
 pub fn open_regular(path: impl AsRef<Path>) -> Result<(File, FileVersion), ReadError> {
     read_budget::open(path.as_ref().as_os_str().as_bytes())
-}
-
-/// Read a regular tool input whose seekable length agrees with its bytes at EOF.
-/// Charge the budget only after a complete, unambiguous read.
-///
-/// # Errors
-/// Returns errors from opening, seeking, or reading. An input larger than the
-/// remaining budget or with a length inconsistent with its contents is rejected.
-pub fn read_regular(path: &OsStr, remaining: &mut usize) -> Result<Vec<u8>, ReadError> {
-    read_budget::regular(path.as_bytes(), remaining)
 }
 
 #[cfg(test)]

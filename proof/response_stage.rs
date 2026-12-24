@@ -39,7 +39,7 @@ pub(super) open spec fn write_error(e:Error,source:io::Error) -> bool {
 // reported operation. Positioned writes have their own per-file history.
 pub(super) proof fn failed<K:PathIo>(start:&K, end:&K,
     name:&CStr, image:Option<Seq<u8>>, failure:StoreError)
-    requires staged::store_error(start,end,name,image,failure),
+    requires staged::failed_attempt(start,end,name,image,failure),
     ensures native_commit::restored_slots(start,end), ({
         let log=end.history();
         let i=start.history().len() as int;

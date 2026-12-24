@@ -709,17 +709,17 @@ def io_payloads(mir, abort):
 
 
 def input_storage(mir, abort):
-    # Public entry points pass the original owners, name, bytes and grammar
-    # to the shared drivers. Only the thin dependency calls have trusted bodies.
-    files = r"^files::<impl .*>::"
-    owners = r"(_\d+) = &mut \(\(\*_1\)\.0: std::vec::Vec<std::fs::File>\); "
+    # The public methods now do the registration themselves. Check the
+    # compiled owner borrow, creation label and positioned write operands.
     Body(mir, r"^anonymous_file\(").returning(r"_0 = memfd_file\(copy _1\)", abort=abort)
-    Body(mir, files + r"stage\(").returning(
-        owners + r"_0 = store\(copy \1, copy _2, copy _3\)", abort=abort,
-    )
-    Body(mir, files + r"reserve\(").returning(
-        owners + r"_0 = inputs::reserve\(copy \1, copy _2\)", abort=abort,
-    )
+    for method in ("stage", "reserve"):
+        body = Body(mir, rf"^staged::<impl .*>::{method}\(")
+        body.site(r"= create_input\(", r"create_input\(copy _2\)")
+        for call in (["register", "register_duplicate"] if method == "stage" else ["register_duplicate"]):
+            _, moves, owners = body.site(rf"= {call}\(", rf"{call}\({PLACE}, ")
+            assert f"{owners[1]} = &mut ((*_1).0: std::vec::Vec<std::fs::File>);" in moves
+        if method == "stage":
+            body.site(r"::write_at\(", rf"::write_at\({PLACE}, copy _3, const 0_u64\)")
     Body(mir, r"^returning_memfd\(").returning(
         r"_0 = rustix::fs::memfd_create::<&CStr>\(copy _1, const rustix::fs::MemfdFlags::CLOEXEC\)",
         abort=abort,
@@ -734,29 +734,23 @@ def input_storage(mir, abort):
 
 
 def staged_rewrite(mir, abort):
-    # The wrapper passes the complete read and the original editor to the
-    # verified decision. Until the handoff it owns cleanup of that editor.
-    entry = Body(mir, r"::stage_rewrite\(_1:")
-    read, init, args = entry.site(r"read_regular\(", rf"(_\d+) = read_regular\(copy _3, {PLACE}\)")
+    # On failure this method owns the unused editor or its pending error.
+    # Keep the input allocation through both the callback and a requested store.
+    body = Body(mir, r"::stage_rewrite\(_1:")
+    read, init, args = body.site(r"read_regular\(", rf"(_\d+) = read_regular\(copy _3, {PLACE}\)")
     budget = re.fullmatch(rf"{args[2]} = &mut (_\d+);", init[-1])
     assert read == "bb0" and budget and init[-2] == f"{budget[1]} = const core::num::<impl usize>::MAX;"
-    entry.check_unwind(read, abort, ("_4",))
-    call, moves, handoff = entry.site(
-        "stage_replacement::",
-        rf"_0 = stage_replacement::<.*>\(copy _1, copy _2, (?:copy|move) {args[1]}, {PLACE}\)",
-    )
-    assert handoff[1] == "_4" or moves[-1] == f"{handoff[1]} = move _4;"
-    entry.check_unwind(call, abort, (), before=("read_regular(",))
-
-    # A failed read consumes the unused editor. The input buffer stays live
-    # while the editor and any requested store execute.
-    body = Body(mir, r"^stage_replacement\(")
+    body.check_unwind(read, abort, ("_4",))
     original, replacement = (
         unique(re.findall(rf"debug {name} => (_\d+);", body.body), name)
         for name in ("input", "replacement")
     )
-    discard, edit, store = ("std::mem::drop::<C>(", ">::call_once(", "store(")
-    error = unique(re.findall(r"(_\d+) = move \(\(_3 as Err\).0: read_budget::ReadError\);", body.body), "read error")
+    discard, edit, store = ("std::mem::drop::<impl FnOnce", ">::call_once(", "InputFiles::stage(")
+    error = unique(re.findall(rf"(_\d+) = move \(\({args[1]} as Err\).0: read_budget::ReadError\);", body.body), "read error")
+    for target in (discard, edit):
+        _, _, call = body.site(re.escape(target), rf"(?:>|::call_once)\({PLACE}")
+        assert forwarded(body.body, call[1], "_4")
+    body.site(re.escape(store), rf"InputFiles::stage\(copy _1, copy _2, {PLACE}\)")
     for target, drops, earlier, excluded in (
         (discard, (error,), (), (edit, store)),
         (edit, (original,), (), (discard, store)),
@@ -820,8 +814,8 @@ def response_retirement(mir, abort):
     for hook in image[2], image[3]:
         capture = re.search(rf"{hook} = \{{closure@[^}}]+\}} \{{ syntax: {PLACE} \}};", " ".join(hooks))
         assert f"{capture[1]} = &((*_1).0: S);" in stage.blocks[rewrite][1]
-    _, _, store = stage.site(r"= store\(", rf"store\({PLACE}, copy _4, {PLACE}\)")
-    assert f"{store[1]} = &mut (((*_1).2: staged::InputFiles).0: std::vec::Vec<std::fs::File>);" in stage.body
+    _, _, store = stage.site(r"= InputFiles::stage\(", rf"InputFiles::stage\({PLACE}, copy _4, {PLACE}\)")
+    assert f"{store[1]} = &mut ((*_1).2: staged::InputFiles);" in stage.body
     Body(mir, r"^response::<impl .*>::finish_child::\{closure#0\}").returning(
         r"(_\d+) = no_retag copy \(\(\*_1\)\.0: &S\); (_\d+) = Vec::<u8>::as_slice\(copy _2\)",
         r"_0 = <S as Syntax>::can_encode\(copy _\d+, copy _\d+\)", abort=abort,

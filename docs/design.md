@@ -271,6 +271,8 @@ neither replaces the primary error nor permits another close.
 `stage_rewrite` releases the input before invoking the editor on a complete
 read or dropping it unused. Only a requested replacement goes to storage.
 Use the descriptor table as the editor left it, including on failure.
+For example, if the editor takes the last free slot, creation of the
+replacement fails. The editor’s file is neither closed nor registered.
 
 ### Scratch leases
 

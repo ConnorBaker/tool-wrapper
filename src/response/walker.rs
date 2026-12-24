@@ -401,9 +401,11 @@ impl<
         });
         proof_decl! { let ghost ready = self.reader.storage; let ghost encoded = image; }
         let stored = match image {
-            Ok(bytes) => match with_actor!(
-                (&mut self.reader.storage),
-                staged::store(&mut self.files.0, label, bytes.as_slice())
+            Ok(bytes) => match self.files.stage(
+                #[cfg(verus_keep_ghost)]
+                &mut self.reader.storage,
+                label,
+                bytes.as_slice(),
             ) {
                 Ok(path) => Ok(path),
                 Err(error) => Err(StageError::Store(error)),

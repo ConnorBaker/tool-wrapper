@@ -7,11 +7,11 @@ pub(crate) use crate::inheritance::OpenFile;
 use crate::inheritance::{Descriptor, DescriptorTable};
 use crate::installed_open as installed;
 #[cfg(verus_keep_ghost)]
-use crate::native_commit::{current_slots as table, retain, retains};
+use crate::native_commit::{current_slots as table, restored_slots, retain, retains};
 #[cfg(verus_keep_ghost)]
 use crate::{
     native_direct_output::PathIo,
-    response_stage::{self, closed, copied, created, written},
+    response_stage::{self, appended, closed, copied, created, written},
 };
 use std::{ffi::CStr, fs::File};
 #[cfg(verus_keep_ghost)]
@@ -144,9 +144,13 @@ verus! {
     pub(super) open spec fn store_error<D:PathIo>(
         storage:&D, end:&D, name: &CStr, image:Option<Seq<u8>>, failure:StoreError,
     ) -> bool {
-        &&& retains(storage,end)
-        &&& table(end) == table(storage)
-        &&& match failure.operation {
+        restored_slots(storage,end) && failed_attempt(storage,end,name,image,failure)
+    }
+
+    pub(super) open spec fn failed_attempt<D:PathIo>(
+        storage:&D, end:&D, name:&CStr, image:Option<Seq<u8>>, failure:StoreError,
+    ) -> bool {
+        match failure.operation {
             StoreOperation::Create => created(storage,end,name,Err(failure.source)),
             StoreOperation::Write => image matches Some(bytes) && exists|made:D,empty:File,partial:File|
                 #[trigger] created(storage,&made,name,Ok(empty))
@@ -173,10 +177,10 @@ verus! {
         &&& after == before.push(retained)
         &&& retained.bytes()==bytes && retained.offset()==0 && retained.close_on_exec()
         &&& retained.slot()>=3 && names_slot(path,retained.slot())
-        &&& retains(storage,end)
+        &&& appended(storage,end,retained.slot(),None)
         &&& !table(storage).contains_key(retained.slot())
-        &&& table(end) =~= table(storage).insert(retained.slot(),
-            Descriptor { description:retained.description(), close_on_exec:true, directory:None })
+        &&& table(end)[retained.slot()] == Descriptor {
+            description:retained.description(), close_on_exec:true, directory:None }
         &&& exists|made:D, empty:File, filled:File|
             #[trigger] created(storage,&made,name,Ok(empty)) &&
             #[trigger] written(empty,filled,bytes,Ok(())) &&
@@ -319,7 +323,7 @@ pub fn anonymous_file<#[cfg(verus_keep_ghost)] D: PathIo>(
             _ => false,
         },
 ))]
-pub(super) fn create_input<#[cfg(verus_keep_ghost)] D: PathIo>(
+fn create_input<#[cfg(verus_keep_ghost)] D: PathIo>(
     #[cfg(verus_keep_ghost)] storage: &mut D,
     name: &CStr,
 ) -> Result<File, StoreError> {
@@ -332,7 +336,7 @@ pub(super) fn create_input<#[cfg(verus_keep_ghost)] D: PathIo>(
     }
 }
 
-pub(super) type ReservedInput = Result<(Vec<u8>, File), StoreError>;
+type ReservedInput = Result<(Vec<u8>, File), StoreError>;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires file.slot() <= i32::MAX, table(old(storage)).contains_key(file.slot()),
@@ -350,7 +354,7 @@ pub(super) type ReservedInput = Result<(Vec<u8>, File), StoreError>;
             _ => false,
         },
 ))]
-pub(super) fn register_duplicate<#[cfg(verus_keep_ghost)] D: PathIo>(
+fn register_duplicate<#[cfg(verus_keep_ghost)] D: PathIo>(
     #[cfg(verus_keep_ghost)] storage: &mut D,
     files: &mut Vec<File>,
     file: File,
@@ -377,52 +381,117 @@ pub(super) fn register_duplicate<#[cfg(verus_keep_ghost)] D: PathIo>(
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures match r {
-        Ok(path) => registered(old(storage),final(storage),name,old(files)@,final(files)@,contents@,path@),
-        Err(e) => final(files)@==old(files)@ && store_error(old(storage),final(storage),name,Some(contents@),e),
-    },
-))]
-pub(super) fn store<#[cfg(verus_keep_ghost)] D: PathIo>(
-    #[cfg(verus_keep_ghost)] storage: &mut D,
-    files: &mut Vec<File>,
-    name: &CStr,
-    contents: &[u8],
-) -> Result<Vec<u8>, StoreError> {
-    let mut file = with_actor!(storage, create_input(name))?;
-    proof_decl! { let ghost made = *storage; let ghost empty = file; }
-    proof! { assert(created(old(storage),storage,name,Ok(file))); }
-    let write = installed::write_at(&mut file, contents, 0);
-    proof! {
-        let outcome = response_stage::write_result(write);
-        crate::artifact_exact_write::fill(&empty,&file,contents@,outcome);
-        if let Err(e)=&write {
-            crate::artifact_exact_write::pwrite::failed_fill(&empty,&file,contents@,outcome->Err_0);
-            assert(response_stage::write_error(outcome->Err_0,*e));
+verus! {
+    pub open(crate) spec fn staged<D:PathIo>(
+        storage:&D, end:&D, name:&CStr, files:InputFiles, out:InputFiles,
+        contents:Seq<u8>, r:Result<Vec<u8>,StoreError>,
+    ) -> bool {
+        match r {
+            Ok(path) => registered(storage,end,name,files.0@,out.0@,contents,path@),
+            Err(e) => out.0@==files.0@ && store_error(storage,end,name,Some(contents),e),
         }
     }
-    if let Err(source) = write {
-        proof! { assert(written(empty,file,contents@,Err(source))); }
-        with_actor!(storage, release(file));
-        proof! { assert(table(storage) =~= table(old(storage))); }
-        return Err(StoreError {
-            operation: StoreOperation::Write,
-            source,
-        });
+
+    pub open(crate) spec fn reserved<D:PathIo>(
+        storage:&D, end:&D, name: &CStr, files:InputFiles, out:InputFiles,
+        r:ReservedInput,
+    ) -> bool {
+        let before=files.0@;
+        let after=out.0@;
+        match r {
+            Err(e) => after == before && store_error(storage,end,name,None,e),
+            Ok((path, writer)) => {
+                let retained = after.last();
+                &&& after == before.push(retained)
+                &&& appended(storage,end,retained.slot(),Some(writer.slot()))
+                &&& !table(storage).contains_key(writer.slot())
+                &&& !table(storage).contains_key(retained.slot())
+                &&& exists|made:D| #[trigger] created(storage,&made,name,Ok(writer))
+                    && copied(&made,end,&writer,Ok(retained))
+                &&& names_slot(path@,retained.slot()) && duplicate_of(&writer,&retained)
+                &&& writer.close_on_exec() && writer.bytes().len() == 0 && writer.offset() == 0
+            },
+        }
     }
-    proof! { assert(written(empty,file,contents@,Ok(()))); }
-    if file.raw_slot() >= 3 {
-        return Ok(register(files, file));
+}
+
+impl InputFiles {
+    /// Store the contents and return the inherited file's path as argument bytes.
+    ///
+    /// # Errors
+    /// Identifies the failed create, write or duplicate operation and its original error.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures staged(old(storage),final(storage),name,*old(self),*final(self),contents@,r),
+    ))]
+    pub fn stage<#[cfg(verus_keep_ghost)] D: PathIo>(
+        &mut self,
+        #[cfg(verus_keep_ghost)] storage: &mut D,
+        name: &CStr,
+        contents: &[u8],
+    ) -> Result<Vec<u8>, StoreError> {
+        let mut file = with_actor!(storage, create_input(name))?;
+        proof_decl! { let ghost made = *storage; let ghost empty = file; }
+        proof! { assert(created(old(storage),storage,name,Ok(file))); }
+        let write = installed::write_at(&mut file, contents, 0);
+        proof! {
+            let outcome = response_stage::write_result(write);
+            crate::artifact_exact_write::fill(&empty,&file,contents@,outcome);
+            if let Err(e)=&write {
+                crate::artifact_exact_write::pwrite::failed_fill(&empty,&file,contents@,outcome->Err_0);
+                assert(response_stage::write_error(outcome->Err_0,*e));
+            }
+        }
+        if let Err(source) = write {
+            proof! { assert(written(empty,file,contents@,Err(source))); }
+            with_actor!(storage, release(file));
+            proof! { assert(table(storage) =~= table(old(storage))); }
+            return Err(StoreError {
+                operation: StoreOperation::Write,
+                source,
+            });
+        }
+        proof! { assert(written(empty,file,contents@,Ok(()))); }
+        if file.raw_slot() >= 3 {
+            return Ok(register(&mut self.0, file));
+        }
+        proof_decl! { let ghost filled = file; }
+        let registered = with_actor!(storage, register_duplicate(&mut self.0, file));
+        proof! { if registered is Err { assert(table(storage) =~= table(old(storage))); } }
+        let (path, original) = registered?;
+        with_actor!(storage, release(original));
+        proof! {
+            let kept = self.0@.last();
+            assert(copy_then_release(&made,storage,filled,Ok(kept)));
+            let end = table(storage);
+            assert(end =~= table(old(storage)).insert(kept.slot(),end[kept.slot()]));
+            assert(appended(old(storage),storage,kept.slot(),None));
+        }
+        Ok(path)
     }
-    proof_decl! { let ghost filled = file; }
-    let registered = with_actor!(storage, register_duplicate(files, file));
-    proof! { if registered is Err { assert(table(storage) =~= table(old(storage))); } }
-    let (path, original) = registered?;
-    with_actor!(storage, release(original));
-    proof! {
-        assert(copy_then_release(&made,storage,filled,Ok(files@.last())));
+
+    /// Reserve a path now and fill it through the returned handle before launch.
+    /// Positioned writes leave the command's file offset at the beginning.
+    ///
+    /// # Errors
+    /// Identifies a failed create or duplicate operation. This method never writes.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures reserved(old(storage),final(storage),name,*old(self),*final(self),r),
+    ))]
+    pub fn reserve<#[cfg(verus_keep_ghost)] D: PathIo>(
+        &mut self,
+        #[cfg(verus_keep_ghost)] storage: &mut D,
+        name: &CStr,
+    ) -> Result<(Vec<u8>, File), StoreError> {
+        let file = with_actor!(storage, create_input(name))?;
+        proof_decl! { let ghost made = *storage; }
+        proof! { assert(created(old(storage),storage,name,Ok(file))); }
+        let copied = with_actor!(storage, register_duplicate(&mut self.0, file));
+        proof! {
+            retain(old(storage),&made,storage);
+            if copied is Err { assert(table(storage) =~= table(old(storage))); }
+        }
+        copied
     }
-    Ok(path)
 }
 
 verus! {

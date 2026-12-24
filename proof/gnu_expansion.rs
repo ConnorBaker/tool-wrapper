@@ -12,10 +12,11 @@ use crate::{
     quoting::{gnu_represents, tujob_gnu as lexer},
     read_budget as read,
     replay::{self, ReplayResult, prefix},
-    response_open::{self, RegularInput},
+    response_open::RegularInput,
     staged::OpenFile,
 };
 use core::ops::ControlFlow;
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 use vstd::prelude::*;
 
 verus! {
@@ -224,7 +225,7 @@ fn read_staged<N:PathIo>(input:&mut RegularInput<N>,path:&[u8],remaining:&mut us
         }),
 {
     let ghost budget=*remaining;
-    let r=response_open::read_regular(input,path,remaining);
+    let r=read::read_regular(input,OsStr::from_bytes(path),remaining);
     proof {
         if input.stable(stage.bytes) {
             input.stable_result(path@,budget,*remaining,match &r {Ok(b)=>Ok(b@),Err(e)=>Err(*e)},stage.bytes);

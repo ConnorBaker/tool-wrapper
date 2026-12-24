@@ -1,11 +1,10 @@
 //! Dispatch the public file helpers through the shared native file laws.
 
-use crate::inputs::{Edit, ReservedInput, RewriteError};
-use crate::response_open::{self, RegularInput, read_regular};
-use crate::response_stage::{self, appended, copied, created};
+use crate::inputs::{Edit, RewriteError};
+use crate::response_open::{self, RegularInput};
 use crate::{
     file_identity::{Entry, FileIdentity},
-    native_commit::{self, Abi, Call, Observations, Reply, current_slots, restored_slots},
+    native_commit::{self, Abi, Call, Observations, Reply, current_slots},
     native_direct_output::{PathIo, entry_follow, followed_entry},
     public_values::{
         self, PathPrefixMap, Rules,
@@ -14,11 +13,11 @@ use crate::{
     remap::{self, Directories, mapped, mapped_directory},
 };
 use crate::{
-    inputs, read_budget,
-    staged::{self, InputFiles, OpenFile, StoreError},
+    read_budget,
+    staged::{self, InputFiles, OpenFile},
 };
 
-use std::{ffi::CStr, fs::File};
+use std::ffi::CStr;
 use vstd::prelude::*;
 
 use crate::native_fcntl::Target as Libc;
@@ -27,30 +26,9 @@ verus! {
 
 type Files = InputFiles;
 
-fn reserve<K:PathIo>(files:&mut Files, storage:&mut K, name:&CStr) -> (r:ReservedInput)
-    ensures inputs::reserved(old(storage),final(storage),name,old(files).0@,final(files).0@,r),
-        match r {
-            Err(_) => restored_slots(old(storage),final(storage)),
-            Ok((_,writer)) => appended(old(storage),final(storage),final(files).0@.last().slot(),Some(writer.slot())),
-        },
-{
-    let result=inputs::reserve(storage,&mut files.0,name);
-    proof {
-        match &result {
-            Err(e) => response_stage::failed(old(storage),storage,name,None,*e),
-            Ok((_,writer)) => {
-                let made=choose|made:K| #[trigger] created(old(storage),&made,name,Ok(*writer))
-                    && copied(&made,storage,writer,Ok(files.0@.last()));
-                native_commit::retain(old(storage),&made,storage);
-            },
-        }
-    }
-    result
-}
-
 type Rewritten = Edit<RewriteError>;
 
-spec fn returned<K:PathIo>(before:&K,after:&K,live:Files,input:Option<Seq<u8>>)->bool {
+pub(crate) open spec fn returned<K:PathIo>(before:&K,after:&K,live:Files,input:Option<Seq<u8>>)->bool {
     let start=current_slots(before);
     let end=current_slots(after);
     &&& native_commit::retains(before,after)
@@ -63,38 +41,52 @@ spec fn returned<K:PathIo>(before:&K,after:&K,live:Files,input:Option<Seq<u8>>)-
 
 // Destruction and a returning callback can both run user code. Protect
 // the live owners, but take a new observation of the rest of the table.
-trait Rewrite: PathIo {
+pub(crate) trait Rewrite: PathIo {
     fn after_editor(&mut self,files:&Files,input:Option<&[u8]>)
         ensures returned(old(self),final(self),*files,match input { Some(b)=>Some(b@),None=>None });
 }
 
 #[verifier::prophetic]
-spec fn rewritten<K:Rewrite,C:FnOnce(&[u8])->Edit>(
-    files:Files,out:Files,reader:RegularInput<K>,ready:K,end:K,
-    name:&CStr,path:&[u8],editor:C,r:Rewritten,
+pub(crate) open spec fn after_read<D:PathIo,C:FnOnce(&[u8])->Edit>(
+    files:InputFiles, out:InputFiles, ready:&D, end:&D, name: &CStr,
+    read:Result<Vec<u8>,read_budget::ReadError>, editor:C, r:Edit<RewriteError>,
 ) -> bool {
-    &&& reader.restored() && reader.stream_bound()
-    &&& exists|remaining:usize,read:Result<Seq<u8>,read_budget::ReadError>|
-        #[trigger] read_budget::read_result(&reader,path@,usize::MAX,remaining,read)
-        && returned(&reader.actor(),&ready,files,match read { Ok(bytes)=>Some(bytes), Err(_)=>None })
-        && inputs::after_read(files,out,&ready,&end,name,read,editor,r)
-    &&& match r {
-        Ok(Some(_)) => appended(&ready,&end,out.0@.last().slot(),None),
-        Err(RewriteError::Store(_)) => restored_slots(&ready,&end),
-        _ => end==ready,
+    match read {
+        Err(e) => out==files && end==ready && r==Err(RewriteError::Read(e)),
+        Ok(bytes) => exists|input:&[u8],decision:Edit|
+            input@==bytes@ && #[trigger] editor.ensures((input,),decision) && match decision {
+                Err(e) => r==Err(RewriteError::Edit(e)) && out==files && end==ready,
+                Ok(None) => r==Ok(None) && out==files && end==ready,
+                Ok(Some(image)) => match r {
+                    Ok(Some(p)) => staged::staged(ready,end,name,files,out,image@,Ok(p)),
+                    Err(RewriteError::Store(e)) => staged::staged(ready,end,name,files,out,image@,Err(e)),
+                    _ => false,
+                },
+            },
     }
-    &&& r matches Err(RewriteError::Read(e)) ==> reader.failure(path@,e)
+}
+
+#[verifier::prophetic]
+pub open(crate) spec fn rewritten<K:Rewrite,C:FnOnce(&[u8])->Edit>(
+    files:Files,out:Files,start:&RegularInput<K>,end:&RegularInput<K>,reader:RegularInput<K>,ready:K,
+    name:&CStr,path:&std::ffi::OsStr,editor:C,r:Rewritten,
+) -> bool {
+    exists|remaining:usize,read:Result<Vec<u8>,read_budget::ReadError>|
+        #[trigger] response_open::read(start,&reader,path,usize::MAX,remaining,read)
+        && returned(&reader.actor(),&ready,files,match read { Ok(bytes)=>Some(bytes@), Err(_)=>None })
+        && after_read(files,out,&ready,&end.actor(),name,read,editor,r)
 }
 
 // A caller can recover the callback cut from the retained history. In
 // particular, a slot the callback occupied is unavailable to the store.
 proof fn rewrite_scope<K:Rewrite,C:FnOnce(&[u8])->Edit>(
-    files:Files,out:Files,reader:RegularInput<K>,ready:K,end:K,
-    name:&CStr,path:&[u8],editor:C,r:Rewritten,
+    files:Files,out:Files,prior:&RegularInput<K>,finish:&RegularInput<K>,reader:RegularInput<K>,ready:K,
+    name:&CStr,path:&std::ffi::OsStr,editor:C,r:Rewritten,
 )
-    requires rewritten(files,out,reader,ready,end,name,path,editor,r),
+    requires rewritten(files,out,prior,finish,reader,ready,name,path,editor,r),
     ensures ({
-        let start=reader.origin();
+        let end=finish.actor();
+        let start=prior.actor();
         let i=reader.actor().history().len() as int;
         let later=end.slots_at(i+1);
         &&& native_commit::retains(&start,&end) && native_commit::retains(&reader.actor(),&end)
@@ -113,6 +105,7 @@ proof fn rewrite_scope<K:Rewrite,C:FnOnce(&[u8])->Edit>(
         &&& !(r matches Ok(Some(_))) && !(r matches Err(RewriteError::Store(_))) ==> end.history().len()==i+1
     }),
 {
+    let end=finish.actor();
     let done=reader.actor();
     let cut=ready;
     assert(native_commit::retains(&done,&cut));
@@ -124,60 +117,6 @@ proof fn rewrite_scope<K:Rewrite,C:FnOnce(&[u8])->Edit>(
     assert(end.history()[i]==cut.history()[i]);
     assert(end.slots_at(i+1)==current_slots(&cut));
     assert(current_slots(&cut).submap_of(current_slots(&end)));
-}
-
-fn stage_rewrite<K:Rewrite,C:FnOnce(&[u8])->Edit>(
-    files:&mut Files, reader:&mut RegularInput<K>,
-    name:&CStr, path:&[u8], rewrite:C,
-) -> (r:(Rewritten,Ghost<RegularInput<K>>,Ghost<K>))
-    requires forall|input:&[u8]| #[trigger] rewrite.requires((input,)),
-    ensures r.1@.origin()==old(reader).actor(),
-        rewritten(*old(files),*final(files),r.1@,r.2@,final(reader).storage,name,path,rewrite,r.0),
-{
-    reader.begin();
-    let mut remaining = usize::MAX;
-    let input = read_regular(reader,path,&mut remaining);
-    let seen = Ghost(*reader);
-    let storage=&mut reader.storage;
-    let mut ready=Ghost(*storage);
-    let result = inputs::stage_replacement(storage,files,name,input,rewrite,
-        |io:&mut K, live:&Files, bytes:Option<&[u8]>|
-            ensures returned(old(io),final(io),*live,match bytes { Some(b)=>Some(b@),None=>None }),
-        { io.after_editor(live,bytes); }, &mut ready);
-    proof {
-        if let Err(RewriteError::Store(e))=&result {
-            let image=choose|image:Seq<u8>| #[trigger] staged::store_error(&ready@,storage,name,Some(image),*e);
-            response_stage::failed(&ready@,storage,name,Some(image),*e);
-        } else if result matches Ok(Some(_)) {
-            let fd=files.0@.last().slot();
-            let end=current_slots(storage);
-            assert(end =~= current_slots(&ready@).insert(fd,end[fd]));
-            assert(appended(&ready@,storage,fd,None));
-        }
-    }
-    assert(rewritten(*old(files),*files,seen@,ready@,*storage,name,path,rewrite,result));
-    (result,seen,ready)
-}
-
-pub(crate) fn stage<K:PathIo>(files:&mut Files, storage:&mut K, name:&CStr, contents:&[u8]) -> (r:Result<Vec<u8>,StoreError>)
-    ensures match r {
-        Err(e) => final(files).0@==old(files).0@
-            && staged::store_error(old(storage),final(storage),name,Some(contents@),e)
-            && restored_slots(old(storage),final(storage)),
-        Ok(path) => staged::registered(old(storage),final(storage),name,old(files).0@,final(files).0@,contents@,path@)
-            && appended(old(storage),final(storage),final(files).0@.last().slot(),None),
-    },
-{
-    let result=staged::store(storage,&mut files.0,name,contents);
-    proof {
-        if let Err(e)=&result { response_stage::failed(old(storage),storage,name,Some(contents@),*e); }
-        else {
-            let fd=files.0@.last().slot();
-            let end=current_slots(storage);
-            assert(end =~= current_slots(old(storage)).insert(fd,end[fd]));
-        }
-    }
-    result
 }
 
 pub(super) open spec fn ascii(bytes:Seq<u8>) -> bool {

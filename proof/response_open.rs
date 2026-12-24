@@ -299,22 +299,17 @@ impl<N:PathIo> RegularInput<N> {
     }
 }
 
-pub(crate) fn read_regular<N: PathIo>(io: &mut RegularInput<N>, path: &[u8], remaining: &mut usize)
-    -> (r: Result<Vec<u8>,ReadError>)
-    requires old(io).unused(),
-    ensures final(io).origin()==old(io).origin(), final(io).restored(), final(io).stream_bound(),
-        r matches Err(e) ==> final(io).failure(path@,e),
-        forall|image:Seq<u8>| !path@.contains(0u8) && #[trigger] final(io).available(image) ==>
-            final(io).budgeted(*old(remaining),*final(remaining),match r { Ok(b)=>Ok(b@),Err(e)=>Err(e) },image),
-        crate::read_budget::read_result(
-        final(io), path@, *old(remaining), *final(remaining),
-        match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }),
-{
-    let result=read_budget::regular(io,path,remaining);
-    proof {
-        io.finish(path@,*old(remaining),*remaining,match &result { Ok(bytes)=>Ok(bytes@),Err(e)=>Err(*e) });
-    }
-    result
+pub open(crate) spec fn read<N:PathIo>(start:&RegularInput<N>,io:&RegularInput<N>,
+    word:&std::ffi::OsStr,before:usize,after:usize,
+    r:Result<Vec<u8>,ReadError>) -> bool {
+    let path=crate::std_os_str::os_bytes(word);
+    let reply=match r {Ok(bytes)=>Ok(bytes@),Err(e)=>Err(e)};
+    &&& io.origin()==start.actor()
+    &&& io.restored() && io.stream_bound()
+    &&& r matches Err(e) ==> io.failure(path,e)
+    &&& forall|image:Seq<u8>| !path.contains(0u8) && #[trigger] io.available(image) ==>
+        io.budgeted(before,after,reply,image)
+    &&& read_budget::read_result(io,path,before,after,reply)
 }
 
 }

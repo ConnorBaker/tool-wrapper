@@ -245,3 +245,27 @@ pub(super) fn regular<#[cfg(verus_keep_ghost)] N: PathIo>(
     }
     result
 }
+
+/// Read a regular tool input whose seekable length agrees with its bytes at EOF.
+/// Charge the budget only after a complete, unambiguous read.
+///
+/// # Errors
+/// Returns errors from opening, seeking, or reading. An input larger than the
+/// remaining budget or with a length inconsistent with its contents is rejected.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures response_open::read(old(files),final(files),path,*old(remaining),*final(remaining),r),
+))]
+pub fn read_regular<#[cfg(verus_keep_ghost)] N: PathIo>(
+    #[cfg(verus_keep_ghost)] files: &mut RegularInput<N>,
+    path: &OsStr,
+    remaining: &mut usize,
+) -> Result<Vec<u8>, ReadError> {
+    #[cfg(verus_keep_ghost)]
+    files.begin();
+    let bytes = path.as_bytes();
+    let result = with_actor!(files, regular(bytes, remaining));
+    proof! {
+        files.finish(bytes@,*old(remaining),*remaining,match &result { Ok(data)=>Ok(data@),Err(e)=>Err(*e) });
+    }
+    result
+}

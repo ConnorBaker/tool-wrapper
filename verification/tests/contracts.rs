@@ -283,6 +283,33 @@ fn main() -> ExitCode {
                     other => panic!("unexpected fixture cleanup: {other:?}"),
                 }
             }
+            b"rewrite-slot" => {
+                use rustix::process::{Resource, getrlimit, setrlimit};
+                use std::io::Read;
+                use tool_wrapper::files::{RewriteError, StoreOperation};
+
+                // Leave exactly one slot for the input, then take it in the editor.
+                let mut limit = getrlimit(Resource::Nofile);
+                limit.current = Some(4);
+                setrlimit(Resource::Nofile, limit)?;
+                let mut files = InputFiles::default();
+                let mut held = None;
+                let result = files.stage_rewrite(c"rewrite", &path, |bytes| {
+                    assert_eq!(bytes, b"input");
+                    held = Some(File::open(&path)?);
+                    Ok(Some(b"new".to_vec()))
+                });
+                let Err(RewriteError::Store(error)) = result else {
+                    panic!("{result:?}")
+                };
+                assert_eq!(error.operation, StoreOperation::Create);
+                assert_eq!(error.source.raw_os_error(), Some(libc::EMFILE));
+                drop(files);
+                let mut bytes = Vec::new();
+                held.unwrap().read_to_end(&mut bytes)?;
+                assert_eq!(bytes, b"input");
+                Ok(0)
+            }
             b"descriptor-hooks" => descriptor_hooks::probe(tool, std::path::Path::new(&path)),
             b"sigchld-siblings" => {
                 sibling_notifications(&path, &args.next().unwrap())?;
