@@ -331,6 +331,11 @@ mod tests {
 
     #[test]
     fn recovery_unlinks_symlinks_and_removes_subtrees() -> TestResult {
+        if !crate::tests::in_lease_test_child(
+            "scratch::tests::recovery_unlinks_symlinks_and_removes_subtrees",
+        )? {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let work = temp.path().join("work");
         DirBuilder::new().mode(0o700).create(&work)?;

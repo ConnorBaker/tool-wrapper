@@ -78,18 +78,9 @@ fn the_relocated_vendor_inherits_the_installed_name_and_staged_input() -> io::Re
 
 #[test]
 fn lease_stays_locked_until_the_command_releases_its_duplicate() -> io::Result<()> {
-    const ISOLATED: &str = "TOOL_WRAPPER_TEST_LEASE_LIFETIME";
-    if env::var_os(ISOLATED).is_none() {
-        // A sibling test can fork while the duplicate is live. Until exec,
-        // that child also owns a reference to the locked description.
-        let output = Command::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "process::tests::lease_stays_locked_until_the_command_releases_its_duplicate",
-            ])
-            .env(ISOLATED, "1")
-            .output()?;
-        assert!(output.status.success(), "{output:?}");
+    if !crate::tests::in_lease_test_child(
+        "process::tests::lease_stays_locked_until_the_command_releases_its_duplicate",
+    )? {
         return Ok(());
     }
     let directory = tempfile::tempdir()?;

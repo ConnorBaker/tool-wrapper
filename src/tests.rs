@@ -6,6 +6,24 @@ use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
+// A sibling test can fork while a lease is live. Even a close-on-exec
+// descriptor keeps the lock until the child actually enters its new image.
+#[cfg(feature = "wrapper")]
+pub(super) fn in_lease_test_child(name: &str) -> io::Result<bool> {
+    let args = ["--exact", name];
+    if std::env::args_os().skip(1).eq(args) {
+        return Ok(true);
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(args)
+        .output()?;
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+        "{output:?}"
+    );
+    Ok(false)
+}
+
 #[test]
 fn blanks_complete_nix_hash_candidates_in_place() {
     let hash = b"0123456789abcdfghijklmnpqrsvwxyz";

@@ -768,7 +768,11 @@ failed three native tests but passed the focused proof. The same change
 at [marker path construction](../src/scratch/cursor.rs) now fails the
 [lookup precondition](../proof/scratch_acquire.rs). The [recovery test](../src/scratch.rs)
 also checks that changing permissions to `0750` after acquisition still
-permits removal after a successful independent lock and identity check.
+permits removal after a successful independent lock and identity check. Both
+this case and the [command's last duplicate](../src/process/tests.rs) run
+[alone](../src/tests.rs): a sibling test's fork can keep even a close-on-exec
+lease live until exec. The removal check still requires immediate `Removed`;
+the separate retained-holder test requires `InUse` and unchanged contents.
 
 The [preparation loop](../src/scratch/prepare.rs) polls `ReadDir`
 directly. Only a marked directory needs individual entry names.
