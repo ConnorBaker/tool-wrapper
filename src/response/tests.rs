@@ -751,6 +751,39 @@ fn replay_paths_follow_each_occurrence_and_edit() -> Result<(), Error> {
 }
 
 #[test]
+fn include_failures_do_not_blame_the_parent() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root");
+    let leaf = dir.path().join("leaf");
+    fs::write(&root, b"@leaf")?;
+    let args = [[b"@", root.as_os_str().as_bytes()].concat()];
+    let syntax = || FileRelative(Some(b'/'));
+    for (depth, target) in [(0, &root), (1, &leaf)] {
+        let limits = Limits {
+            depth,
+            ..Limits::default()
+        };
+        let error = walk(&args, syntax(), limits, |_| unreachable!())
+            .err()
+            .unwrap();
+        assert!(matches!(error, Error::Grammar((_, GrammarError::Depth))));
+        assert_eq!(error.path(), Some(target.as_path()));
+    }
+
+    // The field can spell "leaf", but not the slashes of a staged path.
+    fs::write(leaf, b"replace")?;
+    let error = replace_test_word(&args, syntax(), Limits::default())
+        .err()
+        .unwrap();
+    assert!(matches!(
+        error,
+        Error::Grammar((None, GrammarError::InvalidPath))
+    ));
+    assert_eq!(error.path(), None);
+    Ok(())
+}
+
+#[test]
 fn validates_relative_list_rebases_only_when_replaying() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::Builder::new().prefix("response,").tempdir()?;
     let path = directory.path().join("root");

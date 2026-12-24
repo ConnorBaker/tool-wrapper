@@ -555,7 +555,7 @@ distinguishes an eager copy even when the byte-level proof succeeds.
 | Preserve earlier bindings and release a failed candidate. Report the first failed operation with its original error and the effects of a partial write. | The [failure law](../src/files/staged.rs) and [native history](../proof/response_stage.rs) identify the attempted close, the acknowledged prefix and the failed request. The individual operations alone imply restoration; the failure theorem does not assume it. [Positioned writes](../proof/artifact_exact_write.rs) | Verus rejects skipping a close in a batch or losing the failed candidate's close observation. [Kani](../proof/response_storage.rs) checks interrupted creation without a candidate and interrupted duplication with a filled candidate. Neither call retries. [Write faults](../verification/tests/response.py) distinguish short writes, zero progress and interruption. [Descriptor traces](../verification/tests/descriptor_effects.py) check candidate release. |
 | Walk each occurrence through the first error or stop. Distinguish a stop from unchanged completion. Without a replacement the walk neither stages nor receives files. | The [walker](../src/response/walker.rs) classifies the unedited suffix with its source path. It takes replacement files in order before validation. Verus proves the first argv splice from the two surviving slices and the replacement, then proves a single slot update for owned words. [MIR](../verification/tests/editor-unwind.py) checks the original closure, typed word, files and prepared result. Verus checks [completed or cut intervals](../src/response/chronology.rs) of one reply ledger. Each field contributes a [splice](../src/response/chronology.rs) to its own group. Closing the group updates only its final slot. [Returning callback contract](io-model.md#response-files) · [Walker proof](../proof/response_walker.rs) | Verus rejects keeping the old word after a replacement, skipping a callback, misclassifying a group error or validating only part of the replacement. [Native tests](../src/response/tests.rs) check both allocation identities on a first edit at each position, repeated paths and editor-before-owner release. [Kani](../proof/response_owners.rs) distinguishes stopping from unchanged completion and checks the transferred owners. |
 | Deliver the classifier's typed value. Stage the completed, changed replay of the child just read. | [Shared traversal](../src/response/include.rs), [child staging](../src/response/walker.rs) and [callback trace](../proof/response_walker.rs). [MIR](../verification/tests/editor-unwind.py) checks that staging receives the child's completed words, syntax and owner batch. The stage reply carries the bytes supplied to storage and the registered owner’s slot and description. The same receipt drives the traversal and the reopen law. | Verus rejects a substitute with equal projected bytes and an unchanged return after a successful child edit. Shared references compare by referent value in the [Verus type model](https://verus-lang.github.io/verus/guide/reference-types.html#shared-reference-t). |
-| GNU callbacks deliver the original expansion or its exact prefix at a cut. After a successful rewrite, the child expands the accepted arguments at the native depth under the [reopen contract](io-model.md#response-files). | One [reference expansion](../proof/gnu_expansion.rs) follows the same group and child cuts as the [shared walk](../src/response/walker.rs). The [launch proofs](../proof/response_walker.rs) bind staged images to the installed descriptors after direct replacement or a supervised launch, excluding shell fallback. | [Native tests](../src/response/tests.rs) stop at every callback in a nested expansion. [GNU](../verification/tests/response.py) checks the vendor attempt limit and replay through procfs. [Clang](../verification/tests/clang_config.py) checks its config syntax. |
+| GNU callbacks deliver the original expansion or its exact prefix at a cut. After unchanged or edited completion, the child expands the accepted arguments at the native depth under the [reopen contract](io-model.md#response-files). | One [reference expansion](../proof/gnu_expansion.rs) follows the same group and child cuts as the [shared walk](../src/response/walker.rs). The [launch proofs](../proof/response_walker.rs) bind staged images to the installed descriptors after direct replacement or a supervised launch, excluding shell fallback. | [Native tests](../src/response/tests.rs) stop at every callback in a nested expansion. [GNU](../verification/tests/response.py) checks original argv without staging, the vendor attempt limit and replay through procfs. [Clang](../verification/tests/clang_config.py) checks its config syntax. |
 | Preserve each original `io::Error`. Read and rewrite conversions keep it intact or box a structural refusal. Response conversion boxes the full failure with the correct category. | [Read](../src/files/read_error.rs), [rewrite](../src/files/inputs.rs) and [response](../src/response/issue.rs) conversions use the [standard error contract](../proof/response_diagnostic.rs). The [walk proof](../proof/response_walker.rs) uses the same error as the original file, grammar or editor operation. | Verus rejects relabeling a read error, changing the category or boxing an OS error again. [MIR](../verification/tests/editor-unwind.py) and [native downcasts](../src/response/tests.rs) reject replacing the response payload with its message. [Rewrite tests](../src/files.rs) check identity and errno. |
 | Report the failing operation, word and emitted prefix. Stop on formatter failure. | [Diagnostic rendering](../proof/response_diagnostic.rs) and [path formatting](../proof/quoted_path.rs) describe the writer under the [formatting contract](io-model.md#response-files). | [Native tests](../src/response/tests.rs) interrupt the public diagnostic at every byte of a message containing malformed UTF-8, multibyte characters and escapes. A failed prefix prevents the cause formatter from running. |
 
@@ -625,11 +625,17 @@ replacement. Counting a rebase as an edit or preferring it to a staged
 path fails both Verus and this test. Forgetting a refused rebase fails the
 frame invariant and the test for an unspellable list path.
 
+The [structural error law](../src/response/replay.rs) and the
+[native test](../src/response/tests.rs) `include_failures_do_not_blame_the_parent`
+distinguish the target refused at the depth limit (after any file-relative
+rebase) from an unrepresentable staged path (no source). The enclosing
+file is not the error path in either case.
+
 The [GNU proof](../proof/gnu_expansion.rs) interprets those same intervals
 using the [GNU grammar](../src/response/gnu.rs) and its [reply laws](../proof/response_walker.rs).
 It compares callbacks with every defined reference expansion consistent
-with the original reads and supplies a finite witness. For a rewritten
-command, each unstaged occurrence must still yield its original contents.
+with the original reads and supplies a finite witness. For either result
+of a completed walk, each unstaged occurrence must still yield its original contents.
 An installed stage must reopen on its own descriptor and yield the
 encoded words for that child. The generic loops carry no GNU invariant.
 
@@ -650,10 +656,20 @@ The [MIR check](../verification/tests/editor-unwind.py) follows the moved
 frame through grouping, editing and descent; an extra pending allocation
 across the editor call changes the expected unwind sequence.
 
-For a successful prepared GNU rewrite, `direct_rewrites` uses
+For a completed GNU walk, `direct_rewrites` uses
 [`prepared_forward`](../proof/public_exec.rs) and `child_rewrites` uses
 `prepared_install`. Both supply [`installed_walk`](../proof/response_walker.rs)
 with the actual installed words and the binding of every retained owner.
+`completed_selection` relates the [builder's choice](../src/process/tool.rs)
+to the walk. Only `None` requires the tool's current arguments to match
+the walked bytes. It selects those arguments and no owners. `Some` supplies
+both independently. Removing that equality or selecting an empty argv fails
+the lemma. Discarding the current arguments in the [builder](../src/process/command_words.rs)
+fails its postcondition. The [GNU fixture](../verification/tests/response.py)
+checks both reads before exec, absence of staging, original `@outer` and
+archive bytes. Flattening argv or skipping the walk produced the right
+archive but failed the argument or read check respectively.
+
 Omitting the final owner from that premise fails the precondition of
 [`installed_rewrite`](../proof/gnu_expansion.rs). Dropping it in the
 [command builder](../src/process/command_words.rs) fails its postcondition

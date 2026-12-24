@@ -16,7 +16,7 @@ use crate::native_stdio_guard::LaunchError;
 use crate::native_task::Current;
 use crate::public_producer::tool_image;
 use crate::quoting::word_bytes;
-use crate::staged::{InputFiles, OpenFile};
+use crate::staged::OpenFile;
 use crate::std_os_str::os_bytes;
 use crate::supervised_command::{self as native, ChildState, End, Failure, InPlace};
 use std::ffi::OsStr;
@@ -280,14 +280,13 @@ impl Tool {
 
 // The command receives the selected words and the exact transferred owners.
 pub(crate) proof fn prepared_forward<K:Kernel>(
-    tool:&Tool,args:Vec<Vec<u8>>,owners:InputFiles,
+    tool:&Tool,args:Seq<Seq<u8>>,all:Seq<std::fs::File>,
     capture:u8,identity:int,cmd:NativeCommand,io:&Overlay<K>,result:Result<i32,End<K::Error>>,
 )
-    requires tool_image(tool,owners.0@,word_bytes(args@),capture,identity,&cmd),
+    requires tool_image(tool,all,args,capture,identity,&cmd),
         io.diagnostic_name() == tool.name_bytes(), outcome(io,cmd,result),
     ensures ({
-        let all = owners.0@;
-        let invalid = crate::command_words::rejected(tool.vendor_bytes(),tool.argv0_bytes(),word_bytes(args@));
+        let invalid = crate::command_words::rejected(tool.vendor_bytes(),tool.argv0_bytes(),args);
         &&& cmd.lease_hook(0) == if all.len() == 0 { None } else { Some(all) }
         &&& match result {
             Ok(code) => {
@@ -307,7 +306,7 @@ pub(crate) proof fn prepared_forward<K:Kernel>(
                 &&& !invalid && end is Replaced && image.5.0 == io.initial().caller()
                 &&& steps.len() >= 3 && steps[2] is Run && effects.len() > 0
                 &&& effects.last() matches native::Effect::Exec(program,argv,lookup,Ok(installed))
-                    && installed == image && (program,argv) == (tool.vendor_bytes(),seq![tool.argv0_bytes()] + word_bytes(args@))
+                    && installed == image && (program,argv) == (tool.vendor_bytes(),seq![tool.argv0_bytes()] + args)
                     && native::image_arguments::<K::Task>(program,argv,image,lookup)
                 &&& forall|i:int| 0 <= i < all.len() ==>
                     crate::exec_runtime::installed_fd(image.3,(#[trigger] all[i]).slot()) == Some(all[i].description())
@@ -318,7 +317,6 @@ pub(crate) proof fn prepared_forward<K:Kernel>(
     let state = choose|state:caller::CallerState| #[trigger] caller::decodes(capture,state)
         && cmd.tool_caller(if caller::restore_needed(state) {Some(state)} else {None});
     let restore = if caller::restore_needed(state) {Some(state)} else {None};
-    let all = owners.0@;
     let first = if restore is Some {1int} else {0int};
     if all.len() > 0 {
         assert(cmd.hooks@[first].owners() == all);
@@ -340,7 +338,6 @@ pub(crate) proof fn prepared_forward<K:Kernel>(
         Err(end) => {
             let steps = io.attempt_steps();
             native::direct_replacement(&io.started@,&io.kernel,&cmd,steps,end,restore);
-            let args = word_bytes(args@);
             assert(args.map_values(|w:Seq<u8>|native_word(w)) =~= args);
         },
     }

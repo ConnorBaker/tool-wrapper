@@ -387,6 +387,8 @@ flowchart TD
   changes and release all transferred owners once in retention order.
   Earlier callback effects survive. A failed write can leave a prefix. The
   first failure keeps its phase, available path and cause or refusal position.
+  At the depth limit report the requested target after any file-relative
+  rebase, not the including file. An unspellable staged name has no source path.
   Format the cause only after writing the quoted path, when present.
 
 The reply ledger records the depth-first prefix, including completed siblings
@@ -410,9 +412,12 @@ For GNU syntax the classifier takes one word at a time. A nonempty
 include has a single field. Its occurrence is the path of group indices
 and field positions from the root. Two references with identical spelling
 can therefore have different edits. Compare the original expansion to
-the callbacks up to the cut. On a successful rewrite compare the installed
-expansion to the accepted words. Only a stage for that occurrence can
-replace its original file evidence. The [file assumptions](io-model.md#response-files)
+the callbacks up to the cut. After completion, compare the installed
+expansion to the accepted words. For an unchanged walk, pass the original
+arguments, not an empty list or the expanded words. This requires the tool's
+arguments still to be the ones walked. A changed walk instead supplies its
+own arguments and owners. Only a stage for that occurrence can replace its
+original file evidence. The [file assumptions](io-model.md#response-files)
 also delimit agreement with the vendor.
 
 ## Commands

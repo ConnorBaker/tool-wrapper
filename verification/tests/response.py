@@ -9,6 +9,13 @@ import tempfile
 from pathlib import Path
 
 
+def traced_directory(entry):
+    # strace escapes the same temporary directory in pathnames and fd labels.
+    prefix, separator, _ = entry.partition('/ar", [')
+    assert separator and prefix.startswith('execve("'), entry
+    return prefix.removeprefix('execve("')
+
+
 def check(directory, wrapper, ar):
     shim = directory / "ar"
     shutil.copy(wrapper, shim)
@@ -20,19 +27,16 @@ def check(directory, wrapper, ar):
         os.utime(path, (42, 42))
     subprocess.run([ar, "crD", "direct.a", *members], cwd=directory, check=True)
 
-    # The nested edit stages both the operation file and its parent. GNU ar
-    # must resolve their inherited descriptors and decode the untouched names.
-    (directory / "operation").write_bytes(b"crU\n")
     (directory / "outer").write_bytes(
         b'@operation "wrapped.a" "member one" quote\\"slash\\\\ raw-\xc3\xa9\n'
     )
     archive = directory / "wrapped.a"
     expected = (directory / "direct.a").read_bytes()
-    child = f"<{directory / 'operation'}>"
 
-    def read_counts(events):
-        remaining = (directory / "operation").stat().st_size + 1
-        observed = [line for line in events if line.startswith("read(") and child in line]
+    def read_counts(events, name="operation"):
+        remaining = (directory / name).stat().st_size + 1
+        label = f"<{root}/{name}>"
+        observed = [line for line in events if line.startswith("read(") and label in line]
         replies = []
         for line in observed:
             args, reply = line.rsplit(" = ", 1)
@@ -61,15 +65,34 @@ resource.setrlimit(resource.RLIMIT_FSIZE, (2, 2))
 os.execv(sys.argv[1], sys.argv[1:])
 """, *command]
         result = subprocess.run(
-            ["strace", "-qq", "-y", "-e", "trace=open,openat,statx,newfstatat,fstat,lseek,read,pwrite64,close,memfd_create,execve", *flags,
+            ["strace", "-qq", "-y", "-s", str(max(32, len(os.fsencode(shim)))),
+             "-e", "trace=open,openat,statx,newfstatat,fstat,lseek,read,pwrite64,close,memfd_create,execve", *flags,
              "-o", trace, *command],
             cwd=directory, capture_output=True, timeout=10,
         )
         return result, trace.read_text().splitlines()
 
+    # An unchanged walk reads both files but hands the original @ argument
+    # to ar. Flattening it can produce the same archive, so check both.
+    (directory / "operation").write_bytes(b"crD\n")
+    result, unchanged = traced()
+    entry, vendor = [line for line in unchanged if line.startswith("execve(")]
+    root = traced_directory(entry)
+    assert vendor.startswith(f'execve("{root}/.ar-wrapped", ["{root}/ar", "@outer"], '), vendor
+    result.check_returncode()
+    before_exec = unchanged[:unchanged.index(vendor)]
+    read_counts(before_exec, "outer")
+    read_counts(before_exec)
+    assert not any(line.startswith("memfd_create(") for line in before_exec), before_exec
+    assert archive.read_bytes() == expected
+
+    # The nested edit stages both the operation file and its parent. GNU ar
+    # must resolve their inherited descriptors and decode the untouched names.
+    (directory / "operation").write_bytes(b"crU\n")
     result, events = traced()
     result.check_returncode()
     assert archive.read_bytes() == expected
+    child = f"<{root}/operation>"
     seeks = [line for line in events if line.startswith("lseek(")]
     child_seeks = [(i, line) for i, line in enumerate(seeks, 1) if child in line]
     assert len(child_seeks) == 2, child_seeks
@@ -95,7 +118,7 @@ os.execv(sys.argv[1], sys.argv[1:])
     ]
     assert path_status.startswith((
         'newfstatat(AT_FDCWD, "operation",',
-        f'newfstatat(AT_FDCWD<{directory}>, "operation",',
+        f'newfstatat(AT_FDCWD<{root}>, "operation",',
     )), events
     assert ', 0) = 0' in path_status, events
     assert handle_status.startswith(f"fstat({descriptor},"), events
@@ -268,7 +291,6 @@ def check_expansion_bound(directory, ar):
     archive = directory / "budget.a"
     trace = directory / "budget.trace"
     shim = directory / "ar"
-    vendor = directory / ".ar-wrapped"
 
     # 1 root and 1,998 empty reads exhaust all successful attempts. The
     # bare @ still denotes an ordinary word but consumes the next attempt.
@@ -289,7 +311,8 @@ def check_expansion_bound(directory, ar):
             if command[0] == shim:
                 events = trace.read_text().splitlines()
                 assert len(events) == 2, events
-                assert events[-1].startswith(f'execve("{vendor}",'), events
+                root = traced_directory(events[0])
+                assert events[-1].startswith(f'execve("{root}/.ar-wrapped",'), events
                 assert "@/proc/self/fd/" in events[-1], events
 
 

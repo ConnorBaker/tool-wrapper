@@ -903,7 +903,7 @@ impl<K:Inputs,
 use crate::replay::{Edit, Limits};
 use crate::staged::InputFiles;
 type Argument = Vec<u8>;
-use crate::tool::PreparedArgs;
+use crate::tool::{PreparedArgs, selected};
 include!("../src/response/walker.rs");
 
 verus! {
@@ -1208,21 +1208,20 @@ pub(crate) open spec fn inherited_owner<F:OpenFile,C:CallerHooks>(owner:F,origin
     &&& launch_channel::installed_owner(owner,child)
 }
 
-// The command submits the complete prepared owner sequence. An optional scratch lease has
+// The command submits the complete selected owner sequence. An optional scratch lease has
 // its own fresh slot in the next hook. Neither hook can erase the other.
 pub(crate) proof fn prepared_install<C:CallerHooks>(
-    args:Vec<Vec<u8>>,owners:InputFiles,tool:&Tool,
+    args:Words,all:Seq<File>,tool:&Tool,
     capture:u8,identity:int,admission:Admission,origin:ForkOrigin,lease:Option<Lease>,state:Transfer<C>,
 )
-    requires submitted(tool,owners.0@,word_bytes(args@),capture,identity,admission,origin,lease),
+    requires submitted(tool,all,args,capture,identity,admission,origin,lease),
         launch_channel::installed(state,origin),
     ensures ({
-        let all = owners.0@;
         let image = child_exec::installed_image(&state.0);
         &&& state.1.fork_fields() == origin.1
         &&& origin.0 == (admission.handle,admission.pid) && image.5.0 == admission.pid
         &&& state.1.identity@ == identity && state.1.pgroup() == Some(admission.group.configured())
-        &&& origin.1.2 == (tool.vendor_bytes(),seq![tool.argv0_bytes()] + word_bytes(args@))
+        &&& origin.1.2 == (tool.vendor_bytes(),seq![tool.argv0_bytes()] + args)
         &&& state.0.trace().last() matches child_exec::Effect::Exec(program,argv,_,Ok(_))
             && (program,argv) == origin.1.2
         &&& if launch_channel::shell_fallback(&state.0) {
@@ -1238,12 +1237,11 @@ pub(crate) proof fn prepared_install<C:CallerHooks>(
         &&& crate::exec_runtime::install_effects(image,(state.0.table(),image.4),image.5)
         &&& forall|i:int| 0 <= i < all.len() ==>
             crate::exec_runtime::installed_fd(image.3,(#[trigger] all[i]).slot()) == Some(all[i].description())
-        &&& forall|i:int| 0 <= i < owners.0@.len() ==>
-            inherited_owner(#[trigger] owners.0@[i],origin,&state.0)
+        &&& forall|i:int| 0 <= i < all.len() ==>
+            inherited_owner(#[trigger] all[i],origin,&state.0)
     }),
 {
     launch_channel::installed_inputs(state,origin);
-    let all = owners.0@;
     let hooks = origin.1.1;
     let trailing = if lease is Some { 1int } else { 0int };
     let prefix = if lease is Some { hooks.drop_last() } else { hooks };
@@ -1258,14 +1256,13 @@ pub(crate) proof fn prepared_install<C:CallerHooks>(
         launch_channel::installed_capture(state,origin,trailing,j);
         assert(native_parent::preserved_later(hooks,state.2,hooks.len()-1-trailing,all[j].slot()));
     }
-    assert forall|i:int| 0 <= i < owners.0@.len() implies
-        inherited_owner(#[trigger] owners.0@[i],origin,&state.0) by {
+    assert forall|i:int| 0 <= i < all.len() implies
+        inherited_owner(#[trigger] all[i],origin,&state.0) by {
         assert(launch_channel::installed_owner(all[i],&state.0));
         assert(hooks[hooks.len()-1-trailing].owners()[i] == all[i]);
     }
 }
 
-// The public Some result fixes the words and owners of this launch.
 // A vendor supplies a fresh lookup and bytes. Compare the same occurrence
 // with the descriptor and individual transfers, before any decoding.
 spec fn same_object<N:PathIo>(files:RegularInput<N>,sample:Option<(FileIdentity,Seq<u8>)>) -> bool {
@@ -1330,78 +1327,110 @@ proof fn reopened<K:PathIo,F:FnMut(S::Word<'_>)->EditResult,S:Syntax>(
     }
 }
 
-// The installed argv and the binding of each retained owner are common to
-// both launch paths. No assumptions about a pre-exec table or a fork here.
+// Both launches consume the command builder's selection. Only an unchanged
+// walk depends on the Tool still carrying the walked argument bytes.
+proof fn completed_selection<K:Inputs,F:FnMut(&[u8])->EditResult>(
+    depth:nat,observed:Walker<Gnu,F,K>,prepared:Option<PreparedArgs>,tool:&Tool,
+)
+    requires observed.returned(depth,Ok(ControlFlow::Continue(prepared))),
+        prepared is None ==> observed.root@ == word_bytes(tool.args@),
+    ensures ({
+        let (words,owners) = selected(tool.args@,prepared);
+        &&& owners == observed.files.0@
+        &&& word_bytes(words) == model::gnu_expansion::argv(observed.root@,Ok(ControlFlow::Continue(prepared)))
+    }),
+{
+    if prepared is None {
+        reveal(retained);
+        assert(!obs::edited(observed.log()));
+        assert(observed.files.0@ =~= Seq::empty());
+    }
+}
+
+// Removing argv[0] from the installed image commutes with viewing the bytes.
+proof fn installed_tail(argv:Seq<Vec<u8>>,name:Seq<u8>,args:Words)
+    requires word_bytes(argv) == seq![name] + args,
+    ensures word_bytes(argv.skip(1)) == args,
+{
+    assert(argv.len() == word_bytes(argv).len());
+    assert forall|j:int| 0 <= j < args.len() implies
+        #[trigger] word_bytes(argv.skip(1))[j] == args[j] by {
+        assert(word_bytes(argv)[j+1] == args[j]);
+        assert(argv.skip(1)[j] == argv[j+1]);
+    }
+    assert(word_bytes(argv.skip(1)) =~= args);
+}
+
 proof fn installed_walk<K:Inputs,F:FnMut(&[u8])->EditResult>(
-    depth:nat,observed:Walker<Gnu,F,K>,output:Outcome,args:Vec<Vec<u8>>,owners:InputFiles,
+    depth:nat,observed:Walker<Gnu,F,K>,prepared:Option<PreparedArgs>,
     tool:&Tool,image:InstalledImage,reads:ChildReads,contents:spec_fn(FileIdentity)->Seq<u8>,
 )
-    requires observed.returned(depth,output),
-        output==Ok(ControlFlow::Continue(Some(crate::tool::PreparedArgs{args,inputs:owners}))),
+    requires observed.returned(depth,Ok(ControlFlow::Continue(prepared))),
+        prepared is None ==> observed.root@ == word_bytes(tool.args@),
         reopens(observed.steps@,observed.log(),reads,true),
         staged_reopens(observed.log(),image,reads,|description:int| crate::file_identity::inode(description),contents),
-        word_bytes(image.1) == seq![tool.argv0_bytes()] + word_bytes(args@),
-        forall|i:int| 0 <= i < owners.0@.len() ==>
-            crate::exec_runtime::installed_fd(image.3,(#[trigger] owners.0@[i]).slot()) == Some(owners.0@[i].description()),
-    ensures child_expands(observed.log(),image,depth,reads),
+        ({
+            let (words,owners) = selected(tool.args@,prepared);
+            &&& word_bytes(image.1) == seq![tool.argv0_bytes()] + word_bytes(words)
+            &&& forall|i:int| 0 <= i < owners.len() ==>
+                crate::exec_runtime::installed_fd(image.3,(#[trigger] owners[i]).slot()) == Some(owners[i].description())
+        }),
+    ensures selected(tool.args@,prepared).1 == observed.files.0@,
+        child_expands(observed.log(),image,depth,reads),
         sampled(observed.steps@,observed.log(),reads,true),
 {
     gnu_profile::<K>();
     reopened::<K,F,Gnu>(observed.steps@,observed.log(),observed.origin(),observed.point(),reads,true);
-
     let log = observed.log();
-    assert(log.skip(0) =~= log);
-    assert(output == Ok(ControlFlow::Continue(Some(crate::tool::PreparedArgs{args,inputs:owners}))));
-    assert(word_bytes(image.1) == seq![tool.argv0_bytes()] + word_bytes(args@));
-    assert(image.1.len() == word_bytes(image.1).len());
-    assert(word_bytes(image.1.skip(1)) =~= word_bytes(args@)) by {
-        assert forall|j:int| 0 <= j < args.len() implies
-            #[trigger] word_bytes(image.1.skip(1))[j] == word_bytes(args@)[j] by {
-            assert(word_bytes(image.1)[j+1] == word_bytes(args@)[j]);
-            assert(image.1.skip(1)[j] == image.1[j+1]);
-        }
-    }
-    installed_rewrite::<File,Gnu>(observed.root@,output,log,depth,owners.0@,image,reads,|description:int| crate::file_identity::inode(description),contents);
+    let output:Outcome = Ok(ControlFlow::Continue(prepared));
+    let (words,owners) = selected(tool.args@,prepared);
+    let args = word_bytes(words);
+    completed_selection(depth,observed,prepared,tool);
+    installed_tail(image.1,tool.argv0_bytes(),args);
+    installed_rewrite::<File,Gnu>(observed.root@,output,log,depth,owners,image,reads,|description:int| crate::file_identity::inode(description),contents);
 }
 
 // Direct execution replaces the wrapper. The libc shell fallback keeps the
 // descriptors but installs different words, as it does in a supervised child.
 proof fn direct_rewrites<K:Inputs,F:FnMut(&[u8])->EditResult,X:public_exec::Kernel>(
-    depth:nat,observed:Walker<Gnu,F,K>,output:Outcome,args:Vec<Vec<u8>>,owners:InputFiles,
+    depth:nat,observed:Walker<Gnu,F,K>,prepared:Option<PreparedArgs>,
     tool:&Tool,capture:u8,identity:int,cmd:Command,io:&public_exec::Overlay<X>,image:InstalledImage,
     reads:ChildReads,contents:spec_fn(FileIdentity)->Seq<u8>,
 )
-    requires observed.returned(depth,output),
-        output==Ok(ControlFlow::Continue(Some(crate::tool::PreparedArgs{args,inputs:owners}))),
+    requires observed.returned(depth,Ok(ControlFlow::Continue(prepared))),
+        prepared is None ==> observed.root@ == word_bytes(tool.args@),
         reopens(observed.steps@,observed.log(),reads,true),
         staged_reopens(observed.log(),image,reads,|description:int| crate::file_identity::inode(description),contents),
-        crate::public_producer::tool_image(tool,owners.0@,word_bytes(args@),capture,identity,&cmd),
+        ({
+            let (words,owners) = selected(tool.args@,prepared);
+            crate::public_producer::tool_image(tool,owners,word_bytes(words),capture,identity,&cmd)
+        }),
         io.diagnostic_name() == tool.name_bytes(),
         public_exec::outcome(io,cmd,Err(child_exec::End::Replaced(Ghost(image)))),
         !(io.attempt_steps()[2]->Run_3@.effects().last()->Exec_2.calls.last().origin is Shell),
     ensures child_expands(observed.log(),image,depth,reads),
         sampled(observed.steps@,observed.log(),reads,true),
 {
-    public_exec::prepared_forward(tool,args,owners,capture,identity,cmd,io,Err(child_exec::End::Replaced(Ghost(image))));
-    installed_walk(depth,observed,output,args,owners,tool,image,reads,contents);
+    let (words,owners) = selected(tool.args@,prepared);
+    public_exec::prepared_forward(tool,word_bytes(words),owners,capture,identity,cmd,io,Err(child_exec::End::Replaced(Ghost(image))));
+    installed_walk(depth,observed,prepared,tool,image,reads,contents);
 }
 
 // Derive expansion over the installed child's reads. Shell fallback
 // retains the descriptors but changes argv.
-proof fn child_rewrites<K:Inputs,
-    F:FnMut(&[u8])->EditResult,C:CallerHooks>(
-    depth:nat,observed:Walker<Gnu,F,K>,
-    output:Outcome,
-    args:Vec<Vec<u8>>,owners:InputFiles,
+proof fn child_rewrites<K:Inputs,F:FnMut(&[u8])->EditResult,C:CallerHooks>(
+    depth:nat,observed:Walker<Gnu,F,K>,prepared:Option<PreparedArgs>,
     tool:&Tool,capture:u8,identity:int,
     admission:Admission,origin:ForkOrigin,lease:Option<Lease>,state:Transfer<C>,
     reads:ChildReads,contents:spec_fn(FileIdentity)->Seq<u8>,
 )
-    requires
-        observed.returned(depth,output),
-        output==Ok(ControlFlow::Continue(Some(crate::tool::PreparedArgs{args,inputs:owners}))),
+    requires observed.returned(depth,Ok(ControlFlow::Continue(prepared))),
+        prepared is None ==> observed.root@ == word_bytes(tool.args@),
         reopens(observed.steps@,observed.log(),reads,true),
-        submitted(tool,owners.0@,word_bytes(args@),capture,identity,admission,origin,lease),
+        ({
+            let (words,owners) = selected(tool.args@,prepared);
+            submitted(tool,owners,word_bytes(words),capture,identity,admission,origin,lease)
+        }),
         launch_channel::installed(state,origin),
         staged_reopens(observed.log(),child_exec::installed_image(&state.0),reads,|description:int| crate::file_identity::inode(description),contents),
         !launch_channel::shell_fallback(&state.0),
@@ -1414,8 +1443,9 @@ proof fn child_rewrites<K:Inputs,
             &&& crate::exec_runtime::installed_fd(child_exec::installed_image(&state.0).3,slot) == Some(staged.description)
         },
 {
-    prepared_install(args,owners,tool,capture,identity,admission,origin,lease,state);
-    installed_walk(depth,observed,output,args,owners,tool,child_exec::installed_image(&state.0),reads,contents);
+    let (words,owners) = selected(tool.args@,prepared);
+    prepared_install(word_bytes(words),owners,tool,capture,identity,admission,origin,lease,state);
+    installed_walk(depth,observed,prepared,tool,child_exec::installed_image(&state.0),reads,contents);
 }
 
 }
