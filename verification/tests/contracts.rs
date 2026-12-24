@@ -149,7 +149,7 @@ fn main() -> ExitCode {
                 &args.next().unwrap(),
                 mode == "scratch-wrapper-error",
             ),
-            b"elf-edit" | b"archive-edit" => {
+            b"elf-edit" | b"archive-edit" | b"retire-policy" => {
                 use std::io::{Seek, SeekFrom};
 
                 let mut file = File::options().read(true).write(true).open(path)?;
@@ -162,7 +162,24 @@ fn main() -> ExitCode {
                     ALLOCATION_TO_FAIL.set(ordinal);
                 }
                 let archive = mode == "archive-edit";
-                let changed = if archive {
+                let changed = if mode == "retire-policy" {
+                    struct Arm;
+                    impl Drop for Arm {
+                        fn drop(&mut self) {
+                            ALLOCATION_TO_FAIL.set(1);
+                        }
+                    }
+                    let arm = Arm;
+                    tool_wrapper::artifact::edit_elf_sections_with_versions(
+                        &mut artifact,
+                        b".absent",
+                        move |_| {
+                            drop(arm);
+                            panic!("called unused policy")
+                        },
+                        |_| panic!("edited absent section"),
+                    )
+                } else if archive {
                     tool_wrapper::artifact::normalize_archive_metadata(&mut artifact).map(|()| true)
                 } else {
                     tool_wrapper::artifact::edit_elf_sections(&mut artifact, b".edit", |payload| {
@@ -174,7 +191,7 @@ fn main() -> ExitCode {
                 };
                 let remaining = ALLOCATION_TO_FAIL.replace(0);
                 assert_eq!(file.stream_position()?, 31);
-                if allocation.is_some() {
+                if allocation.is_some() || mode == "retire-policy" {
                     assert_eq!(remaining, 0);
                     let error = changed.unwrap_err();
                     if archive {

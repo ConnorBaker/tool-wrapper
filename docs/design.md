@@ -138,7 +138,8 @@ of the call. All admitted versions share the [layout rules](../src/artifact/elf.
 If the mode check fails, neither callback runs. Retire the unused editor
 before the unused policy on that path. Once the mode check succeeds,
 admission consumes the policy or drops it before planning and before the
-editor runs or is dropped. Callbacks and destructors must preserve the
+editor runs or is dropped. For `EV_CURRENT` the unused policy lives through
+the metadata reads but not the first planning allocation. Callbacks and destructors must preserve the
 stable image and file status used for admission.
 
 [Metadata admission](../proof/elf_wire_tables.rs) requires a header of at

@@ -389,15 +389,15 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
             file.seek(base + 64)
             return header_bytes + file.read(len(image) - 64)
 
-    def run(ordinal=None, error=None, allocation=None):
+    def run(ordinal=None, error=None, allocation=None, *, mode="elf-edit"):
         with artifact.open("wb") as file:
             file.write(image[:64])
             file.seek(base + 64)
             file.write(image[64:])
             file.truncate(size)
-        result, ordinals, effects = trace_edit(artifact, editor, "elf-edit", ordinal, error, allocation,
+        result, ordinals, effects = trace_edit(artifact, editor, mode, ordinal, error, allocation,
                                                limit_address_space if program_rows > 1 else None)
-        if allocation is not None:
+        if allocation is not None or mode == "retire-policy":
             assert result.returncode == 0 and result.stdout == "allocation failed\n", result
             assert bytes_after_edit() == image
         elif error in (None, errno.EINTR):
@@ -429,6 +429,10 @@ def check_elf(root, editor, extended_count, extended_names, program_count, *, al
         _, observed = run(ordinal, errno.EINTR)
         assert observed == [*reads[:count], *reads[count - 1:], write], observed
     if extended_count and extended_names and program_count == 0xffff:
+        # The unused version policy must retire after all metadata reads,
+        # but before planning can allocate even the first protected region.
+        _, observed = run(mode="retire-policy")
+        assert observed == reads[:-1], observed
         for count in range(len(reads)):
             _, observed = run(allocation=count + 1)
             assert observed == reads[:count], observed
