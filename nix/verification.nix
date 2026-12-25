@@ -133,7 +133,7 @@ let
     (kaniCommand "cargo-kani" "kani-driver")
   ];
   proofSources = [
-    ../proof
+    (pkgs.lib.fileset.fileFilter (file: !file.hasExt "md") ../proof)
     ../src
   ];
   source =

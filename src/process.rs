@@ -271,15 +271,15 @@ mod tests;
 
 #[cfg(kani)]
 #[doc(hidden)]
-#[path = "../proof/signal_stop.rs"]
+#[path = "../proof/process/signal_stop.rs"]
 pub mod signal_stop_proof;
 
 #[cfg(kani)]
 #[doc(hidden)]
-#[path = "../proof/sigwaitinfo.rs"]
+#[path = "../proof/process/sigwaitinfo.rs"]
 pub mod sigwaitinfo_proof;
 
 #[cfg(kani)]
-#[path = "../proof/completion_kani.rs"]
+#[path = "../proof/process/completion_kani.rs"]
 #[doc(hidden)]
 pub mod completion_kani;

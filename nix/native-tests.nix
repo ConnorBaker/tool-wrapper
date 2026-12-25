@@ -16,7 +16,7 @@ let
       ../verification/tests/descriptor_hooks.rs
       ../verification/tests/launcher-entry.rs
       ../verification/tests/linked-startup.rs
-      ../proof/initializer_table.rs
+      ../proof/process/initializer_table.rs
     ];
   };
   examples = [

@@ -13,7 +13,7 @@ use native_mkdir::create as mkdir;
 use std::{fs::ReadDir, io::Error};
 
 #[verus_verify]
-#[path = "../src/scratch/acquire.rs"]
+#[path = "../../src/scratch/acquire.rs"]
 pub(crate) mod acquire;
 
 verus! {

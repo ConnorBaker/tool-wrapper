@@ -3,7 +3,7 @@
 use std::io::{Error, ErrorKind};
 
 #[cfg(kani)]
-#[path = "../../proof/object_elf.rs"]
+#[path = "../../proof/artifact/object_elf.rs"]
 mod kani_proofs;
 
 pub(super) fn malformed_elf() -> Error {

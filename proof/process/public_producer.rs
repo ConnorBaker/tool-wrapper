@@ -295,5 +295,5 @@ verus! {
 
 
 }
-#[path = "public_producer_direct.rs"]
+#[path = "../files/public_producer_direct.rs"]
 mod direct_native;

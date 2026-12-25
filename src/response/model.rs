@@ -3,7 +3,7 @@
 use crate::staged::OpenFile;
 use vstd::prelude::*;
 
-#[path = "../../proof/gnu_expansion.rs"]
+#[path = "../../proof/response/gnu_expansion.rs"]
 pub(super) mod gnu_expansion;
 
 verus! {

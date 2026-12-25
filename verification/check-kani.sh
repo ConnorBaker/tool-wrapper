@@ -54,14 +54,14 @@ cp "$source/Cargo.lock" .
 ln -s "$source/src" "$source/proof" "$source/examples" .
 for file in "${binaries[@]}"; do
     name=${file#check_}
-    printf '\n[[bin]]\nname = "verify-%s"\npath = "proof/%s.rs"\n' "${name//_/-}" "$file" >> Cargo.toml
+    printf '\n[[bin]]\nname = "verify-%s"\npath = "proof/platform/abi/%s.rs"\n' "${name//_/-}" "$file" >> Cargo.toml
 done
 for file in "${binaries[@]}"; do
     boundary=${file#check_}
     features=wrapper
     if [[ $boundary == publication_sync ]]; then features=publish; fi
     cargo kani --target-dir "$work/abi/target" --bin "verify-${boundary//_/-}" --features "$features" \
-        -Z stubbing -Z c-ffi -Z unstable-options --c-lib "proof/$boundary.c" \
+        -Z stubbing -Z c-ffi -Z unstable-options --c-lib "proof/platform/abi/$boundary.c" \
         --export-json "$reports/$boundary.json" --solver kissat --output-format terse
     check_report "$boundary"
 done

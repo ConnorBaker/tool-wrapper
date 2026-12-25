@@ -25,7 +25,7 @@ use std::{
 use vstd::prelude::*;
 
 #[verus_verify]
-#[path = "../src/artifact/checked.rs"]
+#[path = "../../src/artifact/checked.rs"]
 mod checked;
 
 pub(super) use checked::edit_checked as checked_edit;

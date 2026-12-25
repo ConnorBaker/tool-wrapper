@@ -20,7 +20,7 @@ mod table_driver;
 
 #[cfg(kani)]
 #[doc(hidden)]
-#[path = "../proof/elf_allocation.rs"]
+#[path = "../proof/artifact/elf_allocation.rs"]
 pub mod elf_allocation_proof;
 
 use positioned_file::appends;

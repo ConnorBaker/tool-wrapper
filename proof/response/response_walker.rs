@@ -1,6 +1,6 @@
 //! Relate the public walk to its grammar, observation history and Unix effects.
 
-#[path = "../src/response/gnu.rs"]
+#[path = "../../src/response/gnu.rs"]
 #[verus_verify]
 mod gnu;
 use crate::bounds;
@@ -904,7 +904,7 @@ use crate::replay::{Edit, Limits};
 use crate::staged::InputFiles;
 type Argument = Vec<u8>;
 use crate::tool::{PreparedArgs, selected};
-include!("../src/response/walker.rs");
+include!("../../src/response/walker.rs");
 
 verus! {
 

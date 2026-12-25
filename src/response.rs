@@ -21,10 +21,10 @@ mod option;
 mod paths;
 mod replay;
 #[cfg(kani)]
-#[path = "../proof/response_loader.rs"]
+#[path = "../proof/response/response_loader.rs"]
 mod response_loader;
 #[cfg(kani)]
-#[path = "../proof/response_storage.rs"]
+#[path = "../proof/response/response_storage.rs"]
 mod response_storage;
 use crate::staged;
 pub use crate::staged::StageError;

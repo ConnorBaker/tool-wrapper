@@ -2,15 +2,13 @@
 
 This comparison records the earlier private-interface experiments.
 The strongest of those candidates still translated Linux observations
-to a second event sequence. It saved 162 physical lines overall.
+to a second event sequence. It saved [162 of 72,092 physical lines](#costs)
+including the unchanged CUDA caller, but lost a general proof about a
+private interface and increased solver work.
 The [current direct editor](verification.md#producer-and-editor) instead
 checks the file and callback against the native observations as they
 occur. The branch results and proof names below refer to the original
 comparison.
-
-CUDA caller is 162 of 72,092 lines. It gives up a general proof
-about a private interface and increases solver work. Those differences
-rule out claiming an equivalent reduction in verification cost.
 
 CUDA's nvlink and nvprune hand the resolved output of one command to
 an editor. nvcc keeps a set of earlier observations across the command
@@ -125,10 +123,10 @@ table distinguishes that editor from the CUDA programs tested below.
 | --- | --- | --- |
 | Resolve the right name before launching. Distinguish an absent name from a failed lookup. | [Path law](../src/unix_path.rs), `output_metadata`, `Tracked::capture` and `sampled` feed the public `observed` predicate. `native_direct` checks the no-follow operands and errno. Compiled checks follow the path and version through the owner. | Path conversion still relies on the Unix and standard library contracts. One symbolic working directory cannot prove all byte spellings. |
 | Reject unsuitable preflight without a launch. Release the unused editor first. | `preflight_retired` accounts for command captures and stdio. `direct_producer_admission` follows the two exits and unwind edges in the compiled public call. | The command destructor contract and returning callbacks still matter. A nonreturning destructor prevents a returned report. |
-| Use this child and preserve all outcome and restoration fields. Never edit on refusal. | The [runner](../src/process.rs), [predicate](../src/process/producer.rs), [runner harness](../proof/producer_runner.rs), `retained_launch` and `edited_producer` remain. Removing restoration from authorization fails Verus. Compiled checks follow the original command, absence of a lease, decision and returned report. | The old and new proofs depend on launch, child and signal contracts. Neither closes the [live process connection](verification.md#open-connections). |
+| Use this child and preserve all outcome and restoration fields. Never edit on refusal. | The [runner](../src/process.rs), [predicate](../src/process/producer.rs), [runner harness](../proof/process/producer_runner.rs), `retained_launch` and `edited_producer` remain. Removing restoration from authorization fails Verus. Compiled checks follow the original command, absence of a lease, decision and returned report. | The old and new proofs depend on launch, child and signal contracts. Neither closes the [live process connection](verification.md#open-connections). |
 | Test freshness, acquire this file, then admit the editor with the right size and mode. | `direct::finished` still relates the successive observations. `edit_fresh!` implements that policy in both builds. `record!` checks each primitive against `observed_step` at its call. [Admission](../src/artifact/admission.rs) still takes an independent sample. Dropping the length comparison fails Verus. | The two builds bind primitives differently. The concrete compiler check catches borrowing a different file. The width control below passes that check. |
 | Lend the opened description once. Preserve the actual callback reply, even on partial failure. | `generated_result`, `promised`, `report_editor` and the [storage law](../src/artifact/storage.rs) keep the binding and callback obligations. `recorded` and `release_owner` retain each intermediate state. The ELF and archive proofs remain in the full root. A retained descriptor distinguishes the order of partial writes. | The public proof uses the editor contract and a stable file view. Native probes exercise specific callbacks. General composition with arbitrary caller mutations remains open. |
-| Inspect the name while the file is still held. Preserve primary and cleanup errors. Close exactly once. | `failure_attribution`, `released_owner`, `native_direct`, the [close model](../proof/direct_close.c) and compiled owner tracking remain. Removing the inode test fails Verus. Rebinding, extra links, interrupted close and failed unlink have separate checks. | The filesystem must preserve the admitted binding between the final lookup and unlink. A failed unlink does not establish the state of the name. |
+| Inspect the name while the file is still held. Preserve primary and cleanup errors. Close exactly once. | `failure_attribution`, `released_owner`, `native_direct`, the [close model](../proof/platform/abi/direct_close.c) and compiled owner tracking remain. Removing the inode test fails Verus. Rebinding, extra links, interrupted close and failed unlink have separate checks. | The filesystem must preserve the admitted binding between the final lookup and unlink. A failed unlink does not establish the state of the name. |
 | Preserve results at the public return and retire owners on unwind. | `Tracked::finish` proves `public_result` and `inner(r) == raw`. MIR checks each residual, owner move and callback handoff in both panic modes. The unwind test checks the retained name and released descriptor. | MIR covers selected control and data flow for the pinned compiler. It is sensitive to changes in lowering. Aborting has no Rust unwind guarantee. |
 | Permit standalone capture and later PTX rewriting. | `GeneratedFile::new` and `edit` use the same owner as the command path. `rewrite_text`, the native text proof and byte, error and unwind tests remain. | The nvcc adapter builds. No live multi-output nvcc execution was performed here. |
 | Keep publication, file staging, response handling, scratch, diagnostics and other consumer features. | Those implementations and proofs remain. The generic event macro is still used under `publish`. The MIR check follows the same reservation and section calls with the compiler's shorter names. | Their existing open obligations remain. The consumer examples cannot establish publication durability or arbitrary nested execution. |
@@ -261,14 +259,14 @@ and all 1,079 lines of the three changed Rust proof files would remove
 only 3% of the 69,791 lines in the first three cost columns. That
 thought experiment includes deleting tests and required guarantees.
 It bounds the opportunity in those files alone. A large reduction
-needs a change across multiple workflows. A useful next comparison
-would ask whether response traversal, path rebasing and replay can
-share a single account of the original arguments and replacements.
-The `paths`, `response_walker` and `replay` modules use 78.45 million
-solver units together in the control. Whether those obligations
-overlap is still unknown. Preserve early
-termination, deferred rebase failures, exact ancestor errors and the
-lifetimes of changed inputs through exec. The [earlier experiments](consumer-runtime.md)
+needs a change across multiple workflows. The `paths`, `response_walker`
+and `replay` modules used 78.45 million solver units together in the control.
+The later
+[response occurrence experiment](measurements.md#response-occurrence-experiment)
+tested sharing the original arguments and replacements across traversal,
+path rebasing and replay. It retained early termination, deferred rebase
+failures, exact ancestor errors and the lifetimes of changed inputs through
+exec. The [earlier experiments](consumer-runtime.md)
 show why a smaller traversal without those connections is insufficient.
 
 ## Reproduce

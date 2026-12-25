@@ -7,7 +7,7 @@ use std::ops::Range;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-#[path = "../../proof/elf_callbacks.rs"]
+#[path = "../../proof/artifact/elf_callbacks.rs"]
 pub(super) mod callbacks;
 
 // Include the ELF and table headers. Only overlaps involving an editable

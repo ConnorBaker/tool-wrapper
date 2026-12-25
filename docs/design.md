@@ -142,7 +142,7 @@ editor runs or is dropped. For `EV_CURRENT` the unused policy lives through
 the metadata reads but not the first planning allocation. Callbacks and destructors must preserve the
 stable image and file status used for admission.
 
-[Metadata admission](../proof/elf_wire_tables.rs) requires a header of at
+[Metadata admission](../proof/artifact/elf_wire_tables.rs) requires a header of at
 least 64 bytes and a direct section count below `0xff00`. The section table must
 have a nonzero offset and 64-byte rows. A direct count of zero selects
 `sh_size` of row zero, which must fit in 32 bits. Require a complete
@@ -557,7 +557,7 @@ through the first positive reply. An error or zero cannot establish a
 match. A vacant stderr can hold the temporary owner, so probing it before
 close would observe the wrong object.
 
-The [selector](../src/process/group.rs) and the [native history](../proof/native_group.rs)
+The [selector](../src/process/group.rs) and the [native history](../proof/process/native_group.rs)
 use the [same reply order](io-model.md#process-effects). The caller's
 descriptor bindings must survive the complete operation.
 
@@ -708,7 +708,7 @@ Check `cleanup` independently. A returning call reports the removal attempt
 after every successful reservation.
 
 The [publisher](../src/output/publication.rs) borrows one open file for
-inspection, editing and sync. Its [proof](../proof/publication_commit.rs)
+inspection, editing and sync. Its [proof](../proof/output/publication_commit.rs)
 follows those operations on the native descriptor history. Only the
 interval from the destination lookup to retirement of the parent can
 contain the publisher's rename. The editor can have effects of its own.

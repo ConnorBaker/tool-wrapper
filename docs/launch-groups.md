@@ -9,7 +9,7 @@ without first rewriting the supervisor.
 
 ## Decision
 
-Keep the [ordered Linux observations](../proof/native_group.rs) and remove
+Keep the [ordered Linux observations](../proof/process/native_group.rs) and remove
 the five-method `Terminal` trait. The [shared Rust selector](../src/process/group.rs)
 opens and drops the actual file. Only reading the process group, querying
 the owner and probing a raw slot need separate platform bindings. The
@@ -43,7 +43,7 @@ both supported Linux architectures and a full Verus run on AArch64.
 | Direct libc calls | 54 | −150 | −53 | −9 | −212 | 969,119 | 538,372,011 |
 | Selected implementation | 52 | −160 | +4 | +2 | −154 | 974,616 | 416,312,904 |
 
-The first numeric column uses the [filtered expansion](verification.md#redesign-size)
+The first numeric column uses the [filtered expansion](measurements.md#redesign-size)
 of the group module plus its Linux terminal implementation and query import.
 The one-line call site is outside that count. The next four columns use
 physical lines, including inline contracts and comments. The checks column
@@ -107,7 +107,8 @@ be extrapolated to the whole library. Deleting a trait also removes its inline
 contracts from `src/`. Counting only `proof/` misses that proof work.
 Counting all of `src/` as production includes contracts the compiler erases.
 
-The [two pinned consumers](verification.md#consumers) give evidence of use.
+The [two pinned consumers](measurements.md#target-and-consumer-checkpoints)
+give evidence of use.
 Absence from them does not establish that an API is unused elsewhere.
 Migrating the checkpoint APIs added two net Rust lines in tujob and 64
 in CUDA, including 45 lines of new CUDA tests. These counts exclude

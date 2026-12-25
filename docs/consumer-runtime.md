@@ -1,5 +1,8 @@
 # A smaller runtime for CUDA and tujob
 
+This is a historical study of `ce9d0362c723`, not a migration plan.
+See the [decision to pause the search](architecture-comparison.md#decision-pause-the-migration-search).
+
 **Keep the production supervisor. Separate the scratch decision from
 the other file changes.** The revised file runtime saves **1,068 of
 6,233 filtered library lines (17.1%)** while retaining production
@@ -388,13 +391,12 @@ branch's development shell for the crossed implementations. The
 `failures`, `proof`, `connection` and `effects` modes reproduce the
 counterexamples and proof checks. The script uses private exports.
 
-Use the 5,165-line combination as the first migration candidate. Connect
-the observed launch to the edit, prove the recursive owner lifetime and
-recover the ordered native read and write guarantees. Keep the smaller
-scratch implementation separate until the release rule is settled and
-its marker, retry and partial removal law covers arbitrary histories.
-Assess the earlier 479 process lines separately. Show that
-`OwnedJob` meets `DirectChild` on every native result, that `run_child`
-preserves the outcome, and that `run_then` owns the right guards at
-each return. The one-occurrence recorder used for editing cannot carry
-the repeated wait history. Publication retains its own users and contract.
+The study proposed the 5,165-line combination first. It still needed to
+connect the observed launch to the edit, prove the recursive owner lifetime
+and recover the ordered native read and write guarantees. The smaller
+scratch implementation left the release rule unsettled and did not cover
+arbitrary marker, retry and partial removal histories. The earlier 479
+process lines required separate evidence that `OwnedJob` meets `DirectChild`
+on every native result, `run_child` preserves the outcome and `run_then`
+owns the right guards at each return. The one-occurrence recorder used for
+editing cannot carry the repeated wait history. Publication retains its own users and contract.

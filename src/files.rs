@@ -3,10 +3,10 @@
 mod direct;
 #[cfg(kani)]
 #[doc(hidden)]
-#[path = "../proof/direct_close.rs"]
+#[path = "../proof/files/direct_close.rs"]
 pub mod direct_close_proof;
 #[cfg(kani)]
-#[path = "../proof/native_direct.rs"]
+#[path = "../proof/files/native_direct.rs"]
 mod native_direct;
 pub use direct::{DirectCleanup, DirectEditCause, DirectEditOutcome, RejectedEntry};
 mod generated;
@@ -14,7 +14,7 @@ pub use generated::{DirectEditError, GeneratedFile, edit_output};
 mod inputs;
 pub use inputs::RewriteError;
 #[cfg(kani)]
-#[path = "../proof/response_owners.rs"]
+#[path = "../proof/response/response_owners.rs"]
 mod response_owners;
 use crate::read_budget;
 pub use crate::read_budget::{ReadError, ReadOperation, read_regular};

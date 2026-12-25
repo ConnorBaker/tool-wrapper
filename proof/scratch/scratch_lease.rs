@@ -1,10 +1,10 @@
 //! Linux open-file descriptions at the scratch release boundary.
 
 #[verus_verify]
-#[path = "../src/scratch/cleanup.rs"]
+#[path = "../../src/scratch/cleanup.rs"]
 pub(crate) mod cleanup;
 #[verus_verify]
-#[path = "../src/scratch/owner.rs"]
+#[path = "../../src/scratch/owner.rs"]
 pub(crate) mod owner;
 use crate::file_identity::metadata::{identity, metadata_fields};
 use crate::inheritance::{Descriptor, DescriptorTable};
@@ -204,7 +204,7 @@ verus! {
 #[path = "scratch_acquire.rs"]
 pub(crate) mod acquisition;
 
-#[path = "native_completion.rs"]
+#[path = "../process/native_completion.rs"]
 pub(crate) mod completion;
 #[path = "scratch_public.rs"]
 pub(super) mod public;

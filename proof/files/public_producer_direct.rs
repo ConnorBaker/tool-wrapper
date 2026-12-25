@@ -41,7 +41,7 @@ use files::open as open_generated;
 use retire_installed as retire_file;
 
 #[verus_verify]
-#[path = "../src/files/edit.rs"]
+#[path = "../../src/files/edit.rs"]
 mod edit;
 use edit::{DirectEditError, GeneratedFile, edit_fresh};
 

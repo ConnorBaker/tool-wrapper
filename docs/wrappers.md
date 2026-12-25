@@ -1,5 +1,8 @@
 # Linux executable wrappers
 
+[Install the shim](#installed-layout) · [Choose an API](#writing-an-adapter) ·
+[Run the demos](#examples) · [Migrate an adapter](#migrating-existing-adapters)
+
 ## Installed layout
 
 Install the shim at the public path and the vendor beside it as
@@ -8,8 +11,10 @@ Install the shim at the public path and the vendor beside it as
 `Tool::set_vendor` to select another executable.
 
 For Nix packages, add this flake's `install-adjacent-wrapper-hook` to
-`nativeBuildInputs`. Installation requires atomic rename exchange and
-directory sync. [Installation and recovery](design.md#adjacent-installation)
+`nativeBuildInputs`. Both inputs must be executable files and the hidden
+name must be free. The filesystem must support hard links, atomic rename
+exchange and directory sync. After an exchange error, **do not delete the
+hidden name**: it may hold the only original. [Installation and recovery](design.md#adjacent-installation)
 
 ```nix
 postInstall = ''
@@ -18,11 +23,12 @@ postInstall = ''
 ```
 
 Multiple launchers can share a runner built with `wrap_tool!(launcher => adapter)`.
-Pass private `--` options first, then the absolute public launcher path,
-then the caller's arguments. Put any option value in the same word, such as
-`--backend=/some/bin`. `Tool::launcher_options` exposes the private options.
-The launcher path selects its neighboring vendor and the caller's argument
-bytes, including `argv[0]`, follow standalone rules.
+Set the runner's `argv[0]` to the name the vendor should see. Follow it
+with private `--` options, the absolute public launcher path, then the
+caller's arguments **starting at `argv[1]`**. The path selects its neighboring
+vendor. Repeating the program name after the path adds an extra argument.
+Keep each private option and its value in one word, such as `--backend=/some/bin`.
+`Tool::launcher_options` exposes those options only to the adapter.
 
 ## Writing an adapter
 
@@ -43,7 +49,7 @@ runtime initialization.
 | Rewrite a regular input or generated output | `InputFiles::stage_rewrite` or `GeneratedFile::rewrite_text`. [Output error cleanup](../src/files/generated.rs) |
 | Edit a producer's file in place | `files::edit_output` with the command, output path, and editor. [Archive example](../examples/normalize-ar.rs) |
 | Publish a fresh file atomically | Enable `publish` and call `output::publish`. [Atomic copy example](../examples/publish-output.rs) |
-| Inspect or edit an existing file | Pass a borrowed regular file to [`Artifact::file`](../src/artifact/admission.rs). Open it for writing as well as reading when editing. |
+| Inspect or edit an existing file | Pass a borrowed regular file to [`Artifact::file`](../src/artifact/admission.rs). Open for reading and, for edits, writing. Append mode is rejected even for inspection. Keep the [file and its flags stable](io-model.md#artifact-descriptors) through other handles. |
 
 `stage_rewrite` and `rewrite_text` editors return `Ok(None)` to keep bytes,
 `Ok(Some(bytes))` to replace them, or an error. This adapter supervises
@@ -57,47 +63,6 @@ fn main() -> ExitCode {
     wrap_tool!(Some("my-tool"), |tool| tool.supervise())
 }
 ```
-
-Run the demos from the repository root with `cat`, `cp`, GNU `ar`, and Clang
-on `PATH`. Keep the demo directory for the later examples.
-
-```sh
-cargo build --locked --release --features wrapper --examples
-demo=$(mktemp -d)
-install -m 755 target/release/examples/stage-input "$demo/cat"
-ln -s "$(command -v cat)" "$demo/.cat-wrapped"
-"$demo/cat"
-
-install -m 755 target/release/examples/normalize-ar "$demo/ar"
-ln -s "$(command -v ar)" "$demo/.ar-wrapped"
-printf 'archive member\n' > "$demo/member"
-"$demo/ar" crU "$demo/example.a" "$demo/member"
-ar tv "$demo/example.a"
-```
-
-The example edits the archive after `ar crU`. GNU `ar` also offers
-deterministic mode with `D`. [GNU ar reference](https://sourceware.org/binutils/docs/binutils/ar-cmdline.html)
-
-For fixed flags and environment settings in a Nix package, `makeBinaryWrapper`
-can generate the executable wrapper during packaging.
-[Nixpkgs wrapper hooks](https://github.com/NixOS/nixpkgs/blob/master/doc/stdenv/stdenv.chapter.md)
-
-## Migrating existing adapters
-
-Refresh the consumer workspace's `Cargo.lock` before a locked build.
-The library's normal dependencies no longer include `memchr` or `object`.
-Its tests use `object`. Other workspace members may still need either crate.
-
-| Previous interface | Change |
-| --- | --- |
-| `Tool::run_command`, `tool.edit_output`, `tool.publish_output` | Call `process::run_command`, `files::edit_output` or `output::publish` with the same explicit arguments. `Tool::run_then` now releases scratch before either invoking or dropping the callback, including on wrapper errors. |
-| `response::visit`, `response::rewrite` | Use [`response::walk`](#response-files). Return `Ok(Edit::Keep)` to observe a word. Return the files needed for a replacement with that edit. Handle `Break(())` separately from unchanged completion. |
-| `ReadError`, `StoreError`, `RewriteError`, `LoadError`, `StageError` and `GrammarError` | Remove the error type argument. These errors retain the original `io::Error`. `FileError` still takes the type of its cause. |
-| `Syntax::next` and `next_in` | Implement `next(words, source)`. The source is `None` for argv and the including file's path for its contents. File-relative grammars may be asked to encode a reference even when no edit is ultimately staged. |
-| `Archive::visit_thin_paths` | Use [`visit_thin_members`](../src/archive.rs) with a callback taking `(offset, path)` and returning `Ok(ControlFlow::Continue(()))`. Each physical member now produces a call, including repeats. Earlier calls survive an invalid tail. Collect paths locally before acting if the entire archive must be valid. |
-| `Artifact::Bytes`, `Artifact::File`, `FileArtifact` | The artifact API now operates on regular files. Call `Artifact::file(&file)?` and use `size()` for the recorded length. Slice-only callers can still use the byte transforms directly. For ELF or archive edits, use a seekable file and handle I/O errors. A replacement may resize the file. |
-| `Artifact::read` and `is_elf` | Borrow the artifact mutably. Reads preserve its bytes and seek position. [ELF admission](design.md#elf-sections) makes separate requests for overlapping ranges. A later request can fail independently. |
-| `edit_elf_sections_with_versions` | Existing version functions still work. The predicate can now capture and consume local state. The editor calls it only for an identified header whose file version exceeds one. |
 
 ## Response files
 
@@ -113,17 +78,20 @@ descriptor paths, stage inputs in your own `InputFiles` and return
 
 | Successful result | Meaning |
 | --- | --- |
-| `Continue(Some(args))` | The walk staged changed files and their ancestors. Pass `Some(args)` to `Tool::command_prepared`. |
-| `Continue(None)` | The walk finished with the original arguments. |
+| `Continue(Some(args))` | A replacement supplied new arguments and any required files. An argv-only edit need not stage a file. Pass `Some(args)` to `Tool::command_prepared`. |
+| `Continue(None)` | No replacement. `Tool::command_prepared(None)` uses the tool's **current** arguments, not a snapshot from the walk. |
 | `Break(())` | The callback stopped the walk. The walker discarded any pending edits. |
 
 The [GNU ar wrapper](../examples/rewrite-ar.rs) passes the completed
 option to `command_prepared`. Its callback never asks to stop. A wrapper
 that uses `Stop` can match `Break(())` before deciding whether to launch.
 
-The limits default to 15 levels and 64 MiB. Use regular files whose
-lengths agree with EOF. Decoding and preparation cover the whole current
-file before its first callback. Malformed syntax there can prevent a stop.
+The defaults allow 15 nested files and 64 MiB of reads in total, counting
+repeated includes. Use regular files whose lengths agree with EOF. Decoding
+and preparation cover the whole current file before its first callback.
+Malformed syntax there can prevent a stop. If the child must see the same
+expansion, keep [unstaged inputs stable](io-model.md#response-files) until
+it reads them, even when an ancestor was staged.
 
 Each prepared command keeps its inputs across launches and releases them when
 the command drops.
@@ -170,34 +138,6 @@ duplicate operations.
   The visit precedes decoding the next field. `encode_file` preserves
   field meaning in context. Edits preserve unselected bytes. [Grammar API](../src/response.rs)
 
-### Examples
-
-Reuse the demo directory above. This GNU shim rewrites the first effective
-`crU` to `crD` to select the vendor's deterministic mode.
-
-```sh
-install -m 755 target/release/examples/rewrite-ar "$demo/ar"
-printf 'crU\n' > "$demo/operation.rsp"
-printf '@operation.rsp "replayed archive.a" member\n' > "$demo/outer.rsp"
-(cd "$demo" && ./ar @outer.rsp)
-ar tv "$demo/replayed archive.a"
-```
-
-The Clang shim resolves nested includes from their config file. This prints `1`.
-
-```sh
-install -m 755 target/release/examples/rewrite-clang-config "$demo/clang"
-ln -s "$(command -v clang)" "$demo/.clang-wrapped"
-mkdir -p "$demo/config"
-printf '@defines.cfg\n' > "$demo/config/root.cfg"
-printf '%s\n' '-DWRAPPER_DEMO=0' > "$demo/config/defines.cfg"
-printf 'WRAPPER_DEMO\n' |
-  (cd "$demo" && ./clang --no-default-config --config=./config/root.cfg -E -P -x c -)
-```
-
-The shim supports explicit Unix config paths with default configs disabled.
-It rejects backslash-newline continuation. [Clang comparison](../verification/tests/clang_config.py)
-
 ## Atomic output publishing
 
 Use `output::publish` when the producer can write to the same basename
@@ -210,20 +150,6 @@ destination permits replacement. Check `outcome`, the destination, and
 `cleanup` before retrying. Any rename error, including `EEXIST`, leaves
 installation uncertain. Pathname recovery assumes a durably linked parent.
 [Publication outcomes](design.md#deriving-staged-publication)
-
-The [copy example](../examples/publish-output.rs) publishes a normalized GNU
-archive in the same demo directory.
-
-```sh
-cargo build --locked --release --features publish --example publish-output
-install -m 755 target/release/examples/publish-output "$demo/cp"
-ln -s "$(command -v cp)" "$demo/.cp-wrapped"
-ar crU "$demo/source.a" "$demo/member"
-"$demo/cp" "$demo/source.a" "$demo/published.a"
-ar tv "$demo/published.a"
-```
-
-Remove the temporary directory with `rm -r -- "$demo"` after the demos.
 
 ## Invocation semantics
 
@@ -274,9 +200,105 @@ propagation follows callback retirement. A child can retain its lease.
 For `files::edit_output`, relative paths use the command's working directory.
 Start with an absent path or a singly linked regular file. Give concurrent
 invocations separate paths and keep the file and ancestors stable through
-cleanup. `ProducerReturned` retains the report for a skipped edit.
-`EditFailed` carries the editor error and cleanup result. `CloseFailed`
-leaves the path in place.
+cleanup. `ProducerReturned` retains the report when the producer did not
+authorize editing. Even after success, an absent output or one matching
+its preflight version gives `MissingOrUnchanged`. On editor error, cleanup
+attempts to unlink the output if the path still names the same singly
+linked regular file. `EditFailed` carries both results. `CloseFailed`
+leaves the path in place. [Direct editing](design.md#direct-editing)
 
 See the [public API index](public-coverage.md) and
 [process lifecycle proof](verification.md#process-lifecycle).
+
+## Examples
+
+Run these blocks in order in one shell from the repository root with
+`cat`, `cp`, GNU `ar` and Clang on `PATH`. They share a temporary directory.
+
+### Stage an input and normalize an archive
+
+```sh
+cargo build --locked --release --features wrapper --examples
+demo=$(mktemp -d)
+install -m 755 target/release/examples/stage-input "$demo/cat"
+ln -s "$(command -v cat)" "$demo/.cat-wrapped"
+"$demo/cat"
+
+install -m 755 target/release/examples/normalize-ar "$demo/ar"
+ln -s "$(command -v ar)" "$demo/.ar-wrapped"
+printf 'archive member\n' > "$demo/member"
+"$demo/ar" crU "$demo/example.a" "$demo/member"
+ar tv "$demo/example.a"
+```
+
+The example edits the archive after `ar crU`. GNU `ar` also offers
+deterministic mode with `D`. [GNU ar reference](https://sourceware.org/binutils/docs/binutils/ar-cmdline.html)
+
+For fixed flags and environment settings in a Nix package, `makeBinaryWrapper`
+can generate the executable wrapper during packaging.
+[Nixpkgs wrapper hooks](https://github.com/NixOS/nixpkgs/blob/master/doc/stdenv/stdenv.chapter.md)
+
+### Rewrite nested response files
+
+This GNU shim rewrites the first effective
+`crU` to `crD` to select the vendor's deterministic mode.
+
+```sh
+install -m 755 target/release/examples/rewrite-ar "$demo/ar"
+printf 'crU\n' > "$demo/operation.rsp"
+printf '@operation.rsp "replayed archive.a" member\n' > "$demo/outer.rsp"
+(cd "$demo" && ./ar @outer.rsp)
+ar tv "$demo/replayed archive.a"
+```
+
+The Clang shim resolves nested includes from their config file. This prints `1`.
+
+```sh
+install -m 755 target/release/examples/rewrite-clang-config "$demo/clang"
+ln -s "$(command -v clang)" "$demo/.clang-wrapped"
+mkdir -p "$demo/config"
+printf '@defines.cfg\n' > "$demo/config/root.cfg"
+printf '%s\n' '-DWRAPPER_DEMO=0' > "$demo/config/defines.cfg"
+printf 'WRAPPER_DEMO\n' |
+  (cd "$demo" && ./clang --no-default-config --config=./config/root.cfg -E -P -x c -)
+```
+
+The shim supports explicit Unix config paths with default configs disabled.
+It rejects backslash-newline continuation. [Clang comparison](../verification/tests/clang_config.py)
+
+### Publish an archive
+
+The [copy example](../examples/publish-output.rs) publishes a normalized GNU
+archive in the same demo directory.
+
+```sh
+cargo build --locked --release --features publish --example publish-output
+install -m 755 target/release/examples/publish-output "$demo/cp"
+ln -s "$(command -v cp)" "$demo/.cp-wrapped"
+ar crU "$demo/source.a" "$demo/member"
+"$demo/cp" "$demo/source.a" "$demo/published.a"
+ar tv "$demo/published.a"
+```
+
+Remove the temporary directory after the demos:
+
+```sh
+rm -r -- "$demo"
+```
+
+## Migrating existing adapters
+
+Refresh the consumer workspace's `Cargo.lock` before a locked build.
+The library's normal dependencies no longer include `memchr` or `object`.
+Its tests use `object`. Other workspace members may still need either crate.
+
+| Previous interface | Change |
+| --- | --- |
+| `Tool::run_command`, `tool.edit_output`, `tool.publish_output` | Call `process::run_command`, `files::edit_output` or `output::publish` with the same explicit arguments. `Tool::run_then` now releases scratch before either invoking or dropping the callback, including on wrapper errors. |
+| `response::visit`, `response::rewrite` | Use [`response::walk`](#response-files). Return `Ok(Edit::Keep)` to observe a word. Return the files needed for a replacement with that edit. Handle `Break(())` separately from unchanged completion. |
+| `ReadError`, `StoreError`, `RewriteError`, `LoadError`, `StageError` and `GrammarError` | Remove the error type argument. These errors retain the original `io::Error`. `FileError` still takes the type of its cause. |
+| `Syntax::next` and `next_in` | Implement `next(words, source)`. The source is `None` for argv and the including file's path for its contents. File-relative grammars may be asked to encode a reference even when no edit is ultimately staged. |
+| `Archive::visit_thin_paths` | Use [`visit_thin_members`](../src/archive.rs) with a callback taking `(offset, path)` and returning `Ok(ControlFlow::Continue(()))`. Each external member produces a call in physical order, including repeats. Symbol and name tables do not. Earlier calls survive an invalid tail. Collect paths locally before acting if the entire archive must be valid. |
+| `Artifact::Bytes`, `Artifact::File`, `FileArtifact` | The artifact API now operates on regular files. Call `Artifact::file(&file)?` and use `size()` for the recorded length. Slice-only callers can still use the byte transforms directly. For ELF or archive edits, use a seekable file and handle I/O errors. A replacement may resize the file. |
+| `Artifact::read` and `is_elf` | Borrow the artifact mutably. Reads preserve its bytes and seek position. [ELF admission](design.md#elf-sections) makes separate requests for overlapping ranges. A later request can fail independently. |
+| `edit_elf_sections_with_versions` | Existing version functions still work. The predicate can now capture and consume local state. The editor calls it only for an identified header whose file version exceeds one. |

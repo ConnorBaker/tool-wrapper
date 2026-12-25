@@ -13,13 +13,13 @@ the borrowed descriptor.
 meaningful size. Keep its description, flags, length and contents stable
 through aliases outside the requested edit. An alias can set `O_APPEND` after
 a check and make a positioned Linux write append.
-[Artifact law](design.md#public-positioned-reads) · [Native adapter](../proof/native_artifact.rs)
+[Artifact law](design.md#public-positioned-reads) · [Native adapter](../proof/artifact/native_artifact.rs)
 
 The direct editor receives the file after fresh length and flag checks. Its contract
 accepts any admitted file, respects the descriptor borrow and relates its
 reply to the final file state. Edits can survive an error. The wrapper preserves the open description,
 seek position and close-on-exec bit.
-[Callback contract](../proof/public_producer_direct.rs)
+[Callback contract](../proof/files/public_producer_direct.rs)
 
 ## File reads
 
@@ -31,7 +31,7 @@ seek position and close-on-exec bit.
   and sampled version. The [read driver](../src/files/read_budget.rs)
   uses the walker's descriptor history directly. Each read begins at the
   current end of that history. An interrupted open leaves the original
-  slots unchanged. The [open proof](../proof/response_open.rs) checks the
+  slots unchanged. The [open proof](../proof/files/response_open.rs) checks the
   fresh binding, the descriptor sample and the transfer or close of that
   owner. Reusing a slot number cannot establish ownership. The reader keeps
   the original Rust error for a failed probe or open, and the consumed
@@ -43,7 +43,7 @@ seek position and close-on-exec bit.
   fits the remaining cap. A short positive read continues, `EINTR` can retry,
   and zero from a positive request ends collection. Success below the cap needs
   that EOF observation, even at the expected count.
-  [Installed File](../src/files/regular_file.rs) · [Collection contract](../proof/response_take.rs) · [Pinned Unix seek](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/fs/unix.rs#L1524-L1534) · [Pinned Take](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/io/util.rs#L235-L305)
+  [Installed File](../src/files/regular_file.rs) · [Collection contract](../proof/files/response_take.rs) · [Pinned Unix seek](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/fs/unix.rs#L1524-L1534) · [Pinned Take](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/io/util.rs#L235-L305)
 - Pinned std maps failed vector reservation to `OutOfMemory` without errno,
   distinct from kernel `ENOMEM`. Rewind and collection errors retain the
   measurement. Failure can consume a prefix without transferring a buffer
@@ -68,11 +68,11 @@ probe, and interrupted and hard reads before and after a prefix.
 [Native fixture](../verification/tests/response.py)
 
 Read and staging operations return the original `io::Error`. The same
-[OS code observation](../proof/std_wait.rs) relates this value to the
+[OS code observation](../proof/platform/std_wait.rs) relates this value to the
 failed call. A later close cannot replace the cause. A caller-supplied
 payload need not be recoverable from the category or message.
 
-The [diagnostic contract](../proof/response_diagnostic.rs) assumes
+The [diagnostic contract](../proof/response/response_diagnostic.rs) assumes
 `io::Error::kind` reports that category and `io::Error::new` retains
 the supplied typed payload with no outer OS code. A literal has the
 corresponding message bytes and static or boxed representation.
@@ -99,7 +99,7 @@ Staging assumes the pinned slice iterator's `position` calls the predicate
 on each original occurrence in order through the first refusal. The verifier
 uses its consumed-prefix and result contract. The native harness checks call
 counts and argument identity even when words are equal.
-[Pinned slice iterator](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/core/src/slice/iter/macros.rs#L372-L388) · [Admission harness](../proof/response_storage.rs)
+[Pinned slice iterator](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/core/src/slice/iter/macros.rs#L372-L388) · [Admission harness](../proof/response/response_storage.rs)
 
 Store an encoded child on the descriptor table left by the encoder.
 The [field loop](../src/response/include.rs) supplies the grammar's
@@ -122,7 +122,7 @@ The response formatter writes the quoted path, when present, before
 delegating to the original cause. A failed prefix suppresses that call.
 It assumes standard borrowed error upcast, decimal display and formatter error
 propagation.
-[Traversal proof](../proof/response_walker.rs) · [Owner release and formatter cuts](../src/response/tests.rs) · [Rust Display](https://doc.rust-lang.org/std/fmt/trait.Display.html)
+[Traversal proof](../proof/response/response_walker.rs) · [Owner release and formatter cuts](../src/response/tests.rs) · [Rust Display](https://doc.rust-lang.org/std/fmt/trait.Display.html)
 
 For the C-locale GNU grammar, callback words match the logical expansion
 agreeing with observed reads, up to the reached prefix on stop or failure.
@@ -133,7 +133,7 @@ The walker limits nesting and bytes read. It can stage and launch an
 invocation that the vendor rejects at its attempt limit. Replay also requires
 stable files at unchanged occurrences and procfs reopening of each retained
 stage. Other grammars need their own correspondence.
-[GNU expansion](../proof/gnu_expansion.rs) · [libiberty counter](https://codebrowser.dev/gcc/libiberty/argv.c.html#367) · [Native boundary case](../verification/tests/response.py)
+[GNU expansion](../proof/response/gnu_expansion.rs) · [libiberty counter](https://codebrowser.dev/gcc/libiberty/argv.c.html#367) · [Native boundary case](../verification/tests/response.py)
 
 ### Working directory aliases
 
@@ -142,7 +142,7 @@ temporary descriptors and preserves live slots. Buffer growth, the libc
 ancestor walk and intermediate calls sit within this boundary. Compare
 followed device and inode for `.` and then the absolute mapped candidate.
 A later use of the match needs stable bindings.
-[Alias proof](../proof/public_files.rs) · [Matched, mismatched and missing aliases](../src/path_prefix_map.rs) · [Rust current_dir](https://doc.rust-lang.org/std/env/fn.current_dir.html)
+[Alias proof](../proof/files/public_files.rs) · [Matched, mismatched and missing aliases](../src/path_prefix_map.rs) · [Rust current_dir](https://doc.rust-lang.org/std/env/fn.current_dir.html)
 
 A guarded environment read requires cooperating writers. Use the first
 matching row in one snapshot and retain its bytes up to the terminator.
@@ -160,7 +160,7 @@ A slot belongs to one process at one time and holds its own `FD_CLOEXEC`
 bit. Duplicates share the description's offset and status flags. `fstat`
 gives a stable device and inode for a live description. The scratch marker's
 other observed fields require exclusive access.
-[Metadata contract](../proof/native_metadata.rs)
+[Metadata contract](../proof/platform/native_metadata.rs)
 
 Linux retires a live slot even after a late close error. Retrying can close
 a new owner's slot. A procfs spelling such as `/proc/self/fd/4` resolves in the
@@ -176,13 +176,13 @@ zero. A duplicate takes the first available slot at or above the requested
 minimum and shares the image, offset and open description. Conversion from
 `OwnedFd` to `File` preserves the descriptor and its observations.
 
-While the candidate is private, the [positioned-write contract](../proof/artifact_exact_write.rs)
+While the candidate is private, the [positioned-write contract](../proof/artifact/artifact_exact_write.rs)
 records each request, reply and errno observation on that descriptor.
 `FileExt::write_all_at` retries interruptions, advances by short writes and
 preserves the shared cursor. Zero progress returns the standard `WriteZero`
 message. The [staging driver](../src/files/staged.rs) derives the acknowledged
-prefix and the failed suffix from the [write attempts](../proof/artifact_pwrite.rs)
-on the [new file](../proof/response_stage.rs). It assumes exclusive access to
+prefix and the failed suffix from the [write attempts](../proof/artifact/artifact_pwrite.rs)
+on the [new file](../proof/files/response_stage.rs). It assumes exclusive access to
 the new file's bytes until registration or retirement.
 
 [Staging](../src/files/staged.rs) duplicates a low slot above stderr after
@@ -210,7 +210,7 @@ best-effort flag writes immediately before those closes are gone. Syscall
 observers can see this change. The contract assumes exclusive control of
 the slots and that close consumes a live descriptor even on a late error.
 A live Linux slot fits a nonnegative C `int`. Closing a vacant slot reports
-`EBADF` and does not change the table. The [batch proof](../proof/command_drop.rs)
+`EBADF` and does not change the table. The [batch proof](../proof/process/command_drop.rs)
 derives the final table from those individual replies, including repeated
 slot numbers.
 An interposer that suppresses close can leave an inheritable file open and
@@ -232,7 +232,7 @@ parent-death registration. In the parent the flag never changes. Dropping
 this capture therefore has the same close history as a batch
 of one. Both paths assume successful parent allocation and exclusive
 control of the slots for the ordered close suffix.
-[Pinned Vec destruction](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/vec/mod.rs#L4350-L4362) · [Command destruction](../proof/command_drop.rs)
+[Pinned Vec destruction](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/vec/mod.rs#L4350-L4362) · [Command destruction](../proof/process/command_drop.rs)
 
 Only a replacement transfers owners to the response walker. It appends
 the supplied files before validation and retains them until the walk ends.
@@ -258,7 +258,7 @@ A failed owned read returns no buffer. The pinned borrowed read keeps its
 acknowledged prefix on failure. Rust's public API leaves the failed
 destination unspecified. A buffered write can change a prefix, and direct
 I/O can damage the final attempted interval.
-[Native read boundary](../src/artifact/positioned_file.rs) · [Read](../proof/elf_exact_read.rs) · [Write](../proof/artifact_exact_write.rs) · [Raw replies](../proof/transfers.rs) · [Rust FileExt](https://doc.rust-lang.org/std/os/unix/fs/trait.FileExt.html) · [Linux positioned I/O](https://man7.org/linux/man-pages/man2/pread.2.html) · [Linux write effects](https://man7.org/linux/man-pages/man2/write.2.html)
+[Native read boundary](../src/artifact/positioned_file.rs) · [Read](../proof/artifact/elf_exact_read.rs) · [Write](../proof/artifact/artifact_exact_write.rs) · [Raw replies](../proof/artifact/transfers.rs) · [Rust FileExt](https://doc.rust-lang.org/std/os/unix/fs/trait.FileExt.html) · [Linux positioned I/O](https://man7.org/linux/man-pages/man2/pread.2.html) · [Linux write effects](https://man7.org/linux/man-pages/man2/write.2.html)
 
 Progress for this call requires fitting request sizes, successful allocation
 and flag checks with append clear, and returning syscalls that advance after
@@ -287,9 +287,9 @@ A file supplies a fresh owned block for each nonempty request. If allocation
 or a positioned transfer fails, retain the exact error and stop at that
 request, including any partial read. Section rows and names stay live through
 planning. The editor releases both blocks before editing the first payload.
-The [wire law](../proof/elf_wire_tables.rs) specifies the ranges and version
+The [wire law](../proof/artifact/elf_wire_tables.rs) specifies the ranges and version
 callback independently of the [reader](../src/artifact/table_driver.rs).
-The [admission proof](../proof/elf_wire_admission.rs) relates this prefix to
+The [admission proof](../proof/artifact/elf_wire_admission.rs) relates this prefix to
 physical reads. The version predicate may consume local state. Its single
 reply determines whether a recognized extension proceeds. The proof assumes
 a stable image through callback and destructor effects and the error conversion in
@@ -297,9 +297,9 @@ the [ELF error constructors](../src/artifact/object_elf.rs).
 
 | Boundary | Contract |
 | --- | --- |
-| `Vec::try_reserve_exact`, `Vec::resize` and mutable slice | Reservation supplies capacity, in-capacity resize keeps the allocation, and the initialized slice exposes that allocation. [Owned read](../src/artifact/owned_read.rs) · [Failure before I/O](../proof/elf_allocation.rs) |
-| `Vec::as_slice` | A successful nonempty [window](../src/artifact/table_driver.rs) borrows the same allocation delivered by the positioned read. [Address and offset checks](../proof/object_elf.rs) |
-| `slice::as_chunks::<64>` | A whole number of rows partitions the bytes in order at the same address, including an unaligned start. [Row partition](../src/artifact/table_driver.rs) · [Native address checks](../proof/object_elf.rs) |
+| `Vec::try_reserve_exact`, `Vec::resize` and mutable slice | Reservation supplies capacity, in-capacity resize keeps the allocation, and the initialized slice exposes that allocation. [Owned read](../src/artifact/owned_read.rs) · [Failure before I/O](../proof/artifact/elf_allocation.rs) |
+| `Vec::as_slice` | A successful nonempty [window](../src/artifact/table_driver.rs) borrows the same allocation delivered by the positioned read. [Address and offset checks](../proof/artifact/object_elf.rs) |
+| `slice::as_chunks::<64>` | A whole number of rows partitions the bytes in order at the same address, including an unaligned start. [Row partition](../src/artifact/table_driver.rs) · [Native address checks](../proof/artifact/object_elf.rs) |
 
 The [row observer](../src/artifact/object_row.rs) borrows the suffix at the
 name index up to its [first NUL](../src/bytes.rs). Kani distinguishes equal
@@ -318,7 +318,7 @@ Both vectors only grow, and the first failure ends planning.
 
 A thin archive visit assumes that successful reader calls return the same
 sampled image in the requested range, including across callbacks. The
-[expected sequence](../proof/archive_thin_api.rs) specifies the header
+[expected sequence](../proof/archive/archive_thin_api.rs) specifies the header
 reads, optional table load and external visits, each with its offset. The
 reader and visitor each keep the state left by their last call, including
 a break or error. A narrow address space can reject a table size before
@@ -329,13 +329,13 @@ denotes the same allocation throughout the positioned read.
 An inline name borrows the current header for the callback. Header addresses
 may be reused between calls. A table name borrows at the specified displacement
 in the original table allocation. Verus checks the header offset, name bytes
-and table displacement. [Kani](../proof/archive_fields.rs) checks the actual
+and table displacement. [Kani](../proof/archive/archive_fields.rs) checks the actual
 Rust slice addresses. [Native comparisons](../src/archive/object_cases.rs)
 use the pinned reader on common GNU inputs. The thin magic determines the
 variant throughout the walk.
 
 Normalization admits each header window before reading it. The
-[reservation contract](../proof/archive_metadata.rs) models a request for
+[reservation contract](../proof/archive/archive_metadata.rs) models a request for
 one additional offset, unchanged vector contents, capacity on success and
 the original cause on failure. Scanning and reservations finish before
 writing. A write failure stops later writes and preserves completed fields.
@@ -367,19 +367,19 @@ The [acquisition law](../src/scratch/acquire.rs) records the actor at each
 retry. Consecutive observations delimit an entire attempt, including an
 open miss and any close after a changed binding. Progress assumes finitely
 many such losses on this path and returning blocking calls.
-The [listing contract](../proof/scratch_acquire.rs) supplies a live
+The [listing contract](../proof/scratch/scratch_acquire.rs) supplies a live
 `ReadDir` at the lease's procfs path, a no-follow marker sample and
 retirement of the stream. Relating those observations to the installed
 open, inspection and last drop remains open.
 
-The [Kani harness](../proof/native_scratch_open.rs) supplies symbolic
+The [Kani harness](../proof/scratch/native_scratch_open.rs) supplies symbolic
 replies at libc `mkdir`, Rustix `openat` and libc `flock`. It checks
 request operands, descriptor transfer and errno with at most one open
 interruption. GNU std metadata may use `statx` or fall back to a libc
 status call. Native tests exercise both samples and distinguish a
 rebound symlink from the held description.
 [Scratch lease law](design.md#scratch-leases)
-[Acquisition](../src/scratch/acquire.rs) · [Adapter model](../proof/scratch_acquire.rs)
+[Acquisition](../src/scratch/acquire.rs) · [Adapter model](../proof/scratch/scratch_acquire.rs)
 · [Linux open](https://man7.org/linux/man-pages/man2/open.2.html)
 · [Linux flock](https://man7.org/linux/man-pages/man2/flock.2.html)
 
@@ -411,7 +411,7 @@ before dropping the original unused editor. Its destructor can then reuse
 that descriptor number or change the path. Artifact rejection after opening
 discards the editor while the file is still borrowed.
 [Installed file operations](../src/files/open.rs)
-· [File drop contract](../proof/native_dirstream_close.rs)
+· [File drop contract](../proof/platform/native_dirstream_close.rs)
 · [Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
 
 A [scratch metadata observation](../src/scratch/cursor.rs) records the
@@ -420,7 +420,7 @@ subject and the metadata fields or errno from one standard-library call.
 `Path::symlink_metadata` samples the final entry without following a symlink.
 For these NUL-free Linux paths and live descriptors we assume an error has
 an errno. Internal `statx` probes and fallbacks belong to the one returned
-sample. [Recording](../proof/native_path_status.rs) appends that reply and
+sample. [Recording](../proof/platform/native_path_status.rs) appends that reply and
 preserves the caller's namespace, slots and native operation history.
 
 [Identity](../src/file_identity.rs), owner, mode, link count and length
@@ -443,7 +443,7 @@ names during mutation, so this condition depends on the filesystem.
 · [Linux NTFS3 cursor repair](https://github.com/torvalds/linux/commit/dffc7f2f177b7f1ca52067dc23d0304d7a25d45c)
 
 [Acquisition](../src/scratch/acquire.rs) calls `read_dir` through the
-[descriptor path](../src/scratch/cursor.rs). The [marker contract](../proof/scratch_acquire.rs)
+[descriptor path](../src/scratch/cursor.rs). The [marker contract](../proof/scratch/scratch_acquire.rs)
 assumes a no-follow metadata reply at the computed path and a consistent
 namespace for that stream and the held directory. Verus checks the path
 and distinguishes absence from other errors. The metadata operation,
@@ -480,7 +480,7 @@ Returning confinement assumes stable bindings, disjoint subtrees and a
 cooperating exclusive holder. Skipped children can prevent the final
 rmdir. Hard-link metadata and mount aliases are outside this result.
 Acquisition progress also needs working procfs, lock service and finitely
-many lost-binding retries. [Tree contracts](../proof/scratch_tree.rs)
+many lost-binding retries. [Tree contracts](../proof/scratch/scratch_tree.rs)
 · [Native release cases](../verification/tests/process_lifecycle.py)
 · [Pinned std removal](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/fs/unix.rs#L2416-L2494)
 [Rust remove_dir_all](https://doc.rust-lang.org/std/fs/fn.remove_dir_all.html)
@@ -491,7 +491,7 @@ and an absent-name reply establishes absence at the selected coordinate.
 `remove_file` rejects embedded NUL before libc. Native cases distinguish
 rebinding, symlink removal without target removal, and the order and
 error propagation of lookup, unlink and close after direct-edit failure.
-[Unlink contracts](../proof/native_unlink.rs) · [Native scratch tests](../src/scratch.rs)
+[Unlink contracts](../proof/platform/native_unlink.rs) · [Native scratch tests](../src/scratch.rs)
 · [Producer trace](../verification/tests/producer_effects.py)
 · [Linux unlink](https://man7.org/linux/man-pages/man2/unlink.2.html)
 
@@ -513,16 +513,16 @@ return. [Scratch](../src/scratch/acquire.rs) uses the returned `PathBuf`.
 its bytes. Each operation has its own sequence of zero or one cwd replies.
 The alias lookup separately appends one current-directory capture only
 after successful configuration decoding. The [response resolver](../src/unix_path.rs) returns the absolute
-bytes or the original std error. The [walker proof](../proof/response_walker.rs)
+bytes or the original std error. The [walker proof](../proof/response/response_walker.rs)
 records the sample and projects the original error's observations to the
 namespace's error type.
 Nested response paths rebase on their containing file's lexical directory.
 
 Basename and parent use the original bytes. Basename requires a final ordinary
 component after lexical trimming. Parent removes the last significant component
-(possibly `..`) and preserves the root. The [standard-library contracts](../proof/std_path.rs)
+(possibly `..`) and preserves the root. The [standard-library contracts](../proof/platform/std_path.rs)
 connect shared [borrowed path operations](../src/unix_path.rs) to the
-[lexical coordinates](../proof/path_coordinates.rs). Store paths
+[lexical coordinates](../proof/platform/path_coordinates.rs). Store paths
 compare two Unix `Path::iter` streams. A root gives one slash component and
 a leading relative `.` gives one dot component. Interior dots and redundant
 separators are skipped and `..` stays literal. The prefix comparison leaves
@@ -556,7 +556,7 @@ restoration of the caller's signals by the wrapper. On refusal the original
 report survives directory cleanup and the unused editor drops after that
 attempt.
 An admitted publication retires any unused editor before cleanup.
-[Producer and cleanup](../proof/public_publication.rs)
+[Producer and cleanup](../proof/output/public_publication.rs)
 
 For a create-only reservation, a regular file at the final lookup yields
 `DestinationExists` before rename. The subsequent no-replace rename is
@@ -580,7 +580,7 @@ follow mode. An embedded NUL returns `EINVAL` before a syscall. Both status
 calls preserve every live slot and report their original errno. The raw
 Rustix status has private ABI padding. Its public fields supply the one
 runtime `Entry`. The proof uses an erased view of the needed status fields.
-The [Kani status fixtures](../proof/native_direct.rs) check the `Entry`
+The [Kani status fixtures](../proof/files/native_direct.rs) check the `Entry`
 projection. Staged identity compares descriptor and pathname samples.
 [Artifact admission](../src/artifact/admission.rs) reads `F_GETFL` on the same borrowed open description.
 It rejects `O_APPEND` and preserves the original errno if the flag sample
@@ -596,8 +596,8 @@ before a syscall. These operations preserve every descriptor slot.
 [Publisher](../src/output/publication.rs)
 · [Installed file operations](../src/files/open.rs)
 · [Installed status](../src/file_identity.rs)
-· [Editor and native operations](../proof/native_publication_io.rs)
-· [Publication and its possible effects](../proof/publication_commit.rs)
+· [Editor and native operations](../proof/output/native_publication_io.rs)
+· [Publication and its possible effects](../proof/output/publication_commit.rs)
 · [Rust `File::sync_all`](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/fs.rs#L774-L776) · [Unix sync](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/fs/unix.rs#L1264-L1276)
 
 On return, retire the acquired parent before the staged file. The native
@@ -614,8 +614,8 @@ Keep the parent and staged entry bound to their intended objects. Durability
 assumes a preexisting durable parent and storage that honors successful
 syncs. Writers must report their own errors, which a later open and sync can
 miss. Later writers can replace the result.
-[Descriptor retirement](../proof/publication_commit.rs)
-· [Cleanup report](../proof/public_publication.rs)
+[Descriptor retirement](../proof/output/publication_commit.rs)
+· [Cleanup report](../proof/output/public_publication.rs)
 
 The native fixture distinguishes candidate spelling, mode, retries,
 cleanup, syscall order and operands, interrupted syncs and failed edits,
@@ -627,7 +627,7 @@ Failed preflight prevents launch. Only a zero wait word with successful
 restoration permits editing. The version samples compare device, inode,
 size, modification time and change time. A failed mode check or snapshot in
 `rewrite_text` keeps its original error. The unused callback is destroyed
-while the file is borrowed, before the cleanup lookup. The [byte proof](../proof/public_producer_direct.rs)
+while the file is borrowed, before the cleanup lookup. The [byte proof](../proof/files/public_producer_direct.rs)
 records the wrapper’s byte observations before that destructor’s effects.
 The matched name
 must remain stable until unlink. Failed unlink leaves its effect uncertain.
@@ -645,7 +645,7 @@ borrowed open description remains installed throughout. The installed
 artifact editor and its proof construct the same mutable file argument and
 consume it with one call. A callback can replace that argument.
 [Admission](../src/artifact/admission.rs) · [Argument](../src/artifact/storage.rs)
-· [Native cut](../proof/native_publication_io.rs)
+· [Native cut](../proof/output/native_publication_io.rs)
 
 With unwinding and returning destructors, a panic releases the output
 descriptor before staged cleanup. Direct editing skips lookup and unlink.
@@ -656,7 +656,7 @@ writes can survive and abort can leave the stage. [Unwind fixture](../verificati
 
 ### Startup
 
-The [static shim contract](../proof/musl_startup.rs) assumes a nonprivileged
+The [static shim contract](../proof/process/musl_startup.rs) assumes a nonprivileged
 image, equal real and effective UIDs and GIDs, and `AT_SECURE=0`. The
 loader and runtime supply relocations, TLS, a valid entry stack and live
 argument and environment storage. They preserve the argument bytes, the
@@ -676,7 +676,7 @@ relaxed load reads its startup store on the same thread after successful
 executable lookup, assuming no intervening save. Other library calls sample
 one byte permitted by atomic coherence. A later save, including from argument
 conversion, leaves that command's sample intact.
-[Capture contract](../proof/native_invocation.rs) · [Installed store and load](../src/process/invocation.rs)
+[Capture contract](../proof/process/native_invocation.rs) · [Installed store and load](../src/process/invocation.rs)
 · [Linked image check](../verification/tests/linked-startup.rs)
 
 The capture retries interrupted probes of slots 0, 1 and 2 and the signal
@@ -687,10 +687,10 @@ probes. The adapter uses the returned flags, the handler on successful
 pointer-sized variadic argument and musl's unsigned long carry the same
 descriptor bits. Libc passes through the signed `fcntl` success value or
 returns `-1` with its errno. Compile checks bind the ABI constants to
-`libc`. [ABI contract](../proof/native_fcntl.rs) [Native startup fixture](../verification/tests/startup_hooks.py)
+`libc`. [ABI contract](../proof/platform/native_fcntl.rs) [Native startup fixture](../verification/tests/startup_hooks.py)
 
 The [registered closure](../src/process/caller_hook.rs) and the
-[dispatch proof](../proof/native_parent.rs) use the same restoration
+[dispatch proof](../proof/process/native_parent.rs) use the same restoration
 function. At callback entry the model assumes a running task with a
 valid disposition and no outstanding obligation to read errno. A stale
 physical errno is permitted. The closure establishes a possible call
@@ -702,7 +702,7 @@ argument vector in order up to `argc` or the first null pointer. The
 [capture proof](../src/process/arguments.rs) uses the standard iterator
 law to exhaust the finite cursor and preserve every Unix word, including
 an empty argument zero. Its constructor contract connects the cursor's
-initial words with the [first-NUL byte spans](../proof/native_arguments.rs)
+initial words with the [first-NUL byte spans](../proof/process/native_arguments.rs)
 at initialized addresses. Both entry proofs consume those same bytes.
 [Pinned Unix argument source](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/args/unix.rs#L21-L62)
 
@@ -711,7 +711,7 @@ Standalone [entry](design.md#entry-and-transfer) uses a complete
 reads that link directly in the standalone arm. Launcher mode uses the
 [operand partition](../src/process/command_words.rs) and skips the
 lookup even on an invalid operand. The
-[std contract](../proof/startup_path.rs) relates its actual reply to the
+[std contract](../proof/process/startup_path.rs) relates its actual reply to the
 observed read-link calls, including growth after a full buffer. It assumes
 successful allocation and a target stable during the query. An accepted
 tool needs an absolute, NUL-free path with a filename.
@@ -725,7 +725,7 @@ wait word `byte << 8`. Rust stdout cleanup and the
 Rust and musl exit claims precede musl's exit handlers, finalizers and stdio.
 A blocked or aborted phase can leave an observable prefix. A normal exit
 receipt requires returning cleanup, kernel acceptance and no competing
-termination. [Shutdown contract](../proof/static_exit.rs)
+termination. [Shutdown contract](../proof/process/static_exit.rs)
 [Linked exit path](../verification/tests/linked-startup.rs)
 
 ### Library entry
@@ -737,8 +737,8 @@ diagnostic name after admission. The adapter needs byte-preserving `OsStr`
 and `OsString` conversions, the standard pathname components, and the
 lookup and stderr contracts. The compiler and loader expand the selected
 macro arm, retain its initializer and run it as required by the
-[startup contract](#startup). [Entry refinement](../proof/library_entry.rs)
-[Entry driver](../src/process/entry.rs) [Path coordinates](../proof/path_coordinates.rs)
+[startup contract](#startup). [Entry refinement](../proof/process/library_entry.rs)
+[Entry driver](../src/process/entry.rs) [Path coordinates](../proof/platform/path_coordinates.rs)
 [Launcher fixture](../verification/tests/launcher-entry.rs)
 [Standalone fixture](../verification/tests/startup_hooks.py)
 
@@ -753,7 +753,7 @@ followed by every appended word in order. Std owns its backing strings and
 the final null pointer through the exec call.
 
 The [shared driver](../src/process/command_words.rs) builds one std command
-under the [Unix Command contract](../proof/std_command.rs). It applies the
+under the [Unix Command contract](../proof/platform/std_command.rs). It applies the
 caller-state hook before the staged-input hook and appends each argument to
 that command. The transfer models use its argv view and separate evidence
 for the inherited or overridden environment. The [std implementation](https://github.com/rust-lang/rust/blob/1.99.1/library/std/src/sys/process/unix/common.rs)
@@ -771,7 +771,7 @@ automatic reaping resumes. Failed default `SIGCHLD` setup attempts mask
 rollback. [Setup driver](../src/process/signals.rs)
 
 - **Group.** Request read-only `/dev/tty` with `O_NOCTTY` through the
-  [checked OpenOptions calls](../src/process/group.rs). The [dependency contract](../proof/std_terminal.rs)
+  [checked OpenOptions calls](../src/process/group.rs). The [dependency contract](../proof/platform/std_terminal.rs)
   preserves the actual returned owner. Std retries finitely many `EINTR`
   replies, requests atomic close-on-exec, and on musl issues a redundant
   flag write whose result does not change the open outcome. The same
@@ -784,7 +784,7 @@ rollback. [Setup driver](../src/process/signals.rs)
   A vacant slot reports `EBADF` without constructing a borrowed descriptor.
   The raw query can update libc's thread-local errno. Selection uses only
   its return value.
-  The [proof](../proof/native_group.rs) keeps the actual open result and
+  The [proof](../proof/process/native_group.rs) keeps the actual open result and
   the descriptor tables around open and close. It reads the intervening
   queries and the fallback prefix from the existing history. The executable
   stores no trace. Connecting the three [compiled queries](../verification/tests/editor-unwind.py)
@@ -793,7 +793,7 @@ rollback. [Setup driver](../src/process/signals.rs)
   The [checked setter](../src/process/group.rs) records the selected group
   and preserves the command words. Rust applies `setpgid(0, group)`
   before the supervisor hook. Failure leaves the child's group unchanged and stops
-  launch. Later hooks or the vendor can change membership. [Group contract](../proof/native_group.rs)
+  launch. Later hooks or the vendor can change membership. [Group contract](../proof/process/native_group.rs)
 - **Standard slots.** Probe in order with `F_GETFD`. On `EBADF`, open
   `/` with `O_PATH | O_CLOEXEC`. Another probe error stops before open.
   Exclusive table access gives the lowest vacant slot. An unexpected slot
@@ -807,12 +807,12 @@ rollback. [Setup driver](../src/process/signals.rs)
   spawn. The [compiler check](../verification/tests/editor-unwind.py)
   checks the command operand, unchanged reply and release of an owned
   placeholder. The shared guard invokes `Command::spawn` on the stored
-  std command. The [std contract](../proof/std_child.rs) associates
+  std command. The [std contract](../proof/platform/std_child.rs) associates
   that invocation with its exact reply, also on errors before fork, and
   preserves command words, registrations and group. This is a ghost
-  observation. The [descriptor actor](../proof/native_pipes.rs) supplies
+  observation. The [descriptor actor](../proof/process/native_pipes.rs) supplies
   the private operations of that call under an external contract.
-  [Shared guard](../src/process/stdio.rs) [Guard contract](../proof/native_stdio_guard.rs)
+  [Shared guard](../src/process/stdio.rs) [Guard contract](../proof/process/native_stdio_guard.rs)
 - **Child setup.** The installed `pre_exec` call appends the supplied callable
   and preserves the earlier registrations, command words and requested group.
   Successful `Command::spawn` binds the requested group and ordered
@@ -826,7 +826,7 @@ rollback. [Setup driver](../src/process/signals.rs)
   determines whether it survives exec. If musl falls back to plain duplication,
   a successful duplicate can retain a clear close-on-exec flag when the
   flag-setting call fails.
-  [Duplicate receipt](../proof/native_pipes.rs)
+  [Duplicate receipt](../proof/process/native_pipes.rs)
   Rust's private channel projects the
   descriptor history from prepared streams to return. The parent fork
   event includes any paired child observation as retrospective evidence.
@@ -843,29 +843,29 @@ rollback. [Setup driver](../src/process/signals.rs)
   snapshot has the fork table with the channel reader removed. The
   returning prefix remaps streams in order, then applies credentials, cwd
   and group. Each `dup2` retries `EINTR` for the same pair. Any other
-  remapping failure stops the prefix. During [credential setup](../proof/command_setup.rs)
+  remapping failure stops the prefix. During [credential setup](../proof/process/command_setup.rs)
   std tolerates `EPERM` when clearing supplementary groups. The first
   fatal step and its errno determine which logs may have changed.
-  The [move law](../proof/native_pipes.rs)
+  The [move law](../proof/process/native_pipes.rs)
   uses the actual source, target and result of each attempt. It derives
   the inherited and redirected bindings and preservation of high slots
   from that snapshot through preparation, including preservation of the
   high slots on error. The reader is already gone. Cleanup after a failure
   can retire temporary stream sources before the packet write.
-  The [hook frame](../proof/launch_channel.rs) relates the table at first
+  The [hook frame](../proof/process/launch_channel.rs) relates the table at first
   dispatch to this prepared table and preserves the private writer.
   Dispatch visits each registration in order, including repeats, and
   stops on the first error.
-  [Pinned std registration](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/common.rs#L318-L324) · [Fork selection](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/unix.rs#L456-L475) · [Pinned dispatch](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/unix.rs#L388-L390) · [Preparation receipt](../proof/child_setup.rs) · [Ordered hooks](../proof/supervised_command.rs)
+  [Pinned std registration](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/common.rs#L318-L324) · [Fork selection](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/unix.rs#L456-L475) · [Pinned dispatch](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/unix.rs#L388-L390) · [Preparation receipt](../proof/process/child_setup.rs) · [Ordered hooks](../proof/process/supervised_command.rs)
 - **Supervisor dispatch.** The checked registration binds the supervisor's
   optional private File, saved setup and checked body to the same callable.
-  The [fork record](../proof/native_pipes.rs) assigns an action to each
+  The [fork record](../proof/process/native_pipes.rs) assigns an action to each
   caller, restoration or file pass. It records the saved setup separately.
   The file pass and signal adapter must see the fork child's state after
   earlier callbacks return. The copied mask and disposition are
   restoration targets. Registration and spawn evidence identify the callable
   and leave the live dispatch observation as a separate premise.
-  [Installed closure](../src/process/linux/child_hook.rs) · [Registration contract](../proof/std_command.rs)
+  [Installed closure](../src/process/linux/child_hook.rs) · [Registration contract](../proof/platform/std_command.rs)
 - **Parent death.** The [installed child hook](../src/process/linux/child_hook.rs)
   requests `SIGKILL` on death of the creating thread and preserves the
   original registration errno. `getppid` samples the namespace-visible parent
@@ -890,14 +890,14 @@ wait test. EOF permits supervision even when the child exited before exec.
 If the hook's exit determines termination, any reported status preserves
 `127 << 8` and the success callback stays withheld. A retained writer may
 delay EOF. A hard receive or wait failure or a malformed packet can panic
-without producing a report. The [preparation proof](../proof/launch_channel.rs)
+without producing a report. The [preparation proof](../proof/process/launch_channel.rs)
 assumes that the observed child path and the native setup logs describe
 the same attempt. It checks the final failed operation against the
 command at fork. Given std's packet format and isolated delivery, the
 same errno must reach the parent after a successful send and wait. A
 failed write can abort the child and leave the parent with EOF. Independent
 child death can also leave only parent EOF.
-[Spawn boundary](../proof/std_child.rs) · [Channel law](../proof/launch_channel.rs) · [Reader close, error packet and parent read](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/unix.rs#L93-L159)
+[Spawn boundary](../proof/platform/std_child.rs) · [Channel law](../proof/process/launch_channel.rs) · [Reader close, error packet and parent read](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/unix.rs#L93-L159)
 [Wait encodings](https://man7.org/linux/man-pages/man2/waitpid.2.html)
 
 The fork event's position in the parent's history supplies its generation.
@@ -951,16 +951,16 @@ action and collect the previous action. They restore that receipt with no
 output buffer. The stop and exit paths build the same singleton mask. Exit
 checks admission of the signal number and discards the mask syscall's status.
 [Shared signal drivers](../src/process/signals.rs) [Linux adapter](../src/process/linux.rs)
-[Mask contract](../proof/raw_signals.rs) [Action contract](../proof/raw_sigaction.rs)
+[Mask contract](../proof/platform/raw_signals.rs) [Action contract](../proof/platform/raw_sigaction.rs)
 
-The [signal model](../proof/native_signals.rs) uses the calling thread's
+The [signal model](../proof/process/native_signals.rs) uses the calling thread's
 ordered kernel observations for the request, status and pending sample.
 It retains the state at the call boundaries and the userspace operands.
 Two distinct operands can give the same filtered kernel mask. The mask
 just before restoration can also differ from the one just before the
 final mask call, due to musl's private unblock. The
-[hook ABI](../proof/linux_hook_abi.rs) assumes constructing an OS error
-from a Linux errno preserves that code. The [Kani signal harness](../proof/signal_restore.rs)
+[hook ABI](../proof/platform/linux_hook_abi.rs) assumes constructing an OS error
+from a Linux errno preserves that code. The [Kani signal harness](../proof/platform/abi/signal_restore.rs)
 checks this on the compiled helpers for every error from 1 through 4095.
 
 Libc encloses each returning parent birth in a raw mask save and restore.
@@ -971,7 +971,7 @@ sample describes only its own instant. Native tests check scope order,
 exact saved-mask reuse, birth flags, mask width and
 failures of application setup and restoration on both libc variants.
 The returning contracts supply other replies and pending samples.
-[Fork contract](../proof/fork_mask.rs) [Returning calls](../proof/native_signals.rs)
+[Fork contract](../proof/platform/fork_mask.rs) [Returning calls](../proof/process/native_signals.rs)
 [Lifecycle fixture](../verification/tests/process_lifecycle.py)
 
 ### Wait and delivery effects
@@ -980,19 +980,19 @@ The returning contracts supply other replies and pending samples.
 child until a terminal wait or loss of authority. PID reuse cannot renew that
 authority. The parent closes an implicit stdin writer. Implicit stdout or
 stderr pipes cause `InvalidInput` before direct-child cleanup. The [child
-adapter](../proof/native_child.rs) requires Linux catchable stop events and
+adapter](../proof/process/native_child.rs) requires Linux catchable stop events and
 exact `ECHILD` and `ESRCH` classification.
 
 | Effect | Native contract and evidence |
 | --- | --- |
-| [Wait](../proof/native_wait.rs) | Rustix's pinned Linux backend retains the positive child ID in `Pid::from_child`. `waitpid(Some(pid), flags)` waits on that child without a resource-usage buffer. The [checked wait driver](../src/process/waiting.rs) passes the selected flags and interruption policy. Success returns the full status word, a zero poll returns no status, and `io::Error` retains the errno. The [Rustix contract](../proof/std_wait.rs) supplies a reply per attempt with the same operands. If `retry_on_intr` returns, every earlier reply is `EINTR` and the final reply is decisive. Cleanup probes make one attempt. The [wait observer](../proof/native_wait.rs) supplies each attempt's position in the child timeline under the scheduling assumptions. The [cleanup loop](../src/process/reap.rs) skips nonterminal results of the blocking wait and stops at the first terminal word or returned error. [Linux wait contract](https://man7.org/linux/man-pages/man2/wait.2.html) |
-| [Receive](../proof/native_delivery.rs) | Libc passes the requested mask to `rt_sigtimedwait` and returns a positive watched signal with initialized `siginfo` or its final errno. GNU makes one attempt. Musl repeats `EINTR`. A negative return samples errno once. Libc preserves `SI_KERNEL` for [decoding](../src/process/wake.rs). A `SIGCHLD`, including a sibling's, prompts another poll. |
-| [Forward](../proof/native_forward.rs) | The watched number stays intact until the send. [Kani](../src/process.rs) checks that Rustix recognizes exactly 1 through 31 as named signals and recovers the original number. Rustix sends that signal once and preserves errno. The [driver](../src/process/forwarding.rs) selects a positive PID or group address below `-1`, skipping a group request for PID 1 because `kill(-1, signal)` broadcasts. [Linux signal addressing](https://man7.org/linux/man-pages/man2/kill.2.html) |
+| [Wait](../proof/process/native_wait.rs) | Rustix's pinned Linux backend retains the positive child ID in `Pid::from_child`. `waitpid(Some(pid), flags)` waits on that child without a resource-usage buffer. The [checked wait driver](../src/process/waiting.rs) passes the selected flags and interruption policy. Success returns the full status word, a zero poll returns no status, and `io::Error` retains the errno. The [Rustix contract](../proof/platform/std_wait.rs) supplies a reply per attempt with the same operands. If `retry_on_intr` returns, every earlier reply is `EINTR` and the final reply is decisive. Cleanup probes make one attempt. The [wait observer](../proof/process/native_wait.rs) supplies each attempt's position in the child timeline under the scheduling assumptions. The [cleanup loop](../src/process/reap.rs) skips nonterminal results of the blocking wait and stops at the first terminal word or returned error. [Linux wait contract](https://man7.org/linux/man-pages/man2/wait.2.html) |
+| [Receive](../proof/process/native_delivery.rs) | Libc passes the requested mask to `rt_sigtimedwait` and returns a positive watched signal with initialized `siginfo` or its final errno. GNU makes one attempt. Musl repeats `EINTR`. A negative return samples errno once. Libc preserves `SI_KERNEL` for [decoding](../src/process/wake.rs). A `SIGCHLD`, including a sibling's, prompts another poll. |
+| [Forward](../proof/process/native_forward.rs) | The watched number stays intact until the send. [Kani](../src/process.rs) checks that Rustix recognizes exactly 1 through 31 as named signals and recovers the original number. Rustix sends that signal once and preserves errno. The [driver](../src/process/forwarding.rs) selects a positive PID or group address below `-1`, skipping a group request for PID 1 because `kill(-1, signal)` broadcasts. [Linux signal addressing](https://man7.org/linux/man-pages/man2/kill.2.html) |
 
-[Routing](../proof/routing.rs) makes at most one forwarding attempt per
+[Routing](../proof/process/routing.rs) makes at most one forwarding attempt per
 receipt under the [job law](./design.md#deriving-process-completion). A send
 failure allows supervision to continue. Signals can reach the child directly
-and through forwarding. A [matching requested stop](../proof/job.rs) attempts
+and through forwarding. A [matching requested stop](../proof/process/job.rs) attempts
 to install the default action, queue the signal to the wrapper's thread and
 unblock it if queued. On return it attempts to reblock and restore the action.
 A failed restoration keeps its signal and any earlier error.
@@ -1011,7 +1011,7 @@ successful delivery to a child and peer.
 notification, fair service, returning calls, finite consecutive interruptions
 and resumption after a stop. Sibling and target notifications can coalesce.
 After the target becomes waitable, consuming their shared bit prompts a
-poll that sees the terminal word if it succeeds. Once sampled, [wait ordering](../proof/primary.rs)
+poll that sees the terminal word if it succeeds. Once sampled, [wait ordering](../proof/process/primary.rs)
 allows no further signal service. Progress permits a reported failure and
 gives no time bound.
 
@@ -1036,7 +1036,7 @@ checks the restored disposition and mask.
 ### In-place command admission
 
 The [entry law](./design.md#entry-and-transfer) gives the public outcome
-of [`Tool::exec`](../proof/public_exec.rs). A NUL in a command word, cwd or
+of [`Tool::exec`](../proof/process/public_exec.rs). A NUL in a command word, cwd or
 serialized environment entry fails before stream preparation. The ordered
 native effects are stream remaps, credentials, cwd, process group, `SIGPIPE`
 reset and hooks as configured. Failure stops later steps and can leave
@@ -1047,26 +1047,26 @@ The [installed exec call](../src/process/entry.rs) uses the pinned std
 [`CommandExt::exec`](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/os/unix/process.rs#L248-L252)
 directly. On return, the stored program, argument zero and tail are
 unchanged. A command with sticky rejection for a NUL argument returns a
-Rust error without a raw errno. The [returning contract](../proof/std_command.rs)
+Rust error without a raw errno. The [returning contract](../proof/platform/std_command.rs)
 applies when std returns the error. The kernel transfer and the ordered
-hook effects use the [process model](../proof/supervised_command.rs).
+hook effects use the [process model](../proof/process/supervised_command.rs).
 
-The [common setup contract](../proof/child_setup.rs) relates the entering
+The [common setup contract](../proof/process/child_setup.rs) relates the entering
 and resulting task to the first failed operation, if any. The descriptor
 moves, credential receipts, cwd change and group assignments belong to
 that task. Fork additionally requires the child's birth identity. In-place
 execution keeps the same PID. Only completed setup reaches the signal reset.
-[Dispatch](../proof/native_parent.rs) returns the visited callbacks and
+[Dispatch](../proof/process/native_parent.rs) returns the visited callbacks and
 the original error of a failing caller callback. The fork channel uses
 the OS number or `EINVAL` when it lacks one. In place, even a custom
 error reaches command retirement intact. Std preparation and binding
 the callback observations to the live invocation remain assumptions.
 
-- [Credentials](../proof/command_setup.rs) set the configured effective
+- [Credentials](../proof/process/command_setup.rs) set the configured effective
   group, clear supplementary groups before a configured effective user
   change, then set that user. `EPERM` from clearing groups permits the next
   step. Other errors stop setup. [Native credential fixture](../verification/tests/credential_setup.py)
-- [Environment capture](../proof/supervised_command.rs) preserves unchanged
+- [Environment capture](../proof/process/supervised_command.rs) preserves unchanged
   rows in order, including duplicate keys. A command-specific rebuild uses
   an ordered key/value result and checks embedded NULs. The fixture exercises
   unchanged rows on direct exec and unchanged, edited, cleared and rejected
@@ -1079,9 +1079,9 @@ the callback observations to the live invocation remain assumptions.
   their ordered owners into that command. The [returning driver](../src/process/exec.rs)
   retains the Rust error and copies `Command::get_program` into an `OsString`
   before dropping the command, callbacks and stdio under the
-  [ownership contract](#retiring-a-batch). The [exec proof](../proof/public_exec.rs)
+  [ownership contract](#retiring-a-batch). The [exec proof](../proof/process/public_exec.rs)
   relates the state left by exec to the state after command release. From
-  there it checks one [`SIGPIPE` guard](../proof/native_invocation.rs) and
+  there it checks one [`SIGPIPE` guard](../proof/process/native_invocation.rs) and
   a diagnostic attempt exactly when that guard succeeds. A write failure
   can leave a prefix even though the caller receives 127.
   Hook panics follow Rust's panic mode. [Native invocation cases](../src/process/invocation.rs),
@@ -1094,7 +1094,7 @@ ordered environment-pointer changes and the linked libc's lookup on the
 same thread, cwd, descriptor table and SIGPIPE disposition. An environment
 override installs the captured rows and restores the displaced pointer on
 failure. Otherwise lookup uses the live environment. The
-[`execvp` law](../proof/execvp.rs) derives the accepted exec request and
+[`execvp` law](../proof/platform/execvp.rs) derives the accepted exec request and
 inherited process state from the observed kernel attempts. An empty
 name yields `ENOENT`. A slash selects a literal path. Other names use the
 first `PATH=` row or libc's default, with empty fields selecting cwd.
@@ -1104,7 +1104,7 @@ Retries and oversized fields depend on libc. GNU can try `/bin/sh` on
 search exhausts after a denial. [GNU and musl lookup fixture](../verification/tests/exec-lookup.py)
 · [Pinned post-hook `execvp` and environment reset](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/process/unix/unix.rs#L388-L415)
 
-[Successful transfer](../proof/exec_runtime.rs) ends the wrapper trace.
+[Successful transfer](../proof/process/exec_runtime.rs) ends the wrapper trace.
 The request records the pathname, argument words, and environment passed
 to `execve`. Linux resolves the pathname, checks permissions, and selects
 the interpreter. A `#!` interpreter receives a different argument vector.
@@ -1124,9 +1124,9 @@ destruction. After command retirement, every returning path releases
 scratch before invoking the callback or dropping its captures. Destructors
 can change process state, so keep the original report through both steps.
 Status propagation follows these effects.
-[Completion proof](../proof/public_producer.rs)
+[Completion proof](../proof/process/public_producer.rs)
 
-The [signal-exit contract](../proof/native_exit_signal.rs) attempts a
+The [signal-exit contract](../proof/process/native_exit_signal.rs) attempts a
 default disposition, singleton mask unblock and send to the calling
 thread, stopping at the first terminal receipt. Failure of reset or
 unblock leaves the old disposition or mask respectively. Rejection of
@@ -1137,16 +1137,16 @@ itself expose a pending signal during restoration. [Native probes](../verificati
 exercise delivery during unblock, a refused signal and fallback after
 an injected mask error.
 
-[Entry reporting](../proof/library_entry.rs) writes to the current stderr
+[Entry reporting](../proof/process/library_entry.rs) writes to the current stderr
 under the [entry law](./design.md#entry-and-transfer). Startup, exec, producer
 projection and scratch cleanup share a [diagnostic request and byte law](../src/diagnostic.rs).
-The [`std::io::stderr().lock()` and `Write::write_fmt` contract](../proof/native_diagnostic.rs)
+The [`std::io::stderr().lock()` and `Write::write_fmt` contract](../proof/platform/native_diagnostic.rs)
 records accepted fragments against the live description in order. A
 visible write error ends the accepted prefix. An absorbed `EBADF` marks an
 unaccepted fragment and permits later writes. Rust std supplies its retry
 rules, fragment handling and OS error spelling. The [native shim fixture](../verification/tests/startup_hooks.py)
 injects interruption, absorbed `EBADF` and visible errors. An unblocked default
-`SIGPIPE` on a broken pipe can [end execution](../proof/diagnostic_exit.rs)
+`SIGPIPE` on a broken pipe can [end execution](../proof/process/diagnostic_exit.rs)
 before the write returns, leaving cleanup and reporting incomplete.
 With `SIGPIPE` blocked, the write leaves it pending on the writing thread,
 including under `SIG_IGN`. The returning write contract assumes no independent
@@ -1166,7 +1166,7 @@ returns.
 [Rust error formatting](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/core/src/io/error.rs#L521-L533) ·
 [Rust stderr](https://github.com/rust-lang/rust/blob/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/io/stdio.rs#L968-L1100)
 
-The [quoted Path formatter](../proof/quoted_path.rs) assumes Rust's Debug
+The [quoted Path formatter](../proof/platform/quoted_path.rs) assumes Rust's Debug
 spelling of the original Unix path bytes, with hexadecimal escapes for
 malformed UTF-8 and an accepted prefix on formatter error. [Formatter fixture](../src/response/tests.rs)
 

@@ -4,7 +4,7 @@ mod acquire;
 mod cleanup;
 mod cursor;
 #[cfg(kani)]
-#[path = "../proof/native_scratch_open.rs"]
+#[path = "../proof/scratch/native_scratch_open.rs"]
 mod native_scratch_open;
 mod owner;
 mod prepare;

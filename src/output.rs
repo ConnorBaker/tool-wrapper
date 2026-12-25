@@ -206,7 +206,7 @@ fn check_name(parent: &File, name: &[u8]) -> Lookup<bool, io::Error> {
 mod tests;
 
 #[cfg(kani)]
-#[path = "../proof/native_publication.rs"]
+#[path = "../proof/output/native_publication.rs"]
 mod native_publication;
 
 #[cfg(kani)]

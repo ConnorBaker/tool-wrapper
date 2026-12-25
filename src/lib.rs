@@ -78,7 +78,7 @@ macro_rules! wrap_tool {
 }
 
 #[cfg(all(kani, feature = "wrapper"))]
-#[path = "../proof/rustix_retry.rs"]
+#[path = "../proof/platform/rustix_retry.rs"]
 mod rustix_retry;
 #[cfg(test)]
 mod tests;

@@ -19,7 +19,7 @@ use {
 };
 
 #[cfg(verus_keep_ghost)]
-#[path = "../../proof/archive_normal_form.rs"]
+#[path = "../../proof/archive/archive_normal_form.rs"]
 mod normal_form;
 
 verus! {

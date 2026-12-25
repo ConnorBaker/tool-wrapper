@@ -14,7 +14,7 @@ use std::process::Command;
 mod child_hook;
 
 #[cfg(kani)]
-#[path = "../../proof/producer_runner.rs"]
+#[path = "../../proof/process/producer_runner.rs"]
 mod producer_runner;
 
 pub(super) fn supervise(command: &mut Command, lease: Option<&File>) -> RunReport {

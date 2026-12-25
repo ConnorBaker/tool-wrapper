@@ -10,92 +10,129 @@ compile_error!("the verification root requires Verus ghost code");
 mod proof_macros;
 
 #[verus_verify]
+#[path = "process/public_producer.rs"]
 mod public_producer;
 #[verus_verify]
+#[path = "files/public_values.rs"]
 mod public_values;
 
 #[verus_verify]
+#[path = "platform/native_metadata.rs"]
 mod native_metadata;
+#[path = "platform/native_mkdir.rs"]
 mod native_mkdir;
 #[verus_verify]
+#[path = "platform/native_path_status.rs"]
 mod native_path_status;
 
 #[verus_verify]
+#[path = "platform/native_directory.rs"]
 mod native_directory;
 #[verus_verify]
+#[path = "platform/native_dirstream.rs"]
 mod native_dirstream;
 
 #[verus_verify]
+#[path = "process/command_drop.rs"]
 mod command_drop;
 #[verus_verify]
+#[path = "process/command_runtime.rs"]
 mod command_runtime;
 
 #[verus_verify]
+#[path = "process/library_entry.rs"]
 mod library_entry;
 #[verus_verify]
+#[path = "process/supervised_command.rs"]
 mod supervised_command;
 
 #[verus_verify]
+#[path = "process/command_setup.rs"]
 mod command_setup;
 
 #[verus_verify]
+#[path = "process/child_setup.rs"]
 mod child_setup;
 
 #[verus_verify]
+#[path = "process/startup_path.rs"]
 mod startup_path;
 
 #[verus_verify]
+#[path = "process/pre_exec.rs"]
 mod pre_exec;
 
 #[verus_verify]
+#[path = "process/launch_channel.rs"]
 mod launch_channel;
 
 #[verus_verify]
+#[path = "process/musl_startup.rs"]
 mod musl_startup;
 
 #[verus_verify]
+#[path = "output/native_reservation.rs"]
 mod native_reservation;
 #[verus_verify]
+#[path = "platform/path_coordinates.rs"]
 mod path_coordinates;
 #[verus_verify]
+#[path = "output/public_publication.rs"]
 mod public_publication;
 
 #[verus_verify]
+#[path = "output/native_commit.rs"]
 mod native_commit;
+#[path = "platform/native_named_entry.rs"]
 mod native_named_entry;
+#[path = "platform/native_unlink.rs"]
 mod native_unlink;
 
 #[verus_verify]
+#[path = "files/native_direct_output.rs"]
 mod native_direct_output;
 
 #[path = "../src/files/open.rs"]
 mod installed_open;
 #[verus_verify]
+#[path = "output/native_publication_io.rs"]
 mod native_publication_io;
 #[verus_verify]
+#[path = "output/publication_commit.rs"]
 mod publication_commit;
 
 #[path = "../src/process/forwarding.rs"]
 mod forwarding;
 #[verus_verify]
+#[path = "process/job.rs"]
 mod job;
 #[verus_verify]
+#[path = "process/native_forward.rs"]
 mod native_forward;
 #[verus_verify]
+#[path = "process/primary.rs"]
 mod primary;
 #[verus_verify]
+#[path = "process/routing.rs"]
 mod routing;
 
 #[verus_verify]
+#[path = "platform/native_fcntl.rs"]
 mod native_fcntl;
+#[path = "process/native_invocation.rs"]
 mod native_invocation;
 #[verus_verify]
+#[path = "process/native_task.rs"]
 mod native_task;
 
+#[path = "platform/fork_mask.rs"]
 mod fork_mask;
 #[verus_verify]
+#[path = "process/native_signals.rs"]
 mod native_signals;
+#[path = "platform/raw_sigaction.rs"]
 mod raw_sigaction;
+#[path = "platform/raw_signals.rs"]
 mod raw_signals;
 
 #[verus_verify]
@@ -103,44 +140,60 @@ mod raw_signals;
 mod diagnostic;
 
 #[verus_verify]
+#[path = "platform/native_diagnostic.rs"]
 mod native_diagnostic;
 
 #[verus_verify]
+#[path = "platform/quoted_path.rs"]
 mod quoted_path;
 #[verus_verify]
+#[path = "response/response_diagnostic.rs"]
 mod response_diagnostic;
 #[verus_verify]
+#[path = "scratch/scratch_diagnostic.rs"]
 mod scratch_diagnostic;
 
 #[verus_verify]
+#[path = "process/diagnostic_exit.rs"]
 mod diagnostic_exit;
 #[verus_verify]
+#[path = "process/public_exec.rs"]
 mod public_exec;
 
 #[verus_verify]
+#[path = "process/static_exit.rs"]
 mod static_exit;
 
 #[verus_verify]
+#[path = "process/native_child.rs"]
 mod native_child;
 #[verus_verify]
+#[path = "process/native_wait.rs"]
 mod native_wait;
 
 #[verus_verify]
+#[path = "process/native_delivery.rs"]
 mod native_delivery;
 #[verus_verify]
+#[path = "process/native_exit_signal.rs"]
 mod native_exit_signal;
 #[verus_verify]
+#[path = "process/native_stop.rs"]
 mod native_stop;
 #[verus_verify]
+#[path = "process/report_cli.rs"]
 mod report_cli;
 
 #[verus_verify]
+#[path = "process/native_group.rs"]
 mod native_group;
 
 #[verus_verify]
+#[path = "process/native_pipes.rs"]
 mod native_pipes;
 
 #[verus_verify]
+#[path = "process/native_stdio_guard.rs"]
 mod native_stdio_guard;
 
 #[path = "../src/process/stdio.rs"]
@@ -148,33 +201,46 @@ mod native_stdio_guard;
 mod stdio_guard;
 
 #[verus_verify]
+#[path = "archive/archive_metadata.rs"]
 mod archive_metadata;
 #[path = "../src/archive/read.rs"]
 #[verus_verify]
 mod archive_read;
 #[verus_verify]
+#[path = "archive/archive_thin_api.rs"]
 mod archive_thin_api;
 #[verus_verify]
+#[path = "artifact/artifact_exact_write.rs"]
 mod artifact_exact_write;
 #[verus_verify]
+#[path = "artifact/artifact_read.rs"]
 mod artifact_read;
 #[path = "../src/process/linux/child_hook.rs"]
 mod child_hook;
 #[verus_verify]
+#[path = "artifact/elf_exact_read.rs"]
 mod elf_exact_read;
 #[verus_verify]
+#[path = "artifact/elf_wire_admission.rs"]
 mod elf_wire_admission;
 #[verus_verify]
+#[path = "artifact/elf_wire_rows.rs"]
 mod elf_wire_rows;
 #[verus_verify]
+#[path = "artifact/elf_wire_tables.rs"]
 mod elf_wire_tables;
 #[verus_verify]
+#[path = "process/exec_runtime.rs"]
 mod exec_runtime;
+#[path = "platform/execvp.rs"]
 mod execvp;
+#[path = "platform/linux_hook_abi.rs"]
 mod linux_hook_abi;
 #[verus_verify]
+#[path = "process/native_arguments.rs"]
 mod native_arguments;
 #[verus_verify]
+#[path = "artifact/native_artifact.rs"]
 mod native_artifact;
 #[verus_verify]
 #[path = "../src/artifact/object_header.rs"]
@@ -187,28 +253,41 @@ mod object_row;
 #[path = "../src/artifact/owned_read.rs"]
 mod owned_read;
 #[verus_verify]
+#[path = "files/public_files.rs"]
 mod public_files;
 #[path = "../src/files/regular_file.rs"]
 mod regular_file;
 #[verus_verify]
+#[path = "files/response_open.rs"]
 mod response_open;
 #[verus_verify]
+#[path = "files/response_stage.rs"]
 mod response_stage;
 #[verus_verify]
+#[path = "files/response_take.rs"]
 mod response_take;
 #[verus_verify]
+#[path = "response/response_walker.rs"]
 mod response_walker;
 #[verus_verify]
+#[path = "scratch/scratch_lease.rs"]
 mod scratch_lease;
 pub(crate) use scratch_lease::acquisition::acquire;
 pub(crate) use scratch_lease::cleanup;
+#[path = "platform/std_child.rs"]
 mod std_child;
+#[path = "platform/std_command.rs"]
 mod std_command;
+#[path = "platform/std_os_str.rs"]
 mod std_os_str;
+#[path = "platform/std_path.rs"]
 mod std_path;
+#[path = "platform/std_terminal.rs"]
 mod std_terminal;
+#[path = "platform/std_wait.rs"]
 mod std_wait;
 #[verus_verify]
+#[path = "artifact/transfers.rs"]
 mod transfers;
 
 // Verify each production module by default, including its ordinary Rust types.

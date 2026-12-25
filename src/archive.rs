@@ -1,12 +1,12 @@
 //! Positioned reads of regular and thin `ar` archives.
 
 #[cfg(kani)]
-#[path = "../proof/archive_fields.rs"]
+#[path = "../proof/archive/archive_fields.rs"]
 mod archive_fields;
 pub(crate) mod header;
 mod index;
 #[cfg(kani)]
-#[path = "../proof/kani_object.rs"]
+#[path = "../proof/archive/kani_object.rs"]
 mod kani_object;
 pub(crate) mod layout;
 #[cfg(any(test, kani))]

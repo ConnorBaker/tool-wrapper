@@ -312,5 +312,5 @@ verus! {
 }
 
 #[cfg(kani)]
-#[path = "../../proof/command_hook.rs"]
+#[path = "../../proof/process/command_hook.rs"]
 mod command_hook;

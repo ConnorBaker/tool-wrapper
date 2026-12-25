@@ -3,7 +3,7 @@
 The [standard descriptor guard](../src/process/stdio.rs) accounted for
 all 49 lines removed from the filtered library. Its two traits each had
 one production implementation. The guard now uses the actual probe reply
-and owned descriptor, with the [observations](../proof/native_stdio_guard.rs)
+and owned descriptor, with the [observations](../proof/process/native_stdio_guard.rs)
 recorded only for verification.
 
 Removing the extra channel report and three parent projections saved 55
@@ -11,7 +11,7 @@ lines across source and proof. The [parent](../src/process/launch.rs)
 reads the invocation, table and mask from the last launch. The
 [preparation law](design.md#reporting-child-preparation) needs that same
 fork even when spawn returns no std `Child`. [One fatal step and its
-errno](../proof/child_setup.rs) identify the returning prefix. Connecting
+errno](../proof/process/child_setup.rs) identify the returning prefix. Connecting
 the observed path to the live std call remains an [open obligation](verification.md#open-connections).
 
 ## Measurements
@@ -19,7 +19,7 @@ the observed path to the live std call remains an [open obligation](verification
 The starting tree was `7b26b6bbd7ef`. Each of the first six changes
 below was applied independently to that tree. The last three rows are
 combinations. The first three numeric columns give changes in lines
-using the [repository method](verification.md#redesign-size). The two
+using the [repository method](measurements.md#redesign-size). The two
 source columns include proof annotations. The last column gives the
 total solver work for each tree.
 
@@ -36,9 +36,9 @@ total solver work for each tree.
 | Connect the first five changes through the public report | −5 | −37 | 0 | 433.0 |
 | Combine both and limit unfolding in `run_blocked` | −97 | −144 | −49 | 430.3 |
 
-The four files that motivated the comparison, [pipes](../proof/native_pipes.rs),
-[parent](../proof/native_parent.rs), [command](../proof/supervised_command.rs)
-and [channel](../proof/launch_channel.rs), went from 5,100 to 5,031 lines.
+The four files that motivated the comparison, [pipes](../proof/process/native_pipes.rs),
+[parent](../proof/process/native_parent.rs), [command](../proof/process/supervised_command.rs)
+and [channel](../proof/process/launch_channel.rs), went from 5,100 to 5,031 lines.
 The existing command model also serves direct exec and environment
 handling. The largest removable cost was outside those four files.
 The filtered standard descriptor module went from 142 lines to 93,
@@ -71,8 +71,8 @@ proof context. No resource limit or trusted interface was added.
 
 ## Installed code size
 
-The five static [CUDA adapters](verification.md#consumers) provide a
-separate check on executable size. With the same migrated adapter source
+The five static [CUDA adapters](measurements.md#target-and-consumer-checkpoints)
+provide a separate check on executable size. With the same migrated adapter source
 and only the wrapper input changed, their combined `.text` from `size -A`
 was 2,264,076 bytes both before and after the proof changes alone.
 Removing just the reservation trait gave 2,269,996 bytes. Removing both

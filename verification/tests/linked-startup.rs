@@ -7,7 +7,7 @@ use object::{LittleEndian, Object, ObjectSection, ObjectSymbol, SymbolKind};
 use std::collections::BTreeMap;
 use std::mem::size_of;
 
-#[path = "../../proof/initializer_table.rs"]
+#[path = "../../proof/process/initializer_table.rs"]
 #[allow(
     clippy::manual_is_multiple_of,
     reason = "The shared Verus refinement uses modulo arithmetic for the alignment law."

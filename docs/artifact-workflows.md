@@ -107,7 +107,7 @@ constraints for a sorted input.
 | Reuse the existing wire decoder | 6,291 | 1,115 | 7,406 | −504 |
 | **Ordered, with append-only selection** | **6,317** | **1,115** | **7,432** | **−478** |
 
-These are [filtered compiler expansions](verification.md#redesign-size).
+These are [filtered compiler expansions](measurements.md#redesign-size).
 The two single changes isolate costs. The selector change includes
 switching to the pinned `object` record types. Their implementation
 lives in a dependency. Keeping the existing byte decoders costs 105
@@ -331,15 +331,15 @@ failed observation directly. [The section loop](../src/artifact/sections.rs)
 takes a planned range, reads the artifact, visits the callback only after
 a successful read and writes only a selected payload. The loop keeps one
 callback history and a possible terminal read or write failure. The
-[effects law](../proof/elf_wire_admission.rs) relates that history to
+[effects law](../proof/artifact/elf_wire_admission.rs) relates that history to
 actual allocations and transfers, including a failed write's prefix.
 No intermediate editor state has to simulate the transfer sequence.
 
 [Whole rewrites](../src/artifact/rewrite.rs) still need a complete snapshot,
 the distinction between a rejected and a consumed editor, and separate
-resize and write outcomes. The [native model](../proof/native_artifact.rs)
+resize and write outcomes. The [native model](../proof/artifact/native_artifact.rs)
 keeps descriptor identity, mode, image and reservation observations for
-these operations. The [checks and counts](verification.md#response-artifact-lease-and-supervision-changes)
+these operations. The [checks and counts](measurements.md#response-artifact-lease-and-supervision-changes)
 include this cost. The filtered artifact module fell from 957 lines at
 `0c38e00` through 893 at `408beb4` to 847. The prototype's 755 lines
 remain an incomplete comparison.

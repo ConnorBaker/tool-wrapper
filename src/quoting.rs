@@ -1,7 +1,7 @@
 //! Byte-oriented quoting primitives for argument files and text formats.
 
 #[cfg(verus_keep_ghost)]
-#[path = "../proof/tujob_gnu.rs"]
+#[path = "../proof/response/tujob_gnu.rs"]
 pub(crate) mod tujob_gnu;
 #[path = "quoting/words.rs"]
 mod words;
